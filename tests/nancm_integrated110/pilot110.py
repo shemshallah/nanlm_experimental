@@ -370,8 +370,8 @@ def main():
     with torch.no_grad():
         for x,g0,b,c,_,_ in rec:
             newg=history_router(torch.from_numpy(x),torch.from_numpy(g0)).numpy()
-            for label,gain in [('parent',g0),('history',newg)]:
-                bits[label]-=float(np.log2(np.maximum((1-gain)*b+gain*c,1e-30)).sum())
+            for label,mix_gain in [('parent',g0),('history',newg)]:
+                bits[label]-=float(np.log2(np.maximum((1-mix_gain)*b+mix_gain*c,1e-30)).sum())
             n+=len(b)
     assert n==m108['matched_holdout']['bytes']
     out['matched_holdout']={'records':len(test),'bytes':n,'bpb':{**{'v106_'+k:v for k,v in m108['matched_holdout']['bpb'].items()},**{'v109_'+k:v/n for k,v in bits.items()}}}
