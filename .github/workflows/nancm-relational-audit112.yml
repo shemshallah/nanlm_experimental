@@ -1,0 +1,36 @@
+name: NaNCM v112 relational query decomposition
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['.github/workflows/nancm-relational-audit112.yml','tests/nancm_relational_audit112/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-relational-audit112
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify decomposition identities
+        run: python tests/nancm_relational_audit112/decompose112.py --selftest
+      - name: Recover exact repaired v112 completed report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          timeout 105m gh run watch 46203267330 -R "${{ github.repository }}" --exit-status --interval 30
+          test "$(gh run view 46203267330 -R "${{ github.repository }}" --json conclusion --jq .conclusion)" = success
+          gh run download 46203267330 -R "${{ github.repository }}" -n chat112-checkpoint-and-relational-generation -D v112
+          test -s v112/chat112.json
+      - name: Measure relational interaction and source bias before after and ablated
+        run: python tests/nancm_relational_audit112/decompose112.py --report v112/chat112.json --out results/relational112.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relational112-query-decomposition
+          path: results/relational112.json
+          if-no-files-found: error
