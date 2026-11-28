@@ -1,0 +1,56 @@
+name: NaNCM v111 multi-turn memory selection
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_chat111/**', '.github/workflows/nancm-chat111.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-chat111
+  cancel-in-progress: false
+jobs:
+  continuation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat104:tests/nancm_chat106:tests/nancm_chat107:tests/nancm_chat109
+      OMP_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU numerical dependencies
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Verify source-address isolation and inherited recurrence
+        run: |
+          python tests/nancm_chat100/field100.py
+          python tests/nancm_chat103/field103.py
+          python tests/nancm_chat104/recovery104.py
+          python tests/nancm_chat106/field106.py
+          python tests/nancm_chat107/decision107.py
+          python tests/nancm_chat109/completion109.py
+          python tests/nancm_chat111/memory111.py
+          python tests/nancm_chat111/train111.py --selftest
+          python -m py_compile tests/nancm_chat111/train111.py
+      - name: Recover exact v109 and retained v106 content teacher
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          timeout 45m gh run watch 46185813824 -R "${{ github.repository }}" --exit-status --interval 20
+          test "$(gh run view 46185813824 -R "${{ github.repository }}" --json conclusion --jq .conclusion)" = success
+          gh run download 46185813824 -R "${{ github.repository }}" -n chat109-checkpoint-and-completion-generation -D v109
+          gh run download 46177595715 -R "${{ github.repository }}" -n chat106-checkpoint-and-admission-generation -D v106
+          curl --fail --location --retry 3 https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl -o dolly.jsonl
+      - name: Train counterfactual conversational memory selection with six retained AdamW groups
+        run: python -u tests/nancm_chat111/train111.py --parent v109/chat109.pt --parent-metrics v109/chat109.json --teacher v106/chat106.pt --data dolly.jsonl --steps 384 --out results/chat111.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chat111-checkpoint-and-memory-generation
+          path: |
+            results/chat111.json
+            results/chat111.pt
+          if-no-files-found: error
