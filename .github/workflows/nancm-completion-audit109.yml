@@ -1,0 +1,45 @@
+name: NaNCM v109 completion quality audit
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_completion_audit109/**', '.github/workflows/nancm-completion-audit109.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-completion-audit109
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_natural_audit106
+      OMP_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU dependencies and verify metrics
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tests/nancm_completion_audit109/audit109.py --selftest
+      - name: Recover exact v106, v107 and v109 checkpoints and archived audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          timeout 90m gh run watch 46185813824 -R "${{ github.repository }}" --exit-status --interval 20
+          gh run download 46177595715 -R "${{ github.repository }}" -n chat106-checkpoint-and-admission-generation -D v106
+          gh run download 46183262562 -R "${{ github.repository }}" -n chat107-checkpoint-and-decision-generation -D v107
+          gh run download 46185813824 -R "${{ github.repository }}" -n chat109-checkpoint-and-completion-generation -D v109
+          gh run download 46178992375 -R "${{ github.repository }}" -n natural106-answer-audit -D archived
+          curl --fail --location --retry 3 https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl -o dolly.jsonl
+      - name: Replay archived outputs and evaluate balanced fresh instructions
+        run: python -u tests/nancm_completion_audit109/audit109.py --v106 v106/chat106.pt --v107 v107/chat107.pt --v109 v109/chat109.pt --v107-metrics v107/chat107.json --v109-metrics v109/chat109.json --natural106 archived/natural106.json --data dolly.jsonl --out results/completion109.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: completion109-quality-audit
+          path: results/completion109.json
+          if-no-files-found: error
