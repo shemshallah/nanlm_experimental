@@ -58,7 +58,9 @@ class Chat112(Chat106):
 def selftest():
     torch.set_num_threads(2);torch.manual_seed(11201)
     parent=Chat106().eval().requires_grad_(False)
-    model=Chat112().eval()
+    # Compare identical frozen inference paths; PyTorch may dispatch trainable
+    # GRU weights through a numerically different CPU kernel even in no_grad.
+    model=Chat112().eval().requires_grad_(False)
     missing=model.load_state_dict(parent.state_dict(),strict=False)
     assert not missing.unexpected_keys and set(missing.missing_keys)=={'pool112.weight','key112.weight','query112.weight'}
     rows=[(b'User: The first label is abcx.\nAssistant: OK.\nUser: What is the first label?\nAssistant: ',b'abcx'+bytes([EOT]),'',''),
