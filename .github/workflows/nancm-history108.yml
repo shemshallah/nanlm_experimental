@@ -2,7 +2,7 @@ name: NaNCM v108 history-conditioned fusion recovery
 on:
   push:
     branches: [nancm-structural-base]
-    paths: ['tests/nancm_history108/**', '.github/workflows/nancm-history108.yml']
+    paths: ['.github/workflows/nancm-history108.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -184,12 +184,18 @@ jobs:
           gh run download 46170497948 -R ${{ github.repository }} -n fusion101-generation-report -D v101
           test -s v103/chat103.pt && test -s v104/chat104.pt && test -s v106/chat106.pt && test -s v101/fusion101.pt
           sha256sum v103/chat103.pt v104/chat104.pt v106/chat106.pt v101/fusion101.pt
+      - name: Recover exact trained router from partial completed calibration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46185731647 -R "${{ github.repository }}" -n history108-generation-report -D recovered108
+          test -s recovered108/history108.pt && test -s recovered108/history108.json
       - name: Verify history-router invariants
         run: |
           PYTHONPATH=tests/nancm_fusion101 python tests/nancm_history108/history108.py
           python -m py_compile tests/nancm_history108/pilot108.py
-      - name: Calibrate history-aware fusion and replay heldout autonomous generation
-        run: OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 python -u tests/nancm_history108/pilot108.py --v103 v103/chat103.pt --v104 v104/chat104.pt --v104-metrics v104/chat104.json --v106 v106/chat106.pt --v106-metrics v106/chat106.json --v101 v101/fusion101.pt --v101-metrics v101/fusion101.json --v97 v97/chat97.pt --v99 results/chat99.pt --v99-metrics results/chat99.json --data data --checkpoint parent/hierarchical-metrics.pt --analogy analogy/analogy-metrics.pt --contrast contrast/contrastive-metrics.pt --screen screen/clean-backoff-metrics.json --transition transition/transition.pt --transition-metrics transition/transition.json --v71 v71/discriminative71.pt --v71-metrics v71/discriminative71.json --v72 v72/generator72.pt --v72-metrics v72/generator72.json --v73 v73/reconcile73.pt --v73-metrics v73/reconcile73.json --v74 v74/persistent74.pt --v74-metrics v74/persistent74.json --v75 v75/joint75.pt --v75-metrics v75/joint75.json --v76 v76/context76.pt --v76-metrics v76/context76.json --v77 v77/competition77.pt --v77-metrics v77/competition77.json --v78 v78/address78.pt --v78-metrics v78/address78.json --v79 v79/escape79.pt --v79-metrics v79/escape79.json --v81 v81/hurdle81.pt --v81-metrics v81/hurdle81.json --v86 v86/integrate86.pt --v86-metrics v86/integrate86.json --v88 v88/signed88.pt --v88-metrics v88/signed88.json --v94 v94/trust94.pt --v94-metrics v94/trust94.json --v96 v96/chat96.pt --v96-metrics v96/chat96.json --chat-data dolly.jsonl --max-bytes 96 --out results/history108.json
+      - name: Resume verified router and complete autonomous generation
+        run: OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 python -u tests/nancm_history108/pilot108.py --resume-router recovered108/history108.pt --resume-report recovered108/history108.json --v103 v103/chat103.pt --v104 v104/chat104.pt --v104-metrics v104/chat104.json --v106 v106/chat106.pt --v106-metrics v106/chat106.json --v101 v101/fusion101.pt --v101-metrics v101/fusion101.json --v97 v97/chat97.pt --v99 results/chat99.pt --v99-metrics results/chat99.json --data data --checkpoint parent/hierarchical-metrics.pt --analogy analogy/analogy-metrics.pt --contrast contrast/contrastive-metrics.pt --screen screen/clean-backoff-metrics.json --transition transition/transition.pt --transition-metrics transition/transition.json --v71 v71/discriminative71.pt --v71-metrics v71/discriminative71.json --v72 v72/generator72.pt --v72-metrics v72/generator72.json --v73 v73/reconcile73.pt --v73-metrics v73/reconcile73.json --v74 v74/persistent74.pt --v74-metrics v74/persistent74.json --v75 v75/joint75.pt --v75-metrics v75/joint75.json --v76 v76/context76.pt --v76-metrics v76/context76.json --v77 v77/competition77.pt --v77-metrics v77/competition77.json --v78 v78/address78.pt --v78-metrics v78/address78.json --v79 v79/escape79.pt --v79-metrics v79/escape79.json --v81 v81/hurdle81.pt --v81-metrics v81/hurdle81.json --v86 v86/integrate86.pt --v86-metrics v86/integrate86.json --v88 v88/signed88.pt --v88-metrics v88/signed88.json --v94 v94/trust94.pt --v94-metrics v94/trust94.json --v96 v96/chat96.pt --v96-metrics v96/chat96.json --chat-data dolly.jsonl --max-bytes 96 --out results/history108.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
