@@ -1,0 +1,80 @@
+name: NaNCM v108 source-only export
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['.github/workflows/nancm-source-export108.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: aa6330ecc90c75e51aa6ddcc70f42c76ffd69894
+      - name: Build and verify weights-free project archive
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess, zipfile, hashlib, json, re
+          sha=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+          assert sha=='aa6330ecc90c75e51aa6ddcc70f42c76ffd69894'
+          paths=subprocess.check_output(['git','ls-files','-z']).decode().split('\0')
+          allowed={'.py','.cpp','.c','.h','.hpp','.md','.json','.yml','.yaml','.toml','.txt','.sh','.ini','.cfg'}
+          roots={'README.md','LICENSE','Makefile','.gitignore','WEIGHTS.md'}
+          selected=[]
+          for name in sorted(filter(None,paths)):
+              p=Path(name)
+              if not (name in roots or name.startswith(('nancm_structural/','tests/nancm','src/','docs/nancm','release_notes/nancm','.github/workflows/nancm-'))):continue
+              if name not in roots and p.suffix.lower() not in allowed:continue
+              if re.search(r'(^|/)(checkpoint_parts|weights|checkpoints|__pycache__)(/|$)',name,re.I):continue
+              if not p.is_file() or p.is_symlink():continue
+              data=p.read_bytes()
+              # The selected paths are source, documentation and small JSON reports;
+              # reject binary payloads and LFS references.
+              if b'\x00' in data or data.startswith(b'version https://git-lfs.github.com/spec/'):continue
+              data.decode('utf-8')
+              selected.append((name,data))
+          for required in ('tests/nancm_history108/history108.py','tests/nancm_history108/pilot108.py','tests/nancm_chat107/train107.py','tests/nancm_chat106/field106.py','nancm_structural/README.md'):
+              assert required in dict(selected),required
+          readme=f"""# NaNCM v108 source-only snapshot
+
+          Source commit: {sha}
+          Branch: nancm-structural-base
+
+          Includes NaNCM structural modules, native C++ sources, historical NaNCM tests and pilots, and associated GitHub Actions workflows. No trained weights, optimizer state, model checkpoint files, checkpoint shards, or corpus downloads are included. Other experimental model families in the monorepo are excluded.
+
+          Latest completed chat-field experiment at packaging: v106. v107 decision-local continuation and v108 history-aware fusion are experimental. Their code is included, not their trained parameters. See the relevant workflows for corpus acquisition, checkpoint prerequisites, exact commands, and dependencies. Python with NumPy and CPU PyTorch is required for the chat experiments. Reproduction of trained results requires obtaining the referenced external checkpoint artifacts separately; this is not a self-contained trained model.
+
+          Example standalone invariant checks from the archive root:
+
+          ```sh
+          python -m pip install numpy torch
+          PYTHONPATH=tests/nancm_fusion101 python tests/nancm_history108/history108.py
+          PYTHONPATH=tests/nancm_chat96 python tests/nancm_chat107/decision107.py
+          ```
+
+          The complete source repository remains at https://github.com/shemshallah/nanlm_experimental/tree/{sha}.
+          """
+          import textwrap
+          readme=textwrap.dedent(readme.replace('\n          ','\n')).encode()
+          manifest={'source_commit':sha,'scope':'NaNCM source-only','files':[{'path':n,'size':len(d),'sha256':hashlib.sha256(d).hexdigest()} for n,d in selected]}
+          out=Path('NaNCM_v108_source_only.zip')
+          with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+              for n,d in selected:z.writestr('NaNCM_v108/'+n,d)
+              z.writestr('NaNCM_v108/START_HERE.md',readme)
+              z.writestr('NaNCM_v108/SOURCE_MANIFEST.json',json.dumps(manifest,indent=2))
+          with zipfile.ZipFile(out) as z:
+              assert z.testzip() is None
+              assert not any(re.search(r'\.(pt|pth|ckpt|bin|safetensors|npz|npy|pkl|onnx|pal12|zlib)(\.|$)',n,re.I) for n in z.namelist())
+              for f in manifest['files']:assert hashlib.sha256(z.read('NaNCM_v108/'+f['path'])).hexdigest()==f['sha256']
+          print('SOURCE_EXPORT',len(selected),out.stat().st_size,hashlib.sha256(out.read_bytes()).hexdigest())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NaNCM-v108-source-only
+          path: NaNCM_v108_source_only.zip
+          if-no-files-found: error
+          compression-level: 0
