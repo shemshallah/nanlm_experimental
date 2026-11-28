@@ -128,6 +128,8 @@ def main():
     ap.add_argument('--prompt',type=str);ap.add_argument('--max-bytes',type=int,default=96)
     ap.add_argument('--chat-steps',type=int,default=768);ap.add_argument('--v96',type=pathlib.Path,required=True);ap.add_argument('--v96-metrics',type=pathlib.Path,required=True)
     for k in ('chat-data','v97','v99','v99-metrics','v103','v104','v104-metrics','v106','v106-metrics','v101','v101-metrics'):ap.add_argument('--'+k,type=pathlib.Path,required=True)
+    ap.add_argument('--resume-router',type=pathlib.Path)
+    ap.add_argument('--resume-report',type=pathlib.Path)
     a=ap.parse_args();torch.set_num_threads(4)
     groups={k:B.bookfiles(a.data/k) for k in ('stories','sentences','paragraphs')};split=lambda i:int(B.digest('NaNCM-structural-v1:'+i)[:8],16)%10
     books=[(i,p) for i,p in groups['stories'] if split(i)<7];tr=books[:96];calbooks=books[96:108];extra=books[108:396];assert len(extra)==288
@@ -344,24 +346,47 @@ def main():
             if e.done(p):base.observe(e,p);root+=p;p=b'';e=None
         assert root+p==prompt+bytes(history)
         return tuple(np.asarray(v,dtype=np.float64) for v in rec)
-    refs=[calibration_trajectory(r) for r in cal]
-    rolls=[calibration_trajectory(r,True) for r in onpolicy]
-    history_router=HistoryRouter(router)
-    trace=fit(history_router,refs,rolls)
-    out['calibration']={'reference_ids':[r[2] for r in cal],'rollout_ids':[r[2] for r in onpolicy],'trace':trace,
-                        'reference_bytes':sum(len(r[1]) for r in refs),'rollout_bytes':sum(len(r[1]) for r in rolls)}
-    print('HISTORY108_TRAIN '+json.dumps(out['calibration']),flush=True)
-    a.out.parent.mkdir(parents=True,exist_ok=True)
-    torch.save({'history_router':history_router.state_dict(),'v106_sha256':s106,'v101_sha256':s101},a.out.with_suffix('.pt'))
-    rec=[calibration_trajectory(r) for r in test]
-    bits={'parent':0.,'history':0.};n=0
-    with torch.no_grad():
-        for x,g0,b,c,_,_ in rec:
-            newg=history_router(torch.from_numpy(x),torch.from_numpy(g0)).numpy()
-            for label,gain in [('parent',g0),('history',newg)]:
-                bits[label]-=float(np.log2(np.maximum((1-gain)*b+gain*c,1e-30)).sum())
-            n+=len(b)
-    out['matched_holdout']={'records':len(test),'bytes':n,'bpb':{k:v/n for k,v in bits.items()}}
+    assert (a.resume_router is None)==(a.resume_report is None)
+    if a.resume_router is not None:
+        recovered_sha,recovered=recover(a.resume_router)
+        previous=json.loads(a.resume_report.read_text())
+        assert previous['report_stage']=='matched_holdout'
+        assert previous['comparison']==out['comparison']
+        assert previous['split']['holdout_ids']==out['split']['holdout_ids']
+        assert recovered['v106_sha256']==s106 and recovered['v101_sha256']==s101
+        assert previous['calibration']['reference_ids']==[r[2] for r in cal]
+        assert previous['calibration']['rollout_ids']==[r[2] for r in onpolicy]
+        history_router=HistoryRouter(router)
+        history_router.load_state_dict(recovered['history_router'])
+        history_router.eval().requires_grad_(False)
+        assert all(torch.equal(v,router.state_dict()[n]) for n,v in p101['router'].items())
+        out['calibration']=previous['calibration']
+        out['matched_holdout']=previous['matched_holdout']
+        out['recovery']={'router_sha256':recovered_sha,'report_sha256':hashlib.sha256(a.resume_report.read_bytes()).hexdigest(),'calibration_replayed':False,'holdout_replayed':False}
+        a.out.parent.mkdir(parents=True,exist_ok=True)
+        import shutil
+        shutil.copyfile(a.resume_router,a.out.with_suffix('.pt'))
+        assert hashlib.sha256(a.out.with_suffix('.pt').read_bytes()).hexdigest()==recovered_sha
+        print('HISTORY108_RECOVERED '+json.dumps(out['recovery']),flush=True)
+    else:
+        refs=[calibration_trajectory(r) for r in cal]
+        rolls=[calibration_trajectory(r,True) for r in onpolicy]
+        history_router=HistoryRouter(router)
+        trace=fit(history_router,refs,rolls)
+        out['calibration']={'reference_ids':[r[2] for r in cal],'rollout_ids':[r[2] for r in onpolicy],'trace':trace,
+                            'reference_bytes':sum(len(r[1]) for r in refs),'rollout_bytes':sum(len(r[1]) for r in rolls)}
+        print('HISTORY108_TRAIN '+json.dumps(out['calibration']),flush=True)
+        a.out.parent.mkdir(parents=True,exist_ok=True)
+        torch.save({'history_router':history_router.state_dict(),'v106_sha256':s106,'v101_sha256':s101},a.out.with_suffix('.pt'))
+        rec=[calibration_trajectory(r) for r in test]
+        bits={'parent':0.,'history':0.};n=0
+        with torch.no_grad():
+            for x,g0,b,c,_,_ in rec:
+                newg=history_router(torch.from_numpy(x),torch.from_numpy(g0)).numpy()
+                for label,mix_gain in [('parent',g0),('history',newg)]:
+                    bits[label]-=float(np.log2(np.maximum((1-mix_gain)*b+mix_gain*c,1e-30)).sum())
+                n+=len(b)
+        out['matched_holdout']={'records':len(test),'bytes':n,'bpb':{k:v/n for k,v in bits.items()}}
     print('HISTORY108_HOLDOUT '+json.dumps(out['matched_holdout']),flush=True)
     write_metrics(a.out,out,'matched_holdout')
     arms=[('parent',router),('history',history_router)]
