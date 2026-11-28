@@ -21,7 +21,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for id in 46185731647 46185813824 46186033954; do
+          for id in 46186920151 46185813824 46186033954; do
             timeout 150m gh run watch "$id" -R "${{ github.repository }}" --exit-status --interval 30
             test "$(gh run view "$id" -R "${{ github.repository }}" --json conclusion --jq .conclusion)" = success
           done
@@ -200,7 +200,7 @@ jobs:
           set -euo pipefail
           gh run download 46183262562 -R "${{ github.repository }}" -n chat107-checkpoint-and-decision-generation -D v107
           gh run download 46185813824 -R "${{ github.repository }}" -n chat109-checkpoint-and-completion-generation -D v109
-          gh run download 46185731647 -R "${{ github.repository }}" -n history108-generation-report -D v108
+          gh run download 46186920151 -R "${{ github.repository }}" -n history108-generation-report -D v108
           gh run download 46186033954 -R "${{ github.repository }}" -n completion109-quality-audit -D completion109
           test -s v107/chat107.pt && test -s v109/chat109.pt && test -s v108/history108.pt && test -s completion109/completion109.json
       - name: Verify history-router invariants
