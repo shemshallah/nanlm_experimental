@@ -319,7 +319,7 @@ def main():
     onpolicy=[train[i] for i in order[24:36]]
     assert not {r[2] for r in cal}&{r[2] for r in onpolicy}
     @torch.no_grad()
-    def trajectory(row,roll=False):
+    def calibration_trajectory(row,roll=False):
         prompt,answer,*_=row
         base=factory();root=b'';p=b'';e=None
         for prefix,event in events(prompt):
@@ -344,8 +344,8 @@ def main():
             if e.done(p):base.observe(e,p);root+=p;p=b'';e=None
         assert root+p==prompt+bytes(history)
         return tuple(np.asarray(v,dtype=np.float64) for v in rec)
-    refs=[trajectory(r) for r in cal]
-    rolls=[trajectory(r,True) for r in onpolicy]
+    refs=[calibration_trajectory(r) for r in cal]
+    rolls=[calibration_trajectory(r,True) for r in onpolicy]
     history_router=HistoryRouter(router)
     trace=fit(history_router,refs,rolls)
     out['calibration']={'reference_ids':[r[2] for r in cal],'rollout_ids':[r[2] for r in onpolicy],'trace':trace,
@@ -353,7 +353,7 @@ def main():
     print('HISTORY108_TRAIN '+json.dumps(out['calibration']),flush=True)
     a.out.parent.mkdir(parents=True,exist_ok=True)
     torch.save({'history_router':history_router.state_dict(),'v106_sha256':s106,'v101_sha256':s101},a.out.with_suffix('.pt'))
-    rec=[trajectory(r) for r in test]
+    rec=[calibration_trajectory(r) for r in test]
     bits={'parent':0.,'history':0.};n=0
     with torch.no_grad():
         for x,g0,b,c,_,_ in rec:
