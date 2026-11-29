@@ -1,0 +1,45 @@
+name: NaNCM v119 latent whole-response source law
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_chat119/**','.github/workflows/nancm-chat119.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-chat119
+  cancel-in-progress: false
+jobs:
+  continuation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112:tests/nancm_chat115:tests/nancm_chat116:tests/nancm_chat117:tests/nancm_chat118
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify normalized latent mixture and exact rollback
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tests/nancm_chat119/field119.py
+          python -m py_compile tests/nancm_chat119/train119.py
+      - name: Recover exact completed v118 and human instruction corpus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46209736771 -R "${{ github.repository }}" -n chat118-checkpoint-and-lexical-trajectory -D v118
+          test -s v118/chat118.pt && test -s v118/chat118.json
+          curl --fail --location --retry 3 https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl -o dolly.jsonl
+      - name: Learn whole-response latent path and verify eleven frozen optimizer histories
+        run: python -u tests/nancm_chat119/train119.py --parent v118/chat118.pt --parent-metrics v118/chat118.json --data dolly.jsonl --steps 384 --out results/chat119.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chat119-checkpoint-and-latent-source-law
+          path: |
+            results/chat119.pt
+            results/chat119.json
+          if-no-files-found: error
