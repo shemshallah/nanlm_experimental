@@ -22,13 +22,17 @@ def vary(pairs,seed,exclude,heldout):
                 used.add(s);return s.encode()
     for a,b in pairs:
         av,bv=a[1][:-1],b[1][:-1]
-        aa,bb=value(),value()
-        while aa[0]==bb[0]:bb=value()
-        new=[]
-        for row,t in ((a,aa),(b,bb)):
-            p=row[0].replace(av,b'\x01').replace(bv,b'\x02').replace(b'\x01',aa).replace(b'\x02',bb)
-            assert p.count(aa)==p.count(bb)==1 and len(p)<=320
-            new.append((p,t+bytes([EOT]),hashlib.sha256(p).hexdigest(),row[3]))
+        # Reject accidental collisions between short new values and the
+        # surrounding prose rather than mislabel a source address.
+        while True:
+            aa,bb=value(),value()
+            if aa[0]==bb[0]:continue
+            new=[]
+            for row,t in ((a,aa),(b,bb)):
+                p=row[0].replace(av,b'\x01').replace(bv,b'\x02').replace(b'\x01',aa).replace(b'\x02',bb)
+                if p.count(aa)!=1 or p.count(bb)!=1 or len(p)>320:break
+                new.append((p,t+bytes([EOT]),hashlib.sha256(p).hexdigest(),row[3]))
+            if len(new)==2:break
         out.append(tuple(new))
     return out
 
