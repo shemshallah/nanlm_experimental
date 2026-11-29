@@ -10,7 +10,7 @@ from field96 import batch,EOT,load_data
 from field116 import Chat116
 from field117 import Chat117
 from field118 import Chat118,lexical118
-from train116 import cache as first_cache
+from field116 import question_mask116
 from train117 import vary
 from train115 import digest,values
 from curriculum116 import pairs116
@@ -23,6 +23,33 @@ def recover_pairs(panel):
         p=r['prompt'].encode();y=r['target'].encode()+bytes([EOT])
         rows.append((p,y,hashlib.sha256(p).hexdigest(),r.get('category','memory')))
     return list(zip(rows[::2],rows[1::2]))
+
+@torch.no_grad()
+def first_cache(parent,pairs):
+    rows=[(r,o) for a,b in pairs for r,o in ((a,b),(b,a))]
+    maxp=max(len(r[0]) for r,_ in rows)
+    accum={k:[] for k in ('keys','valid','mask','ids','addr','base','b','src','g','corr','target','wrong','pos','negpos')}
+    for i in range(0,len(rows),8):
+        part=rows[i:i+8];rr=[r for r,o in part]
+        x,y,p=batch(rr);h,_=parent.gru(parent.embed(x));ix=torch.arange(len(rr));anchor=h[ix,p-1];step=anchor[:,None]
+        mem=parent.memory(h,x,p);mask=question_mask116(mem)
+        assert len(mem)==7 and (mem[5][2]==1).all()
+        assert torch.equal(mask,mem[6])
+        consumed=x[ix,p-1][:,None]
+        base,b,src,g,_=parent.components106(step,step,consumed,anchor,mem,torch.zeros_like(consumed,dtype=torch.bool))
+        addr=parent.address103(step,anchor,mem[:6]).squeeze(1)
+        corr=parent.correction100((.25*parent.initial100(anchor)).transpose(0,1),anchor)
+        n=mem[4].shape[1];pad=maxp-n
+        pack={'keys':F.pad(mem[4],(0,0,0,pad)), 'valid':F.pad(mem[3],(0,pad),value=False),
+              'mask':F.pad(mask,(0,pad),value=False),'ids':F.pad(mem[2],(0,pad)),
+              'addr':torch.cat((F.pad(addr[:,:-1],(0,pad),value=-torch.inf),addr[:,-1:]),-1),
+              'base':base.squeeze(1),'b':b.squeeze(1),'src':src.squeeze(1),'g':g.squeeze(1),'corr':corr.squeeze(1),
+              'target':torch.tensor([r[1][0] for r,o in part]),'wrong':torch.tensor([o[1][0] for r,o in part]),
+              'pos':torch.tensor([r[0].find(r[1][:-1]) for r,o in part]),
+              'negpos':torch.tensor([r[0].find(o[1][:-1]) for r,o in part])}
+        assert (pack['pos']>=0).all() and (pack['negpos']>=0).all()
+        for k,v in pack.items():accum[k].append(v.detach())
+    return {k:torch.cat(v,0) for k,v in accum.items()}
 
 @torch.no_grad()
 def cache(parent,pairs):
