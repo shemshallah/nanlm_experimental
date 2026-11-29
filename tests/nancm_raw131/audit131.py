@@ -153,9 +153,9 @@ def main():
         cand=set(w for w,_ in words.count.most_common(64))
         if context:cand.update(words.one.get(context[-1],{}))
         if len(context)>1:cand.update(words.two.get(context[-2:],{}))
-        a=words.one.get(context[-1],{}) if context else {};n=sum(a.values())
+        one=words.one.get(context[-1],{}) if context else {};n=sum(one.values())
         b=words.two.get(context[-2:],{}) if len(context)>1 else {};m=sum(b.values())
-        def prob(w):return (b.get(w,0)+8*(a.get(w,0)+16*words.count.get(w,0)/words.total)/(n+16))/(m+8)
+        def prob(w):return (b.get(w,0)+8*(one.get(w,0)+16*words.count.get(w,0)/words.total)/(n+16))/(m+8)
         ranked=sorted(cand,key=lambda w:(-prob(w),w))[:5]
         records.append(dict(book=r['book'],target=r['word'].decode(),candidates=[w.decode() for w in ranked],top1=bool(ranked and ranked[0]==r['word']),top5=r['word'] in ranked))
     direct=dict(n=len(records),top1=sum(r['top1'] for r in records),top5=sum(r['top5'] for r in records))
