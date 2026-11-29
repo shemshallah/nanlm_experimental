@@ -27,7 +27,7 @@ class Lexicon:
         cnt=Counter(w.group() for c in chunks for w in WORD.finditer(c) if len(w.group())<=20)
         self.words=sorted(w for w,_ in cnt.most_common(limit))
         self.ids={w:i+1 for i,w in enumerate(self.words)}
-        lower=Counter(w.lower() for c in chunks for w in WORD.finditer(c))
+        lower=Counter(w.group().lower() for c in chunks for w in WORD.finditer(c))
         self.inputs={w:i+1 for i,(w,_) in enumerate(lower.most_common(limit))}
         self.groups={}
         self.total=sum(cnt.values())
@@ -159,11 +159,60 @@ def search_audit(model,words,learned,rows):
     print('RAW133_SEARCH '+json.dumps(summary),flush=True)
     return dict(summary=summary,records=records)
 
+@torch.no_grad()
+def calibration_word_audit(lex,field,cal):
+    """Independent complete-word targets; unknown is not a correct word."""
+    xx=[];yy=[]
+    for h,t,*_ in cal:
+        raw=h+t;matches=list(WORD.finditer(raw))
+        for i,m in enumerate(matches):
+            if m.start()<len(h) or m.end()>=len(raw) or i<HORIZON:continue
+            if len(m.group())>20:continue
+            xx.append(lex.encode([z.group() for z in matches[i-HORIZON:i]]))
+            yy.append(lex.ids.get(m.group(),0))
+    assert xx
+    x=torch.tensor(xx);y=torch.tensor(yy);known=y!=0
+    logits=torch.cat([field(z) for z in x.split(128)])
+    reversed_logits=torch.cat([field(z.flip(-1)) for z in x.split(128)])
+    # Rank actual words only; do not credit a prediction of the escape class.
+    top=logits[:,1:].topk(min(5,logits.shape[-1]-1),dim=-1).indices+1
+    hit1=(top[:,0]==y)&known;hit5=(top==y[:,None]).any(-1)&known
+    ans=dict(n=len(y),known=int(known.sum()),top1=int(hit1.sum()),top5=int(hit5.sum()),
+        ce=float(F.cross_entropy(logits,y)),reverse_ce=float(F.cross_entropy(reversed_logits,y)),
+        known_ce=float(F.cross_entropy(logits[known],y[known])) if known.any() else None,
+        known_reverse_ce=float(F.cross_entropy(reversed_logits[known],y[known])) if known.any() else None)
+    print('RAW133_WORD_CAL '+json.dumps(ans),flush=True)
+    return ans
+
+def preflight():
+    """Exercise real token extraction, case folding, window alignment,
+    signed-field gradients, and open-vocabulary normalized transport."""
+    toy=[b'One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen.']
+    lex=Lexicon(toy,limit=32)
+    assert b'one' in lex.inputs and b'One' in lex.ids
+    x,y=lex.training(toy)
+    assert x.shape[1]==HORIZON and x.shape[0]==len(y)>0
+    assert lex.inputs[b'two']==x[0,0]
+    assert lex.ids[b'fourteen']==y[0]
+    ids,branches=lex.branch(b'th')
+    assert len(ids)>0 and all(lex.words[i-1].startswith(b'th') for i in ids)
+    field=Field(len(lex.inputs),len(lex.words))
+    z=field(torch.from_numpy(x).long())
+    loss=F.cross_entropy(z,torch.from_numpy(y).long());loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in field.parameters())
+    field.eval().requires_grad_(False);nw=NeuralWords(lex,field)
+    base=np.full(256,1/256,dtype=np.float64)
+    for raw in (b'One two three ',b'One two th',b'One two qzxv'):
+        q=nw.law(raw,base)
+        assert np.isfinite(q).all() and (q>=0).all() and abs(q.sum()-1)<1e-9
+    assert np.array_equal(nw.law(b'One two qzxv',base),base)
+    print('RAW133_PREFLIGHT '+json.dumps(dict(tokenization=True,alignment=True,gradients=True,normalization=True,escape=True)),flush=True)
+
 def main():
     ap=argparse.ArgumentParser()
     for k in ('parent','selector','books','out'):ap.add_argument('--'+k,type=Path,required=True)
     ap.add_argument('--steps',type=int,default=2048);a=ap.parse_args()
-    torch.set_num_threads(2);torch.manual_seed(13301);rng=np.random.default_rng(13302)
+    torch.set_num_threads(2);torch.manual_seed(13301);preflight();torch.manual_seed(13301);rng=np.random.default_rng(13302)
     ck=torch.load(a.parent,map_location='cpu',weights_only=True);gc=torch.load(a.selector,map_location='cpu',weights_only=True)
     assert gc['parent_sha256']==digest(a.parent)
     net=Chat127().eval().requires_grad_(False);net.load_state_dict(ck['chat127']);net.scale127=1.
@@ -185,6 +234,7 @@ def main():
             item=dict(step=i+1,train_ce=float(loss.detach()),train_top1=float((logits.argmax(-1)==y).float().mean()))
             trace.append(item);print('RAW133_TRACE '+json.dumps(item),flush=True)
     field.eval().requires_grad_(False);learned=NeuralWords(lex,field)
+    word_cal=calibration_word_audit(lex,field,cal)
     core=Unified(net,expert,gate);w131,grid131=calibrate131(core,words,cal)
     prior=WordMix(net,expert,gate,words,w131)
     weight,grid=calibrate(prior,learned,cal)
@@ -209,6 +259,6 @@ def main():
     torch.save(dict(field133=field.state_dict(),optimizer133=opt.state_dict(),words=lex.words,inputs=lex.inputs,
         parent_sha256=digest(a.parent),selector_sha256=digest(a.selector),weight131=w131,weight133=weight,steps=a.steps),a.out.with_suffix('.pt'))
     a.out.write_text(json.dumps(dict(weight131=w131,weight133=weight,grid131=grid131,grid133=grid,trace=trace,
-        results=results,search=search,train_manifest=tm,dev_manifest=dm,causal_parity=True,exact_rollback=True,promotion=False),indent=2,allow_nan=False))
+        results=results,search=search,word_cal=word_cal,train_manifest=tm,dev_manifest=dm,causal_parity=True,exact_rollback=True,promotion=False),indent=2,allow_nan=False))
     print('RAW133_FINAL '+json.dumps(dict(weight131=w131,weight133=weight,steps=a.steps,parameters=sum(p.numel() for p in field.parameters()))),flush=True)
 if __name__=='__main__':main()
