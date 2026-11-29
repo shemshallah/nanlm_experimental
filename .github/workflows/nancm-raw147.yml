@@ -24,7 +24,7 @@ jobs:
         run: |
           python -m pip install numpy
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-          python -m py_compile tests/nancm_raw147/audit146.py
+          python -m py_compile tests/nancm_raw147/audit147.py
       - name: Recover checkpoint and verified independent books
         env:
           GH_TOKEN: ${{ github.token }}
@@ -36,7 +36,7 @@ jobs:
           mkdir books
           tar --zstd -xf corpus/short_stories-0004.tar.zst -C books
       - name: Fit adaptive transport on CAL and audit untouched DEV
-        run: python -u tests/nancm_raw147/audit146.py --parent raw144/raw144.pt --books books --out results/raw147.json
+        run: python -u tests/nancm_raw147/audit147.py --parent raw144/raw144.pt --books books --out results/raw147.json
       - uses: actions/upload-artifact@v4
         with:
           name: raw147-adaptive-transport
