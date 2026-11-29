@@ -1,0 +1,46 @@
+name: NaNCM Raw150 joint multiscale optimization
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_raw150/**','.github/workflows/nancm-raw150.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-raw150
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112:tests/nancm_chat115:tests/nancm_chat116:tests/nancm_chat117:tests/nancm_chat118:tests/nancm_chat119:tests/nancm_chat120:tests/nancm_chat122:tests/nancm_chat123:tests/nancm_chat124:tests/nancm_chat125:tests/nancm_chat126:tests/nancm_chat127:tests/nancm_raw128:tests/nancm_raw129:tests/nancm_raw130:tests/nancm_raw131:tests/nancm_raw132:tests/nancm_raw133:tests/nancm_raw134:tests/nancm_raw135:tests/nancm_raw137:tests/nancm_raw138:tests/nancm_raw139:tests/nancm_raw142:tests/nancm_raw144:tests/nancm_raw145:tests/nancm_raw148:tests/nancm_raw149
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m py_compile tests/nancm_raw150/audit150.py
+      - name: Recover checkpoint and verified independent books
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46304280633 -R "${{ github.repository }}" -n raw149-reciprocal-field -D raw149
+          gh release download corpora-short-stories-0004 -R shemshallah/NaNROUTER -D corpus
+          (cd corpus && sha256sum -c short_stories-0004.SHA256SUMS)
+          mkdir books
+          tar --zstd -xf corpus/short_stories-0004.tar.zst -C books
+      - name: Jointly train inherited word and spelling fields
+        run: python -u tests/nancm_raw150/audit150.py --parent raw149/raw149.pt --books books --steps 2048 --out results/raw150.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raw150-joint-fields
+          path: |
+            results/raw150.json
+            results/raw150.pt
+          if-no-files-found: error
