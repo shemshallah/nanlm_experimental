@@ -1,0 +1,45 @@
+name: NaNCM v122 conservative sequence admission
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_chat122/**','.github/workflows/nancm-chat122.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-chat122
+  cancel-in-progress: false
+jobs:
+  continuation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112:tests/nancm_chat115:tests/nancm_chat116:tests/nancm_chat117:tests/nancm_chat118:tests/nancm_chat119:tests/nancm_chat120
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify v119 rollback and fixed source posterior
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tests/nancm_chat122/field122.py
+          python -m py_compile tests/nancm_chat122/train122.py
+      - name: Recover exact v120 checkpoint including all v119 and v120 tensors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46211055341 -R "${{ github.repository }}" -n chat120-checkpoint-and-counterfactual-selection -D v120
+          test -s v120/chat120.pt && test -s v120/chat120.json
+          curl --fail --location --retry 3 https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl -o dolly.jsonl
+      - name: Fit marginalized sequence admission with thirteen frozen optimizer histories
+        run: python -u tests/nancm_chat122/train122.py --parent v120/chat120.pt --parent-metrics v120/chat120.json --data dolly.jsonl --steps 512 --out results/chat122.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chat122-checkpoint-and-conservative-admission
+          path: |
+            results/chat122.pt
+            results/chat122.json
+          if-no-files-found: error
