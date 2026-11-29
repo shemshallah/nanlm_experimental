@@ -88,6 +88,24 @@ class Ranker(nn.Module):
         super().__init__();self.net=nn.Sequential(nn.Linear(25,64),nn.GELU(),nn.Linear(64,32),nn.GELU(),nn.Linear(32,1))
     def forward(self,x):return self.net(x).squeeze(-1)
 
+def expanded_context_data(path):
+    """Use the same instruction split as load_data, but admit longer genuine
+    contexts for this dedicated span experiment. No answer-based cropping."""
+    import hashlib
+    train=[];dev=[];seen=set()
+    for line in path.read_bytes().splitlines():
+        r=json.loads(line);instruction=r['instruction'].strip();context=r.get('context','').strip();answer=r['response'].strip()
+        if not instruction or not context or not answer:continue
+        key=hashlib.sha256(' '.join(instruction.lower().split()).encode()).hexdigest()
+        if key in seen:continue
+        seen.add(key)
+        p=('User: '+instruction+'\nContext: '+context+'\nAssistant: ').encode()
+        y=answer.encode()+bytes([EOT])
+        if len(p)>768 or len(y)>256 or len(p)+len(y)>1024 or EOT in p or EOT in y[:-1]:continue
+        if parts(p) is None:continue
+        (dev if int(key[:8],16)%10==0 else train).append((p,y,key,r.get('category','unknown')))
+    return train,dev
+
 def examples(rows,spans):
     out=[]
     for p,y,key,cat in rows:
@@ -208,14 +226,20 @@ def main():
     # Split TRAIN by normalized context, not answer or category. Exclude
     # context duplicates across the original instruction-based split.
     def key(p):return b' '.join(parts(p)[1].lower().split())
-    dev_context={key(p) for p,*_ in dev if parts(p) is not None}
-    tr=[r for r in train if parts(r[0]) is not None and key(r[0]) not in dev_context]
+    et,ed=expanded_context_data(a.data)
+    # Exclude even contexts from the original short held-out set.
+    dev_context={key(p) for p,*_ in dev+ed if parts(p) is not None}
+    dev_keys={r[2] for r in dev+ed}
+    tr=[r for r in et if key(r[0]) not in dev_context and r[2] not in dev_keys]
+    print('RAW140_ELIGIBLE '+json.dumps(dict(expanded_train=len(et),expanded_dev=len(ed),eligible_train=len(tr),
+        original_context_dev=sum(parts(r[0]) is not None for r in dev))),flush=True)
     import hashlib
     group=lambda r:int(hashlib.sha256(key(r[0])).hexdigest()[:8],16)%5
     sp=Spans(lex,field)
     fit=examples(sample([r for r in tr if group(r)!=0],14003,768),sp)
     cal=examples(sample([r for r in tr if group(r)==0],14004,128),sp)
-    hold=examples([r for r in dev if parts(r[0]) is not None],sp)
+    hold=examples(sample(ed,14006,128),sp)
+    print('RAW140_SPLIT '+json.dumps(dict(fit=len(fit),cal=len(cal),hold=len(hold))),flush=True)
     assert len(fit)>100 and len(cal)>20 and len(hold)>20
     assert not {key(r[0]) for r in fit}&{key(r[0]) for r in cal}
     assert not {key(r[0]) for r in fit+cal}&{key(r[0]) for r in hold}
