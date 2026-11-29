@@ -69,7 +69,7 @@ class Chat124(Chat123):
         self.qproj124=nn.Linear(128,128)
         self.exchange124=nn.Linear(256,256,bias=False)
         self.rel124=nn.Sequential(nn.Linear(400,128),nn.GELU(),nn.Linear(128,64),nn.GELU())
-        self.byte124=nn.Sequential(nn.Linear(99,64),nn.GELU(),nn.Linear(64,1))
+        self.byte124=nn.Sequential(nn.Linear(99,64),nn.GELU(),nn.Linear(64,1,bias=False))  # common scalar energy cancels in softmax
         self.mix124=nn.Linear(6,1)
         nn.init.zeros_(self.mix124.weight);nn.init.constant_(self.mix124.bias,0.)
         self.scale123=0.
