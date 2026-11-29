@@ -1,0 +1,42 @@
+name: NaNCM v114 source conflict and evidence transport audit
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['.github/workflows/nancm-source-audit114.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-source-audit114
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat112
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU dependencies and check syntax
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m py_compile tests/nancm_source_audit114/source114.py
+      - name: Recover exact verified checkpoints
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          timeout 120m gh run watch 46203267330 -R "${{ github.repository }}" --exit-status --interval 30
+          gh run download 46187554147 -R "${{ github.repository }}" -n chat111-checkpoint-and-memory-generation -D v111
+          gh run download 46203267330 -R "${{ github.repository }}" -n chat112-checkpoint-and-relational-generation -D v112
+      - name: Replay source conflict and first-decision transport ablations
+        run: python -u tests/nancm_source_audit114/source114.py --v111 v111/chat111.pt --v111-metrics v111/chat111.json --v112 v112/chat112.pt --v112-metrics v112/chat112.json --out results/source114.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source114-conflict-audit
+          path: results/source114.json
+          if-no-files-found: error
