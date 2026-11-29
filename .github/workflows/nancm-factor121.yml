@@ -1,0 +1,42 @@
+name: NaNCM v121 frozen source admission factorization
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_factor121/**','.github/workflows/nancm-factor121.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-factor121
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112:tests/nancm_chat115:tests/nancm_chat116:tests/nancm_chat117:tests/nancm_chat118:tests/nancm_chat119:tests/nancm_chat120
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU dependencies and check audit syntax
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m py_compile tests/nancm_factor121/factor121.py
+      - name: Recover exact v119 and v120 checkpoints and human corpus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46210242285 -R "${{ github.repository }}" -n chat119-checkpoint-and-latent-source-law -D v119
+          gh run download 46211055341 -R "${{ github.repository }}" -n chat120-checkpoint-and-counterfactual-selection -D v120
+          curl --fail --location --retry 3 https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl -o dolly.jsonl
+      - name: Replay canonical generation and isolate source and admission changes
+        run: python -u tests/nancm_factor121/factor121.py --v119 v119/chat119.pt --v119-metrics v119/chat119.json --v120 v120/chat120.pt --v120-metrics v120/chat120.json --data dolly.jsonl --out results/factor121.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: factor121-source-admission-audit
+          path: results/factor121.json
+          if-no-files-found: error
