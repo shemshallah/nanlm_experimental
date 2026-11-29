@@ -1,0 +1,45 @@
+name: NaNCM v120 counterfactual selection and admission
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_chat120/**','.github/workflows/nancm-chat120.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-chat120
+  cancel-in-progress: false
+jobs:
+  continuation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112:tests/nancm_chat115:tests/nancm_chat116:tests/nancm_chat117:tests/nancm_chat118:tests/nancm_chat119
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify normalized counterfactual source law and exact rollback
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tests/nancm_chat120/field120.py
+          python -m py_compile tests/nancm_chat120/train120.py
+      - name: Recover exact completed v119 and human instruction corpus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46210242285 -R "${{ github.repository }}" -n chat119-checkpoint-and-latent-source-law -D v119
+          test -s v119/chat119.pt && test -s v119/chat119.json
+          curl --fail --location --retry 3 https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl -o dolly.jsonl
+      - name: Learn source selection and admission and verify twelve frozen optimizer histories
+        run: python -u tests/nancm_chat120/train120.py --parent v119/chat119.pt --parent-metrics v119/chat119.json --data dolly.jsonl --steps 512 --out results/chat120.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chat120-checkpoint-and-counterfactual-selection
+          path: |
+            results/chat120.pt
+            results/chat120.json
+          if-no-files-found: error
