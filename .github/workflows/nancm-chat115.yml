@@ -1,0 +1,48 @@
+name: NaNCM v115 adaptive source evidence coupling
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_chat115/**','.github/workflows/nancm-chat115.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-chat115
+  cancel-in-progress: false
+jobs:
+  continuation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install numerical dependencies
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Require exact rollback and isolate first-decision gradients
+        run: |
+          python tests/nancm_chat112/field112.py
+          python tests/nancm_chat115/field115.py
+          python -m py_compile tests/nancm_chat115/train115.py
+      - name: Recover exact v112 checkpoint and real human instruction corpus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46203267330 -R "${{ github.repository }}" -n chat112-checkpoint-and-relational-generation -D v112
+          test -s v112/chat112.pt && test -s v112/chat112.json
+          curl --fail --location --retry 3 https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl -o dolly.jsonl
+      - name: Train adaptive source coupling and verify seven frozen optimizer histories
+        run: python -u tests/nancm_chat115/train115.py --parent v112/chat112.pt --parent-metrics v112/chat112.json --data dolly.jsonl --steps 256 --out results/chat115.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chat115-checkpoint-and-evidence-coupling
+          path: |
+            results/chat115.pt
+            results/chat115.json
+          if-no-files-found: error
