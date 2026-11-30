@@ -161,9 +161,10 @@ def build_retrieval(
 ) -> dict:
     cfg = RetrievalConfig(**asdict(cfg))
     cfg.bits = bits if bits is not None else cfg.bits
+    cfg.bits = (cfg.bits // cfg.block_bits) * cfg.block_bits
+    if cfg.bits == 0:
+        raise ValueError("bits must be at least one block")
     cfg.validate()
-    if cfg.bits % cfg.block_bits:
-        raise ValueError("bits must be a multiple of block_bits")
     seed = cfg.seed if seed is None else seed
     chunk_bits = min(chunk_bits, cfg.bits)
     chunk_bits = (chunk_bits // cfg.block_bits) * cfg.block_bits
