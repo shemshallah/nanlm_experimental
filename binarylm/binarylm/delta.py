@@ -88,8 +88,14 @@ class DeltaMemoryHead(nn.Module):
         for t in range(time):
             r_lin = (m * q[:, t]).sum(-1)
             reads.append(torch.tanh(r_lin))
-            err = x[:, t] - r_lin
-            m = m + eta * err.unsqueeze(-1) * k[:, t]
+            # Local delta update: the operator is a fixed associative state,
+            # not a BPTT path.  This keeps the recurrence stable and matches
+            # the "state, not parameters" design.
+            with torch.no_grad():
+                err = torch.clamp(x[:, t] - r_lin, -4.0, 4.0)
+                m = m + eta * err.unsqueeze(-1) * k[:, t]
+                norm = m.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                m = m * (norm.clamp_max(32.0) / norm)
         read = torch.stack(reads, dim=1)
         gate = torch.sigmoid(
             self.gate(torch.cat([z, read.unsqueeze(-1)], dim=-1))
