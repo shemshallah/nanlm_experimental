@@ -50,7 +50,47 @@ def _fmt(v, digits=4):
     return str(v)
 
 
-def make_markdown(report: dict) -> str:
+def _cross_section(cross: dict | None) -> list[str]:
+    if not cross or not cross.get("matrix"):
+        return []
+    phases = cross.get("phases", [])
+    lines = ["## Cross-phase evaluation", ""]
+    lines.append(
+        "Each checkpoint is scored on every phase validation stream. This exposes "
+        "specialisation and forgetting: the diagonal is the phase the checkpoint "
+        "just trained; off-diagonal cells show retained or lost skill."
+    )
+    lines.append("")
+    header = "| Checkpoint | Bits | " + " | ".join(phases) + " |"
+    sep = "| --- | ---: | " + " | ".join(["---:"] * len(phases)) + " |"
+    lines.append(header)
+    lines.append(sep)
+    for row in cross["matrix"]:
+        vals = []
+        for p in phases:
+            v = row.get("scores", {}).get(p, {}).get("bits_per_bit")
+            vals.append(_fmt(v))
+        lines.append(
+            f"| {row.get('checkpoint')} | {row.get('bits', 0):,} | " + " | ".join(vals) + " |"
+        )
+    lines.append("")
+    # Forgetting summary for the final checkpoint.
+    last = cross["matrix"][-1]
+    scores = last.get("scores", {})
+    if scores:
+        best = min((v.get("bits_per_bit", 9) for v in scores.values()), default=None)
+        worst = max((v.get("bits_per_bit", -1) for v in scores.values()), default=None)
+        if best is not None:
+            lines.append(
+                f"The final checkpoint ranges from **{best:.4f}** to **{worst:.4f} bits/bit** "
+                f"across the six held-out phase streams. A wide spread is the price of "
+                f"sequential phase training without replay."
+            )
+            lines.append("")
+    return lines
+
+
+def make_markdown(report: dict, cross: dict | None = None) -> str:
     cfg = report.get("config", {})
     final = report.get("final", {})
     rows = _phase_rows(report)
@@ -129,6 +169,7 @@ def make_markdown(report: dict) -> str:
             "model has stopped converting new data into lower loss under this recipe."
         )
     lines.append("")
+    lines.extend(_cross_section(cross))
     lines.append("## Notes")
     lines.append("")
     lines.append("- The learner never sees token IDs, word boundaries, labels, or source IDs.")
@@ -190,9 +231,11 @@ def main() -> int:
     ap.add_argument("--report", type=Path, default=Path("artifacts/run/report.json"))
     ap.add_argument("--out", type=Path, default=Path("RESULTS.md"))
     ap.add_argument("--plots", type=Path, default=Path("artifacts/run/plots"))
+    ap.add_argument("--cross-eval", type=Path, default=Path("artifacts/run/cross_eval.json"))
     args = ap.parse_args()
     report = json.loads(args.report.read_text())
-    md = make_markdown(report)
+    cross = json.loads(args.cross_eval.read_text()) if args.cross_eval.exists() else None
+    md = make_markdown(report, cross)
     args.out.write_text(md)
     make_plots(report, args.plots)
     print(f"wrote {args.out} and {args.plots}")
