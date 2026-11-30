@@ -25,6 +25,10 @@ EXTRA_DOCS = [
     "BANK_ANALYSIS_density6144.md",
     "BANK_ANALYSIS_density1024.md",
     "BANK_ANALYSIS_density512.md",
+    "BANK_ANALYSIS_density_g4.md",
+    "BANK_ANALYSIS_v12_1b_hd.md",
+    "BANK_ANALYSIS_v12_10b.md",
+    "BANK_ANALYSIS_v12_10b_hd.md",
     "COMPARISON.md",
     "COMPARISON_HORIZON.md",
     "V11_SUMMARY.md",
@@ -73,6 +77,7 @@ def main() -> int:
             for n in (
                 "run_cum2048", "run_cum512",
                 "run_density_6144", "run_density_1024", "run_density_512",
+                "run_density_g4", "run_v12_10b", "run_v12_1b_hd", "run_v12_10b_hd",
             )
         ]
         for run_rel in run_dirs:
@@ -110,6 +115,8 @@ def main() -> int:
         for log_name in (
             "train_10b.log", "train_cum2048.log", "train_cum512.log",
             "train_density_6144.log", "train_density_1024.log", "train_density_512.log",
+            "train_density_g4.log", "train_v12_10b.log", "train_v12_1b_hd.log",
+            "train_v12_10b_hd.log",
         ):
             train_log = root / "artifacts" / log_name
             if train_log.exists():
