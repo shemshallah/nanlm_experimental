@@ -21,6 +21,7 @@
   "seed": 1234,
   "scan_block": 32,
   "carry_state_across_phases": false,
+  "use_phase_geometry": true,
   "compile": false,
   "phases": [
     "phase1_letters",

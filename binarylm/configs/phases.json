@@ -21,6 +21,8 @@
         "short_letters": 0.2
       },
       "seed": 101,
+      "batch_lanes": 6144,
+      "window_bits": 128,
       "gap_growth": 0.2
     },
     {
@@ -44,6 +46,8 @@
         "space": 0.1
       },
       "seed": 202,
+      "batch_lanes": 6144,
+      "window_bits": 128,
       "gap_growth": 0.2
     },
     {
@@ -66,6 +70,8 @@
         "phrase": 0.25
       },
       "seed": 303,
+      "batch_lanes": 6144,
+      "window_bits": 256,
       "gap_growth": 0.2
     },
     {
@@ -88,6 +94,8 @@
         "subword": 0.1
       },
       "seed": 404,
+      "batch_lanes": 6144,
+      "window_bits": 256,
       "gap_growth": 0.2
     },
     {
@@ -110,6 +118,8 @@
         "word_chain": 0.15
       },
       "seed": 505,
+      "batch_lanes": 6144,
+      "window_bits": 512,
       "gap_growth": 0.2
     },
     {
@@ -131,6 +141,8 @@
         "sentence": 0.3
       },
       "seed": 606,
+      "batch_lanes": 6144,
+      "window_bits": 512,
       "gap_growth": 0.2
     }
   ]

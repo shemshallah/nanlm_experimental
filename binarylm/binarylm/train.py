@@ -53,6 +53,7 @@ class TrainConfig:
     seed: int = 1234
     scan_block: int = 32
     carry_state_across_phases: bool = False
+    use_phase_geometry: bool = True
     compile: bool = False
     phases: list[str] = field(default_factory=lambda: [p.name for p in PHASES])
 
@@ -123,8 +124,10 @@ class Trainer:
         self.phase_index = 0
         self.window_index = 0
         self.phase_name = ""
-        self.prev = torch.zeros(cfg.batch_lanes, 1, device=self.device)
-        self.state = self.model.init_state(cfg.batch_lanes, self.device)
+        self.batch_lanes = cfg.batch_lanes
+        self.window_bits = cfg.window_bits
+        self.prev = torch.zeros(self.batch_lanes, 1, device=self.device)
+        self.state = self.model.init_state(self.batch_lanes, self.device)
         self._last_log_bits = -10**30
         self._last_eval_bits = 0
         self._last_save_bits = 0
@@ -146,6 +149,8 @@ class Trainer:
             "prev": self.prev,
             "bits_seen": self.bits_seen,
             "updates": self.updates,
+            "batch_lanes": self.batch_lanes,
+            "window_bits": self.window_bits,
             "phase_index": self.phase_index,
             "window_index": self.window_index,
             "phase_name": self.phase_name,
@@ -165,12 +170,8 @@ class Trainer:
             return False
         ck = torch.load(path, map_location=self.device, weights_only=False)
         cfg = ck.get("config", {})
-        if cfg.get("batch_lanes") != self.cfg.batch_lanes or cfg.get("window_bits") != self.cfg.window_bits:
-            raise RuntimeError(
-                "checkpoint lane/window geometry does not match this run: "
-                f"{cfg.get('batch_lanes')}x{cfg.get('window_bits')} vs "
-                f"{self.cfg.batch_lanes}x{self.cfg.window_bits}"
-            )
+        self.batch_lanes = int(ck.get("batch_lanes", cfg.get("batch_lanes", self.cfg.batch_lanes)))
+        self.window_bits = int(ck.get("window_bits", cfg.get("window_bits", self.cfg.window_bits)))
         self.model.load_state_dict(ck["model"])
         self.opt.load_state_dict(ck["optimizer"])
         self.state = ck["state"].to(self.device)
@@ -217,18 +218,25 @@ class Trainer:
     # ------------------------------------------------------------------
     # data
     # ------------------------------------------------------------------
-    def _load_phase(self, phase: PhaseConfig, split: str = "train") -> np.ndarray | None:
+    def _load_phase(
+        self,
+        phase: PhaseConfig,
+        split: str = "train",
+        batch: int | None = None,
+        window: int | None = None,
+    ) -> np.ndarray | None:
+        batch = self.batch_lanes if batch is None else batch
+        window = self.window_bits if window is None else window
         path = Path(self.cfg.data_dir) / f"{phase.name}_{split}.bin"
         if not path.exists():
             return None
         bits = load_bits(path)
-        usable = (len(bits) // (self.cfg.batch_lanes * self.cfg.window_bits)) * (
-            self.cfg.batch_lanes * self.cfg.window_bits
-        )
+        step = batch * window
+        usable = (len(bits) // step) * step
         if usable == 0:
             return None
         bits = bits[:usable]
-        return bits.reshape(self.cfg.batch_lanes, -1)
+        return bits.reshape(batch, -1)
 
     def _val_bits(self, phase: PhaseConfig) -> np.ndarray | None:
         path = Path(self.cfg.data_dir) / f"{phase.name}_val.bin"
@@ -262,28 +270,40 @@ class Trainer:
             self.phase_index = pi
             self.phase_name = phase.name
             self._phase_start_bits = self.bits_seen
-            data = self._load_phase(phase, "train")
+            if cfg.use_phase_geometry:
+                batch = int(phase.batch_lanes or cfg.batch_lanes)
+                window = int(phase.window_bits or cfg.window_bits)
+            else:
+                batch, window = cfg.batch_lanes, cfg.window_bits
+            geometry_changed = batch != self.batch_lanes or window != self.window_bits
+            if geometry_changed:
+                self.batch_lanes, self.window_bits = batch, window
+                self.window_index = 0
+                resume_window = 0
+            data = self._load_phase(phase, "train", batch, window)
             if data is None:
-                print(f"[train] {path} too small for B={cfg.batch_lanes}, T={cfg.window_bits}", flush=True)
+                print(f"[train] {path} too small for B={batch}, T={window}", flush=True)
                 continue
             lane_len = data.shape[1]
-            n_windows = lane_len // cfg.window_bits
-            if not cfg.carry_state_across_phases:
-                self.state = self.model.init_state(cfg.batch_lanes, self.device)
-                self.prev = torch.zeros(cfg.batch_lanes, 1, device=self.device)
-                self.window_index = 0
+            n_windows = lane_len // window
+            if not cfg.carry_state_across_phases or geometry_changed:
+                self.state = self.model.init_state(batch, self.device)
+                self.prev = torch.zeros(batch, 1, device=self.device)
+                if not geometry_changed:
+                    self.window_index = 0
             start_window = resume_window if pi == resume_phase else 0
             print(
                 f"[train] phase {pi + 1}/{len(phases)} {phase.name}: "
-                f"{lane_len * cfg.batch_lanes / 1e9:.3f}B bits, "
-                f"{n_windows} windows, start_window={start_window}",
+                f"{lane_len * batch / 1e9:.3f}B bits, "
+                f"B={batch} T={window}, {n_windows} windows, "
+                f"start_window={start_window}",
                 flush=True,
             )
             if not any(p.get("name") == phase.name for p in self.report["phases"]):
                 self.report["phases"].append(
                     {
                         "name": phase.name,
-                        "bits": int(lane_len * cfg.batch_lanes),
+                        "bits": int(lane_len * batch),
                         "windows": int(n_windows),
                         "start_bits": self.bits_seen,
                     }
@@ -291,8 +311,8 @@ class Trainer:
             p0 = time.time()
             for wi in range(start_window, n_windows):
                 self.window_index = wi
-                start = wi * cfg.window_bits
-                chunk_np = data[:, start : start + cfg.window_bits]
+                start = wi * window
+                chunk_np = data[:, start : start + window]
                 y = torch.from_numpy(chunk_np.copy()).to(self.device, non_blocking=True).float()
                 x = torch.cat([self.prev, y[:, :-1] * 2 - 1], dim=1)
                 logits, new_state = self.model(x, self.state)
@@ -300,7 +320,7 @@ class Trainer:
                 (loss / cfg.grad_accum).backward()
                 self.state = new_state.detach()
                 self.prev = y[:, -1:] * 2 - 1
-                self.bits_seen += cfg.batch_lanes * cfg.window_bits
+                self.bits_seen += batch * window
                 self._window_loss += float(loss.detach())
                 self._window_count += 1
                 if (wi + 1) % cfg.grad_accum == 0 or wi == n_windows - 1:
@@ -321,6 +341,8 @@ class Trainer:
                         "phase": phase.name,
                         "phase_index": pi,
                         "window": wi,
+                        "batch_lanes": batch,
+                        "window_bits": window,
                         "bits": int(self.bits_seen),
                         "phase_bits": int(self.bits_seen - self._phase_start_bits),
                         "loss_bits_per_bit": mean_loss / math.log(2),
@@ -396,8 +418,8 @@ class Trainer:
                 ev["phase_val"] = score_bits(
                     self.model,
                     vb,
-                    batch_lanes=min(2048, cfg.batch_lanes),
-                    window=min(512, cfg.window_bits),
+                    batch_lanes=min(2048, self.batch_lanes),
+                    window=min(512, self.window_bits),
                     device=self.device,
                 )
             except Exception as e:
@@ -429,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--scan-block", type=int, default=32)
     ap.add_argument("--carry-state", action="store_true")
+    ap.add_argument("--no-phase-geometry", action="store_true", help="use one global B/T for every phase")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args(argv)
@@ -453,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         scan_block=args.scan_block,
         carry_state_across_phases=args.carry_state,
+        use_phase_geometry=not args.no_phase_geometry,
         compile=args.compile,
         phases=names,
     )

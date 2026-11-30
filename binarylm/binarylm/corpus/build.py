@@ -69,6 +69,9 @@ class PhaseConfig:
     inner_gap_max: int = 64
     unit_weights: dict[str, float] = field(default_factory=dict)
     seed: int = 0
+    # Optional per-phase training geometry (ignored by the corpus builder).
+    batch_lanes: int | None = None
+    window_bits: int | None = None
     # Curriculum: the payload gets a little sparser as the phase progresses.
     gap_growth: float = 0.20
 
@@ -112,6 +115,8 @@ PHASES: list[PhaseConfig] = [
             "short_letters": 0.20,
         },
         seed=101,
+        batch_lanes=6144,
+        window_bits=128,
     ),
     PhaseConfig(
         name="phase2_bytes",
@@ -134,6 +139,8 @@ PHASES: list[PhaseConfig] = [
             "space": 0.10,
         },
         seed=202,
+        batch_lanes=6144,
+        window_bits=128,
     ),
     PhaseConfig(
         name="phase3_subwords",
@@ -155,6 +162,8 @@ PHASES: list[PhaseConfig] = [
             "phrase": 0.25,
         },
         seed=303,
+        batch_lanes=6144,
+        window_bits=256,
     ),
     PhaseConfig(
         name="phase4_interleaved",
@@ -176,6 +185,8 @@ PHASES: list[PhaseConfig] = [
             "subword": 0.10,
         },
         seed=404,
+        batch_lanes=6144,
+        window_bits=256,
     ),
     PhaseConfig(
         name="phase5_sentences",
@@ -197,6 +208,8 @@ PHASES: list[PhaseConfig] = [
             "word_chain": 0.15,
         },
         seed=505,
+        batch_lanes=6144,
+        window_bits=512,
     ),
     PhaseConfig(
         name="phase6_paragraphs",
@@ -217,6 +230,8 @@ PHASES: list[PhaseConfig] = [
             "sentence": 0.30,
         },
         seed=606,
+        batch_lanes=6144,
+        window_bits=512,
     ),
 ]
 
