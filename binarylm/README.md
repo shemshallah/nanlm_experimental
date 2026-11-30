@@ -102,6 +102,29 @@ v1.1 adds:
 
 ---
 
+## v1.2 — update density and relational structure
+
+The v1.1 cumulative runs exposed two things: cumulative enrichment restores
+earlier-phase retention, and the 512-bit horizon with 4× gradient accumulation
+beats the 2,048-bit horizon at the same 12.58M bits/update. They also showed
+that 795 optimizer updates for 10B bits is a very sparse developmental regime.
+
+v1.2 therefore tests **update density at fixed exposure**: 1B bits on the same
+`cumulative_v2` corpus at 6,144, 1,024, and 512 lanes. The 6,144-lane run gets
+80 updates; the 512-lane run gets 1,907. The corpus also adds a relational
+layer with six relationship types across the five gap bands:
+
+- recurrence, inversion, and reversal of an earlier bit configuration
+- composition `A + B` across two gaps
+- related sentence pairs from the same paragraph
+- word ↔ subword surface pairs
+
+The relational layer is 10% of blocks and 1.51% of total bits (up from 0.25%
+in v1.1). All relationships are raw bits; the objective is still next-bit
+prediction. See [`RESULTS_v1.2.md`](RESULTS_v1.2.md).
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the

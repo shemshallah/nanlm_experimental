@@ -20,6 +20,11 @@ EXTRA_DOCS = [
     "RESULTS_v1.1.md",
     "RESULTS_cum2048.md",
     "RESULTS_cum512.md",
+    "RESULTS_v1.2.md",
+    "DENSITY_SUMMARY.md",
+    "BANK_ANALYSIS_density6144.md",
+    "BANK_ANALYSIS_density1024.md",
+    "BANK_ANALYSIS_density512.md",
     "COMPARISON.md",
     "COMPARISON_HORIZON.md",
     "V11_SUMMARY.md",
@@ -62,7 +67,13 @@ def main() -> int:
             if p.exists():
                 zf.write(p, name)
 
-        run_dirs = [args.run_dir] + [Path("artifacts") / n for n in ("run_cum2048", "run_cum512")]
+        run_dirs = [args.run_dir] + [
+            Path("artifacts") / n
+            for n in (
+                "run_cum2048", "run_cum512",
+                "run_density_6144", "run_density_1024", "run_density_512",
+            )
+        ]
         for run_rel in run_dirs:
             run_dir = root / run_rel
             if not run_dir.exists():
@@ -95,7 +106,10 @@ def main() -> int:
             )
             zf.writestr("artifacts/corpora/README.md", readme)
 
-        for log_name in ("train_10b.log", "train_cum2048.log", "train_cum512.log"):
+        for log_name in (
+            "train_10b.log", "train_cum2048.log", "train_cum512.log",
+            "train_density_6144.log", "train_density_1024.log", "train_density_512.log",
+        ):
             train_log = root / "artifacts" / log_name
             if train_log.exists():
                 zf.write(train_log, f"artifacts/{log_name}")
