@@ -162,8 +162,27 @@ integrate the deep banks: `deep_p` gains 1.4 effective dimensions and
 quadruples its causal readout contribution. See
 [`RESULTS_v1.2.md`](RESULTS_v1.2.md).
 
-A 10B run at 19,073 updates (4,096 lanes × 128-bit windows) is the next point
-on the update-density curve.
+### High-density v1.2 run
+
+| Metric | Value |
+| --- | ---: |
+| Bits | 9,999,745,024 |
+| Optimizer updates | **19,073** |
+| Wall time | 777.6 s (13.0 min) |
+| Throughput | 12.86 Mbit/s |
+| Final train loss | **0.8000 bits/bit** |
+| Phase 1–6 val | **0.897 / 0.796 / 0.820 / 0.837 / 0.722 / 0.736** |
+| Deep_p effective rank | 2.57 → **4.47** |
+| Deep_p causal Δ | +0.0033 → **+0.0476** (14×) |
+| Deep_r effective rank | 3.10 → **5.04** |
+| Deep_r causal Δ | +0.0012 → **+0.0070** (5.8×) |
+| All-banks causal Δ | +0.064 → **+0.152** |
+
+This is the strongest result in the series. The 19,073-update run improves
+every phase again, reaches sub-0.8 bits/bit, and substantially integrates the
+deep banks. The update-density answer is now empirical: at fixed 10B exposure,
+795 → 4,768 → 19,073 updates produces 0.931 → 0.909 → 0.897 phase-1 val and
+0.0012 → 0.0030 → 0.0070 deep_r causal contribution.
 
 ---
 
