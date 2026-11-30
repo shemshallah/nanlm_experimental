@@ -42,6 +42,33 @@ are patterns in the bit stream.
 
 ---
 
+## Measured 10B run
+
+The first GPU run completed on a single RTX PRO 6000 Blackwell:
+
+| Metric | Value |
+| --- | ---: |
+| Bits | 9,992,404,992 |
+| Wall time | 524.5 s (8.7 min) |
+| Throughput | 19.05 Mbit/s |
+| Optimizer updates | 5,718 |
+| Parameters | 11,217 |
+| Phase-2 clean byte top-1 / top-5 | 17.7% / 42.7% |
+| Phase-3 clean byte top-1 / top-5 | 25.0% / 55.2% |
+| Phase-2/3/4 space AUC | 0.993 / 0.992 / 0.945 |
+| Phase-6 phase-val bits/bit | 0.7567 |
+
+Phases 2–4 plateau at 0.81–0.83 bits/bit, and the cross-phase matrix shows
+forgetting of earlier phases (phase 1 ends at 0.999 bits/bit). Full tables,
+the loss/probe plots, and the cross-phase matrix are in
+[`RESULTS.md`](RESULTS.md) and [`docs/results/`](docs/results/).
+
+![loss](docs/results/loss.png)
+
+![probes](docs/results/probes.png)
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
@@ -227,9 +254,12 @@ to a literal per-step reference.
 
 - This is a research workbench, not a production model.
 - Fresh weights, single seed, public corpus, no tokenizer.
-- The 10B-bit run is a saturation/diversity experiment. A plateau in
-  bits/bit across phases is evidence of saturation under this recipe; it is
-  not evidence of a general scaling law.
+- The 10B-bit run is complete: 9,992,404,992 bits in 524.5 s at 19.05 Mbit/s.
+- Phases 2–4 plateau around 0.81–0.83 bits/bit; later phases score lower
+  partly because their contiguous payload is longer. The cross-phase matrix
+  is the saturation/forgetting evidence, not a general scaling law.
+- Earlier-phase skill degrades in the final checkpoint because this run has no
+  replay buffer. A replay/mixture ablation is the next experiment.
 - The `space_auc`/`byte_top1` probes measure whether the model learned
   byte-level structure from the bit stream. They are not a downstream
   benchmark.

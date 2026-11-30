@@ -9,3 +9,5 @@ artifacts/
 *.bin
 *.jsonl.gz
 *.log
+
+dist/
