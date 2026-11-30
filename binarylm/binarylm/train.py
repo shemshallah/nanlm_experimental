@@ -58,6 +58,7 @@ class TrainConfig:
     use_copy_attention: bool = False
     copy_contextual: bool = False
     copy_ctx_pre: bool = True
+    copy_pos_vector: bool = False
     carry_state_across_phases: bool = False
     use_phase_geometry: bool = True
     compile: bool = False
@@ -112,6 +113,7 @@ class Trainer:
             use_copy_attention=cfg.use_copy_attention,
             copy_contextual=cfg.copy_contextual,
             copy_ctx_pre=cfg.copy_ctx_pre,
+            copy_pos_vector=cfg.copy_pos_vector,
         ).to(self.device)
         self.opt = torch.optim.AdamW(
             self.model.parameters(),
@@ -202,10 +204,14 @@ class Trainer:
         has_ctx = any("copy_ctx_key" in k for k in ck.get("model", {}))
         flag = ck.get("model", {}).get("copy_ctx_pre_flag")
         has_pre = bool(flag.item()) if flag is not None else False
+        has_pos_vec = any(
+            "copy_pos_vec" in k for k in ck.get("model", {})
+        )
         copy_mode_mismatch = self.cfg.use_copy_attention and (
             not has_copy
             or (self.cfg.copy_contextual != has_ctx)
             or (self.cfg.copy_contextual and self.cfg.copy_ctx_pre != has_pre)
+            or (self.cfg.copy_pos_vector != has_pos_vec)
         )
         new_params = (self.cfg.use_read_gates and not has_read_gates) or copy_mode_mismatch
         self.model.load_state_dict(ck["model"], strict=not new_params)
@@ -568,6 +574,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--copy-attention", action="store_true")
     ap.add_argument("--copy-contextual", action="store_true")
     ap.add_argument("--copy-contextual-post", action="store_true")
+    ap.add_argument("--copy-pos-vector", action="store_true")
     ap.add_argument("--carry-state", action="store_true")
     ap.add_argument("--no-phase-geometry", action="store_true", help="use one global B/T for every phase")
     ap.add_argument("--compile", action="store_true")
@@ -600,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         use_copy_attention=args.copy_attention or args.copy_contextual,
         copy_contextual=args.copy_contextual,
         copy_ctx_pre=not args.copy_contextual_post,
+        copy_pos_vector=args.copy_pos_vector,
         carry_state_across_phases=args.carry_state,
         use_phase_geometry=not args.no_phase_geometry,
         compile=args.compile,

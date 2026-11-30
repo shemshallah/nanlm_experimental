@@ -116,6 +116,7 @@ class BinaryLM(nn.Module):
         use_copy_attention: bool = False,
         copy_contextual: bool = False,
         copy_ctx_pre: bool = True,
+        copy_pos_vector: bool = False,
         copy_window: int = 64,
         copy_dim: int = 16,
     ):
@@ -128,6 +129,7 @@ class BinaryLM(nn.Module):
         self.use_copy_attention = use_copy_attention
         self.copy_contextual = copy_contextual
         self.copy_ctx_pre = copy_ctx_pre
+        self.copy_pos_vector = copy_pos_vector
         self.copy_window = copy_window
         self.copy_dim = copy_dim
 
@@ -164,6 +166,10 @@ class BinaryLM(nn.Module):
                         "copy_ctx_pre_flag",
                         torch.tensor(1.0 if copy_ctx_pre else 0.0),
                     )
+                    if copy_pos_vector:
+                        self.copy_pos_vec = nn.Parameter(
+                            torch.randn(copy_window, copy_dim) * 0.1
+                        )
                 else:
                     self.copy_key = nn.Parameter(torch.randn(copy_dim) * 0.1)
                     self.copy_pos = nn.Parameter(torch.randn(copy_window, copy_dim) * 0.1)
@@ -176,11 +182,13 @@ class BinaryLM(nn.Module):
         contextual = any("copy_ctx_key" in k for k in state_dict)
         flag = state_dict.get("copy_ctx_pre_flag")
         ctx_pre = bool(flag.item()) if flag is not None else False
+        pos_vector = any("copy_pos_vec" in k for k in state_dict)
         model = cls(
             use_read_gates=use_read,
             use_copy_attention=use_copy,
             copy_contextual=contextual,
             copy_ctx_pre=ctx_pre,
+            copy_pos_vector=pos_vector,
             **kwargs,
         )
         if contextual and "copy_ctx_pre_flag" not in state_dict:
@@ -258,8 +266,15 @@ class BinaryLM(nn.Module):
                     ctx = z_pad.unfold(1, self.copy_window, 1).permute(0, 1, 3, 2)
                 # unfold appends the window dimension: (B,T,H,W) -> (B,T,W,H)
                 keys = self.copy_ctx_key(ctx)  # (B,T,W,K)
-                scores = torch.einsum("btk,btwk->btw", q, keys)
-                scores = scores / (self.copy_dim ** 0.5) + self.copy_pos_bias
+                if self.copy_pos_vector:
+                    scores = torch.einsum(
+                        "btk,btwk->btw", q, keys + self.copy_pos_vec
+                    )
+                else:
+                    scores = torch.einsum("btk,btwk->btw", q, keys)
+                scores = scores / (self.copy_dim ** 0.5)
+                if not self.copy_pos_vector:
+                    scores = scores + self.copy_pos_bias
             else:
                 qk = (q * self.copy_key).sum(-1)  # (B,T)
                 qp = torch.einsum("btk,nk->btn", q, self.copy_pos)
