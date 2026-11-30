@@ -121,7 +121,9 @@ layer with six relationship types across the five gap bands:
 
 The relational layer is 10% of blocks and 1.51% of total bits (up from 0.25%
 in v1.1). All relationships are raw bits; the objective is still next-bit
-prediction. See [`RESULTS_v1.2.md`](RESULTS_v1.2.md).
+prediction. See [`RESULTS_v1.2.md`](RESULTS_v1.2.md) and
+[`UPDATE_DENSITY.md`](UPDATE_DENSITY.md) for why 795 updates for 10B bits was
+too sparse and what the higher-density follow-up does.
 
 ---
 
