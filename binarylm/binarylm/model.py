@@ -52,9 +52,6 @@ class Bank(nn.Module):
         self.index = index
         self.dim = dim
         self.use_read_gates = use_read_gates
-        self.use_copy_attention = use_copy_attention
-        self.copy_window = copy_window
-        self.copy_dim = copy_dim
         in_dim = dim if in_dim is None else in_dim
         self.write = nn.Linear(in_dim, dim)
         self.gate = nn.Linear(in_dim, dim)
