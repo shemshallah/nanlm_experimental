@@ -249,11 +249,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gap-max", type=int, default=64)
     ap.add_argument("--motif-bits", default="8,16")
     ap.add_argument("--seed", type=int, default=4242)
+    ap.add_argument("--block-bits", type=int, default=8192)
+    ap.add_argument("--noise-block-share", type=float, default=0.50)
     args = ap.parse_args(argv)
     motif_bits = tuple(int(x) for x in args.motif_bits.split(",") if x)
     cfg = RetrievalConfig(
         name=args.name, bits=args.bits, motif_bits=motif_bits,
         gap_max=args.gap_max, seed=args.seed,
+        block_bits=args.block_bits, noise_block_share=args.noise_block_share,
     )
     cfg.validate()
     train = build_retrieval(cfg, args.out_dir, split="train", workers=args.workers)
