@@ -21,6 +21,8 @@ EXTRA_DOCS = [
     "RESULTS_cum2048.md",
     "RESULTS_cum512.md",
     "COMPARISON.md",
+    "COMPARISON_HORIZON.md",
+    "V11_SUMMARY.md",
 ]
 
 
