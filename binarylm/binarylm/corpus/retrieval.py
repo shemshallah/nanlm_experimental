@@ -77,10 +77,12 @@ def _motif_set(rng: np.random.Generator, cfg: RetrievalConfig) -> dict[int, np.n
 def _gap(rng: np.random.Generator, cfg: RetrievalConfig) -> int:
     r = rng.random()
     if r < cfg.short_gap_share:
-        return int(rng.integers(0, 9))
-    if r < cfg.short_gap_share + cfg.medium_gap_share:
-        return int(rng.integers(8, 33))
-    return int(rng.integers(32, cfg.gap_max + 1))
+        g = int(rng.integers(0, 9))
+    elif r < cfg.short_gap_share + cfg.medium_gap_share:
+        g = int(rng.integers(8, 33))
+    else:
+        g = int(rng.integers(32, cfg.gap_max + 1))
+    return min(g, cfg.gap_max)
 
 
 def build_retrieval_chunk(
