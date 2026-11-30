@@ -38,7 +38,7 @@ jobs:
           mkdir books
           tar --zstd -xf corpus/short_stories-0004.tar.zst -C books
       - name: Audit frozen native models on verified external WikiText TEST
-        run: python -u tests/nancm_raw165/audit164.py --parent raw161/raw161.pt --books books --wiki wiki/wiki.test.raw --out results/raw165.json
+        run: python -u tests/nancm_raw165/audit165.py --parent raw161/raw161.pt --books books --wiki wiki/wiki.test.raw --out results/raw165.json
       - uses: actions/upload-artifact@v4
         with:
           name: raw165-external-native-audit
