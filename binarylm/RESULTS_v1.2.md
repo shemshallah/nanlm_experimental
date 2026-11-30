@@ -95,6 +95,9 @@ That is the first attempt to give the deepest bank a denser reason to persist.
    removes that confound and still shows a large update-density effect.
 3. **v1.1 was exposure-rich but update-poor.** 795 updates for 10B bits is
    ~6× sparser than the successful 1B regime.
+4. **Current-byte decodability is not predictive alphabet evidence.** The
+   80-update model is near chance on next-bit prediction but still has 72.7%
+   current-byte decodability. The next-byte probe is the predictive measure.
 4. **The relational layer is present and dense enough to measure.** 10% of
    blocks, 1.51% of total bits, all six relationship types and all five gap
    bands are represented.

@@ -55,6 +55,12 @@ The internal byte code is preserved and slightly sharpened (current byte
 not enlarge the linearly decodable alphabet in 10B bits, but it did not erode
 it either.
 
+**Caveat.** Current-byte decodability is partly input retention. A 1B-bit,
+80-update model that is near chance on next-bit prediction still has 72.7%
+current-byte decodability. The predictive alphabet evidence is the **next-byte**
+probe (25.9% vs 0.39% chance) and the byte top-1/top-5 probes, not the
+current-byte readout alone.
+
 ## Bank analysis
 
 | Checkpoint | memory rank | abstract_u rank | abstract_v rank | deep_p rank | deep_r rank | deep_r half-life | deep_r causal Δ |
