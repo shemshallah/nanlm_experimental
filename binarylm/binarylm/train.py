@@ -57,6 +57,7 @@ class TrainConfig:
     use_read_gates: bool = False
     use_copy_attention: bool = False
     copy_contextual: bool = False
+    copy_ctx_pre: bool = True
     carry_state_across_phases: bool = False
     use_phase_geometry: bool = True
     compile: bool = False
@@ -110,6 +111,7 @@ class Trainer:
             use_read_gates=cfg.use_read_gates,
             use_copy_attention=cfg.use_copy_attention,
             copy_contextual=cfg.copy_contextual,
+            copy_ctx_pre=cfg.copy_ctx_pre,
         ).to(self.device)
         self.opt = torch.optim.AdamW(
             self.model.parameters(),
@@ -198,8 +200,12 @@ class Trainer:
         has_read_gates = any("read_gate" in k for k in ck.get("model", {}))
         has_copy = any("copy_query" in k for k in ck.get("model", {}))
         has_ctx = any("copy_ctx_key" in k for k in ck.get("model", {}))
+        flag = ck.get("model", {}).get("copy_ctx_pre_flag")
+        has_pre = bool(flag.item()) if flag is not None else False
         copy_mode_mismatch = self.cfg.use_copy_attention and (
-            not has_copy or (self.cfg.copy_contextual != has_ctx)
+            not has_copy
+            or (self.cfg.copy_contextual != has_ctx)
+            or (self.cfg.copy_contextual and self.cfg.copy_ctx_pre != has_pre)
         )
         new_params = (self.cfg.use_read_gates and not has_read_gates) or copy_mode_mismatch
         self.model.load_state_dict(ck["model"], strict=not new_params)
@@ -561,6 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--read-gates", action="store_true")
     ap.add_argument("--copy-attention", action="store_true")
     ap.add_argument("--copy-contextual", action="store_true")
+    ap.add_argument("--copy-contextual-post", action="store_true")
     ap.add_argument("--carry-state", action="store_true")
     ap.add_argument("--no-phase-geometry", action="store_true", help="use one global B/T for every phase")
     ap.add_argument("--compile", action="store_true")
@@ -592,6 +599,7 @@ def main(argv: list[str] | None = None) -> int:
         use_read_gates=args.read_gates,
         use_copy_attention=args.copy_attention or args.copy_contextual,
         copy_contextual=args.copy_contextual,
+        copy_ctx_pre=not args.copy_contextual_post,
         carry_state_across_phases=args.carry_state,
         use_phase_geometry=not args.no_phase_geometry,
         compile=args.compile,

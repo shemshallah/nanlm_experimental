@@ -115,6 +115,7 @@ class BinaryLM(nn.Module):
         use_read_gates: bool = False,
         use_copy_attention: bool = False,
         copy_contextual: bool = False,
+        copy_ctx_pre: bool = True,
         copy_window: int = 64,
         copy_dim: int = 16,
     ):
@@ -126,6 +127,7 @@ class BinaryLM(nn.Module):
         self.use_read_gates = use_read_gates
         self.use_copy_attention = use_copy_attention
         self.copy_contextual = copy_contextual
+        self.copy_ctx_pre = copy_ctx_pre
         self.copy_window = copy_window
         self.copy_dim = copy_dim
 
@@ -158,6 +160,10 @@ class BinaryLM(nn.Module):
                 if copy_contextual:
                     self.copy_ctx_key = nn.Linear(hidden, copy_dim)
                     self.copy_pos_bias = nn.Parameter(torch.zeros(copy_window))
+                    self.register_buffer(
+                        "copy_ctx_pre_flag",
+                        torch.tensor(1.0 if copy_ctx_pre else 0.0),
+                    )
                 else:
                     self.copy_key = nn.Parameter(torch.randn(copy_dim) * 0.1)
                     self.copy_pos = nn.Parameter(torch.randn(copy_window, copy_dim) * 0.1)
@@ -168,10 +174,13 @@ class BinaryLM(nn.Module):
         use_read = any("read_gate" in k for k in state_dict)
         use_copy = any("copy_query" in k for k in state_dict)
         contextual = any("copy_ctx_key" in k for k in state_dict)
+        flag = state_dict.get("copy_ctx_pre_flag")
+        ctx_pre = bool(flag.item()) if flag is not None else False
         model = cls(
             use_read_gates=use_read,
             use_copy_attention=use_copy,
             copy_contextual=contextual,
+            copy_ctx_pre=ctx_pre,
             **kwargs,
         )
         model.load_state_dict(state_dict)
@@ -227,11 +236,20 @@ class BinaryLM(nn.Module):
             values = x_pad.unfold(1, self.copy_window, 1)  # (B,T,W)
             q = self.copy_query(z)  # (B,T,K)
             if self.copy_contextual:
-                # Keys are the GRU state *before* each observed value.
-                z_pad = torch.nn.functional.pad(
-                    z, (0, 0, self.copy_window - 1, 0)
-                )
-                ctx = z_pad.unfold(1, self.copy_window, 1).permute(0, 1, 3, 2)
+                if self.copy_ctx_pre:
+                    # Keys are the GRU state *before* each observed value:
+                    # value x_n is paired with key z_{n-1}.
+                    z_pad = torch.nn.functional.pad(
+                        z, (0, 0, self.copy_window, 0)
+                    )
+                    ctx = z_pad.unfold(1, self.copy_window, 1).permute(0, 1, 3, 2)
+                    ctx = ctx[:, :time]
+                else:
+                    # Legacy arm: key z_n includes the observed bit x_n.
+                    z_pad = torch.nn.functional.pad(
+                        z, (0, 0, self.copy_window - 1, 0)
+                    )
+                    ctx = z_pad.unfold(1, self.copy_window, 1).permute(0, 1, 3, 2)
                 # unfold appends the window dimension: (B,T,H,W) -> (B,T,W,H)
                 keys = self.copy_ctx_key(ctx)  # (B,T,W,K)
                 scores = torch.einsum("btk,btwk->btw", q, keys)
