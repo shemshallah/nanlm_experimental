@@ -24,6 +24,7 @@ Full-motif advantage / induction (bits 1–7) / source attention same − differ
 | `h` + window, protected view gate | 0.046 / 0.053 / 0.224 | 0.036 / 0.042 / 0.205 | 0.029 / 0.035 / 0.192 |
 | `h` + window + banks, protected + per-bank | 0.044 / 0.050 / 0.202 | 0.034 / 0.038 / 0.185 | 0.027 / 0.031 / 0.173 |
 | Dual + confidence router | 0.094 / 0.098 / 0.222 | 0.013 / 0.016 / 0.204 | 0.012 / 0.018 / 0.189 |
+| Window + bank differences, protected | 0.046 / 0.054 / 0.224 | 0.036 / 0.042 / 0.206 | 0.028 / 0.034 / 0.192 |
 
 ## Findings
 
@@ -61,12 +62,21 @@ Full-motif advantage / induction (bits 1–7) / source attention same − differ
    protection changes nothing. The extra views are simply not useful yet; at
    least they no longer destroy the window.
 
-8. **Bank density matrices are nearly rank-one.** Across these retrieval
+8. **Bank density matrices are nearly rank-one on the retrieval task.** Across these retrieval
    models, the five 16-dimensional banks have effective rank 1.01–1.59 and
    purity 0.72–0.997. The banks have collapsed to a one-dimensional manifold.
    This explains why banks-only addressing is near-uniform: there is almost no
    content information in the bank state space. The deepest bank is the only
-   one consistently above rank 1.2, and even it is far from 16.
+   one consistently above rank 1.2, and even it is far from 16. On random
+   binary input the same banks have rank 3.1–5.5, so the collapse is
+   task-conditioned, not a fixed capacity limit. The bank **weight** matrices
+   remain full-rank (effective rank 10–14 of 16); the collapse is in the
+   activity dynamics, not the weights. Cross-bank differences restore rank:
+   the concatenated `m_i − m_{i−1}` view has effective rank 7.16. But adding
+   that higher-rank view to the protected window changes nothing: gap-4 full
+   0.046, gap-9 full 0.036, source attention 0.22–0.26, identical to the
+   window-only arm. Rank is necessary but not sufficient; the higher-rank
+   directions are not predictive for this task.
 
 9. **Scaffold withdrawal is not automatic.** Training `h` + window with 50%
    window dropout did not transfer the window capability into `h`. With the
@@ -81,7 +91,15 @@ Full-motif advantage / induction (bits 1–7) / source attention same − differ
    the source; the positional head's out-of-distribution logit cancels it.
    This is a decoding/calibration failure, not an address failure.
 
-11. **The confidence router is not enough.** Gating the positional logit by the
+11. **Post-hoc source agreement is not enough.** The copy head attends to the
+   shared head's source slot with mass 0.122 at gap 4, 0.134 at gap 8, but only
+   0.058 at gap 9. A hard gate that suppresses copy when this mass is low
+   recovers the shared-only gap-9 level (0.020 vs 0.017) but loses 17–25% of
+   the short-range gain (gap 4: 0.074 vs 0.089; gap 8: 0.060 vs 0.080). A hand
+   gate trades one regime for the other; the arbitration must be learned with
+   positional-uncertainty examples.
+
+12. **The confidence router is not enough.** Gating the positional logit by the
    shared head's attention confidence improves gap 4 (+0.094) and gap 8
    (+0.081), but gap 9 remains at +0.013 even though source attention is 0.204.
    The router cannot distinguish the useful gap-4 positional logit from the
