@@ -82,19 +82,47 @@ The symbiotic window + delta model does **not** improve on delta alone
 window adds a competing readout. A task-dependent arbitration, not simple
 addition, is required.
 
+## Familiarity gate — first native attempt
+
+The codebook is finite (4096 codes), so familiarity can be exact rather than a
+Bloom approximation: a per-lane 4096-bit membership state records which codes
+have been observed.  The delta gate receives the membership bit alongside the
+recurrent state and the read.
+
+Fine-tuning the delta-512 model with this gate for 32M bits at
+\(\eta=1.0\), gain 0.9:
+
+| Gap | Same accuracy | Same BPB | Different-A accuracy |
+| ---: | ---: | ---: | ---: |
+| 4 | 97.0% | 0.381 | 53.7% |
+| 16 | 86.8% | 0.470 | 49.4% |
+| 64 | 88.1% | 0.474 | 50.6% |
+| 96 | 70.3% | 0.610 | 50.1% |
+
+The familiarity gate **hurt** the calibrated delta at gap 96 (86.3% → 70.3%)
+without improving the different-A control.  The exact membership bit is not a
+useful reliability signal in this task: after the first A, the query code is
+familiar whether or not the stored continuation is correct, and the gate
+retraining disturbs the calibrated read.  The standalone Bloom sketch improved
+BPB because it was an approximate membership signal over a different address
+space; the exact codebook bit is too coarse.  This is a negative result, not a
+reason to abandon familiarity; it says the signal must be predictive of
+**retrieval correctness**, not merely prior occurrence.
+
 ## Limitations
 
 - 128M training bits, one seed, one A width (12 bits), fixed codebook.
 - The codebook is engineered; the native model does not discover the address.
 - The operator is fixed-size and finite; it is not indefinitely persistent.
-- Familiarity/novelty gating is not yet native.
+- Familiarity gating is native but the first exact-membership version did not
+  help; it needs a correctness-calibrated familiarity signal.
 - The motif-repeat task still needs a variable-length prefix address or a
   learned recurrent address; the fixed codebook does not solve it.
 
 ## Next
 
-1. Native familiarity sketch gating the delta read (separate membership from
-   recollection).
+1. Correctness-calibrated familiarity: learn whether a familiar code's stored
+   value is trustworthy, not merely whether the code was seen.
 2. Multi-timescale delta operators: a fast episodic operator and a slow
    consolidated operator.
 3. A variable-length suffix codebook or learned address for motif repeat.
