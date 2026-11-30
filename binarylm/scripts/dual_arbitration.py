@@ -66,6 +66,7 @@ def main() -> int:
     ap.add_argument("--tol", type=float, default=2.0,
                     help="slot disagreement tolerated before suppressing copy")
     ap.add_argument("--temp", type=float, default=1.0)
+    ap.add_argument("--source-threshold", type=float, default=0.2)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -123,6 +124,12 @@ def main() -> int:
         slot_diff = (copy_slot - shared_slot).abs()
         agree = (slot_diff <= args.tol).to(x.dtype)
         soft = torch.sigmoid((args.tol - slot_diff) / max(1e-3, args.temp))
+        shared_idx = shared_attn.argmax(-1, keepdim=True)
+        copy_at_shared = copy_attn.gather(-1, shared_idx).squeeze(-1)
+        src_gate = (copy_at_shared >= args.source_threshold).to(x.dtype)
+        src_soft = torch.sigmoid(
+            (copy_at_shared - args.source_threshold) / max(1e-3, args.temp)
+        )
 
         variants = {
             "all": base + copy + shared,
@@ -130,9 +137,16 @@ def main() -> int:
             "copy_only": base + copy,
             "hard_agree": base + copy * agree + shared,
             "soft_agree": base + copy * soft + shared,
+            "hard_source": base + copy * src_gate + shared,
+            "soft_source": base + copy * src_soft + shared,
         }
         target_start = args.prefix_bits + m + gap
-        row = {"gap": gap, "n": n, "mean_slot_disagreement": float(slot_diff[:, target_start:target_start + m].mean())}
+        row = {
+            "gap": gap,
+            "n": n,
+            "mean_slot_disagreement": float(slot_diff[:, target_start:target_start + m].mean()),
+            "mean_copy_at_shared": float(copy_at_shared[:, target_start:target_start + m].mean()),
+        }
         for name, logits in variants.items():
             losses = score_variant(logits, y, target_start, m)
             s, d = losses[:n], losses[n:]
@@ -154,6 +168,7 @@ def main() -> int:
                 "checkpoint": str(args.checkpoint),
                 "tol": args.tol,
                 "temp": args.temp,
+                "source_threshold": args.source_threshold,
                 "results": results,
             },
             indent=2,
