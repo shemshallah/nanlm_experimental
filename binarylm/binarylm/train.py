@@ -53,6 +53,7 @@ class TrainConfig:
     scheduler_bits: int | None = None
     seed: int = 1234
     scan_block: int = 32
+    gate_l1: float = 0.0
     carry_state_across_phases: bool = False
     use_phase_geometry: bool = True
     compile: bool = False
@@ -381,8 +382,16 @@ class Trainer:
                 chunk_np = data[:, start : start + window]
                 y = torch.from_numpy(chunk_np.copy()).to(self.device, non_blocking=True).float()
                 x = torch.cat([self.prev, y[:, :-1] * 2 - 1], dim=1)
-                logits, new_state = self.model(x, self.state)
-                loss = F.binary_cross_entropy_with_logits(logits, y, reduction="mean")
+                gate_penalty = torch.tensor(0.0, device=self.device)
+                if cfg.gate_l1 > 0:
+                    logits, new_state, gate_means = self.model(
+                        x, self.state, return_gate_means=True
+                    )
+                    gate_penalty = cfg.gate_l1 * torch.stack(gate_means).sum()
+                    loss = F.binary_cross_entropy_with_logits(logits, y, reduction="mean") + gate_penalty
+                else:
+                    logits, new_state = self.model(x, self.state)
+                    loss = F.binary_cross_entropy_with_logits(logits, y, reduction="mean")
                 (loss / cfg.grad_accum).backward()
                 self.state = new_state.detach()
                 self.prev = y[:, -1:] * 2 - 1
@@ -530,6 +539,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--phases", default="all")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--scan-block", type=int, default=32)
+    ap.add_argument("--gate-l1", type=float, default=0.0)
     ap.add_argument("--carry-state", action="store_true")
     ap.add_argument("--no-phase-geometry", action="store_true", help="use one global B/T for every phase")
     ap.add_argument("--compile", action="store_true")
@@ -557,6 +567,7 @@ def main(argv: list[str] | None = None) -> int:
         scheduler_bits=args.scheduler_bits,
         seed=args.seed,
         scan_block=args.scan_block,
+        gate_l1=args.gate_l1,
         carry_state_across_phases=args.carry_state,
         use_phase_geometry=not args.no_phase_geometry,
         compile=args.compile,

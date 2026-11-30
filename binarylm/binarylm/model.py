@@ -140,6 +140,7 @@ class BinaryLM(nn.Module):
         x: Tensor,
         state: State | None = None,
         return_banks: bool = False,
+        return_gate_means: bool = False,
     ):
         """x: (batch, time) values in {-1, +1}.
 
@@ -163,9 +164,11 @@ class BinaryLM(nn.Module):
         bank_inputs: list[Tensor] = [z]
         bank_states: list[Tensor] = []
         bank_outputs: list[Tensor] = []
+        gate_means: list[Tensor] = []
         inp = z
         for i, bank in enumerate(self.banks):
             w, a = bank.rates(inp)
+            gate_means.append(a.mean())
             out, s = linear_scan(
                 w,
                 a,
@@ -179,8 +182,12 @@ class BinaryLM(nn.Module):
 
         logits = self.readout(torch.cat(bank_inputs, dim=-1)).squeeze(-1)
         new_state = State(h, torch.stack(bank_states, dim=0))
+        if return_banks and return_gate_means:
+            return logits, new_state, torch.stack(bank_outputs, dim=0), gate_means
         if return_banks:
             return logits, new_state, torch.stack(bank_outputs, dim=0)
+        if return_gate_means:
+            return logits, new_state, gate_means
         return logits, new_state
 
     def state_logits(self, state: State) -> Tensor:
