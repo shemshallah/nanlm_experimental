@@ -4,7 +4,7 @@ Both decoder heads read one latent representation, no vocabulary lookup
 at inference. Compare added geometry against continued Raw158 training on
 identical batches and objectives. Preserve every inherited AdamW group.
 """
-import argparse,hashlib,json,math,re,time
+import argparse,copy,hashlib,json,math,re,time
 from pathlib import Path
 import numpy as np
 import torch
@@ -62,7 +62,7 @@ def make_optimizer(net,checkpoint,new):
         groups.append(ps)
     opt=torch.optim.AdamW(groups[0],lr=.0008)
     for ps in groups[1:]:opt.add_param_group(dict(params=ps,lr=.0008))
-    opt.load_state_dict(checkpoint['optimizer'])
+    opt.load_state_dict(copy.deepcopy(checkpoint['optimizer']))
     for g,s in zip(opt.param_groups,checkpoint['optimizer_steps']):
         assert all(int(opt.state[p]['step'])==s for p in g['params'])
         g['lr']=.0008
@@ -118,6 +118,10 @@ def main():
     source=[c for c in more if len(c)>1281];assert source
     event_check(candidate,source,lex,rng)
     opts=[make_optimizer(control,nc,False),make_optimizer(candidate,nc,True)]
+    def storage_ids(o):
+        return {v.untyped_storage().data_ptr() for s in o.state.values() for v in s.values() if torch.is_tensor(v)}
+    assert not storage_ids(opts[0])&storage_ids(opts[1]), 'optimizer state aliasing'
+    print('RAW159_OPT_ISOLATION '+json.dumps(dict(steps=[steps_of(o) for o in opts[:1]],independent=True)),flush=True)
     models=[control,candidate]
     trace=[];tokens=0;t0=time.perf_counter()
     for i in range(a.steps):
@@ -147,7 +151,11 @@ def main():
     control.eval().requires_grad_(False);candidate.eval().requires_grad_(False)
     parity(candidate);event_check(candidate,source,lex,rng)
     expected=[v+a.steps for v in nc['optimizer_steps']]
-    actual=[steps_of(o) for o in opts];assert actual==[expected,expected+[a.steps]]
+    actual=[steps_of(o) for o in opts]
+    print('RAW159_OPT_FINAL '+json.dumps(dict(actual=actual,expected=[expected,expected+[a.steps]])),flush=True)
+    assert actual==[expected,expected+[a.steps]]
+    a.out.parent.mkdir(parents=True,exist_ok=True)
+    torch.save(dict(control=control.state_dict(),intent=candidate.state_dict(),optimizers=[o.state_dict() for o in opts],optimizer_steps=actual,parent_sha256=sha),a.out.with_name('raw159-trained-before-audit.pt'))
     # Calibration decision before evaluating held-out books.
     calrows=cal[12:];assert len(calrows)>20
     cv=[score(m,calrows)['overall'] for m in models]
