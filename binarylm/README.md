@@ -74,6 +74,31 @@ the loss/probe plots, and the cross-phase matrix are in
 
 ---
 
+## v1.1 — cumulative developmental environment
+
+The 10B assessment recommended replacing the sequential phase schedule with a
+persistent layered sensorium. v1.1 implements that as a single cumulative
+stream: 50% pure-noise scenes, and 50% structured scenes distributed across
+abstract patterns, recurring compositions, subwords, wordlists, phrases,
+sentences, and paragraphs. The recurring layer plants a motif, a random gap
+from one of five bands (32–128 up to 8,192–32,768 bits), and the motif again.
+
+The v1.0 checkpoint bank analysis found a differentiating but not yet causally
+integrated hierarchy: `deep_r` has the longest half-life (41.7 bits) but the
+fast memory bank dominates the readout (+0.146 bits/bit). See
+[`DEVELOPMENT_PLAN_v1.1.md`](DEVELOPMENT_PLAN_v1.1.md) and
+[`BANK_ANALYSIS_v10.md`](BANK_ANALYSIS_v10.md).
+
+v1.1 adds:
+
+- `binarylm/corpus/cumulative.py` and `scripts/build_cumulative.py`
+- `scripts/bank_analysis.py` (rank, entropy, persistence, CKA, causal ablation)
+- `scripts/alphabet_probe.py` (linear/cluster byte-code probes)
+- `--init-from` for new runs from inherited weights
+- a matched 512-vs-2,048-bit horizon ablation on the same cumulative stream
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
