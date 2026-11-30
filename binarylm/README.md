@@ -348,6 +348,48 @@ appear on the training distribution; generalized addressing is unproven.
 
 ---
 
+## v1.10 — contextual keys: content-addressed induction, not universal onset
+
+The isolated-bit copy key was replaced with a key built from the GRU state
+before the observed bit:
+
+```
+k_n = W_k z_{n-1},   v_n = x_n,   q_t = W_q z_t
+score(t,n) = q_t · k_n / sqrt(d) + b_{t-n}
+```
+
+Three variants were trained on the global-64 corpus and probed only on the
+192 held-out 8-bit motifs: a post-state key, a pre-state key, and a hybrid with
+a vector relative-position term.
+
+At gap 4 the pre and hybrid heads put **35–58% of copy attention on the exact
+source position**, against 1.6% uniform. The attention is content-specific: the
+same target position with a different continuation receives only 5–13%. A
+16-bit absolute shift leaves source mass essentially unchanged (0.395 → 0.387
+and 0.445 → 0.393).
+
+The first bit is a different problem. At the onset the query has not seen any
+of the repeated motif, so there is no prefix to match. The first-bit effect is
+positive in 2/3 corpus draws and 2/4 initializations, and its run-level CI
+includes zero. Gap 8 shows no source attention and no robust advantage; it is
+not retrieval.
+
+The **no-copy baseline** is essential: the five-bank recurrent model alone
+reaches +0.134 full / +0.150 induction at gap 4 (matched fresh optimizer:
++0.123 / +0.137). The copy head roughly doubles this to +0.231 / +0.255.
+Short-gap repetition is already present in the recurrent field; the contextual
+head makes it more consistent and directly measurable.
+
+An exploratory uniform-gap 0–8 run flattens the effect across the trained range
+and keeps source attention at gap 8, but it collapses at gap 9: source mass
+falls to 0.014 and induction to zero. Content keys do not automatically
+extrapolate beyond the trained timing.
+
+See [`RESULTS_v1.10.md`](RESULTS_v1.10.md) and
+[`ANALYSIS_v1.9.md`](ANALYSIS_v1.9.md).
+
+---
+
 ## v1.9 — clean held-out copy effect across six seeds
 
 > **Correction (v1.10).** All six runs shared the initialization seed

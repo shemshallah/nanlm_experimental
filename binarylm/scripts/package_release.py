@@ -65,6 +65,12 @@ EXTRA_DOCS = [
     "MEMORY8_CTXHYB_SEED1_PREFIX0.md", "MEMORY8_CTXHYB_SEED1_PREFIX16.md",
     "MEMORY8_CTXHYB_SEED2_PREFIX0.md", "MEMORY8_CTXHYB_SEED2_PREFIX16.md",
     "MEMORY8_NOCOPY.md", "MEMORY8_NOCOPY_FRESH.md",
+    "MEMORY8_RANDGAP.md",
+    "MEMORY8_CTX_SEED1_V2.md", "MEMORY8_CTX_SEED2_V2.md",
+    "MEMORY8_CTX_SEED3_V2.md",
+    "MEMORY8_OLD_INDUCTION_SEED1.md", "MEMORY8_OLD_INDUCTION_SEED2.md",
+    "MEMORY8_OLD_INDUCTION_SEED3.md", "MEMORY8_OLD_INDUCTION_SEED4.md",
+    "MEMORY8_OLD_INDUCTION_SEED5.md", "MEMORY8_OLD_INDUCTION_SEED6.md",
     "MEMORY8_COPYATTN_256.md", "MEMORY8_COPY_NOVEL.md",
     "MEMORY8_COPY_UNSEEN_GAPS.md",
     "MEMORY8_EASY.md",
@@ -138,6 +144,7 @@ def main() -> int:
                 "run_copy_ctxhyb_init2345", "run_copy_ctxhyb_init3456",
                 "run_copy_ctxhyb_init4567",
                 "run_retrieval_nocopy", "run_retrieval_nocopy_fresh",
+                "run_copy_randgap",
             )
         ]
         for run_rel in run_dirs:
@@ -198,6 +205,7 @@ def main() -> int:
             "train_copy_ctxhyb_init2345.log", "train_copy_ctxhyb_init3456.log",
             "train_copy_ctxhyb_init4567.log",
             "train_retrieval_nocopy.log", "train_retrieval_nocopy_fresh.log",
+            "train_copy_randgap.log",
         ):
             train_log = root / "artifacts" / log_name
             if train_log.exists():

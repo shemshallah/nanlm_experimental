@@ -149,30 +149,108 @@ five-bank GRU model alone was probed at 1,024 held-out trials:
 | 8 | −0.009 | −0.006 | −0.006 |
 
 The base model already learns a gap-4 repeat effect of +0.134 full / +0.150
-induction. The copy head raises this to +0.231 / +0.255—roughly a doubling, not
-a creation from zero. The gap-4 effect is therefore a property of the recurrent
-field plus training, with the copy head as an additional readout.
+induction (inherited optimizer) or +0.123 / +0.137 (matched fresh optimizer).
+The copy head raises this to +0.231 / +0.255—roughly a doubling, not a creation
+from zero. The gap-4 effect is therefore a property of the recurrent field plus
+training, with the copy head as an additional readout.
 
-This baseline inherited Adam moments from the 38k checkpoint while the copy
-runs reset the optimizer for their new parameters. A matched fresh-optimizer
-baseline is included in the release to control for that difference.
+The matched fresh-optimizer baseline controls for the fact that the copy runs
+reset Adam for their new parameters. It reduces the baseline by about 0.01
+bits/bit, so the inherited-optimizer baseline was mildly advantaged; the
+qualitative conclusion is unchanged.
 
-## 6. What is established
+## 6. Initialization sweep
+
+Four initialization seeds were trained on the **same corpus and motif set**
+(hybrid head). The base weights are inherited and identical; only the new copy
+parameters and their optimizer state differ.
+
+| Init seed | First bit | Full | Induction | Source same − diff |
+| ---: | ---: | ---: | ---: | ---: |
+| 1234 | +0.039 | +0.224 | +0.251 | +0.415 |
+| 2345 | +0.097 | +0.206 | +0.222 | +0.379 |
+| 3456 | −0.008 | +0.246 | +0.282 | +0.439 |
+| 4567 | −0.003 | +0.203 | +0.232 | +0.404 |
+
+Run-level mean ± SD:
+
+- first bit: +0.031 ± 0.048, 95% t `[−0.046, +0.108]`;
+- full motif: **+0.220 ± 0.020**, 95% t `[+0.188, +0.251]`;
+- induction: **+0.247 ± 0.027**, 95% t `[+0.203, +0.290]`;
+- source same − diff: **+0.409 ± 0.026**, 95% t `[+0.369, +0.450]`.
+
+Full retrieval, induction, and source attention are robust to initialization.
+The first-bit onset effect is not: two of four initializations are slightly
+negative. This is the cleanest evidence that the two metrics are different
+mechanisms.
+
+## 7. Location invariance
+
+The first motif was shifted by 16 random prefix bits, keeping the relative
+layout and the source index fixed. At gap 4:
+
+| Seed | Prefix | First | Full | Induction | Source same − diff |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | +0.028 | +0.222 | +0.250 | +0.395 |
+| 1 | 16 | +0.053 | +0.188 | +0.208 | +0.387 |
+| 2 | 0 | +0.107 | +0.291 | +0.317 | +0.445 |
+| 2 | 16 | +0.055 | +0.211 | +0.234 | +0.393 |
+
+The source attention is nearly invariant to the 16-bit shift (0.395 → 0.387
+and 0.445 → 0.393), and the behavioral effect survives at roughly 70–80% of its
+original size. At gaps 0–3 the shifted model still shows content-specific
+source mass (0.07–0.13), so this is not an absolute-position lookup.
+
+## 8. Randomized-gap exploratory run
+
+The fixed-gap model could be solving gap 4 with a single learned offset. To test
+that, a pre-state scalar head was trained on a **uniform gap distribution 0–8**
+(`gap-max 8`, all mass in the short-gap branch). The probe then includes gaps
+9, 10, 12, and 16, which were never trained.
+
+| Gap | First bit | Full | Induction | Shuffled induction | Source same − diff |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | +0.079 | +0.055 | +0.052 | +0.046 | +0.163 |
+| 8 | +0.049 | +0.057 | +0.058 | +0.063 | +0.185 |
+| 9 | +0.034 | +0.004 | +0.000 | −0.002 | +0.014 |
+| 10 | +0.041 | +0.007 | +0.002 | −0.000 | — |
+| 12 | +0.023 | +0.013 | +0.011 | +0.007 | +0.029 |
+| 16 | +0.015 | +0.020 | +0.021 | +0.020 | — |
+
+The trained-range effect is now roughly flat (+0.05 to +0.07 full) instead of
+peaking at gap 4, and source attention is present at gaps 4 and 8 (0.163 and
+0.185 same − diff). But it **collapses at gap 9**: source mass falls to 0.014
+and the induction effect to zero. Gaps 12 and 16 show a small behavioral
+advantage without substantial source attention, so they are not evidence of
+content retrieval.
+
+The first-bit prior behaves differently: it is positive at every gap and decays
+smoothly from +0.108 at gap 0 to +0.015 at gap 16. That is consistent with a
+learned timing prior, not with content addressing.
+
+The conclusion is negative and useful: **content keys do not automatically make
+retrieval position-invariant.** Training on a range of gaps removes the
+single-offset shortcut inside that range but does not extrapolate beyond it.
+A progressive range curriculum, or a position-free key with a smooth decay
+bias, is required for longer gaps.
+
+## 9. What is established
 
 | Claim | Status |
 | --- | --- |
 | Global held-out motif control | fixed and used |
-| Gap-4 full/induction effect | positive in 3/3 pre, 3/3 hybrid runs; run-level CI excludes zero |
-| Content-specific source attention at gap 4 | 3/3 pre and 3/3 hybrid runs |
-| First-bit gap-4 effect | positive in every run, but run-level mean not separated from zero with 3 runs |
-| Gap-8 retrieval | **not established**; no source attention |
+| Gap-4 full/induction effect | positive in 3/3 pre, 3/3 hybrid, and 4/4 init runs; run-level CI excludes zero |
+| Content-specific source attention at gap 4 | 3/3 pre, 3/3 hybrid, 4/4 init runs |
+| First-bit gap-4 effect | positive in 2/3 corpus draws and 2/4 inits; run-level CI includes zero |
+| Gap-8 retrieval | **not established** in the fixed-gap model; trained in the randomized-gap run but not beyond |
+| Unseen-gap extrapolation | **not established**; source attention collapses at gap 9 |
 | Base model contribution | present and substantial |
-| Initialization robustness | under test (fixed-corpus init sweep) |
-| Location invariance | under test (random prefix control) |
+| Initialization robustness | full/induction robust; first-bit not |
+| Location invariance | gap-4 effect survives a 16-bit absolute shift |
 | Competing associations | not yet tested |
 | Universal memory mechanism | not claimed |
 
-## 7. What is not established
+## 10. What is not established
 
 - The first-bit onset effect is not robust at the run level, and it is not the
   same mechanism as induction.
@@ -183,12 +261,12 @@ baseline is included in the release to control for that difference.
 - The probe's `oracle_*` fields are idealized copy references, not a computed
   Bayesian baseline for the sensory generator.
 
-## 8. Next experiments
+## 11. Next experiments
 
-1. **Randomized-gap curriculum.** Train on a uniform gap distribution (0–8 or
-   0–16) so a single learned offset cannot solve the task, then probe gaps
-   excluded from training. This is the clean test of whether content keys
-   generalize beyond the trained timing.
+1. **Progressive gap curriculum.** The uniform 0–8 run did not extrapolate to
+   gap 9. Train on nested ranges (0–4, then 0–8, then 0–16) and probe the
+   boundary after each stage, so the content mechanism is forced to extend
+   gradually instead of jumping to an unseen offset.
 2. **Dual head.** Keep the old positional head for onset and add the contextual
    head for induction, summing both logits. The two mechanisms solve different
    subproblems.
@@ -203,12 +281,12 @@ baseline is included in the release to control for that difference.
 6. **Bayesian onset baseline.** Compute the optimal first-bit predictor under
    the known gap distribution and compare the model's onset loss to it.
 
-## 9. Deliverable
+## 12. Deliverable
 
-v1.10 includes the pre/post/hybrid checkpoints, the no-copy baselines, the
-initialization sweep, the prefix location controls, all strict and unseen-gap
-probes, the source-attention diagnostics, the seed-level statistics script, and
-the corrected v1.9 analysis.
+v1.10 includes the pre/post/hybrid checkpoints, the randomized-gap checkpoint,
+the no-copy baselines, the initialization sweep, the prefix location controls,
+all strict and unseen-gap probes, the source-attention diagnostics, the
+seed-level statistics script, and the corrected v1.9 analysis.
 
 The primary five-bank lineage remains at **39.99B bits / 63,732 updates**,
 **0.7941** bits/bit. No new banks were added.
