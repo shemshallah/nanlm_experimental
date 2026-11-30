@@ -88,6 +88,8 @@ def main() -> int:
     ap.add_argument("--gaps", default="", help="comma-separated gap lengths; default is the full sweep")
     ap.add_argument("--exclude-json", type=Path, default=None,
                     help="curriculum JSON whose motif_set is excluded from sampling")
+    ap.add_argument("--shuffle-prefix", action="store_true",
+                    help="add a shuffled-prefix history control")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
     device = torch.device(args.device)
@@ -119,15 +121,34 @@ def main() -> int:
         noise = rng.integers(0, 2, (n, gap), dtype=np.uint8)
         same = np.concatenate([motif, noise, motif], axis=1)
         diff = np.concatenate([motif, noise, other], axis=1)
-        seqs = torch.from_numpy(np.concatenate([same, diff], axis=0).copy()).to(device)
+        shuf = same.copy()
+        if args.shuffle_prefix:
+            for i in range(n):
+                rng.shuffle(shuf[i, :m])
+        blocks = [same, diff, shuf] if args.shuffle_prefix else [same, diff]
+        seqs = torch.from_numpy(np.concatenate(blocks, axis=0).copy()).to(device)
         target_start = m + gap
         losses = score_sequences(model, seqs, target_start, m)
         same = losses[:n]
-        diff = losses[n:]
+        diff = losses[n : 2 * n]
+        shuf_l = losses[2 * n :] if args.shuffle_prefix else None
         adv = diff - same
         lo, hi = bootstrap_ci(adv.reshape(-1))
         first_adv = diff[:, 0] - same[:, 0]
         flo, fhi = bootstrap_ci(first_adv)
+        extra = {}
+        if shuf_l is not None:
+            same_shuf = shuf_l - same
+            slo, shi = bootstrap_ci(same_shuf.reshape(-1))
+            sf = shuf_l[:, 0] - same[:, 0]
+            sflo, sfhi = bootstrap_ci(sf)
+            extra = {
+                "shuffled_bits_per_bit": float(shuf_l.mean()),
+                "same_vs_shuffled_advantage": float(same_shuf.mean()),
+                "same_vs_shuffled_ci95": [slo, shi],
+                "same_vs_shuffled_first_bit": float(sf.mean()),
+                "same_vs_shuffled_first_bit_ci95": [sflo, sfhi],
+            }
         results.append(
             {
                 "gap": gap,
@@ -143,6 +164,7 @@ def main() -> int:
                 "oracle_full_advantage": 1.0,
                 "oracle_first_bit_advantage": 1.0,
                 "marginal_oracle_advantage": 0.0,
+                **extra,
             }
         )
         print(results[-1], flush=True)
