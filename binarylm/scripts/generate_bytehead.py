@@ -57,7 +57,15 @@ def main() -> int:
     head.eval()
 
     pbits = encode(args.prompt)
-    x = torch.from_numpy(pbits.astype(np.float32) * 2 - 1).unsqueeze(0).to(device)
+    x = torch.cat(
+        [
+            torch.zeros(1, 1, device=device),
+            torch.from_numpy(pbits.astype(np.float32)).unsqueeze(0).to(device),
+        ],
+        dim=1,
+    )
+    x = x * 2 - 1
+    x[:, 0] = 0.0
     feat = last_feature(base, x)
     out = []
     candidates = torch.arange(256, device=device)

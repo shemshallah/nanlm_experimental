@@ -40,7 +40,7 @@ def features_for_chunk(model: BinaryLM, x: torch.Tensor):
 def byte_targets(bits: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     out = torch.zeros(bits.shape[0], idx.numel(), dtype=torch.long, device=bits.device)
     for j in range(8):
-        out = out | (bits[:, idx + 1 + j].long() << (7 - j))
+        out = out | (bits[:, idx + j].long() << (7 - j))
     return out
 
 
@@ -54,9 +54,10 @@ def evaluate(model, head, bits, device, batch, window):
         for c in range(min(chunks, 64)):
             block = bits[c * batch * window : (c + 1) * batch * window]
             b = torch.from_numpy(block.reshape(batch, window).copy()).to(device)
-            x = b.float() * 2 - 1
+            x = torch.cat([torch.zeros(batch, 1, device=device, dtype=b.dtype), b[:, :-1]], dim=1)
+            x = x.float() * 2 - 1
             feat = features_for_chunk(model, x)
-            idx = torch.arange(7, window - 8, 8, device=device)
+            idx = torch.arange(8, window - 8, 8, device=device)
             logits = head(feat[:, idx, :].reshape(-1, feat.shape[-1]))
             tgt = byte_targets(b, idx).reshape(-1)
             loss_sum += F.cross_entropy(logits, tgt, reduction="sum").item()
@@ -103,7 +104,7 @@ def main() -> int:
 
     chunk = args.batch * args.window
     chunks = train_bits.size // chunk
-    idx = torch.arange(7, args.window - 8, 8, device=device)
+    idx = torch.arange(8, args.window - 8, 8, device=device)
     print(f"[bytehead] base={args.checkpoint} bits={train_bits.size} chunks={chunks} window={args.window}", flush=True)
     for epoch in range(args.epochs):
         head.train()
@@ -114,7 +115,8 @@ def main() -> int:
         for step, c in enumerate(order):
             block = train_bits[c * chunk : (c + 1) * chunk]
             b = torch.from_numpy(block.reshape(args.batch, args.window).copy()).to(device)
-            x = b.float() * 2 - 1
+            x = torch.cat([torch.zeros(args.batch, 1, device=device, dtype=b.dtype), b[:, :-1]], dim=1)
+            x = x.float() * 2 - 1
             feat = features_for_chunk(model, x)
             logits = head(feat[:, idx, :].reshape(-1, feat.shape[-1]))
             tgt = byte_targets(b, idx).reshape(-1)
