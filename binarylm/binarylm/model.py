@@ -52,6 +52,9 @@ class Bank(nn.Module):
         self.index = index
         self.dim = dim
         self.use_read_gates = use_read_gates
+        self.use_copy_attention = use_copy_attention
+        self.copy_window = copy_window
+        self.copy_dim = copy_dim
         in_dim = dim if in_dim is None else in_dim
         self.write = nn.Linear(in_dim, dim)
         self.gate = nn.Linear(in_dim, dim)
@@ -113,6 +116,9 @@ class BinaryLM(nn.Module):
         seed: int = 1234,
         scan_block: int = 32,
         use_read_gates: bool = False,
+        use_copy_attention: bool = False,
+        copy_window: int = 64,
+        copy_dim: int = 16,
     ):
         super().__init__()
         self.hidden = hidden
@@ -120,6 +126,9 @@ class BinaryLM(nn.Module):
         self.n_banks = n_banks
         self.scan_block = scan_block
         self.use_read_gates = use_read_gates
+        self.use_copy_attention = use_copy_attention
+        self.copy_window = copy_window
+        self.copy_dim = copy_dim
 
         with torch.random.fork_rng():
             torch.manual_seed(seed)
@@ -141,12 +150,21 @@ class BinaryLM(nn.Module):
             # fresh runs benefit from a calmer start.
             nn.init.normal_(self.readout.weight, std=0.02)
             nn.init.zeros_(self.readout.bias)
+            if use_copy_attention:
+                self.copy_query = nn.Linear(hidden, copy_dim)
+                self.copy_key = nn.Parameter(torch.randn(copy_dim) * 0.1)
+                self.copy_pos = nn.Parameter(torch.randn(copy_window, copy_dim) * 0.1)
+                self.copy_gate = nn.Linear(hidden, 1)
+                self.copy_scale = nn.Parameter(torch.tensor(1.0))
+                nn.init.zeros_(self.copy_gate.weight)
+                nn.init.constant_(self.copy_gate.bias, 2.0)
 
     @classmethod
     def from_state_dict(cls, state_dict: dict, **kwargs) -> "BinaryLM":
         """Build a model, auto-detecting the optional read-gate arm."""
         use_read = any("read_gate" in k for k in state_dict)
-        model = cls(use_read_gates=use_read, **kwargs)
+        use_copy = any("copy_query" in k for k in state_dict)
+        model = cls(use_read_gates=use_read, use_copy_attention=use_copy, **kwargs)
         model.load_state_dict(state_dict)
         return model
 
@@ -193,6 +211,20 @@ class BinaryLM(nn.Module):
         z, h = self.gru(x.unsqueeze(-1), state.h)
         # z: (batch, time, hidden)
 
+        copy_logit = None
+        if self.use_copy_attention:
+            # Causal window of recent raw input bits, including x_t.
+            padded = torch.nn.functional.pad(x, (self.copy_window - 1, 0))
+            windows = padded.unfold(1, self.copy_window, 1)  # (B,T,W)
+            q = self.copy_query(z)  # (B,T,K)
+            qk = (q * self.copy_key).sum(-1)  # (B,T)
+            qp = torch.einsum("btk,nk->btn", q, self.copy_pos)
+            scores = qk[:, :, None] * windows + qp
+            attn = torch.softmax(scores, dim=-1)
+            copied = (attn * windows).sum(-1)  # (B,T)
+            gate = torch.sigmoid(self.copy_gate(z)).squeeze(-1)
+            copy_logit = self.copy_scale * gate * copied
+
         bank_inputs: list[Tensor] = [z]
         bank_states: list[Tensor] = []
         bank_outputs: list[Tensor] = []
@@ -213,6 +245,8 @@ class BinaryLM(nn.Module):
             inp = out
 
         logits = self.readout(torch.cat(bank_inputs, dim=-1)).squeeze(-1)
+        if copy_logit is not None:
+            logits = logits + copy_logit
         new_state = State(h, torch.stack(bank_states, dim=0))
         if return_banks and return_gate_means:
             return logits, new_state, torch.stack(bank_outputs, dim=0), gate_means

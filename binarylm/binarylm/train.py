@@ -55,6 +55,7 @@ class TrainConfig:
     scan_block: int = 32
     gate_l1: float = 0.0
     use_read_gates: bool = False
+    use_copy_attention: bool = False
     carry_state_across_phases: bool = False
     use_phase_geometry: bool = True
     compile: bool = False
@@ -106,6 +107,7 @@ class Trainer:
             seed=cfg.seed,
             scan_block=cfg.scan_block,
             use_read_gates=cfg.use_read_gates,
+            use_copy_attention=cfg.use_copy_attention,
         ).to(self.device)
         self.opt = torch.optim.AdamW(
             self.model.parameters(),
@@ -192,12 +194,15 @@ class Trainer:
             return False
         ck = torch.load(path, map_location=self.device, weights_only=False)
         has_read_gates = any("read_gate" in k for k in ck.get("model", {}))
-        strict = not (self.cfg.use_read_gates and not has_read_gates)
-        self.model.load_state_dict(ck["model"], strict=strict)
+        has_copy = any("copy_query" in k for k in ck.get("model", {}))
+        new_params = (self.cfg.use_read_gates and not has_read_gates) or (
+            self.cfg.use_copy_attention and not has_copy
+        )
+        self.model.load_state_dict(ck["model"], strict=not new_params)
         inherited_bits = int(ck.get("lifetime_bits", ck.get("bits_seen", 0)))
         inherited_updates = int(ck.get("lifetime_updates", ck.get("updates", 0)))
-        if self.cfg.use_read_gates and not has_read_gates:
-            print("[train] new read gates: optimizer state starts fresh", flush=True)
+        if new_params:
+            print("[train] new read/copy parameters: optimizer state starts fresh", flush=True)
         elif "optimizer" in ck:
             # Do not silently discard the AdamW moments.  A failed load here
             # changes the developmental regime and must be visible.
@@ -550,6 +555,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scan-block", type=int, default=32)
     ap.add_argument("--gate-l1", type=float, default=0.0)
     ap.add_argument("--read-gates", action="store_true")
+    ap.add_argument("--copy-attention", action="store_true")
     ap.add_argument("--carry-state", action="store_true")
     ap.add_argument("--no-phase-geometry", action="store_true", help="use one global B/T for every phase")
     ap.add_argument("--compile", action="store_true")
@@ -579,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         scan_block=args.scan_block,
         gate_l1=args.gate_l1,
         use_read_gates=args.read_gates,
+        use_copy_attention=args.copy_attention,
         carry_state_across_phases=args.carry_state,
         use_phase_geometry=not args.no_phase_geometry,
         compile=args.compile,
