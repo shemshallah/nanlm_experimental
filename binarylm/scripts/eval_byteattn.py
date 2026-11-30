@@ -78,8 +78,12 @@ def main() -> int:
                 dim=-1,
             )
             st = feat[:, idx, :]
+            use = idx
+            if st.shape[1] > head.max_len:
+                st = st[:, -head.max_len :]
+                use = idx[-head.max_len :]
             logits_b = head(st)
-            tgt = byte_targets(b, idx)
+            tgt = byte_targets(b, use)
             ce_sum += F.cross_entropy(
                 logits_b.reshape(-1, 256), tgt.reshape(-1), reduction="sum"
             ).item()
