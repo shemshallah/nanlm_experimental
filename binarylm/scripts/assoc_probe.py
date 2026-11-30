@@ -48,7 +48,10 @@ def main() -> int:
         model.delta_head.eta.fill_(args.eta)
     if args.gain is not None and model.delta_head is not None:
         g = min(0.999, max(1e-4, args.gain))
-        model.delta_head.gain_logit.fill_(torch.log(torch.tensor(g / (1.0 - g))))
+        with torch.no_grad():
+            model.delta_head.gain_logit.fill_(
+                torch.log(torch.tensor(g / (1.0 - g)))
+            )
 
     rng = np.random.default_rng(2026)
     m = args.bits_a
