@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -71,12 +72,40 @@ def main() -> int:
         without = all_mask ^ (1 << i)
         r = next(r for r in rows if r["mask"] == without)
         marginal[name] = r["delta_vs_baseline"] - full["delta_vs_baseline"]
+    delta = {r["mask"]: r["delta_vs_baseline"] for r in rows}
+    n = 5
+    shapley = {}
+    for i, name in enumerate(BANKS):
+        total = 0.0
+        others = [j for j in range(n) if j != i]
+        for k in range(n):
+            for subset in itertools.combinations(others, k):
+                mask = sum(1 << j for j in subset)
+                weight = (
+                    math.factorial(len(subset))
+                    * math.factorial(n - len(subset) - 1)
+                    / math.factorial(n)
+                )
+                total += weight * (delta[mask | (1 << i)] - delta[mask])
+        shapley[name] = total
+    interactions = []
+    for i in range(n):
+        row = []
+        for j in range(n):
+            if i == j:
+                row.append(0.0)
+            else:
+                a, b = 1 << i, 1 << j
+                row.append(delta[a | b] - delta[a] - delta[b] + delta[0])
+        interactions.append(row)
     result = {
         "checkpoint": str(args.checkpoint),
         "bits": int(ck.get("bits_seen", 0)),
         "baseline": base,
         "rows": rows,
         "marginal_when_all_others_ablated": marginal,
+        "shapley": shapley,
+        "pairwise_interactions": interactions,
         "best_single_ablation": max(rows, key=lambda r: r["delta_vs_baseline"]),
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -96,10 +125,23 @@ def main() -> int:
     lines.append("")
     lines.append("## Marginal contribution with all other banks ablated")
     lines.append("")
-    lines.append("| Bank | Marginal Δ |")
-    lines.append("| --- | ---: |")
-    for name, v in marginal.items():
-        lines.append(f"| {name} | {v:+.4f} |")
+    lines.append("| Bank | Marginal Δ | Shapley Δ |")
+    lines.append("| --- | ---: | ---: |")
+    for name in BANKS:
+        lines.append(f"| {name} | {marginal[name]:+.4f} | {shapley[name]:+.4f} |")
+    lines.append("")
+    lines.append("## Pairwise interactions")
+    lines.append("")
+    lines.append("Positive means the pair is more damaging than the additive expectation; negative means redundancy/cancellation.")
+    lines.append("")
+    lines.append("| | " + " | ".join(BANKS) + " |")
+    lines.append("| --- | " + " | ".join(["---:"] * len(BANKS)) + " |")
+    for i, name in enumerate(BANKS):
+        lines.append(
+            f"| {name} | "
+            + " | ".join(f"{v:+.4f}" for v in interactions[i])
+            + " |"
+        )
     lines.append("")
     args.md.write_text("\n".join(lines))
     print(json.dumps(result, indent=2)[:4000])
