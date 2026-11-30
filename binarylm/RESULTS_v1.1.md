@@ -10,7 +10,7 @@ continue development from the v1.0 checkpoint rather than starting over.
 | --- | --- | ---: | ---: | ---: | --- |
 | `v1.0` | six sequential phases | 128–512 | 1.0–12.6M | 5,718 | fresh |
 | `v1.1-2048` | one cumulative stream | 2,048 | 12.58M | 794 | v1.0 final |
-| `v1.1-512` | one cumulative stream | 512 | 12.58M (4×512 accumulation) | 794 | v1.0 final |
+| `v1.1-512` | one cumulative stream | 512 | 12.58M (4×512 accumulation) | 795 | v1.0 final |
 
 Both v1.1 runs use the same 10B cumulative file, the same 6,144 lanes, the
 same optimizer cadence (one update per 12.58M bits), and the same inherited
@@ -19,7 +19,7 @@ AdamW moments. The only intended difference is the gradient horizon.
 ## Retention matrix
 
 Each checkpoint is scored on every held-out phase validation stream. Lower is
-better. The v1.1-512 column will be filled when that run completes.
+better.
 
 | Checkpoint | phase1 | phase2 | phase3 | phase4 | phase5 | phase6 | cumulative |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
