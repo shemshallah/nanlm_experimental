@@ -40,6 +40,7 @@ class SharedAddressConfig:
     scale_space: bool = False
     scale_combine: str = "router"  # router | max
     window_dropout: float = 0.0
+    view_gate: bool = False
     steps: int = 1
     residual_gain: float = 0.0
 
@@ -69,6 +70,7 @@ class SharedAddressConfig:
             scale_space=bool(self.scale_space),
             scale_combine=self.scale_combine if self.scale_combine in {"router", "max"} else "router",
             window_dropout=min(1.0, max(0.0, float(self.window_dropout))),
+            view_gate=bool(self.view_gate),
             steps=max(1, int(self.steps)),
             residual_gain=float(self.residual_gain),
         )
@@ -93,6 +95,7 @@ class SharedAddressConfig:
             "scale_space": self.scale_space,
             "scale_combine": self.scale_combine,
             "window_dropout": self.window_dropout,
+            "view_gate": self.view_gate,
             "steps": self.steps,
             "residual_gain": self.residual_gain,
         }
@@ -135,13 +138,19 @@ class SharedAddressHead(nn.Module):
         self.scale_combine = cfg.scale_combine
         self.steps = cfg.steps
         self.window_dropout = cfg.window_dropout
-        if "window" in self.views:
-            self.register_buffer("window_gate", torch.tensor(1.0))
+        self.view_gate = cfg.view_gate
         self.context_views = (
             tuple(v for v in self.views if v != "window")
             if self.scale_space
             else self.views
         )
+        if self.view_gate and len(self.context_views) > 1:
+            logits = torch.full((len(self.context_views),), -4.0)
+            if "window" in self.context_views:
+                logits[self.context_views.index("window")] = 4.0
+            self.view_gate_logits = nn.Parameter(logits)
+        if "window" in self.views:
+            self.register_buffer("window_gate", torch.tensor(1.0))
 
         self.in_dim = self._view_dim(self.context_views)
         self.input_norm = (
@@ -186,6 +195,11 @@ class SharedAddressHead(nn.Module):
             self.scale_router = nn.Linear(hidden, n_comp)
             nn.init.zeros_(self.scale_router.weight)
             nn.init.zeros_(self.scale_router.bias)
+            if self.in_dim > 0:
+                # Protect the canonical scales: the context component starts
+                # nearly silent and must earn its weight.
+                with torch.no_grad():
+                    self.scale_router.bias[0] = -4.0
         if "banks" in self.context_views and self.bank_mode == "per_bank":
             self.bank_projs = nn.ModuleList(
                 [nn.Linear(self.bank_dim, cfg.dim, bias=False) for _ in range(self.n_banks)]
@@ -279,6 +293,9 @@ class SharedAddressHead(nn.Module):
                 prev = torch.cat([torch.zeros_like(z[:, :1]), z[:, :-1]], dim=1)
                 innovation = z - prev
             parts.append(innovation)
+        if self.view_gate and len(parts) > 1:
+            gates = torch.sigmoid(self.view_gate_logits)
+            parts = [p * gates[i] for i, p in enumerate(parts)]
         return torch.cat(parts, dim=-1)
 
     @staticmethod
