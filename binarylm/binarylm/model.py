@@ -229,7 +229,7 @@ class BinaryLM(nn.Module):
             if self.copy_contextual:
                 # Keys are the GRU state *before* each observed value.
                 z_pad = torch.nn.functional.pad(
-                    z, (0, 0, self.copy_window, 0)
+                    z, (0, 0, self.copy_window - 1, 0)
                 )
                 ctx = z_pad.unfold(1, self.copy_window, 1).permute(0, 1, 3, 2)
                 # unfold appends the window dimension: (B,T,H,W) -> (B,T,W,H)
