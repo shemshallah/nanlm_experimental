@@ -37,8 +37,7 @@ def score_sequences(
     b, t = seqs.shape
     state = model.init_state(b, device)
     prev = torch.zeros(b, 1, device=device)
-    loss = torch.zeros(b, device=device)
-    count = torch.zeros(b, device=device)
+    loss = torch.zeros(b, target_len, device=device)
     with torch.no_grad():
         for start in range(0, t, chunk):
             end = min(t, start + chunk)
@@ -52,11 +51,10 @@ def score_sequences(
                 l = F.binary_cross_entropy_with_logits(
                     logits[:, sl], y[:, sl], reduction="none"
                 )
-                loss += l.sum(dim=1)
-                count += l.shape[1]
+                loss[:, lo - target_start : hi - target_start] = l
             prev = y[:, -1:]
             state = state.detach()
-    return (loss / count.clamp_min(1)).cpu().numpy()
+    return loss.cpu().numpy()
 
 
 def bootstrap_ci(x: np.ndarray, n: int = 1000) -> tuple[float, float]:
@@ -96,18 +94,27 @@ def main() -> int:
         seqs = torch.from_numpy(np.concatenate([same, diff], axis=0).copy()).to(device)
         target_start = m + gap
         losses = score_sequences(model, seqs, target_start, m)
-        same_l = losses[:n]
-        diff_l = losses[n:]
-        adv = diff_l - same_l
-        lo, hi = bootstrap_ci(adv)
+        same = losses[:n]
+        diff = losses[n:]
+        adv = diff - same
+        lo, hi = bootstrap_ci(adv.reshape(-1))
+        first_adv = diff[:, 0] - same[:, 0]
+        flo, fhi = bootstrap_ci(first_adv)
         results.append(
             {
                 "gap": gap,
                 "n": n,
-                "same_bits_per_bit": float(same_l.mean()),
-                "different_bits_per_bit": float(diff_l.mean()),
+                "same_bits_per_bit": float(same.mean()),
+                "different_bits_per_bit": float(diff.mean()),
                 "advantage": float(adv.mean()),
                 "ci95": [lo, hi],
+                "first_bit_same": float(same[:, 0].mean()),
+                "first_bit_different": float(diff[:, 0].mean()),
+                "first_bit_advantage": float(first_adv.mean()),
+                "first_bit_ci95": [flo, fhi],
+                "oracle_full_advantage": 1.0,
+                "oracle_first_bit_advantage": 1.0,
+                "marginal_oracle_advantage": 0.0,
             }
         )
         print(results[-1], flush=True)
@@ -124,12 +131,13 @@ def main() -> int:
     lines.append(f"Checkpoint: `{args.checkpoint}`  ")
     lines.append(f"Motif: {args.motif_bits} random bits; {args.trials} paired trials per gap.")
     lines.append("")
-    lines.append("| Gap (bits) | Same motif bits/bit | Different motif bits/bit | Advantage | 95% CI |")
-    lines.append("| ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| Gap | Same full | Diff full | Full adv. | First-bit adv. | 95% CI (full) |")
+    lines.append("| ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in results:
         lines.append(
             f"| {r['gap']:,} | {r['same_bits_per_bit']:.4f} | "
             f"{r['different_bits_per_bit']:.4f} | {r['advantage']:+.4f} | "
+            f"{r['first_bit_advantage']:+.4f} | "
             f"[{r['ci95'][0]:+.4f}, {r['ci95'][1]:+.4f}] |"
         )
     lines.append("")
