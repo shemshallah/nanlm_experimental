@@ -102,14 +102,58 @@ That is the first attempt to give the deepest bank a denser reason to persist.
    blocks, 1.51% of total bits, all six relationship types and all five gap
    bands are represented.
 
-## 4. Next: 10B at matched update density
+## 4. 10B relational run at 4,768 updates
 
-A 10B run at 4,096 lanes and a 512-bit window gives 2.10M bits/update, or
-4,768 updates. That is the same update density as the successful 1B
-`density-1024` run (477 updates per 1B bits), while keeping a 512-bit gradient
-horizon and ~13.6M bits/s. It will start from the v1.1-512 checkpoint and use
-the v1.2 relational corpus.
+`run_v12_10b` used 4,096 lanes × 512-bit windows, 4,768 updates, inherited
+v1.1-512 weights and AdamW moments, and the v1.2 relational corpus.
 
-The key question for the bank analysis is whether this regime moves the
-deep-bank causal contribution above the ~0.001–0.003 bits/bit range seen in
-v1.0/v1.1.
+### Retention (phase-val bits/bit)
+
+| Checkpoint | phase1 | phase2 | phase3 | phase4 | phase5 | phase6 | cumulative_v2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v1.1-512 | 0.9311 | 0.8175 | 0.8307 | 0.8466 | 0.7462 | 0.7613 | 0.8549 |
+| v1.2-10B (4,768 upd) | **0.9085** | **0.8053** | **0.8258** | **0.8429** | **0.7343** | **0.7480** | **0.8526** |
+
+This is the first run that improves **every** phase relative to its starting
+checkpoint, including phase 6. The combination of the relational layer and
+6× more updates is doing what neither did alone.
+
+### Bank geometry
+
+| Metric | v1.1-512 | v1.2-10B (4,768) |
+| --- | ---: | ---: |
+| memory effective rank | 6.48 | 6.88 |
+| deep_p effective rank | 2.57 | **3.97** |
+| deep_r effective rank | 3.10 | **3.79** |
+| deep_r half-life (bits) | 35.1 | 19.7 |
+| memory causal Δ | +0.1333 | **+0.2763** |
+| deep_p causal Δ | +0.0033 | **+0.0147** |
+| deep_r causal Δ | +0.0012 | +0.0030 |
+
+The deep banks are no longer just persistent; they are becoming more
+dimensional and more causally relevant. `deep_p` quadrupled its causal
+contribution and gained 1.4 effective dimensions. `deep_r` roughly doubled its
+causal contribution. The fast memory bank still dominates, but the hierarchy
+is beginning to integrate.
+
+### Internal alphabet
+
+Current byte 85.7%, letters+space 94.6%, next byte 26.0%, cluster NMI 0.507,
+effective rank 13.59. The predictive alphabet is essentially unchanged; the
+gain is in retention and deep-bank integration, not next-byte accuracy.
+
+## 5. 10B at 19,073 updates
+
+`run_v12_10b_hd` is running now: same 10B v1.2 corpus, same starting
+checkpoint, 4,096 lanes × **128-bit** windows. That is 19,073 optimizer
+updates in ~14 minutes, 24× the v1.1 update density. It will answer whether
+the deep-bank integration continues with even more frequent updates, or
+whether the 128-bit horizon gives back some of the gain.
+
+## 6. Next
+
+The key question is now whether the deep-bank causal contribution keeps rising
+with update density, or plateaus. If 19,073 updates improves on 4,768, the next
+run should push toward 2,048 lanes × 128 bits (38,147 updates, ~25 minutes).
+If it regresses, the 4,768-update / 512-bit configuration is the better
+developmental regime.
