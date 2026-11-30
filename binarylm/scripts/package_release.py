@@ -50,6 +50,7 @@ EXTRA_DOCS = [
     "RESULTS_v1.9.md",
     "RESULTS_v1.10.md",
     "ANALYSIS_v1.9.md",
+    "NATIVE_SHARED_ADDRESS.md",
     "SEED_MOTIF_SETS.json",
     "MEMORY8_STRICT.md", "MEMORY8_STRICT_1024.md",
     "MEMORY8_STRICT_SEED2.md", "MEMORY8_STRICT_SEED3.md",
@@ -121,6 +122,8 @@ def main() -> int:
             p = root / name
             if p.exists():
                 zf.write(p, name)
+        for p in sorted(root.glob("MEMORY8_SHARED_*.md")):
+            zf.write(p, p.name)
 
         run_dirs = [args.run_dir] + [
             Path("artifacts") / n
@@ -145,13 +148,19 @@ def main() -> int:
                 "run_copy_ctxhyb_init4567",
                 "run_retrieval_nocopy", "run_retrieval_nocopy_fresh",
                 "run_copy_randgap",
+                "run_shared_h", "run_shared_window", "run_shared_hw",
+                "run_shared_hwb", "run_shared_banks", "run_shared_wininnov",
+                "run_shared_scale", "run_shared_hscale", "run_shared_dual",
+                "run_shared_scalemax", "run_shared_hwgate",
+                "run_shared_hwbgate", "run_shared_scaffold",
+                "run_shared_dualrouter",
             )
         ]
         for run_rel in run_dirs:
             run_dir = root / run_rel
             if not run_dir.exists():
                 continue
-            for name in ("report.json", "cross_eval.json", "alphabet_probe.json", "bank_analysis.json", "final.pt", "latest.pt"):
+            for name in ("report.json", "cross_eval.json", "alphabet_probe.json", "bank_analysis.json", "bank_density.json", "final.pt", "latest.pt"):
                 p = run_dir / name
                 if p.exists():
                     zf.write(p, f"{run_rel.as_posix()}/{name}")
@@ -210,6 +219,8 @@ def main() -> int:
             train_log = root / "artifacts" / log_name
             if train_log.exists():
                 zf.write(train_log, f"artifacts/{log_name}")
+        for p in sorted((root / "artifacts").glob("train_shared_*.log")):
+            zf.write(p, f"artifacts/{p.name}")
 
         raw_manifest = root / args.raw_dir / "manifest.json"
         if raw_manifest.exists():
