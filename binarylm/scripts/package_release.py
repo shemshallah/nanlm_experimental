@@ -14,6 +14,8 @@ INCLUDE_FILES = ["README.md", "LICENSE", "pyproject.toml", "requirements.txt"]
 EXTRA_DOCS = [
     "DEVELOPMENT_PLAN_v1.1.md",
     "BANK_ANALYSIS_v10.md",
+    "BANK_ANALYSIS_cum2048.md",
+    "BANK_ANALYSIS_cum512.md",
     "BANK_ANALYSIS_v11.md",
     "RESULTS_v1.1.md",
     "RESULTS_cum2048.md",
