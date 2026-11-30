@@ -11,10 +11,10 @@ claim:
 
 - the full-motif and induction effects at gap 4 are **positive across all three
   corpus/motif draws** and across the three key variants;
-- the contextual head puts **35–58% of its attention on the exact earlier
+- the contextual head puts **37–58% of its attention on the exact earlier
   source bit** at gap 4, and the source mass is **content-specific**: the same
   position is not attended when the continuation is different;
-- this content-specific source attention is **absent at gap 8**;
+- in the fixed-gap model, this content-specific source attention is **absent at gap 8**;
 - the first bit is an **onset-inference** problem, not an address-selection
   problem, and remains the weakest part of the mechanism;
 - the five-bank recurrent model **already retrieves without the copy head**;
@@ -106,17 +106,19 @@ index `64 − m − g`. The table reports mean attention mass at that index over
 | Hybrid | 4 | 0.502 | 0.086 | +0.415 |
 | Hybrid | 4 | 0.578 | 0.130 | +0.448 |
 | Hybrid | 4 | 0.420 | 0.068 | +0.352 |
-| All arms | 8 | 0.001–0.011 | 0.0001–0.002 | +0.001–0.013 |
+| All arms | 8 | 0.001–0.015 | 0.0001–0.002 | +0.001–0.013 |
 
-At gap 4 the correct prefix drives 35–58% of the attention mass onto the exact
-source position, 20–40 times the uniform rate. The different-continuation
+At gap 4 the correct prefix drives 37–58% of the attention mass onto the exact
+source position, 23–37 times the uniform rate. The different-continuation
 control has the *same target position* but a different continuation, so a
 fixed-offset head would attend equally in both conditions. It does not. The
 address selection is therefore content-dependent, not only position-dependent.
 
-At gap 8 the effect disappears: source mass is below or near the uniform rate,
-and the small behavioral advantage is not accompanied by source attention.
-Gap-8 should not be described as retrieval.
+In the fixed-gap model, the gap-8 effect disappears: source mass is below or
+near the uniform rate, and the small behavioral advantage is not accompanied by
+source attention. Gap-8 should not be described as retrieval. The
+randomized-gap model does attend at gap 8 because that gap is inside its
+training range (section 8).
 
 ## 4. The first bit is an onset problem
 
@@ -241,7 +243,7 @@ bias, is required for longer gaps.
 | Global held-out motif control | fixed and used |
 | Gap-4 full/induction effect | positive in 3/3 pre, 3/3 hybrid, and 4/4 init runs; run-level CI excludes zero |
 | Content-specific source attention at gap 4 | 3/3 pre, 3/3 hybrid, 4/4 init runs |
-| First-bit gap-4 effect | positive in 2/3 corpus draws and 2/4 inits; run-level CI includes zero |
+| First-bit gap-4 effect | positive in 3/3 corpus draws and 2/4 inits; run-level CI includes zero |
 | Gap-8 retrieval | **not established** in the fixed-gap model; trained in the randomized-gap run but not beyond |
 | Unseen-gap extrapolation | **not established**; source attention collapses at gap 9 |
 | Base model contribution | present and substantial |
@@ -254,9 +256,10 @@ bias, is required for longer gaps.
 
 - The first-bit onset effect is not robust at the run level, and it is not the
   same mechanism as induction.
-- Gap-8 and longer-gap retrieval is not supported by source attention.
-- The no-copy baseline shows that the recurrent field, not only the copy head,
-  learns short-gap repetition.
+- Retrieval beyond the trained gap range is not supported by source attention.
+- The copy head is not the sole source of the gap-4 effect: the no-copy baseline
+  already retrieves, so attribution must be to the recurrent field plus the
+  readout, not to attention alone.
 - All runs still share the inherited base checkpoint and the 1B-bit budget.
 - The probe's `oracle_*` fields are idealized copy references, not a computed
   Bayesian baseline for the sensory generator.
