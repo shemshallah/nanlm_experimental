@@ -69,6 +69,16 @@ RETRIEVAL_EASY_PHASE = PhaseConfig(
     unit_weights={"noise": 1.0},
 )
 
+RETRIEVAL_EASY64_PHASE = PhaseConfig(
+    name="retrieval_easy64",
+    bits=1_000_000_000,
+    block_bits=128,
+    batch_lanes=4096,
+    window_bits=64,
+    seed=4444,
+    unit_weights={"noise": 1.0},
+)
+
 
 def _motif_set(rng: np.random.Generator, cfg: RetrievalConfig) -> dict[int, np.ndarray]:
     out = {}
@@ -264,12 +274,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=4242)
     ap.add_argument("--block-bits", type=int, default=8192)
     ap.add_argument("--noise-block-share", type=float, default=0.50)
+    ap.add_argument("--motif-set-size", type=int, default=256)
     args = ap.parse_args(argv)
     motif_bits = tuple(int(x) for x in args.motif_bits.split(",") if x)
     cfg = RetrievalConfig(
         name=args.name, bits=args.bits, motif_bits=motif_bits,
         gap_max=args.gap_max, seed=args.seed,
         block_bits=args.block_bits, noise_block_share=args.noise_block_share,
+        motif_set_size=args.motif_set_size,
     )
     cfg.validate()
     train = build_retrieval(cfg, args.out_dir, split="train", workers=args.workers)
