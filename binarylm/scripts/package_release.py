@@ -156,6 +156,9 @@ def main() -> int:
                 "run_shared_hwbgate", "run_shared_scaffold",
                 "run_shared_dualrouter",
                 "run_delta128", "run_delta512",
+                "run_delta_ab", "run_delta_ab128",
+                "run_delta_ab_ft", "run_delta_ab128_ft",
+                "run_symbiotic_ab",
             )
         ]
         for run_rel in run_dirs:
@@ -173,6 +176,8 @@ def main() -> int:
             for p in sorted(run_dir.glob("memory8*.json")):
                 zf.write(p, f"{run_rel.as_posix()}/{p.name}")
             for p in sorted(run_dir.glob("attention*.json")):
+                zf.write(p, f"{run_rel.as_posix()}/{p.name}")
+            for p in sorted(run_dir.glob("assoc*.json")):
                 zf.write(p, f"{run_rel.as_posix()}/{p.name}")
             for p in sorted((run_dir / "plots").glob("*.png")) if (run_dir / "plots").exists() else []:
                 zf.write(p, f"{run_rel.as_posix()}/plots/{p.name}")
@@ -223,6 +228,9 @@ def main() -> int:
                 zf.write(train_log, f"artifacts/{log_name}")
         for p in sorted((root / "artifacts").glob("train_shared_*.log")):
             zf.write(p, f"artifacts/{p.name}")
+        for pattern in ("train_delta*.log", "train_symbiotic*.log"):
+            for p in sorted((root / "artifacts").glob(pattern)):
+                zf.write(p, f"artifacts/{p.name}")
 
         raw_manifest = root / args.raw_dir / "manifest.json"
         if raw_manifest.exists():
