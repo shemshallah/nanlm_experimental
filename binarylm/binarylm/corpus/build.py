@@ -237,7 +237,15 @@ PHASES: list[PhaseConfig] = [
 
 
 def phases_by_name() -> dict[str, PhaseConfig]:
-    return {p.name: p for p in PHASES}
+    table = {p.name: p for p in PHASES}
+    # Lazy import to avoid a build <-> cumulative import cycle.
+    try:
+        from .cumulative import CUMULATIVE_PHASE
+
+        table[CUMULATIVE_PHASE.name] = CUMULATIVE_PHASE
+    except Exception:
+        pass
+    return table
 
 
 # ----------------------------------------------------------------------

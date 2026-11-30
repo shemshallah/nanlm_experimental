@@ -169,6 +169,7 @@ def build_pools(
     max_paragraphs: int = 60_000,
     bpe_vocab: int = 1024,
     seed: int = 17,
+    split: str = "train",
 ) -> dict:
     """Build word/subword/sentence/paragraph pools from TRAIN documents.
 
@@ -184,7 +185,7 @@ def build_pools(
     seen_chars = 0
     seen_docs = 0
 
-    for doc in iter_documents(raw_dir, "train"):
+    for doc in iter_documents(raw_dir, split):
         text = normalize_text(doc.get("text", ""))
         if not text:
             continue

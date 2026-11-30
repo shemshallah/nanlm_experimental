@@ -135,8 +135,20 @@ class BinaryLM(nn.Module):
     # ------------------------------------------------------------------
     # forward
     # ------------------------------------------------------------------
-    def forward(self, x: Tensor, state: State | None = None) -> tuple[Tensor, State]:
-        """x: (batch, time) values in {-1, +1}.  Returns logits and new state."""
+    def forward(
+        self,
+        x: Tensor,
+        state: State | None = None,
+        return_banks: bool = False,
+    ):
+        """x: (batch, time) values in {-1, +1}.
+
+        Returns (logits, state) by default.  If ``return_banks`` is true,
+        returns (logits, state, bank_outputs) where bank_outputs is
+        (n_banks, batch, time, bank_dim).  The per-step bank outputs are
+        useful for the density/causal diagnostics and are not used by the
+        trainer.
+        """
         if x.ndim != 2:
             raise ValueError("x must be (batch, time)")
         batch, time = x.shape
@@ -150,6 +162,7 @@ class BinaryLM(nn.Module):
 
         bank_inputs: list[Tensor] = [z]
         bank_states: list[Tensor] = []
+        bank_outputs: list[Tensor] = []
         inp = z
         for i, bank in enumerate(self.banks):
             w, a = bank.rates(inp)
@@ -160,11 +173,15 @@ class BinaryLM(nn.Module):
                 block=self.scan_block,
             )
             bank_states.append(s)
+            bank_outputs.append(out)
             bank_inputs.append(out)
             inp = out
 
         logits = self.readout(torch.cat(bank_inputs, dim=-1)).squeeze(-1)
-        return logits, State(h, torch.stack(bank_states, dim=0))
+        new_state = State(h, torch.stack(bank_states, dim=0))
+        if return_banks:
+            return logits, new_state, torch.stack(bank_outputs, dim=0)
+        return logits, new_state
 
     def state_logits(self, state: State) -> Tensor:
         """Next-bit logits from the state alone, without consuming a bit."""

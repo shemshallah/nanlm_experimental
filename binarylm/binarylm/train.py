@@ -165,6 +165,33 @@ class Trainer:
         tmp.replace(path)
         (self.out_dir / "report.json").write_text(json.dumps(self.report, indent=2))
 
+    def load_weights(self, path: Path) -> bool:
+        """Initialise a new run from a previous checkpoint's weights.
+
+        The old lifetime counter, lane state, and window index are deliberately
+        not restored.  This is a new developmental run from inherited weights,
+        not a resume of the old phase schedule.
+        """
+        if not path.exists():
+            return False
+        ck = torch.load(path, map_location=self.device, weights_only=False)
+        self.model.load_state_dict(ck["model"])
+        if "optimizer" in ck:
+            try:
+                self.opt.load_state_dict(ck["optimizer"])
+            except Exception:
+                pass
+        self.report["init_from"] = str(path)
+        self.report["init_bits"] = int(ck.get("bits_seen", 0))
+        self.report["init_phase"] = ck.get("phase_name", "")
+        print(
+            f"[train] initialised from {path} "
+            f"({ck.get('bits_seen', 0) / 1e9:.3f}B inherited bits, "
+            f"phase {ck.get('phase_name', '')})",
+            flush=True,
+        )
+        return True
+
     def load(self, path: Path) -> bool:
         if not path.exists():
             return False
@@ -454,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-phase-geometry", action="store_true", help="use one global B/T for every phase")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init-from", type=Path, default=None, help="new run from inherited weights")
     args = ap.parse_args(argv)
 
     names = [p.name for p in PHASES] if args.phases == "all" else [n.strip() for n in args.phases.split(",")]
@@ -481,6 +509,10 @@ def main(argv: list[str] | None = None) -> int:
         phases=names,
     )
     trainer = Trainer(cfg)
+    if args.init_from is not None:
+        if args.resume:
+            raise SystemExit("--resume and --init-from are mutually exclusive")
+        trainer.load_weights(args.init_from)
     if args.resume:
         if trainer.load(Path(args.out_dir) / "latest.pt"):
             print(f"[train] resumed at {trainer.bits_seen / 1e9:.4f}B bits, phase {trainer.phase_name}", flush=True)
