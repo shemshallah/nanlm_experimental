@@ -64,13 +64,17 @@ class DeltaMemoryHead(nn.Module):
         self.window = cfg.window
         self.proj = nn.Linear(cfg.window, cfg.dim, bias=False)
         _orthogonal_(self.proj)
-        self.eta_logit = nn.Parameter(
-            torch.tensor(math.log(cfg.eta / (1.0 - cfg.eta)))
-        )
+        # The operator is a fixed random-feature associative memory; only the
+        # read gate and gain are trained.  This keeps the recurrence stable.
+        self.proj.requires_grad_(False)
+        self.register_buffer("eta", torch.tensor(cfg.eta))
         self.gate = nn.Linear(hidden + 1, 1)
         nn.init.zeros_(self.gate.weight)
         nn.init.constant_(self.gate.bias, 2.0)
-        self.gain = nn.Parameter(torch.tensor(cfg.gain))
+        gain = min(0.099, max(1e-4, cfg.gain))
+        self.gain_logit = nn.Parameter(
+            torch.tensor(math.log(gain / (0.1 - gain)))
+        )
 
     def _windows(self, x: Tensor) -> Tensor:
         return F.pad(x, (self.window - 1, 0)).unfold(1, self.window, 1)
@@ -80,9 +84,9 @@ class DeltaMemoryHead(nn.Module):
         if state is None:
             state = torch.zeros(batch, self.dim, device=x.device, dtype=x.dtype)
         w = self._windows(x)  # (B,T,window)
-        q = F.normalize(self.proj(w), dim=-1)
+        q = F.normalize(self.proj(w), dim=-1, eps=1e-4)
         k = torch.cat([torch.zeros_like(q[:, :1]), q[:, :-1]], dim=1)
-        eta = torch.sigmoid(self.eta_logit).clamp(1e-3, 0.999)
+        eta = self.eta
         m = state
         reads = []
         for t in range(time):
@@ -100,5 +104,6 @@ class DeltaMemoryHead(nn.Module):
         gate = torch.sigmoid(
             self.gate(torch.cat([z, read.unsqueeze(-1)], dim=-1))
         ).squeeze(-1)
-        residual = self.gain * gate * read
+        gain = 0.1 * torch.sigmoid(self.gain_logit)
+        residual = gain * gate * read
         return residual, m, read, gate
