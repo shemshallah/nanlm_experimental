@@ -12,6 +12,11 @@
   bits/bit. Phases 2–4 plateau around **0.81–0.83** despite sharply different
   corpora; the later drop is partly the longer contiguous payload in the
   sentence/paragraph phases, not a second learning phase.
+- **An internal byte/letter alphabet is linearly present.** From the final
+  128-dimensional state, the byte just consumed is **85.4%** decodable with a
+  closed-form ridge probe over all 256 byte values and **93.4%** over the 26
+  letters plus ASCII space. A 64-cluster k-means fit has **NMI 0.505** and
+  **purity 0.503** with the current byte; effective rank is 12.4 of 128.
 - **Sequential phase training forgets earlier phases.** The final checkpoint
   still scores 0.758 on phase 5 and 0.757 on phase 6, but phase 1 rises to
   **0.999** and phase 4 to **0.884**. There is no replay buffer in this run.
@@ -44,6 +49,23 @@ Generated from `artifacts/run/report.json`.
 | phase4_interleaved | 1,999,110,144 | 0.8242 | 0.6460 | 0.2083 | 0.5417 | 0.9450 | 0.0521 | 0.2500 | 0.8482 |
 | phase5_sentences | 2,497,708,032 | 0.7472 | 0.6798 | 0.2917 | 0.5833 | 0.8005 | 0.0625 | 0.2917 | 0.7267 |
 | phase6_paragraphs | 2,497,708,032 | 0.7567 | 0.6541 | 0.3021 | 0.5312 | 0.7064 | 0.0417 | 0.2708 | 0.6699 |
+
+## Internal alphabet probe
+
+The probe asks whether the recurrent state contains a discrete byte/letter
+code without imposing one. It fits closed-form ridge readouts on 80% of 12,000
+byte-aligned states and evaluates on the remaining 20%.
+
+| Target | 256-byte test accuracy | 26 letters + space test accuracy |
+| --- | ---: | ---: |
+| byte just consumed (current) | **0.8542** | **0.9342** |
+| next byte | 0.2575 | 0.3279 |
+
+A 64-cluster k-means fit on the same states has **NMI 0.5047** and
+**purity 0.5031** with the current byte; the state covariance has an effective
+rank of **12.42** out of 128. This is the internal symbolic alphabet signal:
+the model has learned a low-dimensional, linearly separable code for the byte
+it just read, while next-byte prediction remains much harder.
 
 ## Loss trajectory
 

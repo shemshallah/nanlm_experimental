@@ -57,8 +57,13 @@ The first GPU run completed on a single RTX PRO 6000 Blackwell:
 | Phase-3 clean byte top-1 / top-5 | 25.0% / 55.2% |
 | Phase-2/3/4 space AUC | 0.993 / 0.992 / 0.945 |
 | Phase-6 phase-val bits/bit | 0.7567 |
+| Current byte linear decodability | 85.4% (256-way), 93.4% (letters+space) |
+| Current-byte cluster NMI / purity | 0.505 / 0.503 (64 clusters) |
 
-Phases 2–4 plateau at 0.81–0.83 bits/bit, and the cross-phase matrix shows
+The final 128-dimensional state contains a linearly decodable byte code:
+85.4% over all 256 bytes and 93.4% over 26 letters plus space. A 64-cluster
+k-means fit has NMI 0.505 with the current byte. Phases 2–4 plateau at
+0.81–0.83 bits/bit, and the cross-phase matrix shows
 forgetting of earlier phases (phase 1 ends at 0.999 bits/bit). Full tables,
 the loss/probe plots, and the cross-phase matrix are in
 [`RESULTS.md`](RESULTS.md) and [`docs/results/`](docs/results/).
