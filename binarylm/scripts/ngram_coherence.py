@@ -65,6 +65,8 @@ def main() -> int:
     ap.add_argument("--sources", default="fineweb,gutenberg,pg19")
     ap.add_argument("--max-tokens", type=int, default=800_000)
     ap.add_argument("--samples", action="append", required=True, help="name=glob")
+    ap.add_argument("--prompts", default=None, help="pipe-separated prompt whitelist")
+    ap.add_argument("--temperatures", default=None, help="comma-separated temperature whitelist")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -73,12 +75,23 @@ def main() -> int:
     )
     print(f"[ngram] reference tokens {seen} 4-grams {len(grams[4])}")
 
-    out = {"reference_tokens": seen, "groups": {}}
+    prompts = set(args.prompts.split("|")) if args.prompts else None
+    temps = {float(t) for t in args.temperatures.split(",")} if args.temperatures else None
+    out = {
+        "reference_tokens": seen,
+        "prompts": sorted(prompts) if prompts else None,
+        "temperatures": sorted(temps) if temps else None,
+        "groups": {},
+    }
     for spec in args.samples:
         name, pattern = spec.split("=", 1)
         rows = []
         for path in sorted(glob.glob(pattern)):
             d = json.loads(Path(path).read_text())
+            if prompts is not None and d["prompt"] not in prompts:
+                continue
+            if temps is not None and float(d.get("temperature", 0.0)) not in temps:
+                continue
             rows.append((float(d.get("temperature", 0.0)), score(grams, d["prompt"], d["sample"])))
         group = {}
         for n in ("2", "3", "4"):
