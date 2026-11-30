@@ -183,6 +183,10 @@ class BinaryLM(nn.Module):
             copy_ctx_pre=ctx_pre,
             **kwargs,
         )
+        if contextual and "copy_ctx_pre_flag" not in state_dict:
+            # Legacy post-state checkpoints predate the flag buffer.
+            state_dict = dict(state_dict)
+            state_dict["copy_ctx_pre_flag"] = torch.tensor(0.0)
         model.load_state_dict(state_dict)
         return model
 
