@@ -191,7 +191,7 @@ class Trainer:
         not a resume of the old phase schedule.
         """
         if not path.exists():
-            return False
+            raise FileNotFoundError(f"init checkpoint not found: {path}")
         ck = torch.load(path, map_location=self.device, weights_only=False)
         has_read_gates = any("read_gate" in k for k in ck.get("model", {}))
         has_copy = any("copy_query" in k for k in ck.get("model", {}))
