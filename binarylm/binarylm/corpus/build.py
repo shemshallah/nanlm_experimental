@@ -248,6 +248,7 @@ def phases_by_name() -> dict[str, PhaseConfig]:
         from .retrieval import (
             RETRIEVAL_EASY64_PHASE,
             RETRIEVAL_EASY_PHASE,
+            RETRIEVAL_GLOBAL64_PHASE,
             RETRIEVAL_PHASE,
         )
 
@@ -257,6 +258,7 @@ def phases_by_name() -> dict[str, PhaseConfig]:
         table[RETRIEVAL_PHASE.name] = RETRIEVAL_PHASE
         table[RETRIEVAL_EASY_PHASE.name] = RETRIEVAL_EASY_PHASE
         table[RETRIEVAL_EASY64_PHASE.name] = RETRIEVAL_EASY64_PHASE
+        table[RETRIEVAL_GLOBAL64_PHASE.name] = RETRIEVAL_GLOBAL64_PHASE
     except Exception:
         pass
     return table

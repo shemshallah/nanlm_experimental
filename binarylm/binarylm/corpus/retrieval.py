@@ -36,6 +36,7 @@ class RetrievalConfig:
     medium_gap_share: float = 0.30
     repetitions: tuple[int, int] = (2, 4)
     noise_block_share: float = 0.50
+    motif_seed: int = 12_345
 
     def validate(self) -> None:
         if self.bits % 8:
@@ -79,6 +80,16 @@ RETRIEVAL_EASY64_PHASE = PhaseConfig(
     unit_weights={"noise": 1.0},
 )
 
+RETRIEVAL_GLOBAL64_PHASE = PhaseConfig(
+    name="retrieval_global64",
+    bits=1_000_000_000,
+    block_bits=128,
+    batch_lanes=4096,
+    window_bits=64,
+    seed=4545,
+    unit_weights={"noise": 1.0},
+)
+
 
 def _motif_set(rng: np.random.Generator, cfg: RetrievalConfig) -> dict[int, np.ndarray]:
     out = {}
@@ -109,13 +120,13 @@ def _gap(rng: np.random.Generator, cfg: RetrievalConfig) -> int:
 def build_retrieval_chunk(
     nbits: int,
     cfg: RetrievalConfig,
+    motifs: dict[int, np.ndarray],
     seed: int,
 ) -> tuple[bytes, dict]:
     rng = np.random.default_rng(seed)
     if nbits % cfg.block_bits:
         raise ValueError("chunk must be a multiple of block_bits")
     out = rng.integers(0, 2, nbits, dtype=np.uint8)
-    motifs = _motif_set(rng, cfg)
     nblocks = nbits // cfg.block_bits
     episodes = 0
     payload = 0
@@ -162,13 +173,16 @@ def build_retrieval_chunk(
 _CWORKER: dict = {}
 
 
-def _init_worker(cfg: dict) -> None:
+def _init_worker(cfg: dict, motifs: dict[int, np.ndarray]) -> None:
     _CWORKER["cfg"] = RetrievalConfig(**cfg)
+    _CWORKER["motifs"] = motifs
 
 
 def _worker(args):
     idx, nbits, seed = args
-    packed, stats = build_retrieval_chunk(nbits, _CWORKER["cfg"], seed)
+    packed, stats = build_retrieval_chunk(
+        nbits, _CWORKER["cfg"], _CWORKER["motifs"], seed
+    )
     stats["chunk_index"] = idx
     return idx, packed, stats
 
@@ -216,9 +230,20 @@ def build_retrieval(
         "gap_sum": 0.0,
         "gap_n": 0,
         "motif_counts": {str(m): 0 for m in cfg.motif_bits},
+        "motif_seed": cfg.motif_seed,
+        "motif_set": {
+            str(m): (
+                [int(v) for v in motifs[m].dot(1 << np.arange(m - 1, -1, -1))]
+                if m <= 8
+                else motifs[m].astype(int).tolist()
+            )
+            for m in cfg.motif_bits
+        },
     }
     sha = hashlib.sha256()
-    _init_worker(asdict(cfg))
+    motif_rng = np.random.default_rng(cfg.motif_seed)
+    motifs = _motif_set(motif_rng, cfg)
+    _init_worker(asdict(cfg), motifs)
     with tmp.open("wb") as f:
         if workers <= 1:
             for args in tasks:
@@ -275,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--block-bits", type=int, default=8192)
     ap.add_argument("--noise-block-share", type=float, default=0.50)
     ap.add_argument("--motif-set-size", type=int, default=256)
+    ap.add_argument("--motif-seed", type=int, default=12345)
     args = ap.parse_args(argv)
     motif_bits = tuple(int(x) for x in args.motif_bits.split(",") if x)
     cfg = RetrievalConfig(
@@ -282,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         gap_max=args.gap_max, seed=args.seed,
         block_bits=args.block_bits, noise_block_share=args.noise_block_share,
         motif_set_size=args.motif_set_size,
+        motif_seed=args.motif_seed,
     )
     cfg.validate()
     train = build_retrieval(cfg, args.out_dir, split="train", workers=args.workers)

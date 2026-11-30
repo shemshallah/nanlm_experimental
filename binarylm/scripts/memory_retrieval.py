@@ -25,6 +25,21 @@ from binarylm.model import BinaryLM
 GAPS = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
 
 
+def sample_motifs(
+    n: int,
+    m: int,
+    rng: np.random.Generator,
+    excluded: set[int] | None = None,
+) -> np.ndarray:
+    out = rng.integers(0, 2, (n, m), dtype=np.uint8)
+    if m <= 8 and excluded:
+        weights = 1 << np.arange(m - 1, -1, -1)
+        for i in range(n):
+            while int(out[i].dot(weights)) in excluded:
+                out[i] = rng.integers(0, 2, m, dtype=np.uint8)
+    return out
+
+
 def score_sequences(
     model: BinaryLM,
     seqs: torch.Tensor,
@@ -71,6 +86,8 @@ def main() -> int:
     ap.add_argument("--trials", type=int, default=64)
     ap.add_argument("--motif-bits", type=int, default=64)
     ap.add_argument("--gaps", default="", help="comma-separated gap lengths; default is the full sweep")
+    ap.add_argument("--exclude-json", type=Path, default=None,
+                    help="curriculum JSON whose motif_set is excluded from sampling")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
     device = torch.device(args.device)
@@ -83,12 +100,22 @@ def main() -> int:
 
     rng = np.random.default_rng(2026)
     gaps = [int(x) for x in args.gaps.split(",") if x] if args.gaps else GAPS
+    excluded = None
+    if args.exclude_json is not None:
+        meta = json.loads(args.exclude_json.read_text())
+        raw = meta.get("motif_set", {}).get(str(args.motif_bits))
+        if raw and args.motif_bits <= 8:
+            excluded = {int(v) for v in raw}
+            print(f"excluding {len(excluded)} training motifs", flush=True)
     results = []
     for gap in gaps:
         n = args.trials
         m = args.motif_bits
-        motif = rng.integers(0, 2, (n, m), dtype=np.uint8)
-        other = rng.integers(0, 2, (n, m), dtype=np.uint8)
+        motif = sample_motifs(n, m, rng, excluded)
+        other = sample_motifs(n, m, rng, excluded)
+        for i in range(n):
+            while np.array_equal(motif[i], other[i]):
+                other[i] = sample_motifs(1, m, rng, excluded)[0]
         noise = rng.integers(0, 2, (n, gap), dtype=np.uint8)
         same = np.concatenate([motif, noise, motif], axis=1)
         diff = np.concatenate([motif, noise, other], axis=1)
@@ -124,6 +151,7 @@ def main() -> int:
         "checkpoint": str(args.checkpoint),
         "bits": int(ck.get("bits_seen", 0)),
         "motif_bits": args.motif_bits,
+        "excluded": len(excluded) if excluded else 0,
         "results": results,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
