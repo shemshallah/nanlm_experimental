@@ -122,6 +122,7 @@ class BinaryLM(nn.Module):
         copy_dim: int = 16,
         use_shared_address: bool = False,
         shared_config: dict | None = None,
+        use_address_router: bool = False,
     ):
         super().__init__()
         self.hidden = hidden
@@ -137,6 +138,7 @@ class BinaryLM(nn.Module):
         self.copy_dim = copy_dim
         self.use_shared_address = use_shared_address
         self.shared_config = dict(shared_config) if shared_config else {}
+        self.address_router = None
 
         with torch.random.fork_rng():
             torch.manual_seed(seed)
@@ -190,6 +192,10 @@ class BinaryLM(nn.Module):
                 self.shared_config = shared_cfg.as_dict()
             else:
                 self.shared_head = None
+            if use_address_router and use_copy_attention and use_shared_address:
+                self.address_router = nn.Linear(hidden + 2, 1)
+                nn.init.zeros_(self.address_router.weight)
+                nn.init.constant_(self.address_router.bias, 4.0)
 
     @classmethod
     def from_state_dict(cls, state_dict: dict, **kwargs) -> "BinaryLM":
@@ -201,6 +207,7 @@ class BinaryLM(nn.Module):
         ctx_pre = bool(flag.item()) if flag is not None else False
         pos_vector = any("copy_pos_vec" in k for k in state_dict)
         use_shared = any(k.startswith("shared_head.") for k in state_dict)
+        use_router = any(k.startswith("address_router.") for k in state_dict)
         shared_config = kwargs.pop("shared_config", None)
         if use_shared and not shared_config:
             raise ValueError(
@@ -215,6 +222,7 @@ class BinaryLM(nn.Module):
             copy_pos_vector=pos_vector,
             use_shared_address=use_shared,
             shared_config=shared_config,
+            use_address_router=use_router,
             **kwargs,
         )
         if contextual and "copy_ctx_pre_flag" not in state_dict:
@@ -352,9 +360,8 @@ class BinaryLM(nn.Module):
             inp = out
 
         logits = self.readout(torch.cat(bank_inputs, dim=-1)).squeeze(-1)
-        if copy_logit is not None:
-            logits = logits + copy_logit
         shared_attn = None
+        shared_logit = None
         if self.shared_head is not None:
             innovation = None
             if "innovation" in self.shared_head.views:
@@ -362,7 +369,24 @@ class BinaryLM(nn.Module):
             shared_logit, shared_attn = self.shared_head(
                 x, z, torch.stack(bank_outputs, dim=0), innovation=innovation
             )
-            logits = logits + shared_logit
+        if (
+            self.address_router is not None
+            and copy_logit is not None
+            and shared_logit is not None
+        ):
+            ent = -(shared_attn.clamp_min(1e-9).log() * shared_attn).sum(
+                -1, keepdim=True
+            )
+            mx = shared_attn.max(-1, keepdim=True).values
+            copy_scale = torch.sigmoid(
+                self.address_router(torch.cat([z, mx, ent], dim=-1))
+            ).squeeze(-1)
+            logits = logits + copy_scale * copy_logit + shared_logit
+        else:
+            if copy_logit is not None:
+                logits = logits + copy_logit
+            if shared_logit is not None:
+                logits = logits + shared_logit
         new_state = State(h, torch.stack(bank_states, dim=0))
         if return_shared_attention:
             if self.shared_head is None:

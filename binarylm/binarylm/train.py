@@ -60,6 +60,7 @@ class TrainConfig:
     copy_ctx_pre: bool = True
     copy_pos_vector: bool = False
     use_shared_address: bool = False
+    use_address_router: bool = False
     shared_views: str = "h"
     shared_window_bits: str = "12"
     shared_dim: int = 8
@@ -166,6 +167,7 @@ class Trainer:
             copy_pos_vector=cfg.copy_pos_vector,
             use_shared_address=cfg.use_shared_address,
             shared_config=shared_config if cfg.use_shared_address else None,
+            use_address_router=cfg.use_address_router,
         ).to(self.device)
         self.opt = torch.optim.AdamW(
             self.model.parameters(),
@@ -263,6 +265,9 @@ class Trainer:
         has_shared = any(
             k.startswith("shared_head.") for k in ck.get("model", {})
         )
+        has_router = any(
+            k.startswith("address_router.") for k in ck.get("model", {})
+        )
         copy_mode_mismatch = self.cfg.use_copy_attention and (
             not has_copy
             or (self.cfg.copy_contextual != has_ctx)
@@ -270,10 +275,12 @@ class Trainer:
             or (self.cfg.copy_pos_vector != has_pos_vec)
         )
         shared_mismatch = self.cfg.use_shared_address and not has_shared
+        router_mismatch = self.cfg.use_address_router and not has_router
         new_params = (
             (self.cfg.use_read_gates and not has_read_gates)
             or copy_mode_mismatch
             or shared_mismatch
+            or router_mismatch
         )
         self.model.load_state_dict(ck["model"], strict=not new_params)
         inherited_bits = int(ck.get("lifetime_bits", ck.get("bits_seen", 0)))
@@ -637,6 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--copy-contextual-post", action="store_true")
     ap.add_argument("--copy-pos-vector", action="store_true")
     ap.add_argument("--shared-address", action="store_true")
+    ap.add_argument("--address-router", action="store_true")
     ap.add_argument("--shared-views", default="h",
                     help="comma list: h,window,banks,innovation")
     ap.add_argument("--shared-window-bits", default="12",
@@ -696,6 +704,7 @@ def main(argv: list[str] | None = None) -> int:
         copy_ctx_pre=not args.copy_contextual_post,
         copy_pos_vector=args.copy_pos_vector,
         use_shared_address=args.shared_address,
+        use_address_router=args.address_router,
         shared_views=args.shared_views,
         shared_window_bits=args.shared_window_bits,
         shared_dim=args.shared_dim,
