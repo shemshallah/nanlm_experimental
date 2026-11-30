@@ -22,10 +22,27 @@ per bit while holding total sensory exposure fixed.
 
 The 6,144-lane run is almost at chance after 1B bits: 80 updates are not
 enough for a fresh 11k-parameter model to learn this environment. The
-1,024-lane run, with 477 updates for the same 1B bits, reaches **0.9575** train
-bits/bit and **0.9631** cumulative validation bits/bit. Six times more updates
-produced a qualitatively different developmental trajectory. The 512-lane run
-will test 953 updates, another 2× increase.
+1,024-lane run, with 477 updates, reaches **0.9575** train bits/bit and
+**0.9631** cumulative validation. The 512-lane run, with 954 updates, reaches
+**0.8816** train and **0.8962** cumulative validation. At fixed 1B exposure,
+80 → 477 → 954 updates moves the model from near chance to clearly learning.
+
+**Confound.** Changing lanes also changes the continuous history per lane:
+6,144 lanes see 163k bits each, 1,024 see 977k, and 512 see 1.95M. The sweep
+therefore mixes update density with per-lane history length. The controlled
+follow-up below holds lanes, window, and horizon fixed and varies only the
+optimizer frequency.
+
+## 1b. Controlled update density at fixed lanes/history
+
+| Run | Lanes | Window | Grad accumulation | Updates in 1B | Last train bits/bit | Cumulative val |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `density-1024` | 1,024 | 2,048 | 1 | 477 | 0.9575 | 0.9631 |
+| `density-g4` | 1,024 | 2,048 | 4 | 119 | pending | pending |
+
+Both runs see the same per-lane history (1B / 1,024 bits) and the same
+truncated horizon. Only the number of optimizer steps changes. This separates
+the update-density effect from the per-lane-history effect.
 
 This is not a claim that small batches are universally better. It is a
 controlled test of update density at fixed sensory exposure.
