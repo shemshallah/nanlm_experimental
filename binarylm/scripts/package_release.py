@@ -46,6 +46,7 @@ EXTRA_DOCS = [
     "MEMORY8_BEFORE.md", "MEMORY8_AFTER.md",
     "MEMORY16_BEFORE.md", "MEMORY16_AFTER.md",
     "MEMORY8_GATE.md", "MEMORY16_GATE.md",
+    "BANK_ANALYSIS_retrieval_v1.md", "BANK_ANALYSIS_retrieval_gate.md",
 ]
 
 
