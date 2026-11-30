@@ -186,8 +186,8 @@ class Trainer:
             return False
         ck = torch.load(path, map_location=self.device, weights_only=False)
         self.model.load_state_dict(ck["model"])
-        inherited_bits = int(ck.get("bits_seen", 0))
-        inherited_updates = int(ck.get("updates", 0))
+        inherited_bits = int(ck.get("lifetime_bits", ck.get("bits_seen", 0)))
+        inherited_updates = int(ck.get("lifetime_updates", ck.get("updates", 0)))
         if "optimizer" in ck:
             # Do not silently discard the AdamW moments.  A failed load here
             # changes the developmental regime and must be visible.
@@ -197,9 +197,13 @@ class Trainer:
                 for v in self.opt.state.values()
                 if isinstance(v, dict) and "step" in v
             ]
+            opt_step = max(loaded_steps) if loaded_steps else 0
+            # The optimizer step is the ground truth for cumulative updates;
+            # older checkpoints may have a reset lifetime counter.
+            inherited_updates = max(inherited_updates, opt_step)
             print(
                 f"[train] optimizer moments loaded: {len(self.opt.state)} params, "
-                f"step={max(loaded_steps) if loaded_steps else 0}",
+                f"step={opt_step}",
                 flush=True,
             )
         self.inherited_bits = inherited_bits
