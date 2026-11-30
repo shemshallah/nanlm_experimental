@@ -68,6 +68,20 @@ The useful compromise is to shorten the window while keeping lanes high. A
 1B `density-1024` run (477 updates per 1B bits), but with a 512-bit horizon
 and a 12-minute wall time.
 
+If you want substantially more updates without changing the 10B exposure,
+shorten the window further:
+
+| Lanes | Window | Bits/update | Updates / 10B | Measured Mbit/s | 10B time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 512 | 2.10M | 4,768 | 13.6 | 12 min |
+| 4,096 | 128 | 524k | **19,073** | 11.9 | 14 min |
+| 2,048 | 128 | 262k | **38,147** | 6.6 | 25 min |
+| 1,024 | 128 | 131k | **76,293** | 3.3 | 50 min |
+
+The 4,096 × 128 configuration is the best high-density compromise: 24× the
+v1.1 update count, still ~14 minutes. The 2,048 and 1,024 configurations are
+available but pay a steep wall-clock cost because the GPU is underutilized.
+
 ## What v1.2 runs now
 
 `run_v12_10b`:
@@ -77,6 +91,13 @@ and a 12-minute wall time.
 - 4,768 optimizer updates (6× the v1.1 density)
 - initialised from the v1.1-512 checkpoint, with its AdamW moments
 - expected ~12 minutes on the Blackwell
+
+`run_v12_1b_hd` and the planned 10B high-density run:
+
+- 4,096 lanes × 128-bit window
+- 1B run: 1,907 updates, ~1.5–2 minutes
+- 10B run: **19,073 updates**, ~14 minutes
+- same v1.2 relational corpus and inherited checkpoint
 
 The diagnostics will report whether the higher update density and relational
 layer finally move the deep-bank causal contribution above the
