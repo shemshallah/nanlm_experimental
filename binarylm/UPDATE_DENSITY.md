@@ -95,10 +95,17 @@ available but pay a steep wall-clock cost because the GPU is underutilized.
 `run_v12_1b_hd` and the planned 10B high-density run:
 
 - 4,096 lanes × 128-bit window
-- 1B run: 1,907 updates, ~1.5–2 minutes
+- 1B run: **1,908 updates in 111 s** (9.0 Mbit/s under contention)
 - 10B run: **19,073 updates**, ~14 minutes
 - same v1.2 relational corpus and inherited checkpoint
 
-The diagnostics will report whether the higher update density and relational
-layer finally move the deep-bank causal contribution above the
-0.001–0.003 bits/bit range seen in v1.0/v1.1.
+The 1B high-density run reached 0.8188 train bits/bit and 0.8549 cumulative
+validation. It improved phase 1 (0.9311 → 0.9181), phase 2 (0.8175 → 0.8108),
+phase 5 (0.7462 → 0.7416), and phase 6 (0.7613 → 0.7554) relative to the
+v1.1-512 starting point. The deep-bank causal contribution stayed at
++0.0012 bits/bit, so update density alone did not integrate the deep bank in
+1B bits.
+
+The diagnostics will report whether the 10B high-density run finally moves the
+deep-bank contribution above the 0.001–0.003 bits/bit range seen in
+v1.0/v1.1.
