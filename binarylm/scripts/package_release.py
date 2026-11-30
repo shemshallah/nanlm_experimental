@@ -36,6 +36,11 @@ EXTRA_DOCS = [
     "RESULTS_v12_10b.md",
     "RESULTS_v12_10b_hd.md",
     "RESULTS_v12_1b_hd.md",
+    "RESULTS_v1.3.md",
+    "RESULTS_v13_10b_64.md",
+    "BANK_ABLATION_32.md",
+    "MEMORY_RETRIEVAL.md",
+    "RELATIONAL_DENSITY.md",
 ]
 
 
@@ -81,6 +86,8 @@ def main() -> int:
                 "run_cum2048", "run_cum512",
                 "run_density_6144", "run_density_1024", "run_density_512",
                 "run_density_g4", "run_v12_10b", "run_v12_1b_hd", "run_v12_10b_hd",
+                "run_v13_10b_64", "run_rel_cumulative_v2", "run_rel_cum_a",
+                "run_rel_cum_b", "run_rel_cum_c", "run_rel_cum_b_shuf",
             )
         ]
         for run_rel in run_dirs:
@@ -119,7 +126,10 @@ def main() -> int:
             "train_10b.log", "train_cum2048.log", "train_cum512.log",
             "train_density_6144.log", "train_density_1024.log", "train_density_512.log",
             "train_density_g4.log", "train_v12_10b.log", "train_v12_1b_hd.log",
-            "train_v12_10b_hd.log",
+            "train_v12_10b_hd.log", "train_v13_10b_64.log",
+            "train_rel_cumulative_v2.log", "train_rel_cum_a.log",
+            "train_rel_cum_b.log", "train_rel_cum_c.log",
+            "train_rel_cum_b_shuf.log",
         ):
             train_log = root / "artifacts" / log_name
             if train_log.exists():

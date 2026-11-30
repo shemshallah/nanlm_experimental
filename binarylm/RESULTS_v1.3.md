@@ -107,7 +107,7 @@ tradeoff is explicit: shorter horizons produce shorter half-lives, but at this
 update density the system uses the extra updates to build a more distributed
 state rather than a longer-leaking one.
 
-The passport is 39.99B lifetime bits and 63,732 lifetime updates. The next
+The lifetime is 39.99B bits and 63,732 lifetime updates. The next
 configuration (2,048 lanes × 64 bits, 76,293 updates per 10B) is the next point
 on the update-density curve; at 6.2 Mbit/s it would take ~27 minutes.
 
