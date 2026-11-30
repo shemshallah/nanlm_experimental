@@ -76,6 +76,8 @@ class TrainConfig:
     shared_transforms: bool = False
     shared_bank_mode: str = "raw"
     shared_scale_space: bool = False
+    shared_scale_combine: str = "router"
+    shared_window_dropout: float = 0.0
     shared_steps: int = 1
     shared_gain: float = 0.0
     fresh_optimizer: bool = False
@@ -145,6 +147,8 @@ class Trainer:
             "transforms": cfg.shared_transforms,
             "bank_mode": cfg.shared_bank_mode,
             "scale_space": cfg.shared_scale_space,
+            "scale_combine": cfg.shared_scale_combine,
+            "window_dropout": cfg.shared_window_dropout,
             "steps": cfg.shared_steps,
             "residual_gain": cfg.shared_gain,
         }
@@ -647,6 +651,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shared-transforms", action="store_true")
     ap.add_argument("--shared-bank-mode", default="raw", choices=["raw", "per_bank"])
     ap.add_argument("--shared-scale-space", action="store_true")
+    ap.add_argument("--shared-scale-combine", default="router", choices=["router", "max"])
+    ap.add_argument("--shared-window-dropout", type=float, default=0.0)
     ap.add_argument("--shared-steps", type=int, default=1)
     ap.add_argument("--shared-gain", type=float, default=0.0)
     ap.add_argument("--fresh-optimizer", action="store_true")
@@ -700,6 +706,8 @@ def main(argv: list[str] | None = None) -> int:
         shared_transforms=args.shared_transforms,
         shared_bank_mode=args.shared_bank_mode,
         shared_scale_space=args.shared_scale_space,
+        shared_scale_combine=args.shared_scale_combine,
+        shared_window_dropout=args.shared_window_dropout,
         shared_steps=args.shared_steps,
         shared_gain=args.shared_gain,
         fresh_optimizer=args.fresh_optimizer,

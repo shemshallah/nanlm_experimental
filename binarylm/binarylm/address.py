@@ -38,6 +38,8 @@ class SharedAddressConfig:
     transforms: bool = False
     bank_mode: str = "raw"  # raw | per_bank
     scale_space: bool = False
+    scale_combine: str = "router"  # router | max
+    window_dropout: float = 0.0
     steps: int = 1
     residual_gain: float = 0.0
 
@@ -65,6 +67,8 @@ class SharedAddressConfig:
             transforms=bool(self.transforms),
             bank_mode=self.bank_mode if self.bank_mode in {"raw", "per_bank"} else "raw",
             scale_space=bool(self.scale_space),
+            scale_combine=self.scale_combine if self.scale_combine in {"router", "max"} else "router",
+            window_dropout=min(1.0, max(0.0, float(self.window_dropout))),
             steps=max(1, int(self.steps)),
             residual_gain=float(self.residual_gain),
         )
@@ -87,6 +91,8 @@ class SharedAddressConfig:
             "transforms": self.transforms,
             "bank_mode": self.bank_mode,
             "scale_space": self.scale_space,
+            "scale_combine": self.scale_combine,
+            "window_dropout": self.window_dropout,
             "steps": self.steps,
             "residual_gain": self.residual_gain,
         }
@@ -126,7 +132,11 @@ class SharedAddressHead(nn.Module):
         self.transforms = cfg.transforms
         self.bank_mode = cfg.bank_mode
         self.scale_space = bool(cfg.scale_space and "window" in self.views)
+        self.scale_combine = cfg.scale_combine
         self.steps = cfg.steps
+        self.window_dropout = cfg.window_dropout
+        if "window" in self.views:
+            self.register_buffer("window_gate", torch.tensor(1.0))
         self.context_views = (
             tuple(v for v in self.views if v != "window")
             if self.scale_space
@@ -223,6 +233,12 @@ class SharedAddressHead(nn.Module):
             raise ValueError("shared address needs at least one view")
         return total
 
+    def _window_mask(self, x: Tensor) -> Tensor:
+        if self.training and self.window_dropout > 0:
+            keep = (torch.rand(x.shape[0], 1, 1, device=x.device) >= self.window_dropout)
+            return keep.to(x.dtype) * self.window_gate
+        return self.window_gate
+
     def _window_view(self, x: Tensor) -> Tensor:
         parts = []
         for m in self.window_bits:
@@ -231,7 +247,7 @@ class SharedAddressHead(nn.Module):
                 parts.extend([w, w.flip(-1), -w, -w.flip(-1)])
             else:
                 parts.append(w)
-        return torch.cat(parts, dim=-1)
+        return torch.cat(parts, dim=-1) * self._window_mask(x)
 
     def _views(
         self,
@@ -315,7 +331,7 @@ class SharedAddressHead(nn.Module):
         w = F.pad(x, (m - 1, 0)).unfold(1, m, 1)
         if self.transforms:
             w = torch.cat([w, w.flip(-1), -w, -w.flip(-1)], dim=-1)
-        return w
+        return w * self._window_mask(x)
 
     def _key_window(self, k: Tensor) -> Tensor:
         k_pad = F.pad(k, (0, 0, self.window - 1, 0))
@@ -345,10 +361,13 @@ class SharedAddressHead(nn.Module):
             scores_list.append(
                 torch.einsum("btd,btwd->btw", q_m, self._key_window(k_m)) * tau
             )
-        pi = torch.softmax(self.scale_router(z), dim=-1)
-        scores = torch.zeros_like(scores_list[0])
-        for c, sc in enumerate(scores_list):
-            scores = scores + pi[..., c : c + 1] * sc
+        if self.scale_combine == "max":
+            scores = torch.stack(scores_list, dim=0).max(dim=0).values
+        else:
+            pi = torch.softmax(self.scale_router(z), dim=-1)
+            scores = torch.zeros_like(scores_list[0])
+            for c, sc in enumerate(scores_list):
+                scores = scores + pi[..., c : c + 1] * sc
         lag = self._lag_bias(x.device, x.dtype)
         if lag is not None:
             scores = scores + lag

@@ -61,6 +61,8 @@ def main() -> int:
     ap.add_argument("--prefix-bits", type=int, default=0)
     ap.add_argument("--head", choices=["copy", "shared"], default="copy")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--drop-window", action="store_true",
+                    help="zero the shared window gate (scaffold withdrawal)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -73,6 +75,8 @@ def main() -> int:
         shared_config=ck.get("shared_config"),
     ).to(device)
     model.eval()
+    if args.drop_window and model.shared_head is not None and hasattr(model.shared_head, "window_gate"):
+        model.shared_head.window_gate.zero_()
     if args.head == "copy" and not model.use_copy_attention:
         raise SystemExit("checkpoint has no copy attention")
     if args.head == "shared" and model.shared_head is None:

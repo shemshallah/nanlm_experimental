@@ -92,6 +92,8 @@ def main() -> int:
                     help="add a shuffled-prefix history control")
     ap.add_argument("--prefix-bits", type=int, default=0,
                     help="random bits before the first motif (location control)")
+    ap.add_argument("--drop-window", action="store_true",
+                    help="zero the shared window gate (scaffold withdrawal)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
     device = torch.device(args.device)
@@ -103,6 +105,8 @@ def main() -> int:
         shared_config=ck.get("shared_config"),
     ).to(device)
     model.eval()
+    if args.drop_window and model.shared_head is not None and hasattr(model.shared_head, "window_gate"):
+        model.shared_head.window_gate.zero_()
 
     rng = np.random.default_rng(2026)
     gaps = [int(x) for x in args.gaps.split(",") if x] if args.gaps else GAPS
