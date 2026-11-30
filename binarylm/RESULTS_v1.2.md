@@ -38,11 +38,17 @@ optimizer frequency.
 | Run | Lanes | Window | Grad accumulation | Updates in 1B | Last train bits/bit | Cumulative val |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `density-1024` | 1,024 | 2,048 | 1 | 477 | 0.9575 | 0.9631 |
-| `density-g4` | 1,024 | 2,048 | 4 | 119 | pending | pending |
+| `density-g4` | 1,024 | 2,048 | 4 | 119 | 0.9973 | 0.9972 |
 
 Both runs see the same per-lane history (1B / 1,024 bits) and the same
-truncated horizon. Only the number of optimizer steps changes. This separates
-the update-density effect from the per-lane-history effect.
+truncated horizon. Only the number of optimizer steps changes. The result is
+unambiguous: **477 updates reach 0.9631 cumulative validation; 119 updates
+stay at 0.9972, essentially chance.** The lane-count sweep's advantage was not
+only longer per-lane history; update density is doing real developmental work.
+
+This also explains the v1.1 result: 795 updates for 10B bits is an update
+density of 7.95e-8 per bit, far below the successful 1B regime (4.77e-7 per
+bit). The v1.1 runs were exposure-rich but update-poor.
 
 This is not a claim that small batches are universally better. It is a
 controlled test of update density at fixed sensory exposure.
@@ -81,15 +87,26 @@ That is the first attempt to give the deepest bank a denser reason to persist.
 
 ## 3. Findings
 
-Pending the 1,024- and 512-lane runs. The comparison will be filled from
-`DENSITY_SUMMARY.md`.
+1. **Update density is a first-class variable.** At fixed 1B exposure, 80
+   updates are near chance, 477 updates learn, and 954 updates learn more.
+   At fixed lanes/window/history, 119 updates are near chance while 477 learn.
+2. **The lane sweep is confounded with per-lane history.** Smaller lane counts
+   also give each lane a longer continuous segment. The controlled g4 run
+   removes that confound and still shows a large update-density effect.
+3. **v1.1 was exposure-rich but update-poor.** 795 updates for 10B bits is
+   ~6× sparser than the successful 1B regime.
+4. **The relational layer is present and dense enough to measure.** 10% of
+   blocks, 1.51% of total bits, all six relationship types and all five gap
+   bands are represented.
 
-## 4. Next
+## 4. Next: 10B at matched update density
 
-1. Pick the best update-density regime and run 10B bits of `cumulative_v2`
-   from the v1.1-512 checkpoint.
-2. Re-run the bank analysis. The key question is whether the relational layer
-   moves the deep-bank causal contribution above the ~0.001–0.003 bits/bit
-   range seen in v1.0/v1.1.
-3. If it does not, increase relational payload density before adding banks or
-   parameters.
+A 10B run at 4,096 lanes and a 512-bit window gives 2.10M bits/update, or
+4,768 updates. That is the same update density as the successful 1B
+`density-1024` run (477 updates per 1B bits), while keeping a 512-bit gradient
+horizon and ~13.6M bits/s. It will start from the v1.1-512 checkpoint and use
+the v1.2 relational corpus.
+
+The key question for the bank analysis is whether this regime moves the
+deep-bank causal contribution above the ~0.001–0.003 bits/bit range seen in
+v1.0/v1.1.
