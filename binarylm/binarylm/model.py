@@ -221,6 +221,10 @@ class BinaryLM(nn.Module):
             # Legacy post-state checkpoints predate the flag buffer.
             state_dict = dict(state_dict)
             state_dict["copy_ctx_pre_flag"] = torch.tensor(0.0)
+        if use_shared and "shared_head.window_gate" not in state_dict:
+            # Shared checkpoints trained before scaffold withdrawal lack it.
+            state_dict = dict(state_dict)
+            state_dict["shared_head.window_gate"] = torch.tensor(1.0)
         model.load_state_dict(state_dict)
         return model
 
