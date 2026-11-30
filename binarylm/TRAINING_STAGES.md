@@ -114,3 +114,30 @@ arms, but still below the 60B primary's 0.891. There is no qualitative jump.
 
 All generation decoding used byte-level top-p with 4-byte no-repeat blocking;
 no greedy decoding.
+
+## Byte-level head fed by the binary state
+
+A 256-way byte head was trained on the frozen 512-context binary arm:
+
+- input: 128-dim collective state (GRU hidden + five bank outputs) at a byte
+  boundary;
+- head: LayerNorm → Linear(128,64) → GELU → Linear(64,256), **25,152
+  parameters**;
+- data: 500M clean text bits, 3 epochs;
+- validation: **2.216 nats/byte** (≈3.20 bits/byte), byte accuracy **0.386**.
+
+Generation from this head is pseudo-English and weakly follows the prompt:
+
+- `In the beginning, ` → `tend Hind Y, Herendindas Y:fonte`
+- `Memory is ` → `angredereleding Honderintenconding`
+- `The ` → `s Y, Honderengen Hotengans Thong`
+
+This is worse than the bit-product byte decoder, which uses the model's eight
+next-bit logits directly and reaches a dictionary hit of ~0.89 with valid text.
+Feeding a **compressed 128-dim recurrent state** into a byte softmax loses too
+much byte-level information. The head also adds more parameters (25k) than the
+entire binary base (11k), yet does not improve composition.
+
+The useful byte-level result is therefore the **bit-composition decoder**, not
+the state head. A state-fed byte head would need a larger or more structured
+state, or joint training with the base, to be competitive.
