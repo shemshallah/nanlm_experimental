@@ -9,7 +9,7 @@ import json
 import zipfile
 from pathlib import Path
 
-INCLUDE_DIRS = ["binarylm", "configs", "scripts", "tests", "legacy"]
+INCLUDE_DIRS = ["binarylm", "configs", "scripts", "tests", "legacy", "docs"]
 INCLUDE_FILES = ["README.md", "LICENSE", "pyproject.toml", "requirements.txt"]
 
 
