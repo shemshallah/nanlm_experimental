@@ -158,6 +158,33 @@ about 20% slower: 10B ≈ 10.5 min, 100B ≈ 1.75 h, 1T ≈ 17.5 h.
 
 ---
 
+## 5. Verification of the assessment checklist
+
+| Check | Evidence |
+| --- | --- |
+| LR schedule uses the full run, not a smoke-test cap | `Trainer._lr` now uses `scheduler_bits` or the sum of the phase budgets; `--max-bits` only stops the run. In the full 2,048-bit run, LR at 7.06B bits is 0.00037 on a 10B cosine, not the minimum. |
+| AdamW moments inherited | At 6.05B bits the cumulative checkpoint's optimizer step is 6,199 = 5,718 inherited + 481 new. `load_weights` now raises visibly if the optimizer load fails and prints the loaded step. |
+| Lifetime counters cumulative | New `lifetime_bits` / `lifetime_updates` fields are written to every row, eval, checkpoint, and final summary. `scripts/backfill_lifetime.py` adds them to the 2,048-bit run that started before the fix. |
+| Recurrent state persists between windows | `Trainer.run` carries `self.state` and `self.prev` across windows; `tests/test_state_carry.py` proves two windows match one concatenated run. |
+| Earlier layers and noise remain present | The cumulative builder assigns exact shuffled block counts across all eight layers; the 10B manifest records the counts and measured payload fractions. Noise is 50% of blocks and remains present throughout. |
+| Package import warning | `binarylm/__init__.py` no longer imports `.train` eagerly; `python -m binarylm.train` runs without the runpy warning. |
+
+### Scheduler detail
+
+The 4-update smoke test that reached `min_lr` did so because the old code used
+`max_bits` as the cosine duration. The full runs pass no `max_bits`; their
+duration is the phase total (10B). The new `--scheduler-bits` option lets a
+smoke test keep the full schedule while stopping early.
+
+### Optimizer detail
+
+The cumulative run inherited the v1.0 model *and* its AdamW moments. The
+optimizer step counter is the clean proof: 5,718 inherited steps plus 481 new
+steps = 6,199 at the 6.05B-bit checkpoint. The v1.1 code no longer swallows an
+optimizer-load exception.
+
+---
+
 ## 5. What v1.1 adds
 
 - `binarylm/corpus/cumulative.py` — cumulative layered environment and

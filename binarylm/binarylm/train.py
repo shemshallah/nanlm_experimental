@@ -50,6 +50,7 @@ class TrainConfig:
     save_every_bits: int = 500_000_000
     log_every_bits: int = 50_000_000
     max_bits: int | None = None
+    scheduler_bits: int | None = None
     seed: int = 1234
     scan_block: int = 32
     carry_state_across_phases: bool = False
@@ -120,6 +121,10 @@ class Trainer:
         }
         self.bits_seen = 0
         self.updates = 0
+        self.inherited_bits = 0
+        self.inherited_updates = 0
+        self.lifetime_bits = 0
+        self.lifetime_updates = 0
         self.wall_start = time.time()
         self.phase_index = 0
         self.window_index = 0
@@ -149,6 +154,10 @@ class Trainer:
             "prev": self.prev,
             "bits_seen": self.bits_seen,
             "updates": self.updates,
+            "lifetime_bits": self.lifetime_bits,
+            "lifetime_updates": self.lifetime_updates,
+            "inherited_bits": self.inherited_bits,
+            "inherited_updates": self.inherited_updates,
             "batch_lanes": self.batch_lanes,
             "window_bits": self.window_bits,
             "phase_index": self.phase_index,
@@ -176,17 +185,34 @@ class Trainer:
             return False
         ck = torch.load(path, map_location=self.device, weights_only=False)
         self.model.load_state_dict(ck["model"])
+        inherited_bits = int(ck.get("bits_seen", 0))
+        inherited_updates = int(ck.get("updates", 0))
         if "optimizer" in ck:
-            try:
-                self.opt.load_state_dict(ck["optimizer"])
-            except Exception:
-                pass
+            # Do not silently discard the AdamW moments.  A failed load here
+            # changes the developmental regime and must be visible.
+            self.opt.load_state_dict(ck["optimizer"])
+            loaded_steps = [
+                int(v["step"])
+                for v in self.opt.state.values()
+                if isinstance(v, dict) and "step" in v
+            ]
+            print(
+                f"[train] optimizer moments loaded: {len(self.opt.state)} params, "
+                f"step={max(loaded_steps) if loaded_steps else 0}",
+                flush=True,
+            )
+        self.inherited_bits = inherited_bits
+        self.inherited_updates = inherited_updates
+        self.lifetime_bits = inherited_bits
+        self.lifetime_updates = inherited_updates
         self.report["init_from"] = str(path)
-        self.report["init_bits"] = int(ck.get("bits_seen", 0))
+        self.report["init_bits"] = inherited_bits
+        self.report["init_updates"] = inherited_updates
         self.report["init_phase"] = ck.get("phase_name", "")
         print(
             f"[train] initialised from {path} "
-            f"({ck.get('bits_seen', 0) / 1e9:.3f}B inherited bits, "
+            f"({inherited_bits / 1e9:.3f}B inherited bits, "
+            f"{inherited_updates:,} inherited updates, "
             f"phase {ck.get('phase_name', '')})",
             flush=True,
         )
@@ -205,6 +231,12 @@ class Trainer:
         self.prev = ck["prev"].to(self.device)
         self.bits_seen = int(ck["bits_seen"])
         self.updates = int(ck["updates"])
+        self.inherited_bits = int(ck.get("inherited_bits", 0))
+        self.inherited_updates = int(ck.get("inherited_updates", 0))
+        self.lifetime_bits = int(ck.get("lifetime_bits", self.inherited_bits + self.bits_seen))
+        self.lifetime_updates = int(
+            ck.get("lifetime_updates", self.inherited_updates + self.updates)
+        )
         self.phase_index = int(ck.get("phase_index", 0))
         self.window_index = int(ck.get("window_index", 0))
         self.phase_name = ck.get("phase_name", "")
@@ -224,7 +256,9 @@ class Trainer:
         if cfg.warmup_bits > 0 and self.bits_seen < cfg.warmup_bits:
             base = cfg.lr * (self.bits_seen / max(1, cfg.warmup_bits))
         else:
-            total = cfg.max_bits or sum(p.bits for p in self._phase_configs())
+            # The schedule duration is independent of --max-bits.  A smoke
+            # test must not collapse the learning rate after a few windows.
+            total = cfg.scheduler_bits or sum(p.bits for p in self._phase_configs())
             progress = min(1.0, max(0.0, self.bits_seen / max(1, total)))
             base = cfg.min_lr + 0.5 * (cfg.lr - cfg.min_lr) * (1 + math.cos(math.pi * progress))
         # Phase shift: ramp back up over a short window after each boundary.
@@ -371,11 +405,13 @@ class Trainer:
                         "batch_lanes": batch,
                         "window_bits": window,
                         "bits": int(self.bits_seen),
+                        "lifetime_bits": int(self.inherited_bits + self.bits_seen),
                         "phase_bits": int(self.bits_seen - self._phase_start_bits),
                         "loss_bits_per_bit": mean_loss / math.log(2),
                         "lr": float(self.opt.param_groups[0]["lr"]),
                         "grad_norm": float(gn),
                         "updates": int(self.updates),
+                        "lifetime_updates": int(self.inherited_updates + self.updates),
                         "bits_per_second": dbits / dt,
                         "wall_seconds": now - self.wall_start,
                         "gpu_gb": torch.cuda.max_memory_allocated() / 1e9 if self.device.type == "cuda" else 0.0,
@@ -414,6 +450,10 @@ class Trainer:
         self.report["final"] = {
             "bits": int(self.bits_seen),
             "updates": int(self.updates),
+            "lifetime_bits": int(self.inherited_bits + self.bits_seen),
+            "lifetime_updates": int(self.inherited_updates + self.updates),
+            "inherited_bits": int(self.inherited_bits),
+            "inherited_updates": int(self.inherited_updates),
             "wall_seconds": time.time() - self.wall_start,
             "bits_per_second": self.bits_seen / max(1e-9, time.time() - self.wall_start),
             "parameters": count_parameters(self.model),
@@ -474,6 +514,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--save-every-bits", type=int, default=500_000_000)
     ap.add_argument("--log-every-bits", type=int, default=50_000_000)
     ap.add_argument("--max-bits", type=int, default=None)
+    ap.add_argument("--scheduler-bits", type=int, default=None,
+                    help="override the LR schedule duration (default: total phase bits)")
     ap.add_argument("--phases", default="all")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--scan-block", type=int, default=32)
@@ -501,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
         save_every_bits=args.save_every_bits,
         log_every_bits=args.log_every_bits,
         max_bits=args.max_bits,
+        scheduler_bits=args.scheduler_bits,
         seed=args.seed,
         scan_block=args.scan_block,
         carry_state_across_phases=args.carry_state,
