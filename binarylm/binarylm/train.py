@@ -387,6 +387,7 @@ class Trainer:
                 self.state = new_state.detach()
                 self.prev = y[:, -1:] * 2 - 1
                 self.bits_seen += batch * window
+                self.lifetime_bits = self.inherited_bits + self.bits_seen
                 self._window_loss += float(loss.detach())
                 self._window_count += 1
                 if (wi + 1) % cfg.grad_accum == 0 or wi == n_windows - 1:
@@ -396,6 +397,7 @@ class Trainer:
                     self.opt.step()
                     self.opt.zero_grad(set_to_none=True)
                     self.updates += 1
+                    self.lifetime_updates = self.inherited_updates + self.updates
                 else:
                     # With gradient accumulation, most logging windows do not
                     # perform an optimizer step.  Report the most recent
