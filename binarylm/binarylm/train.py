@@ -59,6 +59,7 @@ class TrainConfig:
     copy_contextual: bool = False
     copy_ctx_pre: bool = True
     copy_pos_vector: bool = False
+    fresh_optimizer: bool = False
     carry_state_across_phases: bool = False
     use_phase_geometry: bool = True
     compile: bool = False
@@ -217,8 +218,8 @@ class Trainer:
         self.model.load_state_dict(ck["model"], strict=not new_params)
         inherited_bits = int(ck.get("lifetime_bits", ck.get("bits_seen", 0)))
         inherited_updates = int(ck.get("lifetime_updates", ck.get("updates", 0)))
-        if new_params:
-            print("[train] new read/copy parameters: optimizer state starts fresh", flush=True)
+        if new_params or self.cfg.fresh_optimizer:
+            print("[train] optimizer state starts fresh", flush=True)
         elif "optimizer" in ck:
             # Do not silently discard the AdamW moments.  A failed load here
             # changes the developmental regime and must be visible.
@@ -575,6 +576,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--copy-contextual", action="store_true")
     ap.add_argument("--copy-contextual-post", action="store_true")
     ap.add_argument("--copy-pos-vector", action="store_true")
+    ap.add_argument("--fresh-optimizer", action="store_true")
     ap.add_argument("--carry-state", action="store_true")
     ap.add_argument("--no-phase-geometry", action="store_true", help="use one global B/T for every phase")
     ap.add_argument("--compile", action="store_true")
@@ -608,6 +610,7 @@ def main(argv: list[str] | None = None) -> int:
         copy_contextual=args.copy_contextual,
         copy_ctx_pre=not args.copy_contextual_post,
         copy_pos_vector=args.copy_pos_vector,
+        fresh_optimizer=args.fresh_optimizer,
         carry_state_across_phases=args.carry_state,
         use_phase_geometry=not args.no_phase_geometry,
         compile=args.compile,
