@@ -27,7 +27,7 @@ python -m binarylm.train \
   --data-dir artifacts/corpora --raw-dir artifacts/raw \
   --out-dir artifacts/run_cum512 \
   --init-from artifacts/run/final.pt \
-  --no-phase-geometry --batch-lanes 6144 --window-bits 512 \
+  --no-phase-geometry --batch-lanes 6144 --window-bits 512 --grad-accum 4 \
   --log-every-bits 50000000 --eval-every-bits 500000000 \
   --save-every-bits 500000000 --warmup-bits 50000000 \
   --phase-warmup-bits 0

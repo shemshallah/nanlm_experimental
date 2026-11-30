@@ -129,10 +129,10 @@ The v1.0 run used 5,718 optimizer updates for 10B bits. v1.1 runs the same
 cumulative stream at two gradient horizons with the same lanes and optimizer
 cadence:
 
-| Run | Window | Bits/update | Updates per 10B |
-| --- | ---: | ---: | ---: |
-| `run_cum512` | 512 | 3.15M | 3,175 |
-| `run_cum2048` | 2,048 | 12.58M | 794 |
+| Run | Window | Gradient accumulation | Bits/update | Updates per 10B |
+| --- | ---: | ---: | ---: | ---: |
+| `run_cum512` | 512 | 4 windows | 12.58M | 794 |
+| `run_cum2048` | 2,048 | 1 window | 12.58M | 794 |
 
 Both initialise from the v1.0 final checkpoint and use the same cumulative
 corpus, learning rate, and update cadence (one optimizer step per window).
