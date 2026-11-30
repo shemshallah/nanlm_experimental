@@ -36,7 +36,7 @@ class SharedAddressConfig:
     expand_dim: int = 0
     topk: int = 0
     transforms: bool = False
-    bank_mode: str = "raw"  # raw | per_bank
+    bank_mode: str = "raw"  # raw | per_bank | diff
     scale_space: bool = False
     scale_combine: str = "router"  # router | max
     readout: str = "attention"  # attention | quadratic
@@ -67,7 +67,7 @@ class SharedAddressConfig:
             expand_dim=max(0, int(self.expand_dim)),
             topk=max(0, int(self.topk)),
             transforms=bool(self.transforms),
-            bank_mode=self.bank_mode if self.bank_mode in {"raw", "per_bank"} else "raw",
+            bank_mode=self.bank_mode if self.bank_mode in {"raw", "per_bank", "diff"} else "raw",
             scale_space=bool(self.scale_space),
             scale_combine=self.scale_combine if self.scale_combine in {"router", "max"} else "router",
             readout=self.readout if self.readout in {"attention", "quadratic"} else "attention",
@@ -238,11 +238,12 @@ class SharedAddressHead(nn.Module):
             if view == "h":
                 total += self.hidden
             elif view == "banks":
-                total += (
-                    self.n_banks * self.cfg.dim
-                    if self.bank_mode == "per_bank"
-                    else self.n_banks * self.bank_dim
-                )
+                if self.bank_mode == "per_bank":
+                    total += self.n_banks * self.cfg.dim
+                elif self.bank_mode == "diff":
+                    total += (self.n_banks - 1) * self.bank_dim
+                else:
+                    total += self.n_banks * self.bank_dim
             elif view == "innovation":
                 total += self.hidden
             elif view == "window":
@@ -292,6 +293,9 @@ class SharedAddressHead(nn.Module):
                     ],
                     dim=-1,
                 )
+            elif self.bank_mode == "diff":
+                d = b[:, :, 1:] - b[:, :, :-1]
+                b = d.reshape(x.shape[0], x.shape[1], -1)
             else:
                 b = b.reshape(x.shape[0], x.shape[1], -1)
             parts.append(b)

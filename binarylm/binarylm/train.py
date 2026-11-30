@@ -661,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shared-expand-dim", type=int, default=0)
     ap.add_argument("--shared-topk", type=int, default=0)
     ap.add_argument("--shared-transforms", action="store_true")
-    ap.add_argument("--shared-bank-mode", default="raw", choices=["raw", "per_bank"])
+    ap.add_argument("--shared-bank-mode", default="raw", choices=["raw", "per_bank", "diff"])
     ap.add_argument("--shared-scale-space", action="store_true")
     ap.add_argument("--shared-scale-combine", default="router", choices=["router", "max"])
     ap.add_argument("--shared-readout", default="attention", choices=["attention", "quadratic"])
