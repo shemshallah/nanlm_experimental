@@ -348,6 +348,33 @@ appear on the training distribution; generalized addressing is unproven.
 
 ---
 
+## v1.9 — clean held-out copy effect across six seeds
+
+The global 64-motif retrain was run six times with different motif sets and
+copy-head initializations, probing only the held-out 192 8-bit motifs.
+
+Gap-4 first-bit advantage:
+
+| Seed | Gap 4 | 95% CI |
+| --- | ---: | ---: |
+| 1 | **+0.104** | [0.059, 0.145] |
+| 2 | **+0.464** | [0.382, 0.535] |
+| 3 | **+0.081** | [0.058, 0.106] |
+| 4 | +0.025 | [−0.010, 0.062] |
+| 5 | **+0.161** | [0.049, 0.267] |
+| 6 | +0.008 | [−0.022, 0.034] |
+
+The **full-motif gap-4 effect is positive in all six seeds**. The first-bit
+effect is significant in four of six. Seed 3 also generalizes across gaps
+3–16, with first-bit advantages from +0.106 down to +0.038. Shuffled-prefix
+controls (seeds 3 and 5) confirm the model uses the matching motif content:
+correct prefix beats shuffled prefix at gap 4 and gap 8.
+
+This is a real short-gap copy capability, but it is seed-sensitive. See
+[`RESULTS_v1.9.md`](RESULTS_v1.9.md) and `SEED_MOTIF_SETS.json`.
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
