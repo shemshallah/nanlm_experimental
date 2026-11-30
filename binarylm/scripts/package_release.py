@@ -11,6 +11,13 @@ from pathlib import Path
 
 INCLUDE_DIRS = ["binarylm", "configs", "scripts", "tests", "legacy", "docs"]
 INCLUDE_FILES = ["README.md", "LICENSE", "pyproject.toml", "requirements.txt"]
+EXTRA_DOCS = [
+    "DEVELOPMENT_PLAN_v1.1.md",
+    "BANK_ANALYSIS_v10.md",
+    "BANK_ANALYSIS_v11.md",
+    "RESULTS_v1.1.md",
+    "COMPARISON.md",
+]
 
 
 def add_tree(zf: zipfile.ZipFile, root: Path, rel: Path) -> None:
@@ -44,17 +51,26 @@ def main() -> int:
                 zf.write(root / f, f)
         if (root / "RESULTS.md").exists():
             zf.write(root / "RESULTS.md", "RESULTS.md")
+        for name in EXTRA_DOCS:
+            p = root / name
+            if p.exists():
+                zf.write(p, name)
 
-        run_dir = root / args.run_dir
-        if run_dir.exists():
-            for name in ("report.json", "cross_eval.json", "alphabet_probe.json", "final.pt", "latest.pt"):
+        run_dirs = [args.run_dir] + [Path("artifacts") / n for n in ("run_cum2048", "run_cum512")]
+        for run_rel in run_dirs:
+            run_dir = root / run_rel
+            if not run_dir.exists():
+                continue
+            for name in ("report.json", "cross_eval.json", "alphabet_probe.json", "bank_analysis.json", "final.pt", "latest.pt"):
                 p = run_dir / name
                 if p.exists():
-                    zf.write(p, f"artifacts/run/{name}")
+                    zf.write(p, f"{run_rel.as_posix()}/{name}")
             for p in sorted(run_dir.glob("phase*.pt")):
-                zf.write(p, f"artifacts/run/{p.name}")
+                zf.write(p, f"{run_rel.as_posix()}/{p.name}")
+            for p in sorted(run_dir.glob("cumulative*.pt")):
+                zf.write(p, f"{run_rel.as_posix()}/{p.name}")
             for p in sorted((run_dir / "plots").glob("*.png")) if (run_dir / "plots").exists() else []:
-                zf.write(p, f"artifacts/run/plots/{p.name}")
+                zf.write(p, f"{run_rel.as_posix()}/plots/{p.name}")
 
         corpora = root / args.corpora_dir
         if corpora.exists():
@@ -73,9 +89,10 @@ def main() -> int:
             )
             zf.writestr("artifacts/corpora/README.md", readme)
 
-        train_log = root / "artifacts" / "train_10b.log"
-        if train_log.exists():
-            zf.write(train_log, "artifacts/train_10b.log")
+        for log_name in ("train_10b.log", "train_cum2048.log", "train_cum512.log"):
+            train_log = root / "artifacts" / log_name
+            if train_log.exists():
+                zf.write(train_log, f"artifacts/{log_name}")
 
         raw_manifest = root / args.raw_dir / "manifest.json"
         if raw_manifest.exists():
