@@ -142,6 +142,31 @@ too sparse and what the higher-density follow-up does.
 
 ---
 
+## Measured v1.2 run
+
+| Metric | Value |
+| --- | ---: |
+| Bits | 9,999,220,736 |
+| Optimizer updates | 4,768 |
+| Wall time | 824.5 s (13.7 min) |
+| Update density | 4.77e-7 per bit (6× v1.1) |
+| Phase 1–6 val, v1.1-512 → v1.2 | 0.931→0.909, 0.818→0.805, 0.831→0.826, 0.847→0.843, 0.746→0.734, 0.761→0.748 |
+| Deep_p effective rank | 2.57 → **3.97** |
+| Deep_p causal Δ | +0.0033 → **+0.0147** |
+| Deep_r causal Δ | +0.0012 → +0.0030 |
+| Clean byte top-5 | 62.5% |
+
+This is the first run that improves every phase relative to its starting
+checkpoint. The relational layer plus 6× more optimizer updates begins to
+integrate the deep banks: `deep_p` gains 1.4 effective dimensions and
+quadruples its causal readout contribution. See
+[`RESULTS_v1.2.md`](RESULTS_v1.2.md).
+
+A 10B run at 19,073 updates (4,096 lanes × 128-bit windows) is the next point
+on the update-density curve.
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
