@@ -79,7 +79,26 @@ teacher-forced BPB slightly. The drift curve shows the 39.99B model collapsing
 to ~0.44–0.53 bit accuracy after 350 generated bits; the 49.99B model stays
 around 0.59–0.72. The text-adapted model is stable but has worse teacher BPB.
 
-## 5. What this establishes
+## 5. N-gram blocking and the low-noise arm
+
+Byte-level top-p with a 4-byte no-repeat block was run on the 60B primary and
+on a 1B low-noise generation arm. No greedy decoding.
+
+| Model | Printable | Letters | Dict. hit | Rep4 |
+| --- | ---: | ---: | ---: | ---: |
+| Primary 60B | 1.000 | 0.844 | 0.891 | 0.000 |
+| Low-noise arm | 1.000 | 0.833 | 0.860 | 0.000 |
+
+N-gram blocking removes four-gram loops and produces more varied fragments:
+
+- Primary 60B: `construction of the conformal de`, `gauge are consider completed cor`, `and of the obtained models to an`
+- Low-noise arm: `constraints model the singular a`, `the formalistic string of space`, `the string and theory of this of`
+
+The low-noise arm does not clearly beat the primary on dictionary hit and still
+produces malformed fragments. N-gram blocking solves repetition, not
+composition.
+
+## 6. What this establishes
 
 - The model has strong local byte/word structure: byte accuracy 0.40 vs ~0.004
   random; byte-level dictionary hit 0.89.
@@ -93,7 +112,7 @@ around 0.59–0.72. The text-adapted model is stable but has worse teacher BPB.
 - The 10B continuation improves free-running stability, not just surface
   statistics.
 
-## 6. Next
+## 7. Next
 
 1. **Diverse beam / coherence-aware decoding.** Top-p is local; add a
    sentence-level score or a byte n-gram diversity penalty.
