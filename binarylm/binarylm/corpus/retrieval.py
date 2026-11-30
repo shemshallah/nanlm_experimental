@@ -128,6 +128,8 @@ def build_retrieval_chunk(
         "episodes": episodes,
         "payload_bits": payload,
         "payload_fraction": payload / max(1, nbits),
+        "gap_sum": gap_sum,
+        "gap_n": gap_n,
         "mean_gap": gap_sum / max(1, gap_n),
         "motif_counts": motif_counts,
     }
