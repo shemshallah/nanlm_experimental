@@ -70,7 +70,7 @@ def main() -> int:
     for i, name in enumerate(BANKS):
         without = all_mask ^ (1 << i)
         r = next(r for r in rows if r["mask"] == without)
-        marginal[name] = full["delta_vs_baseline"] - r["delta_vs_baseline"]
+        marginal[name] = r["delta_vs_baseline"] - full["delta_vs_baseline"]
     result = {
         "checkpoint": str(args.checkpoint),
         "bits": int(ck.get("bits_seen", 0)),
