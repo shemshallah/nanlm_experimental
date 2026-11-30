@@ -1,0 +1,46 @@
+name: NaNCM Raw168 grounded word geometry and causal spelling
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_raw168/**','.github/workflows/nancm-raw168.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-raw168
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112:tests/nancm_chat115:tests/nancm_chat116:tests/nancm_chat117:tests/nancm_chat118:tests/nancm_chat119:tests/nancm_chat120:tests/nancm_chat122:tests/nancm_chat123:tests/nancm_chat124:tests/nancm_chat125:tests/nancm_chat126:tests/nancm_chat127:tests/nancm_raw128:tests/nancm_raw129:tests/nancm_raw130:tests/nancm_raw131:tests/nancm_raw132:tests/nancm_raw133:tests/nancm_raw134:tests/nancm_raw135:tests/nancm_raw137:tests/nancm_raw138:tests/nancm_raw139:tests/nancm_raw142:tests/nancm_raw144:tests/nancm_raw145:tests/nancm_raw148:tests/nancm_raw149:tests/nancm_raw150:tests/nancm_raw151:tests/nancm_raw153:tests/nancm_raw154:tests/nancm_raw156:tests/nancm_raw157:tests/nancm_raw158:tests/nancm_raw161:tests/nancm_raw162:tests/nancm_raw166:tests/nancm_raw167
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m py_compile tests/nancm_raw168/audit168.py
+      - name: Recover checkpoint and verified independent books
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46487360578 -R "${{ github.repository }}" -n raw162-supervised-ring -D raw162
+          gh release download corpora-short-stories-0004 -R shemshallah/NaNROUTER -D corpus
+          (cd corpus && sha256sum -c short_stories-0004.SHA256SUMS)
+          mkdir books
+          tar --zstd -xf corpus/short_stories-0004.tar.zst -C books
+      - name: Matched grounded predictive plan versus native continuation
+        run: python -u tests/nancm_raw168/audit168.py --parent raw162/raw162.pt --steps 1024 --books books --out results/raw168.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raw168-grounded-plan-diagnostic
+          path: |
+            results/raw168.json
+            results/raw168.pt
+          if-no-files-found: error
