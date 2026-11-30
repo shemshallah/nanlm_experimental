@@ -32,6 +32,7 @@ def main() -> int:
                     help="override relational block share; noise stays 50%% and other layers scale")
     ap.add_argument("--shuffled", action="store_true", help="destroy relationships while preserving type/length statistics")
     ap.add_argument("--name", type=str, default=None)
+    ap.add_argument("--seed", type=int, default=None)
     args = ap.parse_args()
 
     t0 = time.time()
@@ -57,6 +58,8 @@ def main() -> int:
     bits = max(block, (bits // block) * block)
     base = CUMULATIVE_V2 if args.v2 else CumulativeConfig()
     cfg = CumulativeConfig(**asdict(base))
+    if args.seed is not None:
+        cfg.seed = int(args.seed)
     cfg.bits = bits
     if args.relational_weight is not None:
         r = float(args.relational_weight)
