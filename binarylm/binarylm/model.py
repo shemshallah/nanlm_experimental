@@ -114,6 +114,7 @@ class BinaryLM(nn.Module):
         scan_block: int = 32,
         use_read_gates: bool = False,
         use_copy_attention: bool = False,
+        copy_contextual: bool = False,
         copy_window: int = 64,
         copy_dim: int = 16,
     ):
@@ -124,6 +125,7 @@ class BinaryLM(nn.Module):
         self.scan_block = scan_block
         self.use_read_gates = use_read_gates
         self.use_copy_attention = use_copy_attention
+        self.copy_contextual = copy_contextual
         self.copy_window = copy_window
         self.copy_dim = copy_dim
 
@@ -149,19 +151,29 @@ class BinaryLM(nn.Module):
             nn.init.zeros_(self.readout.bias)
             if use_copy_attention:
                 self.copy_query = nn.Linear(hidden, copy_dim)
-                self.copy_key = nn.Parameter(torch.randn(copy_dim) * 0.1)
-                self.copy_pos = nn.Parameter(torch.randn(copy_window, copy_dim) * 0.1)
                 self.copy_gate = nn.Linear(hidden, 1)
                 self.copy_scale = nn.Parameter(torch.tensor(1.0))
                 nn.init.zeros_(self.copy_gate.weight)
                 nn.init.constant_(self.copy_gate.bias, 2.0)
+                if copy_contextual:
+                    self.copy_ctx_key = nn.Linear(hidden, copy_dim)
+                    self.copy_pos_bias = nn.Parameter(torch.zeros(copy_window))
+                else:
+                    self.copy_key = nn.Parameter(torch.randn(copy_dim) * 0.1)
+                    self.copy_pos = nn.Parameter(torch.randn(copy_window, copy_dim) * 0.1)
 
     @classmethod
     def from_state_dict(cls, state_dict: dict, **kwargs) -> "BinaryLM":
         """Build a model, auto-detecting the optional read-gate arm."""
         use_read = any("read_gate" in k for k in state_dict)
         use_copy = any("copy_query" in k for k in state_dict)
-        model = cls(use_read_gates=use_read, use_copy_attention=use_copy, **kwargs)
+        contextual = any("copy_ctx_key" in k for k in state_dict)
+        model = cls(
+            use_read_gates=use_read,
+            use_copy_attention=use_copy,
+            copy_contextual=contextual,
+            **kwargs,
+        )
         model.load_state_dict(state_dict)
         return model
 
@@ -210,15 +222,25 @@ class BinaryLM(nn.Module):
 
         copy_logit = None
         if self.use_copy_attention:
-            # Causal window of recent raw input bits, including x_t.
-            padded = torch.nn.functional.pad(x, (self.copy_window - 1, 0))
-            windows = padded.unfold(1, self.copy_window, 1)  # (B,T,W)
+            # Values are the observed raw bits in the causal window.
+            x_pad = torch.nn.functional.pad(x, (self.copy_window - 1, 0))
+            values = x_pad.unfold(1, self.copy_window, 1)  # (B,T,W)
             q = self.copy_query(z)  # (B,T,K)
-            qk = (q * self.copy_key).sum(-1)  # (B,T)
-            qp = torch.einsum("btk,nk->btn", q, self.copy_pos)
-            scores = qk[:, :, None] * windows + qp
+            if self.copy_contextual:
+                # Keys are the GRU state *before* each observed value.
+                z_pad = torch.nn.functional.pad(
+                    z, (0, 0, self.copy_window, 0)
+                )
+                ctx = z_pad.unfold(1, self.copy_window, 1)  # (B,T,W,H)
+                keys = self.copy_ctx_key(ctx)  # (B,T,W,K)
+                scores = torch.einsum("btk,btwk->btw", q, keys)
+                scores = scores / (self.copy_dim ** 0.5) + self.copy_pos_bias
+            else:
+                qk = (q * self.copy_key).sum(-1)  # (B,T)
+                qp = torch.einsum("btk,nk->btn", q, self.copy_pos)
+                scores = qk[:, :, None] * values + qp
             attn = torch.softmax(scores, dim=-1)
-            copied = (attn * windows).sum(-1)  # (B,T)
+            copied = (attn * values).sum(-1)  # (B,T)
             gate = torch.sigmoid(self.copy_gate(z)).squeeze(-1)
             copy_logit = self.copy_scale * gate * copied
 
