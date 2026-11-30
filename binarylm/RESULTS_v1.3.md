@@ -134,9 +134,44 @@ lanes × 128-bit windows, 1B bits, and 1,908 updates. The shuffled control
 preserves relationship type, length, gap, and marginal payload statistics but
 replaces the related second item with an unrelated item of the same type.
 
-Results will be added after the sweep completes.
+Results (1B bits, 1,908 updates, same starting checkpoint):
 
-## 4. What this changes
+| Variant | Relational bits | Cumulative v2 val | Phase 1 val | Phase 5 val | Phase 6 val | Deep_r causal |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 1.51% | 0.8431 | 0.8969 | 0.7216 | 0.7353 | +0.0081 |
+| A | 3.02% | 0.8429 | 0.9009 | 0.7221 | 0.7351 | +0.0087 |
+| B | 5.91% | 0.8419 | 0.9015 | 0.7254 | 0.7364 | +0.0076 |
+| C | 6.63% | 0.8418 | 0.9134 | 0.7285 | 0.7375 | +0.0073 |
+| B shuffled | 5.87% | 0.8417 | 0.9036 | 0.7256 | 0.7367 | +0.0075 |
+
+**The shuffled control matches the real 6% relational corpus almost exactly.**
+At 1B bits, increasing relational density from 1.5% to 6.6% does not produce a
+measurable advantage over destroying the relationships while preserving type,
+length, gap, and marginal payload statistics. The small differences are within
+run-to-run noise. The v1.2 gain cannot be attributed to the relational
+structure from this experiment; the evidence points to update density and
+general exposure instead.
+
+This is a null result, and it is exactly why the shuffled control matters.
+
+## 4. What we can and cannot attribute
+
+The v1.2 19,073-update run changed several things at once relative to
+v1.1-512: update density (24×), gradient horizon (128 vs 512), and the
+relational environment. The controlled 1,024-lane g4-vs-g1 test shows that
+update density alone is causal. The 64-bit run shows that 38,146 updates
+improves every phase again. The shuffled relational control shows that the
+relational layer's contribution is not yet measurable at 1B bits. The
+retrieval probe shows no long-gap memory.
+
+So the defensible attribution is:
+
+- **Update density:** established causal effect (controlled g4 vs g1).
+- **Deep-bank integration:** real and growing with update density.
+- **Relational structure:** not yet demonstrated; the shuffled control matches.
+- **Long-gap retrieval:** not demonstrated; no advantage at 32 bits or 32,768.
+
+## 4b. What this changes
 
 The v1.2 result is real: update density and relational structure improve
 retention and make the deep banks causally relevant. But the retrieval probe
