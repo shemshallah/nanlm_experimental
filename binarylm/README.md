@@ -22,7 +22,7 @@ scan.
 | GRU | PyTorch CPU | PyTorch CUDA native GRU (cuDNN disabled on this Blackwell container) |
 | Corpus | one layered environment, repeated excerpts | six phase corpora + streaming fetcher + BPE/subword/sentence/paragraph pools |
 | Budget | 1.0B bits | 10.0B bits across six phases |
-| State | 32 lanes × 128 dims | 4k–16k lanes × 128 dims, carried and detached between windows |
+| State | 32 lanes × 128 dims | 6k–16k lanes × 128 dims, carried and detached between windows |
 
 The model equations are unchanged:
 
@@ -130,8 +130,8 @@ This is an environment workaround, not a model change.
 
 ### Geometry
 
-The default run uses 8,192 parallel lanes and 512-bit windows. That is
-4.19M bits per optimizer step, 2,384 updates for 10B bits. The scan and the
+The default run uses 6,144 parallel lanes and 512-bit windows. That is
+3.15M bits per optimizer step and 3,175 updates for 10B bits. The scan and the
 GRU are computed over the whole window; state is carried and detached at the
 window boundary (truncated BPTT), matching the v0.27 convention.
 
@@ -161,7 +161,7 @@ python -m binarylm.train \
   --data-dir artifacts/corpora \
   --raw-dir artifacts/raw \
   --out-dir artifacts/run \
-  --batch-lanes 8192 --window-bits 512 \
+  --batch-lanes 6144 --window-bits 512 \
   --log-every-bits 25000000
 ```
 

@@ -35,20 +35,20 @@ class TrainConfig:
     raw_dir: Path = Path("artifacts/raw")
     out_dir: Path = Path("artifacts/run")
     device: str = "cuda"
-    batch_lanes: int = 8192
+    batch_lanes: int = 6144
     window_bits: int = 512
     grad_accum: int = 1
-    lr: float = 1e-3
+    lr: float = 1.5e-3
     min_lr: float = 1e-4
     weight_decay: float = 0.01
     beta1: float = 0.9
     beta2: float = 0.95
     clip: float = 1.0
-    warmup_bits: int = 20_000_000
-    phase_warmup_bits: int = 5_000_000
-    eval_every_bits: int = 250_000_000
-    save_every_bits: int = 250_000_000
-    log_every_bits: int = 25_000_000
+    warmup_bits: int = 50_000_000
+    phase_warmup_bits: int = 10_000_000
+    eval_every_bits: int = 500_000_000
+    save_every_bits: int = 500_000_000
+    log_every_bits: int = 50_000_000
     max_bits: int | None = None
     seed: int = 1234
     scan_block: int = 32
@@ -414,16 +414,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--raw-dir", type=Path, default=Path("artifacts/raw"))
     ap.add_argument("--out-dir", type=Path, default=Path("artifacts/run"))
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--batch-lanes", type=int, default=8192)
+    ap.add_argument("--batch-lanes", type=int, default=6144)
     ap.add_argument("--window-bits", type=int, default=512)
     ap.add_argument("--grad-accum", type=int, default=1)
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--min-lr", type=float, default=1e-4)
-    ap.add_argument("--warmup-bits", type=int, default=20_000_000)
-    ap.add_argument("--phase-warmup-bits", type=int, default=5_000_000)
-    ap.add_argument("--eval-every-bits", type=int, default=250_000_000)
-    ap.add_argument("--save-every-bits", type=int, default=250_000_000)
-    ap.add_argument("--log-every-bits", type=int, default=25_000_000)
+    ap.add_argument("--warmup-bits", type=int, default=50_000_000)
+    ap.add_argument("--phase-warmup-bits", type=int, default=10_000_000)
+    ap.add_argument("--eval-every-bits", type=int, default=500_000_000)
+    ap.add_argument("--save-every-bits", type=int, default=500_000_000)
+    ap.add_argument("--log-every-bits", type=int, default=50_000_000)
     ap.add_argument("--max-bits", type=int, default=None)
     ap.add_argument("--phases", default="all")
     ap.add_argument("--seed", type=int, default=1234)
