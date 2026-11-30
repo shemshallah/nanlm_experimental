@@ -6,15 +6,20 @@
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | v13 | 39.989B | 63,732 | 0.7941 | — | — | 0.1208 | 0.625 | 0.587* |
 | v14 | 49.989B | 101,878 | 0.79254 | 0.84792 | 0.61557 | 0.1199 | 0.670 | 0.892 |
-| v15 | 59.989B | 140,024 | 0.79419 | 0.84822 | 0.61550 | 0.1084 | 0.680 | 0.891 |
-| v16 | 60→70B | interrupted | — | — | — | — | — | — |
+| v15 | 59.989B | 140,024 | 0.79419 | 0.84822 | 0.61550 | 0.1084 | 0.536 ± 0.079 | 0.891 |
+| v16 | 69.988B | 178,170 | 0.79028 | 0.84881 | 0.61503 | 0.1051 | 0.531 ± 0.062 | pending |
 
 \*v13 byte dictionary was measured with bit-level sampling, not the later
 byte-level decoder; it is not directly comparable.
 
-The third +10B (60B→70B) was launched on a fresh seed-1002 corpus. The Molab
-sandbox terminated (HTTP 410) during the run; its checkpoint is not
-recoverable. The v15 59.989B checkpoint is safe in the v1.15 release.
+The third +10B (60B→70B) was relaunched on a new sandbox with a fresh seed-1002
+corpus and completed at **69,988,253,696 bits / 178,170 updates**. The earlier
+attempt was lost when the previous sandbox terminated.
+
+Free-running accuracy is now reported as the mean and standard deviation over
+five sampling seeds on the same held-out passage. The single-seed values used
+earlier were misleading: v15's 0.680 was a lucky draw. The five-seed means are
+much lower and do not improve monotonically.
 
 ## Within-run shape
 
@@ -35,15 +40,21 @@ Treating the three completed stages as points:
   within corpus-draw noise. A 70B and 100B projection is **0.793 ± 0.002**;
   no phase transition is supported.
 - **Validation BPB:** 0.8479 → 0.8482. Projection **0.848 ± 0.001**.
-- **Free-running accuracy:** 0.625 → 0.670 → 0.680. The gains are
-  diminishing: +0.045, then +0.010. A saturating projection is **0.685–0.690**
-  at 70B–100B.
+- **Teacher-forced BPB:** 0.11265 → 0.10934 → 0.10841 → 0.10514. This is the
+  one metric with a consistent trend, roughly **−0.00025 per billion bits**;
+  a 100B projection is **~0.1035**. The model is becoming a better
+  teacher-forced next-bit predictor.
+- **Free-running accuracy (5 seeds):** 0.540 ± 0.041 → 0.581 ± 0.052 →
+  0.536 ± 0.079 → 0.531 ± 0.062. There is **no monotonic gain**; the mean is
+  flat around 0.55 with large seed variance. Better teacher-forced likelihood
+  is not translating into stable autoregressive generation.
 - **Byte-level dictionary hit:** 0.892 → 0.891. Flat.
 - **Clean-text byte top-1:** 0.333 → 0.354. Small, noisy improvement.
 
-The honest extrapolation is a plateau, not a capability jump. More bits of the
-same cumulative stream at the same architecture are unlikely to change the
-qualitative behavior.
+The honest extrapolation is a plateau in loss and generation stability, with a
+slow teacher-forced likelihood improvement. More bits of the same cumulative
+stream at the same architecture are unlikely to change the qualitative
+behavior.
 
 ## Does it exceed what 11k parameters should allow?
 
