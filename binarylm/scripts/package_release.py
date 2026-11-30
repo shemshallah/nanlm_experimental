@@ -48,12 +48,23 @@ EXTRA_DOCS = [
     "RESULTS_v1.8.md",
     "STRICT_PROBE.md",
     "RESULTS_v1.9.md",
+    "RESULTS_v1.10.md",
+    "ANALYSIS_v1.9.md",
     "SEED_MOTIF_SETS.json",
     "MEMORY8_STRICT.md", "MEMORY8_STRICT_1024.md",
     "MEMORY8_STRICT_SEED2.md", "MEMORY8_STRICT_SEED3.md",
     "MEMORY8_STRICT_SEED3_UNSEEN.md", "MEMORY8_STRICT_SEED4.md",
     "MEMORY8_STRICT_SEED5.md", "MEMORY8_STRICT_SEED6.md",
     "MEMORY8_SHUFFLED_SEED3.md", "MEMORY8_SHUFFLED_SEED5.md",
+    "MEMORY8_CTXPRE_SEED1.md", "MEMORY8_CTXPRE_SEED2.md",
+    "MEMORY8_CTXPRE_SEED3.md", "MEMORY8_CTXPRE_SEED3_UNSEEN.md",
+    "MEMORY8_CTXHYB_SEED1.md", "MEMORY8_CTXHYB_SEED2.md",
+    "MEMORY8_CTXHYB_SEED3.md", "MEMORY8_CTXHYB_SEED1_UNSEEN.md",
+    "MEMORY8_CTXHYB_INIT2345.md", "MEMORY8_CTXHYB_INIT3456.md",
+    "MEMORY8_CTXHYB_INIT4567.md",
+    "MEMORY8_CTXHYB_SEED1_PREFIX0.md", "MEMORY8_CTXHYB_SEED1_PREFIX16.md",
+    "MEMORY8_CTXHYB_SEED2_PREFIX0.md", "MEMORY8_CTXHYB_SEED2_PREFIX16.md",
+    "MEMORY8_NOCOPY.md", "MEMORY8_NOCOPY_FRESH.md",
     "MEMORY8_COPYATTN_256.md", "MEMORY8_COPY_NOVEL.md",
     "MEMORY8_COPY_UNSEEN_GAPS.md",
     "MEMORY8_EASY.md",
@@ -119,6 +130,14 @@ def main() -> int:
                 "run_copy_global64_strict", "run_copy_global64_seed2",
                 "run_copy_global64_seed3", "run_copy_global64_seed4",
                 "run_copy_global64_seed5", "run_copy_global64_seed6",
+                "run_copy_ctx_seed1", "run_copy_ctx_seed2", "run_copy_ctx_seed3",
+                "run_copy_ctxpre_seed1", "run_copy_ctxpre_seed2",
+                "run_copy_ctxpre_seed3",
+                "run_copy_ctxhyb_seed1", "run_copy_ctxhyb_seed2",
+                "run_copy_ctxhyb_seed3",
+                "run_copy_ctxhyb_init2345", "run_copy_ctxhyb_init3456",
+                "run_copy_ctxhyb_init4567",
+                "run_retrieval_nocopy", "run_retrieval_nocopy_fresh",
             )
         ]
         for run_rel in run_dirs:
@@ -134,6 +153,8 @@ def main() -> int:
             for p in sorted(run_dir.glob("cumulative*.pt")):
                 zf.write(p, f"{run_rel.as_posix()}/{p.name}")
             for p in sorted(run_dir.glob("memory8*.json")):
+                zf.write(p, f"{run_rel.as_posix()}/{p.name}")
+            for p in sorted(run_dir.glob("attention*.json")):
                 zf.write(p, f"{run_rel.as_posix()}/{p.name}")
             for p in sorted((run_dir / "plots").glob("*.png")) if (run_dir / "plots").exists() else []:
                 zf.write(p, f"{run_rel.as_posix()}/plots/{p.name}")
@@ -170,6 +191,13 @@ def main() -> int:
             "train_copy_global64_strict.log", "train_copy_global64_seed2.log",
             "train_copy_global64_seed3.log", "train_copy_global64_seed4.log",
             "train_copy_global64_seed5.log", "train_copy_global64_seed6.log",
+            "train_copy_ctxpre_seed1.log", "train_copy_ctxpre_seed2.log",
+            "train_copy_ctxpre_seed3.log",
+            "train_copy_ctxhyb_seed1.log", "train_copy_ctxhyb_seed2.log",
+            "train_copy_ctxhyb_seed3.log",
+            "train_copy_ctxhyb_init2345.log", "train_copy_ctxhyb_init3456.log",
+            "train_copy_ctxhyb_init4567.log",
+            "train_retrieval_nocopy.log", "train_retrieval_nocopy_fresh.log",
         ):
             train_log = root / "artifacts" / log_name
             if train_log.exists():

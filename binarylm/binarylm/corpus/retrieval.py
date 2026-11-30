@@ -299,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=4242)
     ap.add_argument("--block-bits", type=int, default=8192)
     ap.add_argument("--noise-block-share", type=float, default=0.50)
+    ap.add_argument("--short-gap-share", type=float, default=0.60)
+    ap.add_argument("--medium-gap-share", type=float, default=0.30)
     ap.add_argument("--motif-set-size", type=int, default=256)
     ap.add_argument("--motif-seed", type=int, default=12345)
     args = ap.parse_args(argv)
@@ -307,6 +309,8 @@ def main(argv: list[str] | None = None) -> int:
         name=args.name, bits=args.bits, motif_bits=motif_bits,
         gap_max=args.gap_max, seed=args.seed,
         block_bits=args.block_bits, noise_block_share=args.noise_block_share,
+        short_gap_share=args.short_gap_share,
+        medium_gap_share=args.medium_gap_share,
         motif_set_size=args.motif_set_size,
         motif_seed=args.motif_seed,
     )
