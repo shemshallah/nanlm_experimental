@@ -8,7 +8,9 @@ import json
 import time
 from pathlib import Path
 
-from binarylm.corpus.cumulative import CumulativeConfig, build_cumulative
+from dataclasses import asdict
+
+from binarylm.corpus.cumulative import CUMULATIVE_V2, CumulativeConfig, build_cumulative
 from binarylm.corpus.text import build_pools
 
 
@@ -25,6 +27,7 @@ def main() -> int:
     ap.add_argument("--scale", type=float, default=1.0)
     ap.add_argument("--rebuild-pools", action="store_true")
     ap.add_argument("--probe", action="store_true")
+    ap.add_argument("--v2", action="store_true", help="relational v1.2 mixture (45%% noise, 10%% relational)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -48,7 +51,9 @@ def main() -> int:
     bits = int(args.bits * args.scale)
     block = 131072
     bits = max(block, (bits // block) * block)
-    cfg = CumulativeConfig(bits=bits)
+    base = CUMULATIVE_V2 if args.v2 else CumulativeConfig()
+    cfg = CumulativeConfig(**asdict(base))
+    cfg.bits = bits
     cfg.validate()
     print(f"[cum] train {bits / 1e9:.4f}B bits", flush=True)
     train = build_cumulative(
@@ -62,7 +67,9 @@ def main() -> int:
         verbose=True,
     )
     val_bits = max(cfg.block_bits, (args.val_bits // cfg.block_bits) * cfg.block_bits)
-    val_cfg = CumulativeConfig(bits=val_bits, seed=778)
+    val_cfg = CumulativeConfig(**asdict(base))
+    val_cfg.bits = val_bits
+    val_cfg.seed = cfg.seed + 1
     val_cfg.validate()
     print(f"[cum] val {val_bits / 1e6:.1f}M bits", flush=True)
     val = build_cumulative(

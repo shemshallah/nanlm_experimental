@@ -25,13 +25,16 @@ better. The v1.1-512 column will be filled when that run completes.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | v1.0 final | 0.9991 | 0.8644 | 0.8559 | 0.8842 | 0.7581 | 0.7567 | — |
 | v1.1-2048 | 0.9656 | 0.8331 | 0.8337 | 0.8491 | 0.7496 | 0.7642 | 0.8610 |
-| v1.1-512 | pending | pending | pending | pending | pending | pending | pending |
+| v1.1-512 | 0.9311 | 0.8175 | 0.8307 | 0.8466 | 0.7462 | 0.7613 | 0.8549 |
 
-The cumulative run improves every earlier phase relative to the sequential
-final (phase 1 0.999 → 0.966; phase 2 0.864 → 0.833; phase 3 0.856 → 0.834;
-phase 4 0.884 → 0.849; phase 5 0.758 → 0.750), at a small cost on phase 6
-(0.757 → 0.764). That is the retention effect the cumulative environment was
-designed to produce.
+The cumulative runs improve every earlier phase relative to the sequential
+final. The 512-bit run is the stronger of the two: phase 1 0.999 → 0.931,
+phase 2 0.864 → 0.817, phase 3 0.856 → 0.831, phase 4 0.884 → 0.847, phase 5
+0.758 → 0.746, phase 6 0.757 → 0.761. The 2,048-bit run also retains more than
+the sequential final, but the 512-bit run dominates it on every phase. This is
+the retention effect the cumulative environment was designed to produce, and
+it also says the shorter gradient horizon is the better developmental regime
+at this update density.
 
 ## Internal alphabet
 
@@ -39,10 +42,12 @@ designed to produce.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | v1.0 final | 0.8542 | 0.9342 | 0.2575 | 0.5047 | 12.42 |
 | v1.1-2048 | 0.8554 | 0.9342 | 0.2592 | 0.4958 | 12.28 |
-| v1.1-512 | pending | pending | pending | pending | pending |
+| v1.1-512 | 0.8588 | 0.9396 | 0.2596 | 0.5042 | 12.32 |
 
-The internal byte code is preserved rather than improved. The cumulative
-environment did not enlarge the linearly decodable alphabet in 10B bits.
+The internal byte code is preserved and slightly sharpened (current byte
+85.9%, letters+space 94.0%, cluster NMI 0.504). The cumulative environment did
+not enlarge the linearly decodable alphabet in 10B bits, but it did not erode
+it either.
 
 ## Bank analysis
 
@@ -50,13 +55,38 @@ environment did not enlarge the linearly decodable alphabet in 10B bits.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | v1.0 final | 6.12 | 5.58 | 5.60 | 2.64 | 3.09 | 41.7 | +0.0018 |
 | v1.1-2048 | 6.44 | 6.12 | 5.11 | 2.58 | 3.08 | 35.8 | +0.0016 |
-| v1.1-512 | pending | pending | pending | pending | pending | pending | pending |
+| v1.1-512 | 6.48 | 6.43 | 5.33 | 2.57 | 3.10 | 35.1 | +0.0012 |
 
-The fast memory bank still dominates the readout (+0.131 bits/bit after
-v1.1-2048). The deep banks remain persistent but weakly causally integrated.
+The fast memory bank still dominates the readout (+0.133 bits/bit after
+v1.1-512). The deep banks remain persistent but weakly causally integrated.
 The cumulative environment did not, in 10B bits, convert deep persistence into
 deep causal contribution. That is a negative result and should be reported as
 such.
+
+### Horizon result
+
+The 512-bit horizon with 4× gradient accumulation is **better than the
+2,048-bit horizon at the same optimizer cadence** on this environment:
+
+| Metric | 2,048 | 512 |
+| --- | ---: | ---: |
+| Cumulative phase-val | 0.8610 | **0.8549** |
+| Phase 1 retention | 0.9656 | **0.9311** |
+| Clean byte top-1 | 29.2% | **31.3%** |
+| Clean space AUC | 0.879 | **0.961** |
+| Wall time | 650 s | **589 s** |
+
+This does not prove short horizons are universally better. It says that, for
+this 11k-parameter bank model at 12.58M bits/update, four independently
+truncated 512-bit gradients are a better developmental signal than one
+2,048-bit gradient. It is a concrete update-density result, not a scaling law.
+
+## Update density
+
+The v1.1 runs are still extremely update-sparse: 795 optimizer updates for 10B
+bits. The next experiment holds total exposure fixed and changes the number of
+parallel lanes (6,144 vs 1,024 vs 512), which changes updates per bit without
+changing the corpus. That is the direct test of developmental update density.
 
 ## Scheduler and optimizer verification
 
@@ -80,21 +110,23 @@ such.
 
 | Exposure | v1.1-2048 time |
 | --- | ---: |
-| 10B | 10.8 min |
-| 50B | 54 min |
-| 100B | 1.8 h |
-| 500B | 9.0 h |
-| 1T | 18.0 h |
+| 10B | 10.8 min (2048) / 9.8 min (512) |
+| 50B | 54 min / 49 min |
+| 100B | 1.8 h / 1.6 h |
+| 500B | 9.0 h / 8.2 h |
+| 1T | 18.0 h / 16.4 h |
 
 ## Next experiments
 
-1. **25B differentiation run** from the v1.1-2048 checkpoint. Does the deep
+1. **Update-density sweep.** 6,144 vs 1,024 vs 512 lanes at matched 2B-bit
+   exposure, same corpus, same horizon. This is the direct test of the
+   assessment's update-density question.
+2. **Relational v1.2.** Add inversion, reversal, composition, passage-pair and
+   surface-pair relationships across the five gap bands. The current recurring
+   layer is only 0.25% of total bits; v1.2 spends 10% of blocks on relationships
+   and increases the payload density of the related configurations.
+3. **25B differentiation run** from the best v1.1 checkpoint. Does the deep
    bank causal contribution move after another 15B bits?
-2. **Longer recurrence pressure.** Increase the recurring layer's payload
-   density while keeping the 50% noise scenes. The current recurring layer is
-   only 0.25% of total bits; it may be too sparse to train the deepest bank.
-3. **Replay ablation.** Mix 5–10% of the sequential phase streams into the
+4. **Replay ablation.** Mix 5–10% of the sequential phase streams into the
    cumulative stream and measure whether phase-6 retention improves without
    losing the phase 1–4 gains.
-4. **Horizon sweep at fixed cadence.** 512, 1,024, 2,048, 4,096; the 512-vs-2048
-   pair is only the first point.
