@@ -44,6 +44,9 @@ EXTRA_DOCS = [
     "RESULTS_v1.4.md",
     "RESULTS_v1.5.md",
     "RESULTS_v1.6.md",
+    "RESULTS_v1.7.md",
+    "MEMORY8_COPYATTN_256.md", "MEMORY8_COPY_NOVEL.md",
+    "MEMORY8_COPY_UNSEEN_GAPS.md",
     "MEMORY8_EASY.md",
     "DEVELOPMENT_PLAN_v2.md",
     "MEMORY8_BEFORE_V2.md", "MEMORY16_BEFORE_V2.md",
@@ -103,6 +106,7 @@ def main() -> int:
                 "run_rel_cum_b", "run_rel_cum_c", "run_rel_cum_b_shuf",
                 "run_retrieval_v1", "run_retrieval_gate", "run_read_gates",
                 "run_retrieval_easy", "run_retrieval_10b",
+                "run_copy_attention", "run_copy_novel",
             )
         ]
         for run_rel in run_dirs:
@@ -147,7 +151,8 @@ def main() -> int:
             "train_rel_cum_b_shuf.log",
             "train_retrieval_v1.log", "train_retrieval_gate.log",
             "train_read_gates.log", "train_retrieval_easy.log",
-            "train_retrieval_10b.log",
+            "train_retrieval_10b.log", "train_copy_attention.log",
+            "train_copy_novel.log",
         ):
             train_log = root / "artifacts" / log_name
             if train_log.exists():

@@ -304,6 +304,27 @@ gate works; otherwise they add redundant modes. See
 
 ---
 
+## v1.7 — a narrow copy effect
+
+A small copy-attention head (1,874 parameters, 13,091 total) over the last 64
+raw bits was trained on the easy 8-bit / 0–4-gap curriculum. It produces the
+first positive first-bit retrieval result:
+
+| Probe | Gap 4 first-bit advantage | 95% CI |
+| --- | ---: | ---: |
+| All 256 motifs | **+0.187** | [+0.034, +0.344] |
+| Unseen motifs (trained on 64) | **+0.193** | [+0.046, +0.341] |
+
+It survives on unseen motifs, so it is not pure memorization. But it does not
+generalize to unseen delays: gap 3 −0.034, gap 5 **−0.122**, gap 6 −0.041,
+gap 7 −0.054, gap 8+ ≈0. The head learned a **delay-specific positional
+copy**, not a gap-invariant memory.
+
+The next step is a content key instead of a fixed relative-position key, and
+randomized gaps. See [`RESULTS_v1.7.md`](RESULTS_v1.7.md).
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
