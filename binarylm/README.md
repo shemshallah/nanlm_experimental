@@ -111,8 +111,23 @@ that 795 optimizer updates for 10B bits is a very sparse developmental regime.
 
 v1.2 therefore tests **update density at fixed exposure**: 1B bits on the same
 `cumulative_v2` corpus at 6,144, 1,024, and 512 lanes. The 6,144-lane run gets
-80 updates; the 512-lane run gets 1,907. The corpus also adds a relational
-layer with six relationship types across the five gap bands:
+80 updates; the 512-lane run gets 954. A controlled run at fixed 1,024 lanes
+and fixed history gets 119 updates with 4× accumulation versus 477 with 1×,
+and the 119-update model stays at chance. Update density is causal.
+
+The core arithmetic is:
+
+```
+updates = total bits / (lanes × window bits × gradient accumulation)
+```
+
+The v1.1 runs used 6,144 × 2,048 = 12.58M bits/update, so 10B bits produced
+only ~795 updates. v1.2 adds 4,768-update and **19,073-update** 10B runs by
+shortening the window to 512 and 128 bits. The 19,073-update run takes about
+14 minutes. See [`UPDATE_DENSITY.md`](UPDATE_DENSITY.md).
+
+The corpus also adds a relational layer with six relationship types across the
+five gap bands:
 
 - recurrence, inversion, and reversal of an earlier bit configuration
 - composition `A + B` across two gaps
