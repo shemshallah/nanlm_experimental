@@ -87,9 +87,9 @@ class DeltaMemoryHead(nn.Module):
         self.gate = nn.Linear(hidden + 1, 1)
         nn.init.zeros_(self.gate.weight)
         nn.init.constant_(self.gate.bias, 2.0)
-        gain = min(0.099, max(1e-4, cfg.gain))
+        gain = min(0.999, max(1e-4, cfg.gain))
         self.gain_logit = nn.Parameter(
-            torch.tensor(math.log(gain / (0.1 - gain)))
+            torch.tensor(math.log(gain / (1.0 - gain)))
         )
 
     def _windows(self, x: Tensor) -> Tensor:
@@ -140,6 +140,6 @@ class DeltaMemoryHead(nn.Module):
         gate = torch.sigmoid(
             self.gate(torch.cat([z, read.unsqueeze(-1)], dim=-1))
         ).squeeze(-1)
-        gain = 0.1 * torch.sigmoid(self.gain_logit)
+        gain = torch.sigmoid(self.gain_logit)
         residual = gain * gate * read
         return residual, m, read, gate

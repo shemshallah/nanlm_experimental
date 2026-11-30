@@ -28,6 +28,8 @@ def main() -> int:
     ap.add_argument("--prefix-bits", type=int, default=8)
     ap.add_argument("--eta", type=float, default=None,
                     help="override the delta write rate at inference")
+    ap.add_argument("--gain", type=float, default=None,
+                    help="override the delta residual gain at inference")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -44,6 +46,9 @@ def main() -> int:
     model.eval()
     if args.eta is not None and model.delta_head is not None:
         model.delta_head.eta.fill_(args.eta)
+    if args.gain is not None and model.delta_head is not None:
+        g = min(0.999, max(1e-4, args.gain))
+        model.delta_head.gain_logit.fill_(torch.log(torch.tensor(g / (1.0 - g))))
 
     rng = np.random.default_rng(2026)
     m = args.bits_a
