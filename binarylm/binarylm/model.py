@@ -123,6 +123,9 @@ class BinaryLM(nn.Module):
         use_shared_address: bool = False,
         shared_config: dict | None = None,
         use_address_router: bool = False,
+        router_features: int = 4,
+        copy_offset_corruption: float = 0.0,
+        copy_offset_max: int = 4,
     ):
         super().__init__()
         self.hidden = hidden
@@ -139,6 +142,9 @@ class BinaryLM(nn.Module):
         self.use_shared_address = use_shared_address
         self.shared_config = dict(shared_config) if shared_config else {}
         self.address_router = None
+        self.router_features = router_features
+        self.copy_offset_corruption = copy_offset_corruption
+        self.copy_offset_max = copy_offset_max
 
         with torch.random.fork_rng():
             torch.manual_seed(seed)
@@ -193,7 +199,7 @@ class BinaryLM(nn.Module):
             else:
                 self.shared_head = None
             if use_address_router and use_copy_attention and use_shared_address:
-                self.address_router = nn.Linear(hidden + 2, 1)
+                self.address_router = nn.Linear(hidden + router_features, 1)
                 nn.init.zeros_(self.address_router.weight)
                 nn.init.constant_(self.address_router.bias, 4.0)
 
@@ -208,6 +214,13 @@ class BinaryLM(nn.Module):
         pos_vector = any("copy_pos_vec" in k for k in state_dict)
         use_shared = any(k.startswith("shared_head.") for k in state_dict)
         use_router = any(k.startswith("address_router.") for k in state_dict)
+        router_features = 4
+        if use_router:
+            hidden_dim = state_dict.get("gru.weight_ih_l0")
+            hidden_dim = int(hidden_dim.shape[0] // 3) if hidden_dim is not None else 48
+            router_features = int(
+                state_dict["address_router.weight"].shape[1] - hidden_dim
+            )
         shared_config = kwargs.pop("shared_config", None)
         if use_shared and not shared_config:
             raise ValueError(
@@ -223,6 +236,7 @@ class BinaryLM(nn.Module):
             use_shared_address=use_shared,
             shared_config=shared_config,
             use_address_router=use_router,
+            router_features=router_features,
             **kwargs,
         )
         if contextual and "copy_ctx_pre_flag" not in state_dict:
@@ -235,6 +249,23 @@ class BinaryLM(nn.Module):
             state_dict["shared_head.window_gate"] = torch.tensor(1.0)
         model.load_state_dict(state_dict)
         return model
+
+    def _maybe_corrupt_position(self, pos: Tensor) -> Tensor:
+        if (
+            self.training
+            and self.copy_offset_corruption > 0
+            and torch.rand(1, device=pos.device).item() < self.copy_offset_corruption
+        ):
+            shift = int(
+                torch.randint(
+                    -self.copy_offset_max,
+                    self.copy_offset_max + 1,
+                    (1,),
+                    device=pos.device,
+                ).item()
+            )
+            pos = torch.roll(pos, shifts=shift, dims=0)
+        return pos
 
     def _counterfactual_prior(self, z: Tensor, h0: Tensor) -> Tensor:
         """GRU update with zero sensory input, using the actual previous state.
@@ -325,17 +356,19 @@ class BinaryLM(nn.Module):
                 # unfold appends the window dimension: (B,T,H,W) -> (B,T,W,H)
                 keys = self.copy_ctx_key(ctx)  # (B,T,W,K)
                 if self.copy_pos_vector:
-                    scores = torch.einsum(
-                        "btk,btwk->btw", q, keys + self.copy_pos_vec
-                    )
+                    pos = self._maybe_corrupt_position(self.copy_pos_vec)
+                    scores = torch.einsum("btk,btwk->btw", q, keys + pos)
                 else:
                     scores = torch.einsum("btk,btwk->btw", q, keys)
                 scores = scores / (self.copy_dim ** 0.5)
                 if not self.copy_pos_vector:
-                    scores = scores + self.copy_pos_bias
+                    scores = scores + self._maybe_corrupt_position(
+                        self.copy_pos_bias
+                    )
             else:
                 qk = (q * self.copy_key).sum(-1)  # (B,T)
-                qp = torch.einsum("btk,nk->btn", q, self.copy_pos)
+                pos = self._maybe_corrupt_position(self.copy_pos)
+                qp = torch.einsum("btk,nk->btn", q, pos)
                 scores = qk[:, :, None] * values + qp
             attn = torch.softmax(scores, dim=-1)
             copied = (attn * values).sum(-1)  # (B,T)
@@ -382,8 +415,11 @@ class BinaryLM(nn.Module):
                 -1, keepdim=True
             )
             mx = shared_attn.max(-1, keepdim=True).values
+            feats = [z, mx, ent]
+            if self.router_features >= 4:
+                feats.extend([copy_logit.unsqueeze(-1), shared_logit.unsqueeze(-1)])
             copy_scale = torch.sigmoid(
-                self.address_router(torch.cat([z, mx, ent], dim=-1))
+                self.address_router(torch.cat(feats, dim=-1))
             ).squeeze(-1)
             logits = logits + copy_scale * copy_logit + shared_logit
         else:

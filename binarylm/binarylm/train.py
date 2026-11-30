@@ -61,6 +61,9 @@ class TrainConfig:
     copy_pos_vector: bool = False
     use_shared_address: bool = False
     use_address_router: bool = False
+    router_features: int = 4
+    copy_offset_corruption: float = 0.0
+    copy_offset_max: int = 4
     shared_views: str = "h"
     shared_window_bits: str = "12"
     shared_dim: int = 8
@@ -168,6 +171,9 @@ class Trainer:
             use_shared_address=cfg.use_shared_address,
             shared_config=shared_config if cfg.use_shared_address else None,
             use_address_router=cfg.use_address_router,
+            router_features=cfg.router_features,
+            copy_offset_corruption=cfg.copy_offset_corruption,
+            copy_offset_max=cfg.copy_offset_max,
         ).to(self.device)
         self.opt = torch.optim.AdamW(
             self.model.parameters(),
@@ -645,6 +651,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--copy-pos-vector", action="store_true")
     ap.add_argument("--shared-address", action="store_true")
     ap.add_argument("--address-router", action="store_true")
+    ap.add_argument("--router-features", type=int, default=4)
+    ap.add_argument("--copy-offset-corruption", type=float, default=0.0)
+    ap.add_argument("--copy-offset-max", type=int, default=4)
     ap.add_argument("--shared-views", default="h",
                     help="comma list: h,window,banks,innovation")
     ap.add_argument("--shared-window-bits", default="12",
@@ -705,6 +714,9 @@ def main(argv: list[str] | None = None) -> int:
         copy_pos_vector=args.copy_pos_vector,
         use_shared_address=args.shared_address,
         use_address_router=args.address_router,
+        router_features=args.router_features,
+        copy_offset_corruption=args.copy_offset_corruption,
+        copy_offset_max=args.copy_offset_max,
         shared_views=args.shared_views,
         shared_window_bits=args.shared_window_bits,
         shared_dim=args.shared_dim,
