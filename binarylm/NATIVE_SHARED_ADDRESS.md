@@ -25,6 +25,7 @@ Full-motif advantage / induction (bits 1–7) / source attention same − differ
 | `h` + window + banks, protected + per-bank | 0.044 / 0.050 / 0.202 | 0.034 / 0.038 / 0.185 | 0.027 / 0.031 / 0.173 |
 | Dual + confidence router | 0.094 / 0.098 / 0.222 | 0.013 / 0.016 / 0.204 | 0.012 / 0.018 / 0.189 |
 | Window + bank differences, protected | 0.046 / 0.054 / 0.224 | 0.036 / 0.042 / 0.206 | 0.028 / 0.034 / 0.192 |
+| Dual + offset corruption + router | **0.071 / 0.074 / 0.265** | **0.037 / 0.041 / 0.242** | **0.030 / 0.035 / 0.223** |
 
 ## Findings
 
@@ -106,6 +107,31 @@ Full-motif advantage / induction (bits 1–7) / source attention same − differ
    harmful gap-9 one, because the shared head is confident in both. This is a
    confident mistake; the next gate needs positional uncertainty, not attention
    confidence.
+
+## Calibration and abstention
+
+Target-position BPB / accuracy / mean confidence / fraction > 0.75 confidence:
+
+| Arm | Gap 4 | Gap 9 | Gap 12 |
+| --- | --- | --- | --- |
+| Dual | 0.632 / 0.651 / 0.586 / 0.025 | 0.700 / 0.505 / 0.573 / 0.007 | 0.700 / 0.512 / 0.577 / 0.005 |
+| Dual + confidence router | 0.629 / 0.652 / 0.587 / 0.029 | 0.700 / 0.505 / 0.570 / 0.010 | 0.693 / 0.527 / 0.570 / 0.007 |
+| Dual + offset corruption + router | 0.659 / 0.593 / 0.605 / 0.047 | 0.694 / 0.526 / 0.606 / 0.021 | 0.693 / 0.523 / 0.608 / 0.016 |
+
+Offset corruption is the first native intervention that repairs the gap-9
+arbitration collapse: full advantage rises from 0.011 (dual) to 0.037, matching
+the shared-only arm, while gap-4 full remains 0.071 and gap-12 full remains
+0.030. It dominates shared-only at short range and matches it at gap 9. This
+confirms the standalone offset-corruption result natively.
+
+The native dual and router are **cautious rather than calibrated**. Only 1–3%
+of target predictions exceed 75% confidence; mean confidence is 0.57–0.59 even
+when accuracy is 0.65. At gap 9 accuracy is chance (0.505) and BPB is 0.700,
+slightly worse than the 0.693 random baseline. Offset corruption raises confidence slightly (0.605 at gap 4, 0.606 at gap 9)
+and the high-confidence fraction from 1% to 2–5%, but gap-9 BPB remains 0.694
+and accuracy 0.526. The model has a relative same-versus-different edge, not
+absolute predictive strength. This is the same failure mode as the standalone
+v1.14 router: arbitration improves, calibration does not.
 
 ## Consequence
 
