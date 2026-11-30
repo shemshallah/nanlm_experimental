@@ -27,6 +27,7 @@ def main() -> int:
     ap.add_argument("--bytes", type=int, default=32)
     ap.add_argument("--top-p", type=float, default=0.8)
     ap.add_argument("--rep-penalty", type=float, default=1.0)
+    ap.add_argument("--no-repeat-ngram", type=int, default=0)
     ap.add_argument("--vocab-pools", type=Path, default=Path("artifacts/corpora/pools.pkl"))
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -57,6 +58,7 @@ def main() -> int:
                         top_p=args.top_p,
                         temperature=temp,
                         rep_penalty=args.rep_penalty,
+                        no_repeat_ngram=args.no_repeat_ngram,
                         seed=seed,
                         device=device,
                     )
