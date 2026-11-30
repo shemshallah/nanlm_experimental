@@ -254,6 +254,29 @@ See [`RESULTS_v1.4.md`](RESULTS_v1.4.md).
 
 ---
 
+## v1.5 — first-bit retrieval and read gates
+
+The retrieval fine-tune was **3,814 updates**, not 1,908:
+`1B / (4,096 × 64) = 3,814.7`. The 1,908 figure belongs to the 128-bit
+`run_v12_1b_hd` (`1B / (4,096 × 128) = 1,907.3`). No hidden gradient
+accumulation.
+
+The first-bit metric separates memory from local continuation. At the
+38,146-update checkpoint, an 8-bit motif has a gap-0 first-bit advantage of
+**+0.202**, but at gap 1 it is **−0.092** and at gap 2 **−0.156**. The
+retrieval curriculum and the independent read-gate arm produce small
+full-motif effects at gaps 1–4, but no first-bit advantage with a confidence
+interval excluding zero.
+
+A separate read gate (12,577 parameters) stayed 0.84–0.88 open and did not
+become selective. The gate-L1 persistence arm raised half-lives to 131–1,490
+bits but collapsed effective rank to 1.1–2.6 and did not improve retrieval.
+
+**The next mechanism must decide when to write, what to write, and when to
+read — not merely how slowly to leak.** See [`RESULTS_v1.5.md`](RESULTS_v1.5.md).
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
