@@ -30,6 +30,8 @@ def main() -> int:
     ap.add_argument("--v2", action="store_true", help="relational v1.2 mixture (45%% noise, 10%% relational)")
     ap.add_argument("--relational-weight", type=float, default=None,
                     help="override relational block share; noise stays 50%% and other layers scale")
+    ap.add_argument("--noise-weight", type=float, default=None,
+                    help="override noise block share and rescale the other layers")
     ap.add_argument("--shuffled", action="store_true", help="destroy relationships while preserving type/length statistics")
     ap.add_argument("--name", type=str, default=None)
     ap.add_argument("--seed", type=int, default=None)
@@ -61,6 +63,18 @@ def main() -> int:
     if args.seed is not None:
         cfg.seed = int(args.seed)
     cfg.bits = bits
+    if args.noise_weight is not None:
+        n = float(args.noise_weight)
+        w = dict(cfg.layer_weights)
+        old = w.get("noise", 0.0)
+        if old >= 1.0:
+            raise SystemExit("noise weight cannot be replaced in a pure-noise corpus")
+        scale = (1.0 - n) / (1.0 - old)
+        for k in w:
+            if k != "noise":
+                w[k] *= scale
+        w["noise"] = n
+        cfg.layer_weights = w
     if args.relational_weight is not None:
         r = float(args.relational_weight)
         w = dict(cfg.layer_weights)

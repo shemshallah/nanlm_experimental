@@ -50,6 +50,7 @@ def decode_bytes(
     top_p: float = 0.9,
     temperature: float = 0.8,
     rep_penalty: float = 0.0,
+    no_repeat_ngram: int = 0,
     ascii_only: bool = True,
     seed: int = 1,
     device: torch.device,
@@ -85,6 +86,20 @@ def decode_bytes(
                 recent_t = torch.tensor(recent, device=device)
                 hit = (candidates[:, None] == recent_t[None, :]).any(-1)
                 score = score - rep_penalty * hit.float()
+            if no_repeat_ngram > 1 and len(b["out"]) >= no_repeat_ngram - 1:
+                out = b["out"]
+                grams = {
+                    tuple(out[i : i + no_repeat_ngram])
+                    for i in range(len(out) - no_repeat_ngram + 1)
+                }
+                ctx = tuple(out[-(no_repeat_ngram - 1) :])
+                cand_list = candidates.cpu().tolist()
+                blocked = torch.tensor(
+                    [(ctx + (c,)) in grams for c in cand_list],
+                    device=device,
+                    dtype=torch.bool,
+                )
+                score = score.masked_fill(blocked, -1e9)
             for j in range(8):
                 p = torch.sigmoid(lg / max(1e-3, temperature)).clamp(1e-6, 1 - 1e-6)
                 bit = bits[:, j]
@@ -172,6 +187,7 @@ def main() -> int:
     ap.add_argument("--top-p", type=float, default=0.9)
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--rep-penalty", type=float, default=0.0)
+    ap.add_argument("--no-repeat-ngram", type=int, default=0)
     ap.add_argument("--ascii", action="store_true", default=True)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", type=Path, required=True)
@@ -188,6 +204,7 @@ def main() -> int:
         top_p=args.top_p,
         temperature=args.temperature,
         rep_penalty=args.rep_penalty,
+        no_repeat_ngram=args.no_repeat_ngram,
         ascii_only=args.ascii,
         seed=args.seed,
         device=device,
@@ -200,6 +217,7 @@ def main() -> int:
         "top_p": args.top_p,
         "temperature": args.temperature,
         "rep_penalty": args.rep_penalty,
+        "no_repeat_ngram": args.no_repeat_ngram,
         "seed": args.seed,
         "sample": text,
     }
