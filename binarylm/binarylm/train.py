@@ -77,6 +77,7 @@ class TrainConfig:
     shared_bank_mode: str = "raw"
     shared_scale_space: bool = False
     shared_scale_combine: str = "router"
+    shared_readout: str = "attention"
     shared_window_dropout: float = 0.0
     shared_view_gate: bool = False
     shared_steps: int = 1
@@ -149,6 +150,7 @@ class Trainer:
             "bank_mode": cfg.shared_bank_mode,
             "scale_space": cfg.shared_scale_space,
             "scale_combine": cfg.shared_scale_combine,
+            "readout": cfg.shared_readout,
             "window_dropout": cfg.shared_window_dropout,
             "view_gate": cfg.shared_view_gate,
             "steps": cfg.shared_steps,
@@ -654,6 +656,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shared-bank-mode", default="raw", choices=["raw", "per_bank"])
     ap.add_argument("--shared-scale-space", action="store_true")
     ap.add_argument("--shared-scale-combine", default="router", choices=["router", "max"])
+    ap.add_argument("--shared-readout", default="attention", choices=["attention", "quadratic"])
     ap.add_argument("--shared-window-dropout", type=float, default=0.0)
     ap.add_argument("--shared-view-gate", action="store_true")
     ap.add_argument("--shared-steps", type=int, default=1)
@@ -710,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
         shared_bank_mode=args.shared_bank_mode,
         shared_scale_space=args.shared_scale_space,
         shared_scale_combine=args.shared_scale_combine,
+        shared_readout=args.shared_readout,
         shared_window_dropout=args.shared_window_dropout,
         shared_view_gate=args.shared_view_gate,
         shared_steps=args.shared_steps,

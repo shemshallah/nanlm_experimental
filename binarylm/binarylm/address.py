@@ -39,6 +39,7 @@ class SharedAddressConfig:
     bank_mode: str = "raw"  # raw | per_bank
     scale_space: bool = False
     scale_combine: str = "router"  # router | max
+    readout: str = "attention"  # attention | quadratic
     window_dropout: float = 0.0
     view_gate: bool = False
     steps: int = 1
@@ -69,6 +70,7 @@ class SharedAddressConfig:
             bank_mode=self.bank_mode if self.bank_mode in {"raw", "per_bank"} else "raw",
             scale_space=bool(self.scale_space),
             scale_combine=self.scale_combine if self.scale_combine in {"router", "max"} else "router",
+            readout=self.readout if self.readout in {"attention", "quadratic"} else "attention",
             window_dropout=min(1.0, max(0.0, float(self.window_dropout))),
             view_gate=bool(self.view_gate),
             steps=max(1, int(self.steps)),
@@ -94,6 +96,7 @@ class SharedAddressConfig:
             "bank_mode": self.bank_mode,
             "scale_space": self.scale_space,
             "scale_combine": self.scale_combine,
+            "readout": self.readout,
             "window_dropout": self.window_dropout,
             "view_gate": self.view_gate,
             "steps": self.steps,
@@ -136,6 +139,7 @@ class SharedAddressHead(nn.Module):
         self.bank_mode = cfg.bank_mode
         self.scale_space = bool(cfg.scale_space and "window" in self.views)
         self.scale_combine = cfg.scale_combine
+        self.readout = cfg.readout
         self.steps = cfg.steps
         self.window_dropout = cfg.window_dropout
         self.view_gate = cfg.view_gate
@@ -223,6 +227,9 @@ class SharedAddressHead(nn.Module):
         nn.init.constant_(self.gate.bias, 2.0)
 
         self.step_dir = nn.Parameter(torch.zeros(cfg.dim))
+        if self.readout == "quadratic":
+            self.quad_out = nn.Linear(cfg.dim, 1, bias=False)
+            nn.init.normal_(self.quad_out.weight, std=0.1)
         self.gain = nn.Parameter(torch.tensor(cfg.residual_gain))
 
     def _view_dim(self, views: tuple[str, ...]) -> int:
@@ -427,7 +434,12 @@ class SharedAddressHead(nn.Module):
             if lag is not None:
                 scores = scores + lag
             attn = torch.softmax(scores, dim=-1)
-            copied = (attn * values).sum(-1)
+            if self.readout == "quadratic":
+                M = torch.einsum("btw,btwd,btwe->btde", values, k_win, k_win)
+                r = torch.einsum("btde,bte->btd", M, q)
+                copied = self.quad_out(r).squeeze(-1)
+            else:
+                copied = (attn * values).sum(-1)
             if step + 1 < self.steps:
                 q = F.normalize(
                     q + copied.unsqueeze(-1) * self.step_dir, dim=-1
