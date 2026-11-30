@@ -28,6 +28,10 @@ def main() -> int:
     ap.add_argument("--rebuild-pools", action="store_true")
     ap.add_argument("--probe", action="store_true")
     ap.add_argument("--v2", action="store_true", help="relational v1.2 mixture (45%% noise, 10%% relational)")
+    ap.add_argument("--relational-weight", type=float, default=None,
+                    help="override relational block share; noise stays 50%% and other layers scale")
+    ap.add_argument("--shuffled", action="store_true", help="destroy relationships while preserving type/length statistics")
+    ap.add_argument("--name", type=str, default=None)
     args = ap.parse_args()
 
     t0 = time.time()
@@ -54,6 +58,21 @@ def main() -> int:
     base = CUMULATIVE_V2 if args.v2 else CumulativeConfig()
     cfg = CumulativeConfig(**asdict(base))
     cfg.bits = bits
+    if args.relational_weight is not None:
+        r = float(args.relational_weight)
+        w = dict(cfg.layer_weights)
+        w["noise"] = 0.50
+        w["relational"] = r
+        others = [k for k in w if k not in ("noise", "relational")]
+        other_sum = max(0.0, 0.50 - r)
+        base_other = sum(w[k] for k in others)
+        for k in others:
+            w[k] = w[k] / base_other * other_sum if base_other > 0 else 0.0
+        cfg.layer_weights = w
+    if args.shuffled:
+        cfg.relational_shuffle = True
+    if args.name:
+        cfg.name = args.name
     cfg.validate()
     print(f"[cum] train {bits / 1e9:.4f}B bits", flush=True)
     train = build_cumulative(

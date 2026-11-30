@@ -108,6 +108,7 @@ class CumulativeConfig:
     recurring_mutation_prob: float = 0.20
     recurring_band_weights: tuple[float, ...] = (0.30, 0.25, 0.20, 0.15, 0.10)
     long_range_bands: tuple[tuple[int, int], ...] = DEFAULT_BANDS
+    relational_shuffle: bool = False
 
     def validate(self) -> None:
         if self.bits % 8:
@@ -321,6 +322,12 @@ def _recurring_unit(
     return np.concatenate(parts), payload, "recurring", band_idx
 
 
+def _resize_bits(bits: np.ndarray, n: int) -> np.ndarray:
+    if bits.size >= n:
+        return bits[:n].copy()
+    return np.tile(bits, (n + bits.size - 1) // bits.size)[:n].copy()
+
+
 def _relational_unit(
     rng: np.random.Generator,
     cfg: CumulativeConfig,
@@ -349,12 +356,21 @@ def _relational_unit(
                 k = int(rng.integers(1, 5))
                 pos = rng.integers(0, second.size, size=k)
                 second[pos] ^= 1
+        if cfg.relational_shuffle:
+            # Same length and same marginal motif distribution, but not the
+            # transformation of this prefix.
+            second = _resize_bits(_motif_bits(rng, cfg, pools), second.size)
         parts = [motif, gap(), second]
         return np.concatenate(parts), int(motif.size + second.size), kind, band_idx
     if kind == "composition":
         a = _motif_bits(rng, cfg, pools)
         b = _motif_bits(rng, cfg, pools)
         combo = np.concatenate([a, b])
+        if cfg.relational_shuffle:
+            combo = np.concatenate([
+                _resize_bits(_motif_bits(rng, cfg, pools), a.size),
+                _resize_bits(_motif_bits(rng, cfg, pools), b.size),
+            ])
         parts = [a, gap(), b, gap(), combo]
         return np.concatenate(parts), int(a.size + b.size + combo.size), kind, band_idx
     if kind == "passage":
@@ -366,6 +382,8 @@ def _relational_unit(
         else:
             i, j = rng.choice(len(sents), size=2, replace=False)
             a, b = sents[int(i)], sents[int(j)]
+        if cfg.relational_shuffle and pools.get("sentences"):
+            b = pools["sentences"][int(rng.integers(len(pools["sentences"])))]
         ab = encode_bits(a)
         bb = encode_bits(b)
         parts = [ab, gap(), bb]
@@ -375,6 +393,10 @@ def _relational_unit(
     wb = _word_bits(word, pools, _WORKER["cache"])
     parts_bits = [_part_bits(p, _WORKER["part_cache"]) for p in _word_parts(word, pools)]
     sb = np.concatenate(parts_bits) if parts_bits else wb
+    if cfg.relational_shuffle:
+        other = pools["words"][int(rng.integers(len(pools["words"])))]
+        ob = [_part_bits(p, _WORKER["part_cache"]) for p in _word_parts(other, pools)]
+        sb = _resize_bits(np.concatenate(ob) if ob else _word_bits(other, pools, _WORKER["cache"]), sb.size)
     parts = [wb, gap(), sb]
     return np.concatenate(parts), int(wb.size + sb.size), kind, band_idx
 
