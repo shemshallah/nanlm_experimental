@@ -74,6 +74,8 @@ class TrainConfig:
     shared_expand_dim: int = 0
     shared_topk: int = 0
     shared_transforms: bool = False
+    shared_bank_mode: str = "raw"
+    shared_scale_space: bool = False
     shared_steps: int = 1
     shared_gain: float = 0.0
     fresh_optimizer: bool = False
@@ -141,6 +143,8 @@ class Trainer:
             "expand_dim": cfg.shared_expand_dim,
             "topk": cfg.shared_topk,
             "transforms": cfg.shared_transforms,
+            "bank_mode": cfg.shared_bank_mode,
+            "scale_space": cfg.shared_scale_space,
             "steps": cfg.shared_steps,
             "residual_gain": cfg.shared_gain,
         }
@@ -641,6 +645,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shared-expand-dim", type=int, default=0)
     ap.add_argument("--shared-topk", type=int, default=0)
     ap.add_argument("--shared-transforms", action="store_true")
+    ap.add_argument("--shared-bank-mode", default="raw", choices=["raw", "per_bank"])
+    ap.add_argument("--shared-scale-space", action="store_true")
     ap.add_argument("--shared-steps", type=int, default=1)
     ap.add_argument("--shared-gain", type=float, default=0.0)
     ap.add_argument("--fresh-optimizer", action="store_true")
@@ -692,6 +698,8 @@ def main(argv: list[str] | None = None) -> int:
         shared_expand_dim=args.shared_expand_dim,
         shared_topk=args.shared_topk,
         shared_transforms=args.shared_transforms,
+        shared_bank_mode=args.shared_bank_mode,
+        shared_scale_space=args.shared_scale_space,
         shared_steps=args.shared_steps,
         shared_gain=args.shared_gain,
         fresh_optimizer=args.fresh_optimizer,

@@ -36,6 +36,8 @@ class SharedAddressConfig:
     expand_dim: int = 0
     topk: int = 0
     transforms: bool = False
+    bank_mode: str = "raw"  # raw | per_bank
+    scale_space: bool = False
     steps: int = 1
     residual_gain: float = 0.0
 
@@ -61,6 +63,8 @@ class SharedAddressConfig:
             expand_dim=max(0, int(self.expand_dim)),
             topk=max(0, int(self.topk)),
             transforms=bool(self.transforms),
+            bank_mode=self.bank_mode if self.bank_mode in {"raw", "per_bank"} else "raw",
+            scale_space=bool(self.scale_space),
             steps=max(1, int(self.steps)),
             residual_gain=float(self.residual_gain),
         )
@@ -81,6 +85,8 @@ class SharedAddressConfig:
             "expand_dim": self.expand_dim,
             "topk": self.topk,
             "transforms": self.transforms,
+            "bank_mode": self.bank_mode,
+            "scale_space": self.scale_space,
             "steps": self.steps,
             "residual_gain": self.residual_gain,
         }
@@ -89,8 +95,12 @@ class SharedAddressConfig:
 def _orthogonal_(linear: nn.Linear) -> None:
     with torch.no_grad():
         rows, cols = linear.weight.shape
-        q, _ = torch.linalg.qr(torch.randn(cols, rows))
-        linear.weight.copy_(q.T)
+        if cols >= rows:
+            q, _ = torch.linalg.qr(torch.randn(cols, rows))
+            linear.weight.copy_(q.T)
+        else:
+            q, _ = torch.linalg.qr(torch.randn(rows, cols))
+            linear.weight.copy_(q)
 
 
 class SharedAddressHead(nn.Module):
@@ -114,10 +124,23 @@ class SharedAddressHead(nn.Module):
         self.views = cfg.views
         self.window_bits = cfg.window_bits
         self.transforms = cfg.transforms
+        self.bank_mode = cfg.bank_mode
+        self.scale_space = bool(cfg.scale_space and "window" in self.views)
         self.steps = cfg.steps
+        self.context_views = (
+            tuple(v for v in self.views if v != "window")
+            if self.scale_space
+            else self.views
+        )
 
-        self.in_dim = self._view_dim()
-        self.input_norm = nn.LayerNorm(self.in_dim) if cfg.layernorm else nn.Identity()
+        self.in_dim = self._view_dim(self.context_views)
+        self.input_norm = (
+            nn.LayerNorm(self.in_dim)
+            if cfg.layernorm and self.in_dim > 0
+            else nn.Identity()
+        )
+        if cfg.center:
+            self.register_buffer("key_mean", torch.zeros(cfg.dim))
         if cfg.whiten:
             self.register_buffer("key_var", torch.ones(cfg.dim))
         if cfg.expand_dim:
@@ -126,16 +149,40 @@ class SharedAddressHead(nn.Module):
             r = r / math.sqrt(self.in_dim)
             self.register_buffer("expand", r)
         proj_in = cfg.expand_dim or self.in_dim
-        self.q_proj = nn.Linear(proj_in, cfg.dim, bias=False)
+        self.q_proj = (
+            nn.Linear(proj_in, cfg.dim, bias=False) if self.in_dim > 0 else None
+        )
         self.k_proj = (
             nn.Linear(proj_in, cfg.dim, bias=False)
-            if cfg.independent_qk
+            if self.in_dim > 0 and cfg.independent_qk
             else self.q_proj
         )
-        if cfg.orth_init:
+        if cfg.orth_init and self.q_proj is not None:
             _orthogonal_(self.q_proj)
             if cfg.independent_qk:
                 _orthogonal_(self.k_proj)
+        if self.scale_space:
+            mult = 4 if self.transforms else 1
+            self.scale_projs = nn.ModuleList(
+                [
+                    nn.Linear(m * mult, cfg.dim, bias=False)
+                    for m in self.window_bits
+                ]
+            )
+            if cfg.orth_init:
+                for proj in self.scale_projs:
+                    _orthogonal_(proj)
+            n_comp = len(self.window_bits) + (1 if self.in_dim > 0 else 0)
+            self.scale_router = nn.Linear(hidden, n_comp)
+            nn.init.zeros_(self.scale_router.weight)
+            nn.init.zeros_(self.scale_router.bias)
+        if "banks" in self.context_views and self.bank_mode == "per_bank":
+            self.bank_projs = nn.ModuleList(
+                [nn.Linear(self.bank_dim, cfg.dim, bias=False) for _ in range(self.n_banks)]
+            )
+            if cfg.orth_init:
+                for proj in self.bank_projs:
+                    _orthogonal_(proj)
         self.log_tau = nn.Parameter(torch.zeros(1))
 
         if cfg.lag == "fourier":
@@ -154,13 +201,17 @@ class SharedAddressHead(nn.Module):
         self.step_dir = nn.Parameter(torch.zeros(cfg.dim))
         self.gain = nn.Parameter(torch.tensor(cfg.residual_gain))
 
-    def _view_dim(self) -> int:
+    def _view_dim(self, views: tuple[str, ...]) -> int:
         total = 0
-        for view in self.views:
+        for view in views:
             if view == "h":
                 total += self.hidden
             elif view == "banks":
-                total += self.n_banks * self.bank_dim
+                total += (
+                    self.n_banks * self.cfg.dim
+                    if self.bank_mode == "per_bank"
+                    else self.n_banks * self.bank_dim
+                )
             elif view == "innovation":
                 total += self.hidden
             elif view == "window":
@@ -182,18 +233,36 @@ class SharedAddressHead(nn.Module):
                 parts.append(w)
         return torch.cat(parts, dim=-1)
 
-    def _views(self, x: Tensor, z: Tensor, banks: Tensor) -> Tensor:
+    def _views(
+        self,
+        x: Tensor,
+        z: Tensor,
+        banks: Tensor,
+        innovation: Tensor | None = None,
+    ) -> Tensor:
         parts = []
-        if "h" in self.views:
+        if "h" in self.context_views:
             parts.append(z)
-        if "window" in self.views:
+        if "window" in self.context_views:
             parts.append(self._window_view(x))
-        if "banks" in self.views:
-            b = banks.permute(1, 2, 0, 3).reshape(x.shape[0], x.shape[1], -1)
+        if "banks" in self.context_views:
+            b = banks.permute(1, 2, 0, 3)  # (B,T,n_banks,D)
+            if self.bank_mode == "per_bank":
+                b = torch.cat(
+                    [
+                        F.normalize(self.bank_projs[i](b[:, :, i]), dim=-1)
+                        for i in range(self.n_banks)
+                    ],
+                    dim=-1,
+                )
+            else:
+                b = b.reshape(x.shape[0], x.shape[1], -1)
             parts.append(b)
-        if "innovation" in self.views:
-            prev = torch.cat([torch.zeros_like(z[:, :1]), z[:, :-1]], dim=1)
-            parts.append(z - prev)
+        if "innovation" in self.context_views:
+            if innovation is None:
+                prev = torch.cat([torch.zeros_like(z[:, :1]), z[:, :-1]], dim=1)
+                innovation = z - prev
+            parts.append(innovation)
         return torch.cat(parts, dim=-1)
 
     @staticmethod
@@ -216,8 +285,13 @@ class SharedAddressHead(nn.Module):
         v = self._features(v)
         proj = self.k_proj if key else self.q_proj
         h = proj(v)
-        if self.cfg.center:
-            h = h - h.mean(dim=1, keepdim=True)
+        if hasattr(self, "key_mean"):
+            if self.training:
+                with torch.no_grad():
+                    self.key_mean.mul_(0.99).add_(
+                        h.detach().mean(dim=(0, 1)), alpha=0.01
+                    )
+            h = h - self.key_mean
         if hasattr(self, "key_var"):
             if self.training:
                 with torch.no_grad():
@@ -237,8 +311,69 @@ class SharedAddressHead(nn.Module):
             return (self.lag_amp[:, None] * torch.cos(phase)).sum(0)
         return None
 
-    def forward(self, x: Tensor, z: Tensor, banks: Tensor):
-        views = self._views(x, z, banks)
+    def _window_scale(self, x: Tensor, m: int) -> Tensor:
+        w = F.pad(x, (m - 1, 0)).unfold(1, m, 1)
+        if self.transforms:
+            w = torch.cat([w, w.flip(-1), -w, -w.flip(-1)], dim=-1)
+        return w
+
+    def _key_window(self, k: Tensor) -> Tensor:
+        k_pad = F.pad(k, (0, 0, self.window - 1, 0))
+        return k_pad.unfold(1, self.window, 1).permute(0, 1, 3, 2)
+
+    def _forward_scale(
+        self,
+        x: Tensor,
+        z: Tensor,
+        banks: Tensor,
+        innovation: Tensor | None,
+    ):
+        values = F.pad(x, (self.window - 1, 0)).unfold(1, self.window, 1)
+        tau = torch.exp(self.log_tau).clamp(0.1, 20.0)
+        scores_list = []
+        if self.in_dim > 0:
+            ctx = self._views(x, z, banks, innovation)
+            q_c = self._project(ctx, key=False)
+            k_c = self._project(self._shift_right(ctx), key=True)
+            scores_list.append(
+                torch.einsum("btd,btwd->btw", q_c, self._key_window(k_c)) * tau
+            )
+        for m, proj in zip(self.window_bits, self.scale_projs):
+            w = self._window_scale(x, m)
+            q_m = F.normalize(proj(w), dim=-1)
+            k_m = F.normalize(proj(self._shift_right(w)), dim=-1)
+            scores_list.append(
+                torch.einsum("btd,btwd->btw", q_m, self._key_window(k_m)) * tau
+            )
+        pi = torch.softmax(self.scale_router(z), dim=-1)
+        scores = torch.zeros_like(scores_list[0])
+        for c, sc in enumerate(scores_list):
+            scores = scores + pi[..., c : c + 1] * sc
+        lag = self._lag_bias(x.device, x.dtype)
+        if lag is not None:
+            scores = scores + lag
+        attn = torch.softmax(scores, dim=-1)
+        copied = (attn * values).sum(-1)
+        if self.cfg.gate == "confidence":
+            ent = -(attn.clamp_min(1e-9).log() * attn).sum(-1, keepdim=True)
+            mx = scores.max(-1, keepdim=True).values
+            gate_in = torch.cat([z, mx, ent], dim=-1)
+        else:
+            gate_in = z
+        gate = torch.sigmoid(self.gate(gate_in)).squeeze(-1)
+        residual = self.gain * gate * copied
+        return residual, attn
+
+    def forward(
+        self,
+        x: Tensor,
+        z: Tensor,
+        banks: Tensor,
+        innovation: Tensor | None = None,
+    ):
+        if self.scale_space:
+            return self._forward_scale(x, z, banks, innovation)
+        views = self._views(x, z, banks, innovation)
         q = self._project(views, key=False)
         k = self._project(self._shift_right(views), key=True)
         values = F.pad(x, (self.window - 1, 0)).unfold(1, self.window, 1)

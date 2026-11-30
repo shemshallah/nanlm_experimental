@@ -224,6 +224,23 @@ class BinaryLM(nn.Module):
         model.load_state_dict(state_dict)
         return model
 
+    def _counterfactual_prior(self, z: Tensor, h0: Tensor) -> Tensor:
+        """GRU update with zero sensory input, using the actual previous state.
+
+        This is the counterfactual trajectory the field would have followed
+        without the observed bit.  It is parallel over time because each prior
+        state depends only on the actual previous state.
+        """
+        h_prev = torch.cat([h0.permute(1, 0, 2), z[:, :-1]], dim=1)
+        gh = h_prev @ self.gru.weight_hh_l0.t() + self.gru.bias_hh_l0
+        gi = self.gru.bias_ih_l0
+        ir, iz, inn = gi.chunk(3)
+        hr, hz, hn = gh.chunk(3, dim=-1)
+        r = torch.sigmoid(ir + hr)
+        zg = torch.sigmoid(iz + hz)
+        n = torch.tanh(inn + r * hn)
+        return (1.0 - zg) * n + zg * h_prev
+
     # ------------------------------------------------------------------
     # state helpers
     # ------------------------------------------------------------------
@@ -335,8 +352,11 @@ class BinaryLM(nn.Module):
             logits = logits + copy_logit
         shared_attn = None
         if self.shared_head is not None:
+            innovation = None
+            if "innovation" in self.shared_head.views:
+                innovation = z - self._counterfactual_prior(z, state.h)
             shared_logit, shared_attn = self.shared_head(
-                x, z, torch.stack(bank_outputs, dim=0)
+                x, z, torch.stack(bank_outputs, dim=0), innovation=innovation
             )
             logits = logits + shared_logit
         new_state = State(h, torch.stack(bank_states, dim=0))
