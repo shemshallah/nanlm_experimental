@@ -69,6 +69,7 @@ class TrainConfig:
     delta_window: int = 12
     delta_gain: float = 0.01
     delta_eta: float = 0.1
+    delta_address: str = "linear"
     shared_views: str = "h"
     shared_window_bits: str = "12"
     shared_dim: int = 8
@@ -185,6 +186,7 @@ class Trainer:
                 "window": cfg.delta_window,
                 "gain": cfg.delta_gain,
                 "eta": cfg.delta_eta,
+                "address": cfg.delta_address,
             }
             if cfg.use_delta_memory
             else None,
@@ -679,6 +681,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--delta-window", type=int, default=12)
     ap.add_argument("--delta-gain", type=float, default=0.01)
     ap.add_argument("--delta-eta", type=float, default=0.1)
+    ap.add_argument("--delta-address", default="linear", choices=["linear", "codebook"])
     ap.add_argument("--shared-views", default="h",
                     help="comma list: h,window,banks,innovation")
     ap.add_argument("--shared-window-bits", default="12",
@@ -747,6 +750,7 @@ def main(argv: list[str] | None = None) -> int:
         delta_window=args.delta_window,
         delta_gain=args.delta_gain,
         delta_eta=args.delta_eta,
+        delta_address=args.delta_address,
         shared_views=args.shared_views,
         shared_window_bits=args.shared_window_bits,
         shared_dim=args.shared_dim,

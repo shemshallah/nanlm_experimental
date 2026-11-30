@@ -26,6 +26,7 @@ class DeltaConfig:
     window: int = 12
     gain: float = 0.01
     eta: float = 0.1
+    address: str = "linear"  # linear | codebook
 
     def normalized(self) -> "DeltaConfig":
         return DeltaConfig(
@@ -33,6 +34,7 @@ class DeltaConfig:
             window=max(1, int(self.window)),
             gain=float(self.gain),
             eta=min(0.999, max(1e-4, float(self.eta))),
+            address=self.address if self.address in {"linear", "codebook"} else "linear",
         )
 
     def as_dict(self) -> dict:
@@ -41,6 +43,7 @@ class DeltaConfig:
             "window": self.window,
             "gain": self.gain,
             "eta": self.eta,
+            "address": self.address,
         }
 
 
@@ -62,11 +65,24 @@ class DeltaMemoryHead(nn.Module):
         self.cfg = cfg
         self.dim = cfg.dim
         self.window = cfg.window
-        self.proj = nn.Linear(cfg.window, cfg.dim, bias=False)
-        _orthogonal_(self.proj)
-        # The operator is a fixed random-feature associative memory; only the
-        # read gate and gain are trained.  This keeps the recurrence stable.
-        self.proj.requires_grad_(False)
+        self.address = cfg.address
+        if self.address == "codebook":
+            if cfg.window > 16:
+                raise ValueError("codebook address needs window <= 16")
+            n_codes = 1 << cfg.window
+            gen = torch.Generator().manual_seed(1234)
+            codes = torch.randn(n_codes, cfg.dim, generator=gen)
+            codes = torch.sign(codes)
+            codes[codes == 0] = 1.0
+            codes = F.normalize(codes, dim=-1)
+            self.register_buffer("codes", codes)
+            self.proj = None
+        else:
+            self.proj = nn.Linear(cfg.window, cfg.dim, bias=False)
+            _orthogonal_(self.proj)
+            # The operator is a fixed random-feature associative memory; only
+            # the read gate and gain are trained.
+            self.proj.requires_grad_(False)
         self.register_buffer("eta", torch.tensor(cfg.eta))
         self.gate = nn.Linear(hidden + 1, 1)
         nn.init.zeros_(self.gate.weight)
@@ -84,20 +100,40 @@ class DeltaMemoryHead(nn.Module):
         if state is None:
             state = torch.zeros(batch, self.dim, device=x.device, dtype=x.dtype)
         w = self._windows(x)  # (B,T,window)
-        q = F.normalize(self.proj(w), dim=-1, eps=1e-4)
-        k = torch.cat([torch.zeros_like(q[:, :1]), q[:, :-1]], dim=1)
+        if self.address == "codebook":
+            bits = (w > 0).long()
+            weights = 1 << torch.arange(
+                self.window - 1, -1, -1, device=x.device
+            )
+            idx = (bits * weights).sum(-1)
+            q = None
+            k = None
+        else:
+            q = F.normalize(self.proj(w), dim=-1, eps=1e-4)
+            k = torch.cat([torch.zeros_like(q[:, :1]), q[:, :-1]], dim=1)
+            idx = None
         eta = self.eta
         m = state
         reads = []
         for t in range(time):
-            r_lin = (m * q[:, t]).sum(-1)
+            if self.address == "codebook":
+                q_t = self.codes[idx[:, t]]
+                k_t = (
+                    self.codes[idx[:, t - 1]]
+                    if t > 0
+                    else torch.zeros_like(q_t)
+                )
+            else:
+                q_t = q[:, t]
+                k_t = k[:, t]
+            r_lin = (m * q_t).sum(-1)
             reads.append(torch.tanh(r_lin))
             # Local delta update: the operator is a fixed associative state,
             # not a BPTT path.  This keeps the recurrence stable and matches
             # the "state, not parameters" design.
             with torch.no_grad():
                 err = torch.clamp(x[:, t] - r_lin, -4.0, 4.0)
-                m = m + eta * err.unsqueeze(-1) * k[:, t]
+                m = m + eta * err.unsqueeze(-1) * k_t
                 norm = m.norm(dim=-1, keepdim=True).clamp_min(1e-6)
                 m = m * (norm.clamp_max(32.0) / norm)
         read = torch.stack(reads, dim=1)
