@@ -27,6 +27,7 @@ class DeltaConfig:
     gain: float = 0.01
     eta: float = 0.1
     address: str = "linear"  # linear | codebook
+    familiarity: bool = False
 
     def normalized(self) -> "DeltaConfig":
         return DeltaConfig(
@@ -35,6 +36,7 @@ class DeltaConfig:
             gain=float(self.gain),
             eta=min(0.999, max(1e-4, float(self.eta))),
             address=self.address if self.address in {"linear", "codebook"} else "linear",
+            familiarity=bool(self.familiarity),
         )
 
     def as_dict(self) -> dict:
@@ -44,6 +46,7 @@ class DeltaConfig:
             "gain": self.gain,
             "eta": self.eta,
             "address": self.address,
+            "familiarity": self.familiarity,
         }
 
 
@@ -66,6 +69,8 @@ class DeltaMemoryHead(nn.Module):
         self.dim = cfg.dim
         self.window = cfg.window
         self.address = cfg.address
+        self.familiarity = bool(cfg.familiarity and cfg.address == "codebook")
+        self.n_codes = (1 << cfg.window) if self.familiarity else 0
         if self.address == "codebook":
             if cfg.window > 16:
                 raise ValueError("codebook address needs window <= 16")
@@ -84,7 +89,8 @@ class DeltaMemoryHead(nn.Module):
             # the read gate and gain are trained.
             self.proj.requires_grad_(False)
         self.register_buffer("eta", torch.tensor(cfg.eta))
-        self.gate = nn.Linear(hidden + 1, 1)
+        gate_in = hidden + 1 + (1 if self.familiarity else 0)
+        self.gate = nn.Linear(gate_in, 1)
         nn.init.zeros_(self.gate.weight)
         nn.init.constant_(self.gate.bias, 2.0)
         gain = min(0.999, max(1e-4, cfg.gain))
@@ -95,10 +101,22 @@ class DeltaMemoryHead(nn.Module):
     def _windows(self, x: Tensor) -> Tensor:
         return F.pad(x, (self.window - 1, 0)).unfold(1, self.window, 1)
 
-    def forward(self, x: Tensor, z: Tensor, state: Tensor | None):
+    def forward(
+        self,
+        x: Tensor,
+        z: Tensor,
+        state: Tensor | None,
+        fam: Tensor | None = None,
+    ):
         batch, time = x.shape
         if state is None:
             state = torch.zeros(batch, self.dim, device=x.device, dtype=x.dtype)
+        if self.familiarity and fam is None:
+            fam = torch.zeros(
+                batch, self.n_codes, device=x.device, dtype=torch.uint8
+            )
+        if self.familiarity:
+            fam = fam.clone()
         w = self._windows(x)  # (B,T,window)
         if self.address == "codebook":
             bits = (w > 0).long()
@@ -115,6 +133,7 @@ class DeltaMemoryHead(nn.Module):
         eta = self.eta
         m = state
         reads = []
+        fam_values = []
         for t in range(time):
             if self.address == "codebook":
                 q_t = self.codes[idx[:, t]]
@@ -128,6 +147,11 @@ class DeltaMemoryHead(nn.Module):
                 k_t = k[:, t]
             r_lin = (m * q_t).sum(-1)
             reads.append(torch.tanh(r_lin))
+            if self.familiarity:
+                fam_t = fam.gather(1, idx[:, t : t + 1]).squeeze(1).float()
+                fam_values.append(fam_t)
+            else:
+                fam_t = None
             # Local delta update: the operator is a fixed associative state,
             # not a BPTT path.  This keeps the recurrence stable and matches
             # the "state, not parameters" design.
@@ -136,10 +160,17 @@ class DeltaMemoryHead(nn.Module):
                 m = m + eta * err.unsqueeze(-1) * k_t
                 norm = m.norm(dim=-1, keepdim=True).clamp_min(1e-6)
                 m = m * (norm.clamp_max(32.0) / norm)
+                if self.familiarity:
+                    fam.scatter_(1, idx[:, t : t + 1], 1)
         read = torch.stack(reads, dim=1)
-        gate = torch.sigmoid(
-            self.gate(torch.cat([z, read.unsqueeze(-1)], dim=-1))
-        ).squeeze(-1)
+        if self.familiarity:
+            fam_seq = torch.stack(fam_values, dim=1)
+            gate_in = torch.cat(
+                [z, read.unsqueeze(-1), fam_seq.unsqueeze(-1)], dim=-1
+            )
+        else:
+            gate_in = torch.cat([z, read.unsqueeze(-1)], dim=-1)
+        gate = torch.sigmoid(self.gate(gate_in)).squeeze(-1)
         gain = torch.sigmoid(self.gain_logit)
         residual = gain * gate * read
-        return residual, m, read, gate
+        return residual, m, read, gate, fam

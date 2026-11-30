@@ -70,6 +70,7 @@ class TrainConfig:
     delta_gain: float = 0.01
     delta_eta: float = 0.1
     delta_address: str = "linear"
+    delta_familiarity: bool = False
     shared_views: str = "h"
     shared_window_bits: str = "12"
     shared_dim: int = 8
@@ -187,6 +188,7 @@ class Trainer:
                 "gain": cfg.delta_gain,
                 "eta": cfg.delta_eta,
                 "address": cfg.delta_address,
+                "familiarity": cfg.delta_familiarity,
             }
             if cfg.use_delta_memory
             else None,
@@ -294,6 +296,11 @@ class Trainer:
         has_delta = any(
             k.startswith("delta_head.") for k in ck.get("model", {})
         )
+        ck_delta_cfg = ck.get("delta_config", {}) or {}
+        fam_mismatch = self.cfg.use_delta_memory and (
+            bool(self.cfg.delta_familiarity)
+            != bool(ck_delta_cfg.get("familiarity", False))
+        )
         copy_mode_mismatch = self.cfg.use_copy_attention and (
             not has_copy
             or (self.cfg.copy_contextual != has_ctx)
@@ -309,8 +316,16 @@ class Trainer:
             or shared_mismatch
             or router_mismatch
             or delta_mismatch
+            or fam_mismatch
         )
-        self.model.load_state_dict(ck["model"], strict=not new_params)
+        state_dict = ck["model"]
+        if fam_mismatch:
+            state_dict = {
+                k: v
+                for k, v in state_dict.items()
+                if not k.startswith("delta_head.gate.")
+            }
+        self.model.load_state_dict(state_dict, strict=not new_params)
         inherited_bits = int(ck.get("lifetime_bits", ck.get("bits_seen", 0)))
         inherited_updates = int(ck.get("lifetime_updates", ck.get("updates", 0)))
         if new_params or self.cfg.fresh_optimizer:
@@ -682,6 +697,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--delta-gain", type=float, default=0.01)
     ap.add_argument("--delta-eta", type=float, default=0.1)
     ap.add_argument("--delta-address", default="linear", choices=["linear", "codebook"])
+    ap.add_argument("--delta-familiarity", action="store_true")
     ap.add_argument("--shared-views", default="h",
                     help="comma list: h,window,banks,innovation")
     ap.add_argument("--shared-window-bits", default="12",
@@ -751,6 +767,7 @@ def main(argv: list[str] | None = None) -> int:
         delta_gain=args.delta_gain,
         delta_eta=args.delta_eta,
         delta_address=args.delta_address,
+        delta_familiarity=args.delta_familiarity,
         shared_views=args.shared_views,
         shared_window_bits=args.shared_window_bits,
         shared_dim=args.shared_dim,

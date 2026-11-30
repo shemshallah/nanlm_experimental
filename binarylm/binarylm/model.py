@@ -91,12 +91,14 @@ class State:
     h: Tensor
     banks: Tensor
     delta: Tensor | None = None
+    dfam: Tensor | None = None
 
     def detach(self) -> "State":
         return State(
             self.h.detach(),
             self.banks.detach(),
             self.delta.detach() if self.delta is not None else None,
+            self.dfam.detach() if self.dfam is not None else None,
         )
 
     def to(self, device: torch.device | str, dtype: torch.dtype | None = None) -> "State":
@@ -105,6 +107,7 @@ class State:
                 self.h.to(device),
                 self.banks.to(device),
                 self.delta.to(device) if self.delta is not None else None,
+                self.dfam.to(device) if self.dfam is not None else None,
             )
         return State(
             self.h.to(device=device, dtype=dtype),
@@ -112,6 +115,7 @@ class State:
             self.delta.to(device=device, dtype=dtype)
             if self.delta is not None
             else None,
+            self.dfam.to(device=device) if self.dfam is not None else None,
         )
 
     def clone(self) -> "State":
@@ -119,6 +123,7 @@ class State:
             self.h.clone(),
             self.banks.clone(),
             self.delta.clone() if self.delta is not None else None,
+            self.dfam.clone() if self.dfam is not None else None,
         )
 
     @property
@@ -334,14 +339,23 @@ class BinaryLM(nn.Module):
         dtype: torch.dtype = torch.float32,
     ) -> State:
         delta = None
+        dfam = None
         if self.delta_head is not None:
             delta = torch.zeros(
                 batch, self.delta_head.dim, device=device, dtype=dtype
             )
+            if self.delta_head.familiarity:
+                dfam = torch.zeros(
+                    batch,
+                    self.delta_head.n_codes,
+                    device=device,
+                    dtype=torch.uint8,
+                )
         return State(
             torch.zeros(1, batch, self.hidden, device=device, dtype=dtype),
             torch.zeros(self.n_banks, batch, self.bank_dim, device=device, dtype=dtype),
             delta,
+            dfam,
         )
 
     # ------------------------------------------------------------------
@@ -474,14 +488,15 @@ class BinaryLM(nn.Module):
             if shared_logit is not None:
                 logits = logits + shared_logit
         delta_logit = None
+        new_dfam = None
         if self.delta_head is not None:
-            delta_logit, new_delta, delta_read, delta_gate = self.delta_head(
-                x, z, state.delta
+            delta_logit, new_delta, delta_read, delta_gate, new_dfam = self.delta_head(
+                x, z, state.delta, state.dfam
             )
             logits = logits + delta_logit
         else:
             new_delta = None
-        new_state = State(h, torch.stack(bank_states, dim=0), new_delta)
+        new_state = State(h, torch.stack(bank_states, dim=0), new_delta, new_dfam)
         if return_components:
             return logits, new_state, {
                 "base": base_logits,
