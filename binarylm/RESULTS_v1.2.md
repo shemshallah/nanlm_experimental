@@ -150,10 +150,78 @@ updates in ~14 minutes, 24× the v1.1 update density. It will answer whether
 the deep-bank integration continues with even more frequent updates, or
 whether the 128-bit horizon gives back some of the gain.
 
+## 5b. 10B at 19,073 updates — the high-density result
+
+`run_v12_10b_hd` used 4,096 lanes × **128-bit** windows, 19,073 updates,
+the same v1.2 corpus, and the same v1.1-512 starting weights. It finished in
+777.6 s (13.0 min) at 12.86 Mbit/s.
+
+### Retention
+
+| Checkpoint | phase1 | phase2 | phase3 | phase4 | phase5 | phase6 | cumulative_v2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v1.1-512 | 0.9311 | 0.8175 | 0.8307 | 0.8466 | 0.7462 | 0.7613 | 0.8549 |
+| v1.2-10B (4,768 upd) | 0.9085 | 0.8053 | 0.8258 | 0.8429 | 0.7343 | 0.7480 | 0.8526 |
+| **v1.2-10B (19,073 upd)** | **0.8973** | **0.7960** | **0.8202** | **0.8371** | **0.7224** | **0.7360** | **0.8497** |
+
+The 19,073-update run improves every phase again, and the improvement is
+larger than the 4,768-update run. The final training loss is **0.8000
+bits/bit**, the first sub-0.8 result.
+
+### Bank geometry
+
+| Metric | v1.1-512 | v1.2-4,768 | v1.2-19,073 |
+| --- | ---: | ---: | ---: |
+| memory effective rank | 6.48 | 6.88 | **7.27** |
+| abstract_v effective rank | 5.33 | 6.34 | **7.21** |
+| deep_p effective rank | 2.57 | 3.97 | **4.47** |
+| deep_r effective rank | 3.10 | 3.79 | **5.04** |
+| deep_p causal Δ | +0.0033 | +0.0147 | **+0.0476** |
+| deep_r causal Δ | +0.0012 | +0.0030 | **+0.0070** |
+| memory causal Δ | +0.1333 | +0.2763 | **+0.5284** |
+| all-banks causal Δ | +0.0642 | +0.0924 | **+0.1519** |
+
+The hierarchy is now clearly integrating. `deep_p` gained 1.9 effective
+dimensions over v1.1-512 and increased its causal contribution by **14×**.
+`deep_r` gained 1.9 dimensions and increased its causal contribution by
+**5.8×**. The fast memory bank still dominates, but it is no longer the only
+bank that matters. This is the strongest developmental result in the series.
+
+### Internal alphabet
+
+| Checkpoint | Current byte | Current letter+space | Next byte | Cluster NMI | Effective rank |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v1.1-512 | 0.8588 | 0.9396 | 0.2596 | 0.5042 | 12.32 |
+| v1.2-4,768 | 0.8571 | 0.9463 | 0.2604 | 0.5073 | 13.59 |
+| v1.2-19,073 | 0.8600 | 0.9467 | 0.2550 | 0.5379 | **16.63** |
+
+The state dimensionality and cluster structure grow, but next-byte prediction
+is flat. The high-density run is building a richer state, not a better
+next-byte readout (yet).
+
+## 5c. What this says about update density
+
+At fixed 10B exposure and fixed starting weights:
+
+| Updates | Horizon | Final train bits/bit | Phase 1 val | Phase 6 val | deep_p causal | deep_r causal |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 795 | 512 | — | 0.9311 | 0.7613 | +0.0033 | +0.0012 |
+| 4,768 | 512 | 0.8121 | 0.9085 | 0.7480 | +0.0147 | +0.0030 |
+| **19,073** | **128** | **0.8000** | **0.8973** | **0.7360** | **+0.0476** | **+0.0070** |
+
+The 19,073-update run is not just better on loss; it is the first run that
+substantially integrates the deep banks. The answer to "why so few updates"
+is that the early batch geometry made each update cover 12.58M bits. At the
+same exposure, 19,073 updates cover 524k bits each and produce a qualitatively
+different developmental trajectory.
+
 ## 6. Next
 
-The key question is now whether the deep-bank causal contribution keeps rising
-with update density, or plateaus. If 19,073 updates improves on 4,768, the next
-run should push toward 2,048 lanes × 128 bits (38,147 updates, ~25 minutes).
-If it regresses, the 4,768-update / 512-bit configuration is the better
-developmental regime.
+The 19,073-update run is the best result so far. The next point is 38,147
+updates at 2,048 lanes × 128 bits (~25 minutes). If the deep-bank causal
+contribution keeps rising, update density is still the limiting variable. If
+it plateaus, the next lever is relational payload density or model capacity.
+
+The 10B relational run also suggests a concrete follow-up: train to 25B or 50B
+at the 19,073-update density. At 12.9 Mbit/s, 25B is ~32 minutes and 50B is
+~65 minutes.
