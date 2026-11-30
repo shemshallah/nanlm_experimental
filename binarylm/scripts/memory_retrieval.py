@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Long-gap memory retrieval probe.
+
+For each gap length, plant a 64-bit motif, fill the gap with random bits, then
+ask the model to predict the same motif again.  The control is the identical
+prefix and gap followed by a different motif of the same length.  The
+retrieval advantage is `loss(control) - loss(repeat)`; positive means the
+model carried the motif across the gap.
+
+This is a direct test of long-distance memory, not next-bit language loss.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from binarylm.model import BinaryLM
+
+GAPS = [0, 32, 128, 512, 2048, 8192, 16384, 32768]
+
+
+def score_sequences(
+    model: BinaryLM,
+    seqs: torch.Tensor,
+    target_start: int,
+    target_len: int,
+    *,
+    chunk: int = 512,
+) -> np.ndarray:
+    device = seqs.device
+    b, t = seqs.shape
+    state = model.init_state(b, device)
+    prev = torch.zeros(b, 1, device=device)
+    loss = torch.zeros(b, device=device)
+    count = torch.zeros(b, device=device)
+    with torch.no_grad():
+        for start in range(0, t, chunk):
+            end = min(t, start + chunk)
+            y = seqs[:, start:end].float()
+            x = torch.cat([prev, y[:, :-1] * 2 - 1], dim=1)
+            logits, state = model(x, state)
+            lo = max(target_start, start)
+            hi = min(target_start + target_len, end)
+            if lo < hi:
+                sl = slice(lo - start, hi - start)
+                l = F.binary_cross_entropy_with_logits(
+                    logits[:, sl], y[:, sl], reduction="none"
+                )
+                loss += l.sum(dim=1)
+                count += l.shape[1]
+            prev = y[:, -1:]
+            state = state.detach()
+    return (loss / count.clamp_min(1)).cpu().numpy()
+
+
+def bootstrap_ci(x: np.ndarray, n: int = 1000) -> tuple[float, float]:
+    rng = np.random.default_rng(0)
+    means = [x[rng.integers(0, len(x), len(x))].mean() for _ in range(n)]
+    return float(np.quantile(means, 0.025)), float(np.quantile(means, 0.975))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--checkpoint", type=Path, default=Path("artifacts/run_v12_10b_hd/final.pt"))
+    ap.add_argument("--out", type=Path, default=Path("artifacts/run_v12_10b_hd/memory_retrieval.json"))
+    ap.add_argument("--md", type=Path, default=Path("MEMORY_RETRIEVAL.md"))
+    ap.add_argument("--trials", type=int, default=64)
+    ap.add_argument("--motif-bits", type=int, default=64)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = ap.parse_args()
+    device = torch.device(args.device)
+    torch.backends.cudnn.enabled = False
+    ck = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    model = BinaryLM(seed=ck.get("config", {}).get("seed", 1234)).to(device)
+    model.load_state_dict(ck["model"])
+    model.eval()
+
+    rng = np.random.default_rng(2026)
+    results = []
+    for gap in GAPS:
+        n = args.trials
+        m = args.motif_bits
+        motif = rng.integers(0, 2, (n, m), dtype=np.uint8)
+        other = rng.integers(0, 2, (n, m), dtype=np.uint8)
+        noise = rng.integers(0, 2, (n, gap), dtype=np.uint8)
+        same = np.concatenate([motif, noise, motif], axis=1)
+        diff = np.concatenate([motif, noise, other], axis=1)
+        seqs = torch.from_numpy(np.concatenate([same, diff], axis=0).copy()).to(device)
+        target_start = m + gap
+        losses = score_sequences(model, seqs, target_start, m)
+        same_l = losses[:n]
+        diff_l = losses[n:]
+        adv = diff_l - same_l
+        lo, hi = bootstrap_ci(adv)
+        results.append(
+            {
+                "gap": gap,
+                "n": n,
+                "same_bits_per_bit": float(same_l.mean()),
+                "different_bits_per_bit": float(diff_l.mean()),
+                "advantage": float(adv.mean()),
+                "ci95": [lo, hi],
+            }
+        )
+        print(results[-1], flush=True)
+
+    out = {
+        "checkpoint": str(args.checkpoint),
+        "bits": int(ck.get("bits_seen", 0)),
+        "motif_bits": args.motif_bits,
+        "results": results,
+    }
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(out, indent=2))
+    lines = ["# Long-gap memory retrieval", ""]
+    lines.append(f"Checkpoint: `{args.checkpoint}`  ")
+    lines.append(f"Motif: {args.motif_bits} random bits; {args.trials} paired trials per gap.")
+    lines.append("")
+    lines.append("| Gap (bits) | Same motif bits/bit | Different motif bits/bit | Advantage | 95% CI |")
+    lines.append("| ---: | ---: | ---: | ---: | ---: |")
+    for r in results:
+        lines.append(
+            f"| {r['gap']:,} | {r['same_bits_per_bit']:.4f} | "
+            f"{r['different_bits_per_bit']:.4f} | {r['advantage']:+.4f} | "
+            f"[{r['ci95'][0]:+.4f}, {r['ci95'][1]:+.4f}] |"
+        )
+    lines.append("")
+    args.md.write_text("\n".join(lines))
+    print(f"wrote {args.out} and {args.md}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
