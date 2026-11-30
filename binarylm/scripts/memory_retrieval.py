@@ -136,18 +136,26 @@ def main() -> int:
         lo, hi = bootstrap_ci(adv.reshape(-1))
         first_adv = diff[:, 0] - same[:, 0]
         flo, fhi = bootstrap_ci(first_adv)
+        pos_adv = adv.mean(axis=0)
+        pos_ci = [bootstrap_ci(adv[:, j]) for j in range(m)]
+        induction = adv[:, 1:].reshape(-1)
+        ilo, ihi = bootstrap_ci(induction)
         extra = {}
         if shuf_l is not None:
             same_shuf = shuf_l - same
             slo, shi = bootstrap_ci(same_shuf.reshape(-1))
             sf = shuf_l[:, 0] - same[:, 0]
             sflo, sfhi = bootstrap_ci(sf)
+            shuf_induction = same_shuf[:, 1:].reshape(-1)
+            silo, sihi = bootstrap_ci(shuf_induction)
             extra = {
                 "shuffled_bits_per_bit": float(shuf_l.mean()),
                 "same_vs_shuffled_advantage": float(same_shuf.mean()),
                 "same_vs_shuffled_ci95": [slo, shi],
                 "same_vs_shuffled_first_bit": float(sf.mean()),
                 "same_vs_shuffled_first_bit_ci95": [sflo, sfhi],
+                "same_vs_shuffled_induction": float(shuf_induction.mean()),
+                "same_vs_shuffled_induction_ci95": [silo, sihi],
             }
         results.append(
             {
@@ -161,6 +169,10 @@ def main() -> int:
                 "first_bit_different": float(diff[:, 0].mean()),
                 "first_bit_advantage": float(first_adv.mean()),
                 "first_bit_ci95": [flo, fhi],
+                "position_advantage": [float(v) for v in pos_adv],
+                "position_ci95": [[float(a), float(b)] for a, b in pos_ci],
+                "induction_advantage": float(induction.mean()),
+                "induction_ci95": [ilo, ihi],
                 "oracle_full_advantage": 1.0,
                 "oracle_first_bit_advantage": 1.0,
                 "marginal_oracle_advantage": 0.0,
@@ -182,13 +194,13 @@ def main() -> int:
     lines.append(f"Checkpoint: `{args.checkpoint}`  ")
     lines.append(f"Motif: {args.motif_bits} random bits; {args.trials} paired trials per gap.")
     lines.append("")
-    lines.append("| Gap | Same full | Diff full | Full adv. | First-bit adv. | 95% CI (full) |")
-    lines.append("| ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| Gap | Same full | Diff full | Full adv. | First-bit adv. | Induction adv. | 95% CI (full) |")
+    lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in results:
         lines.append(
             f"| {r['gap']:,} | {r['same_bits_per_bit']:.4f} | "
             f"{r['different_bits_per_bit']:.4f} | {r['advantage']:+.4f} | "
-            f"{r['first_bit_advantage']:+.4f} | "
+            f"{r['first_bit_advantage']:+.4f} | {r['induction_advantage']:+.4f} | "
             f"[{r['ci95'][0]:+.4f}, {r['ci95'][1]:+.4f}] |"
         )
     lines.append("")
