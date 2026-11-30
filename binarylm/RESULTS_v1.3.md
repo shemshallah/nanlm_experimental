@@ -80,12 +80,36 @@ Full table: `MEMORY_RETRIEVAL.md`.
 This is the assessment's suggested next point. Results will be filled in when
 the run completes.
 
-Expected comparisons:
+Result:
 
-| Updates / 10B | Horizon | Final loss | Phase 1 val | Deep_p causal |
-| ---: | ---: | ---: | ---: | ---: |
-| 19,073 | 128 | 0.8000 | 0.8973 | +0.0476 |
-| 38,146 | 64 | pending | pending | pending |
+| Updates / 10B | Horizon | Final loss | Phase 1 val | Phase 6 val | Deep_p causal | Deep_r causal |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 19,073 | 128 | 0.8000 | 0.8973 | 0.7360 | +0.0476 | +0.0070 |
+| **38,146** | **64** | **0.7941** | **0.8908** | **0.7285** | **+0.0893** | **+0.0226** |
+
+The 64-bit configuration improves every phase again and nearly doubles the
+deep-bank causal contribution. It finishes in 859.7 s (11.63 Mbit/s), 14.3
+minutes for 10B bits. The 64-bit horizon does not damage the hierarchy at this
+update density; it helps.
+
+Bank geometry at 38,146 updates:
+
+| Bank | Effective rank | Half-life (bits) | Causal Δ |
+| --- | ---: | ---: | ---: |
+| memory | 8.10 | 4.38 | +0.7924 |
+| abstract_u | 7.10 | 4.79 | +0.3127 |
+| abstract_v | 7.87 | 4.30 | +0.0625 |
+| deep_p | 6.14 | 4.67 | +0.0893 |
+| deep_r | 5.32 | 5.89 | +0.0226 |
+
+The deep banks are now fast, high-dimensional, and causally significant. The
+tradeoff is explicit: shorter horizons produce shorter half-lives, but at this
+update density the system uses the extra updates to build a more distributed
+state rather than a longer-leaking one.
+
+The passport is 39.99B lifetime bits and 63,732 lifetime updates. The next
+configuration (2,048 lanes × 64 bits, 76,293 updates per 10B) is the next point
+on the update-density curve; at 6.2 Mbit/s it would take ~27 minutes.
 
 ## 3b. Relational density sweep
 
