@@ -46,9 +46,10 @@ def main() -> int:
         print("[pools-val]", json.dumps(p["stats"], indent=2), flush=True)
 
     bits = int(args.bits * args.scale)
+    block = 131072
+    bits = max(block, (bits // block) * block)
     cfg = CumulativeConfig(bits=bits)
     cfg.validate()
-    bits = max(cfg.block_bits, (bits // cfg.block_bits) * cfg.block_bits)
     print(f"[cum] train {bits / 1e9:.4f}B bits", flush=True)
     train = build_cumulative(
         cfg,
