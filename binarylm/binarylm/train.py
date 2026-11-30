@@ -67,7 +67,7 @@ class TrainConfig:
     shared_lag: str = "none"
     shared_fourier_k: int = 6
     shared_gate: str = "state"
-    shared_layernorm: bool = True
+    shared_layernorm: bool = False
     shared_center: bool = False
     shared_whiten: bool = False
     shared_orth_init: bool = True
@@ -634,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shared-lag", default="none", choices=["none", "fourier", "scalar"])
     ap.add_argument("--shared-fourier-k", type=int, default=6)
     ap.add_argument("--shared-gate", default="state", choices=["state", "confidence"])
-    ap.add_argument("--shared-no-layernorm", action="store_true")
+    ap.add_argument("--shared-layernorm", action="store_true")
     ap.add_argument("--shared-center", action="store_true")
     ap.add_argument("--shared-whiten", action="store_true")
     ap.add_argument("--shared-no-orth-init", action="store_true")
@@ -685,7 +685,7 @@ def main(argv: list[str] | None = None) -> int:
         shared_lag=args.shared_lag,
         shared_fourier_k=args.shared_fourier_k,
         shared_gate=args.shared_gate,
-        shared_layernorm=not args.shared_no_layernorm,
+        shared_layernorm=args.shared_layernorm,
         shared_center=args.shared_center,
         shared_whiten=args.shared_whiten,
         shared_orth_init=not args.shared_no_orth_init,

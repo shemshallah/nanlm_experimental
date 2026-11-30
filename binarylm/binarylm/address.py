@@ -29,7 +29,7 @@ class SharedAddressConfig:
     lag: str = "none"  # none | fourier | scalar
     fourier_k: int = 6
     gate: str = "state"  # state | confidence
-    layernorm: bool = True
+    layernorm: bool = False
     center: bool = False
     whiten: bool = False
     orth_init: bool = True
@@ -223,7 +223,7 @@ class SharedAddressHead(nn.Module):
                 with torch.no_grad():
                     var = h.detach().var(dim=(0, 1), unbiased=False)
                     self.key_var.mul_(0.99).add_(var, alpha=0.01)
-            h = h / torch.sqrt(self.key_var.clamp_min(1e-4) + 1e-5)
+            h = h / torch.sqrt(self.key_var.clamp_min(1e-2) + 1e-5)
         return F.normalize(h, dim=-1)
 
     def _lag_bias(self, device: torch.device, dtype: torch.dtype) -> Tensor | None:
