@@ -47,7 +47,7 @@ def main() -> int:
 
         run_dir = root / args.run_dir
         if run_dir.exists():
-            for name in ("report.json", "final.pt", "latest.pt"):
+            for name in ("report.json", "cross_eval.json", "final.pt", "latest.pt"):
                 p = run_dir / name
                 if p.exists():
                     zf.write(p, f"artifacts/run/{name}")
