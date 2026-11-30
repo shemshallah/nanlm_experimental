@@ -54,6 +54,7 @@ class TrainConfig:
     seed: int = 1234
     scan_block: int = 32
     gate_l1: float = 0.0
+    use_read_gates: bool = False
     carry_state_across_phases: bool = False
     use_phase_geometry: bool = True
     compile: bool = False
@@ -101,7 +102,11 @@ class Trainer:
         self.out_dir = Path(cfg.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.device = torch.device(cfg.device)
-        self.model = BinaryLM(seed=cfg.seed, scan_block=cfg.scan_block).to(self.device)
+        self.model = BinaryLM(
+            seed=cfg.seed,
+            scan_block=cfg.scan_block,
+            use_read_gates=cfg.use_read_gates,
+        ).to(self.device)
         self.opt = torch.optim.AdamW(
             self.model.parameters(),
             lr=cfg.lr,
@@ -186,10 +191,14 @@ class Trainer:
         if not path.exists():
             return False
         ck = torch.load(path, map_location=self.device, weights_only=False)
-        self.model.load_state_dict(ck["model"])
+        has_read_gates = any("read_gate" in k for k in ck.get("model", {}))
+        strict = not (self.cfg.use_read_gates and not has_read_gates)
+        self.model.load_state_dict(ck["model"], strict=strict)
         inherited_bits = int(ck.get("lifetime_bits", ck.get("bits_seen", 0)))
         inherited_updates = int(ck.get("lifetime_updates", ck.get("updates", 0)))
-        if "optimizer" in ck:
+        if self.cfg.use_read_gates and not has_read_gates:
+            print("[train] new read gates: optimizer state starts fresh", flush=True)
+        elif "optimizer" in ck:
             # Do not silently discard the AdamW moments.  A failed load here
             # changes the developmental regime and must be visible.
             self.opt.load_state_dict(ck["optimizer"])
@@ -540,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--scan-block", type=int, default=32)
     ap.add_argument("--gate-l1", type=float, default=0.0)
+    ap.add_argument("--read-gates", action="store_true")
     ap.add_argument("--carry-state", action="store_true")
     ap.add_argument("--no-phase-geometry", action="store_true", help="use one global B/T for every phase")
     ap.add_argument("--compile", action="store_true")
@@ -568,6 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         scan_block=args.scan_block,
         gate_l1=args.gate_l1,
+        use_read_gates=args.read_gates,
         carry_state_across_phases=args.carry_state,
         use_phase_geometry=not args.no_phase_geometry,
         compile=args.compile,

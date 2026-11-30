@@ -41,13 +41,25 @@ def _gate_bias(lo: float, span: float, dim: int, index: int = 0) -> Tensor:
 
 
 class Bank(nn.Module):
-    def __init__(self, dim: int = 16, index: int = 0, in_dim: int | None = None):
+    def __init__(
+        self,
+        dim: int = 16,
+        index: int = 0,
+        in_dim: int | None = None,
+        use_read_gates: bool = False,
+    ):
         super().__init__()
         self.index = index
         self.dim = dim
+        self.use_read_gates = use_read_gates
         in_dim = dim if in_dim is None else in_dim
         self.write = nn.Linear(in_dim, dim)
         self.gate = nn.Linear(in_dim, dim)
+        if use_read_gates:
+            self.read_gate = nn.Linear(dim, dim)
+            with torch.no_grad():
+                self.read_gate.weight.zero_()
+                self.read_gate.bias.fill_(2.0)
         with torch.no_grad():
             self.gate.weight.zero_()
             self.gate.bias.copy_(_gate_bias(RATE_LO[index], RATE_SPAN[index], dim, index))
@@ -58,6 +70,11 @@ class Bank(nn.Module):
         w = torch.tanh(self.write(inp))
         a = self.lo + self.span * torch.sigmoid(self.gate(inp))
         return w, a
+
+    def read(self, out: Tensor) -> Tensor:
+        if not self.use_read_gates:
+            return out
+        return out * torch.sigmoid(self.read_gate(out))
 
 
 @dataclass
@@ -95,19 +112,26 @@ class BinaryLM(nn.Module):
         n_banks: int = 5,
         seed: int = 1234,
         scan_block: int = 32,
+        use_read_gates: bool = False,
     ):
         super().__init__()
         self.hidden = hidden
         self.bank_dim = bank_dim
         self.n_banks = n_banks
         self.scan_block = scan_block
+        self.use_read_gates = use_read_gates
 
         with torch.random.fork_rng():
             torch.manual_seed(seed)
             self.gru = nn.GRU(1, hidden, batch_first=True)
             self.banks = nn.ModuleList(
                 [
-                    Bank(bank_dim, i, in_dim=hidden if i == 0 else bank_dim)
+                    Bank(
+                        bank_dim,
+                        i,
+                        in_dim=hidden if i == 0 else bank_dim,
+                        use_read_gates=use_read_gates,
+                    )
                     for i in range(n_banks)
                 ]
             )
@@ -177,7 +201,7 @@ class BinaryLM(nn.Module):
             )
             bank_states.append(s)
             bank_outputs.append(out)
-            bank_inputs.append(out)
+            bank_inputs.append(bank.read(out))
             inp = out
 
         logits = self.readout(torch.cat(bank_inputs, dim=-1)).squeeze(-1)
@@ -194,7 +218,7 @@ class BinaryLM(nn.Module):
         """Next-bit logits from the state alone, without consuming a bit."""
         vec = torch.cat(
             [state.h[0]]
-            + [state.banks[i] for i in range(self.n_banks)],
+            + [self.banks[i].read(state.banks[i]) for i in range(self.n_banks)],
             dim=-1,
         )
         return self.readout(vec).squeeze(-1)
