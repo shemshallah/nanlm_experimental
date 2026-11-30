@@ -26,6 +26,8 @@ def main() -> int:
     ap.add_argument("--trials", type=int, default=1024)
     ap.add_argument("--gaps", default="4,8,16,32,64,96")
     ap.add_argument("--prefix-bits", type=int, default=8)
+    ap.add_argument("--eta", type=float, default=None,
+                    help="override the delta write rate at inference")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -40,6 +42,8 @@ def main() -> int:
         delta_config=ck.get("delta_config"),
     ).to(device)
     model.eval()
+    if args.eta is not None and model.delta_head is not None:
+        model.delta_head.eta.fill_(args.eta)
 
     rng = np.random.default_rng(2026)
     m = args.bits_a
