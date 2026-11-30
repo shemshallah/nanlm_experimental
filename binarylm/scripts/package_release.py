@@ -43,6 +43,7 @@ EXTRA_DOCS = [
     "RELATIONAL_DENSITY.md",
     "RESULTS_v1.4.md",
     "RESULTS_v1.5.md",
+    "DEVELOPMENT_PLAN_v2.md",
     "MEMORY8_BEFORE_V2.md", "MEMORY16_BEFORE_V2.md",
     "MEMORY8_READGATE.md", "MEMORY16_READGATE.md",
     "BANK_ANALYSIS_read_gates.md",
