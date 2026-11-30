@@ -219,7 +219,7 @@ class SharedAddressHead(nn.Module):
                 total += mult * sum(self.window_bits)
             else:
                 raise ValueError(f"unknown shared-address view: {view}")
-        if total == 0:
+        if total == 0 and not getattr(self, "scale_space", False):
             raise ValueError("shared address needs at least one view")
         return total
 
