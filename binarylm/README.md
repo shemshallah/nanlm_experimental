@@ -225,6 +225,35 @@ update density and general exposure, not the relational structure. See
 
 ---
 
+## v1.4 — the memory attempts
+
+The 38,146-update checkpoint was the base for two memory experiments.
+
+### Retrieval curriculum
+
+A synthetic stream of 8-bit and 16-bit motifs with short gaps, 1B bits,
+1,908 updates. Before the curriculum, the model could continue an immediately
+adjacent motif (8-bit gap-0 advantage +0.185) but had **zero** advantage after
+one bit of noise. After the curriculum, a small short-gap effect appears:
+8-bit gap-1 +0.035, gap-2 +0.022; 16-bit gap-2 +0.011, gap-4 +0.016. It is
+not reliable retrieval, and it costs the immediate gap-0 copy prior.
+
+### Persistence arm
+
+A write-gate L1 penalty pushed mean gates from 0.10–0.21 to **0.0005–0.0049**,
+raising half-lives from 3–6 bits to **131–1,490 bits**. But effective rank
+collapsed from 3.4–4.7 to **1.1–2.6**, and retrieval did not improve. Forcing
+the state to persist makes it nearly frozen rather than selectively useful.
+
+**Conclusion: persistence is necessary but not sufficient.** The missing
+mechanism is content-dependent write/read control, not a longer passive decay
+constant. The deep-bank contribution should still be described as local
+predictive integration until a retrieval mechanism is demonstrated.
+
+See [`RESULTS_v1.4.md`](RESULTS_v1.4.md).
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the

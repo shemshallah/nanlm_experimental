@@ -41,6 +41,11 @@ EXTRA_DOCS = [
     "BANK_ABLATION_32.md",
     "MEMORY_RETRIEVAL.md",
     "RELATIONAL_DENSITY.md",
+    "RESULTS_v1.4.md",
+    "BANK_ABLATION_32_v13.md",
+    "MEMORY8_BEFORE.md", "MEMORY8_AFTER.md",
+    "MEMORY16_BEFORE.md", "MEMORY16_AFTER.md",
+    "MEMORY8_GATE.md", "MEMORY16_GATE.md",
 ]
 
 
@@ -88,6 +93,7 @@ def main() -> int:
                 "run_density_g4", "run_v12_10b", "run_v12_1b_hd", "run_v12_10b_hd",
                 "run_v13_10b_64", "run_rel_cumulative_v2", "run_rel_cum_a",
                 "run_rel_cum_b", "run_rel_cum_c", "run_rel_cum_b_shuf",
+                "run_retrieval_v1", "run_retrieval_gate",
             )
         ]
         for run_rel in run_dirs:
@@ -130,6 +136,7 @@ def main() -> int:
             "train_rel_cumulative_v2.log", "train_rel_cum_a.log",
             "train_rel_cum_b.log", "train_rel_cum_c.log",
             "train_rel_cum_b_shuf.log",
+            "train_retrieval_v1.log", "train_retrieval_gate.log",
         ):
             train_log = root / "artifacts" / log_name
             if train_log.exists():
