@@ -1,0 +1,98 @@
+"""Persistent scalar delta memory.
+
+A fixed-size associative vector carried across windows:
+
+    r_t = m · q_t
+    m   = m + eta (x_t - m · k_t) k_t
+
+The key `k_t` is the address of the context *before* the stored value `x_t`;
+the query `q_t` is the current context.  This lets a value be retrieved after
+it has left the raw copy window.  The operator is state, not parameters.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+
+
+@dataclass
+class DeltaConfig:
+    dim: int = 128
+    window: int = 12
+    gain: float = 0.01
+    eta: float = 0.5
+
+    def normalized(self) -> "DeltaConfig":
+        return DeltaConfig(
+            dim=max(1, int(self.dim)),
+            window=max(1, int(self.window)),
+            gain=float(self.gain),
+            eta=min(0.999, max(1e-3, float(self.eta))),
+        )
+
+    def as_dict(self) -> dict:
+        return {
+            "dim": self.dim,
+            "window": self.window,
+            "gain": self.gain,
+            "eta": self.eta,
+        }
+
+
+def _orthogonal_(linear: nn.Linear) -> None:
+    with torch.no_grad():
+        rows, cols = linear.weight.shape
+        if cols >= rows:
+            q, _ = torch.linalg.qr(torch.randn(cols, rows))
+            linear.weight.copy_(q.T)
+        else:
+            q, _ = torch.linalg.qr(torch.randn(rows, cols))
+            linear.weight.copy_(q)
+
+
+class DeltaMemoryHead(nn.Module):
+    def __init__(self, cfg: DeltaConfig, hidden: int):
+        super().__init__()
+        cfg = cfg.normalized()
+        self.cfg = cfg
+        self.dim = cfg.dim
+        self.window = cfg.window
+        self.proj = nn.Linear(cfg.window, cfg.dim, bias=False)
+        _orthogonal_(self.proj)
+        self.eta_logit = nn.Parameter(
+            torch.tensor(math.log(cfg.eta / (1.0 - cfg.eta)))
+        )
+        self.gate = nn.Linear(hidden + 1, 1)
+        nn.init.zeros_(self.gate.weight)
+        nn.init.constant_(self.gate.bias, 2.0)
+        self.gain = nn.Parameter(torch.tensor(cfg.gain))
+
+    def _windows(self, x: Tensor) -> Tensor:
+        return F.pad(x, (self.window - 1, 0)).unfold(1, self.window, 1)
+
+    def forward(self, x: Tensor, z: Tensor, state: Tensor | None):
+        batch, time = x.shape
+        if state is None:
+            state = torch.zeros(batch, self.dim, device=x.device, dtype=x.dtype)
+        w = self._windows(x)  # (B,T,window)
+        q = F.normalize(self.proj(w), dim=-1)
+        k = torch.cat([torch.zeros_like(q[:, :1]), q[:, :-1]], dim=1)
+        eta = torch.sigmoid(self.eta_logit).clamp(1e-3, 0.999)
+        m = state
+        reads = []
+        for t in range(time):
+            r = (m * q[:, t]).sum(-1)
+            reads.append(r)
+            err = x[:, t] - r
+            m = m + eta * err.unsqueeze(-1) * k[:, t]
+        read = torch.stack(reads, dim=1)
+        gate = torch.sigmoid(
+            self.gate(torch.cat([z, read.unsqueeze(-1)], dim=-1))
+        ).squeeze(-1)
+        residual = self.gain * gate * read
+        return residual, m, read, gate

@@ -26,6 +26,7 @@ from torch import Tensor, nn
 
 from .scan import linear_scan
 from .address import SharedAddressConfig, SharedAddressHead
+from .delta import DeltaConfig, DeltaMemoryHead
 
 
 RATE_LO = (0.001, 0.0001, 0.0001, 0.0001, 0.0001)
@@ -84,21 +85,41 @@ class State:
 
     h:     (1, batch, hidden)
     banks: (n_banks, batch, bank_dim)
+    delta: (batch, delta_dim) or None
     """
 
     h: Tensor
     banks: Tensor
+    delta: Tensor | None = None
 
     def detach(self) -> "State":
-        return State(self.h.detach(), self.banks.detach())
+        return State(
+            self.h.detach(),
+            self.banks.detach(),
+            self.delta.detach() if self.delta is not None else None,
+        )
 
     def to(self, device: torch.device | str, dtype: torch.dtype | None = None) -> "State":
         if dtype is None:
-            return State(self.h.to(device), self.banks.to(device))
-        return State(self.h.to(device=device, dtype=dtype), self.banks.to(device=device, dtype=dtype))
+            return State(
+                self.h.to(device),
+                self.banks.to(device),
+                self.delta.to(device) if self.delta is not None else None,
+            )
+        return State(
+            self.h.to(device=device, dtype=dtype),
+            self.banks.to(device=device, dtype=dtype),
+            self.delta.to(device=device, dtype=dtype)
+            if self.delta is not None
+            else None,
+        )
 
     def clone(self) -> "State":
-        return State(self.h.clone(), self.banks.clone())
+        return State(
+            self.h.clone(),
+            self.banks.clone(),
+            self.delta.clone() if self.delta is not None else None,
+        )
 
     @property
     def batch(self) -> int:
@@ -126,6 +147,8 @@ class BinaryLM(nn.Module):
         router_features: int = 4,
         copy_offset_corruption: float = 0.0,
         copy_offset_max: int = 4,
+        use_delta_memory: bool = False,
+        delta_config: dict | None = None,
     ):
         super().__init__()
         self.hidden = hidden
@@ -145,6 +168,8 @@ class BinaryLM(nn.Module):
         self.router_features = router_features
         self.copy_offset_corruption = copy_offset_corruption
         self.copy_offset_max = copy_offset_max
+        self.use_delta_memory = use_delta_memory
+        self.delta_config = dict(delta_config) if delta_config else {}
 
         with torch.random.fork_rng():
             torch.manual_seed(seed)
@@ -202,6 +227,12 @@ class BinaryLM(nn.Module):
                 self.address_router = nn.Linear(hidden + router_features, 1)
                 nn.init.zeros_(self.address_router.weight)
                 nn.init.constant_(self.address_router.bias, 4.0)
+            if use_delta_memory:
+                delta_cfg = DeltaConfig(**self.delta_config).normalized()
+                self.delta_head = DeltaMemoryHead(delta_cfg, hidden)
+                self.delta_config = delta_cfg.as_dict()
+            else:
+                self.delta_head = None
 
     @classmethod
     def from_state_dict(cls, state_dict: dict, **kwargs) -> "BinaryLM":
@@ -214,6 +245,13 @@ class BinaryLM(nn.Module):
         pos_vector = any("copy_pos_vec" in k for k in state_dict)
         use_shared = any(k.startswith("shared_head.") for k in state_dict)
         use_router = any(k.startswith("address_router.") for k in state_dict)
+        use_delta = any(k.startswith("delta_head.") for k in state_dict)
+        delta_config = kwargs.pop("delta_config", None)
+        if use_delta and not delta_config:
+            raise ValueError(
+                "delta-memory checkpoint needs its delta_config; load it from "
+                "the checkpoint dict"
+            )
         router_features = 4
         if use_router:
             hidden_dim = state_dict.get("gru.weight_ih_l0")
@@ -237,6 +275,8 @@ class BinaryLM(nn.Module):
             shared_config=shared_config,
             use_address_router=use_router,
             router_features=router_features,
+            use_delta_memory=use_delta,
+            delta_config=delta_config,
             **kwargs,
         )
         if contextual and "copy_ctx_pre_flag" not in state_dict:
@@ -293,9 +333,15 @@ class BinaryLM(nn.Module):
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float32,
     ) -> State:
+        delta = None
+        if self.delta_head is not None:
+            delta = torch.zeros(
+                batch, self.delta_head.dim, device=device, dtype=dtype
+            )
         return State(
             torch.zeros(1, batch, self.hidden, device=device, dtype=dtype),
             torch.zeros(self.n_banks, batch, self.bank_dim, device=device, dtype=dtype),
+            delta,
         )
 
     # ------------------------------------------------------------------
@@ -427,7 +473,15 @@ class BinaryLM(nn.Module):
                 logits = logits + copy_logit
             if shared_logit is not None:
                 logits = logits + shared_logit
-        new_state = State(h, torch.stack(bank_states, dim=0))
+        delta_logit = None
+        if self.delta_head is not None:
+            delta_logit, new_delta, delta_read, delta_gate = self.delta_head(
+                x, z, state.delta
+            )
+            logits = logits + delta_logit
+        else:
+            new_delta = None
+        new_state = State(h, torch.stack(bank_states, dim=0), new_delta)
         if return_components:
             return logits, new_state, {
                 "base": base_logits,
@@ -435,6 +489,7 @@ class BinaryLM(nn.Module):
                 "shared": shared_logit,
                 "copy_attn": copy_attn,
                 "shared_attn": shared_attn,
+                "delta": delta_logit,
             }
         if return_shared_attention:
             if self.shared_head is None:

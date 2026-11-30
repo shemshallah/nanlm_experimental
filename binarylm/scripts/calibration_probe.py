@@ -58,6 +58,7 @@ def main() -> int:
         ck["model"],
         seed=ck.get("config", {}).get("seed", 1234),
         shared_config=ck.get("shared_config"),
+        delta_config=ck.get("delta_config"),
     ).to(device)
     model.eval()
 

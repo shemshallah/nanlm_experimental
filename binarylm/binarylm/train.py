@@ -64,6 +64,11 @@ class TrainConfig:
     router_features: int = 4
     copy_offset_corruption: float = 0.0
     copy_offset_max: int = 4
+    use_delta_memory: bool = False
+    delta_dim: int = 128
+    delta_window: int = 12
+    delta_gain: float = 0.01
+    delta_eta: float = 0.5
     shared_views: str = "h"
     shared_window_bits: str = "12"
     shared_dim: int = 8
@@ -174,6 +179,15 @@ class Trainer:
             router_features=cfg.router_features,
             copy_offset_corruption=cfg.copy_offset_corruption,
             copy_offset_max=cfg.copy_offset_max,
+            use_delta_memory=cfg.use_delta_memory,
+            delta_config={
+                "dim": cfg.delta_dim,
+                "window": cfg.delta_window,
+                "gain": cfg.delta_gain,
+                "eta": cfg.delta_eta,
+            }
+            if cfg.use_delta_memory
+            else None,
         ).to(self.device)
         self.opt = torch.optim.AdamW(
             self.model.parameters(),
@@ -240,6 +254,7 @@ class Trainer:
             "phase_name": self.phase_name,
             "config": self.cfg.to_json(),
             "shared_config": self.model.shared_config,
+            "delta_config": self.model.delta_config,
             "report": self.report,
         }
 
@@ -274,6 +289,9 @@ class Trainer:
         has_router = any(
             k.startswith("address_router.") for k in ck.get("model", {})
         )
+        has_delta = any(
+            k.startswith("delta_head.") for k in ck.get("model", {})
+        )
         copy_mode_mismatch = self.cfg.use_copy_attention and (
             not has_copy
             or (self.cfg.copy_contextual != has_ctx)
@@ -282,11 +300,13 @@ class Trainer:
         )
         shared_mismatch = self.cfg.use_shared_address and not has_shared
         router_mismatch = self.cfg.use_address_router and not has_router
+        delta_mismatch = self.cfg.use_delta_memory and not has_delta
         new_params = (
             (self.cfg.use_read_gates and not has_read_gates)
             or copy_mode_mismatch
             or shared_mismatch
             or router_mismatch
+            or delta_mismatch
         )
         self.model.load_state_dict(ck["model"], strict=not new_params)
         inherited_bits = int(ck.get("lifetime_bits", ck.get("bits_seen", 0)))
@@ -654,6 +674,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--router-features", type=int, default=4)
     ap.add_argument("--copy-offset-corruption", type=float, default=0.0)
     ap.add_argument("--copy-offset-max", type=int, default=4)
+    ap.add_argument("--delta-memory", action="store_true")
+    ap.add_argument("--delta-dim", type=int, default=128)
+    ap.add_argument("--delta-window", type=int, default=12)
+    ap.add_argument("--delta-gain", type=float, default=0.01)
+    ap.add_argument("--delta-eta", type=float, default=0.5)
     ap.add_argument("--shared-views", default="h",
                     help="comma list: h,window,banks,innovation")
     ap.add_argument("--shared-window-bits", default="12",
@@ -717,6 +742,11 @@ def main(argv: list[str] | None = None) -> int:
         router_features=args.router_features,
         copy_offset_corruption=args.copy_offset_corruption,
         copy_offset_max=args.copy_offset_max,
+        use_delta_memory=args.delta_memory,
+        delta_dim=args.delta_dim,
+        delta_window=args.delta_window,
+        delta_gain=args.delta_gain,
+        delta_eta=args.delta_eta,
         shared_views=args.shared_views,
         shared_window_bits=args.shared_window_bits,
         shared_dim=args.shared_dim,

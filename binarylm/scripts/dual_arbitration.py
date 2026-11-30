@@ -78,6 +78,7 @@ def main() -> int:
         ck["model"],
         seed=ck.get("config", {}).get("seed", 1234),
         shared_config=ck.get("shared_config"),
+        delta_config=ck.get("delta_config"),
     ).to(device)
     model.eval()
     if not model.use_copy_attention or model.shared_head is None:
