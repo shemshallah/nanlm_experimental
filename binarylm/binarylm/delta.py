@@ -25,14 +25,14 @@ class DeltaConfig:
     dim: int = 128
     window: int = 12
     gain: float = 0.01
-    eta: float = 0.5
+    eta: float = 0.1
 
     def normalized(self) -> "DeltaConfig":
         return DeltaConfig(
             dim=max(1, int(self.dim)),
             window=max(1, int(self.window)),
             gain=float(self.gain),
-            eta=min(0.999, max(1e-3, float(self.eta))),
+            eta=min(0.999, max(1e-4, float(self.eta))),
         )
 
     def as_dict(self) -> dict:
@@ -86,9 +86,9 @@ class DeltaMemoryHead(nn.Module):
         m = state
         reads = []
         for t in range(time):
-            r = (m * q[:, t]).sum(-1)
-            reads.append(r)
-            err = x[:, t] - r
+            r_lin = (m * q[:, t]).sum(-1)
+            reads.append(torch.tanh(r_lin))
+            err = x[:, t] - r_lin
             m = m + eta * err.unsqueeze(-1) * k[:, t]
         read = torch.stack(reads, dim=1)
         gate = torch.sigmoid(

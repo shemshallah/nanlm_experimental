@@ -68,7 +68,7 @@ class TrainConfig:
     delta_dim: int = 128
     delta_window: int = 12
     delta_gain: float = 0.01
-    delta_eta: float = 0.5
+    delta_eta: float = 0.1
     shared_views: str = "h"
     shared_window_bits: str = "12"
     shared_dim: int = 8
@@ -678,7 +678,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--delta-dim", type=int, default=128)
     ap.add_argument("--delta-window", type=int, default=12)
     ap.add_argument("--delta-gain", type=float, default=0.01)
-    ap.add_argument("--delta-eta", type=float, default=0.5)
+    ap.add_argument("--delta-eta", type=float, default=0.1)
     ap.add_argument("--shared-views", default="h",
                     help="comma list: h,window,banks,innovation")
     ap.add_argument("--shared-window-bits", default="12",
