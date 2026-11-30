@@ -186,6 +186,45 @@ deep banks. The update-density answer is now empirical: at fixed 10B exposure,
 
 ---
 
+## v1.3 — 64-bit density, bank ablation, retrieval
+
+The 64-bit configuration is the best update-density result so far:
+
+| Metric | 19,073 updates | 38,146 updates |
+| --- | ---: | ---: |
+| Window | 128 bits | **64 bits** |
+| Final train loss | 0.8000 | **0.7941** |
+| Phase 1 val | 0.8973 | **0.8908** |
+| Phase 6 val | 0.7360 | **0.7285** |
+| Deep_p causal Δ | +0.0476 | **+0.0893** |
+| Deep_r causal Δ | +0.0070 | **+0.0226** |
+| Lifetime | 30.0B / 25.6k upd | **40.0B / 63.7k upd** |
+
+### Bank ablation
+
+All five banks contribute. Single-bank readout ablation at the 19k checkpoint:
+memory +0.525, abstract_u +0.190, deep_p +0.048, abstract_v +0.014, deep_r
++0.007 bits/bit. Ablating memory and deep_p together costs +0.664, a
+super-additive interaction. See `BANK_ABLATION_32.md`.
+
+### Retrieval is still absent
+
+A 64-bit random motif is not retrieved across 32 bits of noise, let alone
+32,768. The retrieval advantage is ~0 at every gap. The deep-bank causal
+contribution is local predictive dependence, not long-distance memory. See
+`MEMORY_RETRIEVAL.md`.
+
+### Relational density: null result
+
+At 1B bits and 1,908 updates, increasing relational bits from 1.51% to 6.63%
+does not beat a shuffled control that preserves type, length, gap, and payload
+statistics but destroys the relationship. The shuffled 6% corpus matches the
+real 6% corpus almost exactly. The v1.2 gain is therefore attributable to
+update density and general exposure, not the relational structure. See
+[`RESULTS_v1.3.md`](RESULTS_v1.3.md).
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
