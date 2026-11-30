@@ -45,6 +45,8 @@ EXTRA_DOCS = [
     "RESULTS_v1.5.md",
     "RESULTS_v1.6.md",
     "RESULTS_v1.7.md",
+    "RESULTS_v1.8.md",
+    "STRICT_PROBE.md",
     "MEMORY8_COPYATTN_256.md", "MEMORY8_COPY_NOVEL.md",
     "MEMORY8_COPY_UNSEEN_GAPS.md",
     "MEMORY8_EASY.md",

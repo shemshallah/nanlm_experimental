@@ -304,7 +304,12 @@ gate works; otherwise they add redundant modes. See
 
 ---
 
-## v1.7 — a narrow copy effect
+## v1.7 — a narrow copy effect (corrected in v1.8)
+
+> **Correction:** the v1.7 held-out control was contaminated by per-chunk
+> motif regeneration. A strict global 64-motif exclusion gives a **negative**
+> gap-4 first-bit advantage (−0.249, CI [−0.427, −0.058]). The v1.7 gap-4
+> result is not confirmed. See [`RESULTS_v1.8.md`](RESULTS_v1.8.md).
 
 A small copy-attention head (1,874 parameters, 13,091 total) over the last 64
 raw bits was trained on the easy 8-bit / 0–4-gap curriculum. It produces the
@@ -322,6 +327,24 @@ copy**, not a gap-invariant memory.
 
 The next step is a content key instead of a fixed relative-position key, and
 randomized gaps. See [`RESULTS_v1.7.md`](RESULTS_v1.7.md).
+
+---
+
+## v1.8 — strict held-out correction
+
+The v1.7 “unseen motif” test was not strict: the 64-motif subset was
+regenerated per chunk, so across 597 chunks the model likely saw all 256
+8-bit patterns. A global motif set is now built once per corpus, saved in the
+manifest, and used for every chunk. The probe can exclude it exactly.
+
+On the strict held-out set, the v1.7 gap-4 first-bit advantage is **−0.249**
+(95% CI [−0.427, −0.058]), not +0.193. The v1.7 copy effect is not confirmed.
+
+The clean `retrieval_global64` retrain is implemented but was not run because
+the Molab sandbox terminated (`sandbox terminated`, HTTP 410). The exact
+commands are in [`RESULTS_v1.8.md`](RESULTS_v1.8.md). Until that retrain
+passes, the only defensible statement is that a delay-specific copy effect can
+appear on the training distribution; generalized addressing is unproven.
 
 ---
 
