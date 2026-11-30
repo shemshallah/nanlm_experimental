@@ -59,6 +59,16 @@ RETRIEVAL_PHASE = PhaseConfig(
     unit_weights={"noise": 1.0},
 )
 
+RETRIEVAL_EASY_PHASE = PhaseConfig(
+    name="retrieval_easy",
+    bits=1_000_000_000,
+    block_bits=128,
+    batch_lanes=4096,
+    window_bits=64,
+    seed=4343,
+    unit_weights={"noise": 1.0},
+)
+
 
 def _motif_set(rng: np.random.Generator, cfg: RetrievalConfig) -> dict[int, np.ndarray]:
     out = {}
@@ -81,7 +91,8 @@ def _gap(rng: np.random.Generator, cfg: RetrievalConfig) -> int:
     elif r < cfg.short_gap_share + cfg.medium_gap_share:
         g = int(rng.integers(8, 33))
     else:
-        g = int(rng.integers(32, cfg.gap_max + 1))
+        lo = min(32, cfg.gap_max)
+        g = int(rng.integers(lo, cfg.gap_max + 1)) if cfg.gap_max >= lo else 0
     return min(g, cfg.gap_max)
 
 
