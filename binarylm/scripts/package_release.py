@@ -33,6 +33,8 @@ EXTRA_DOCS = [
     "COMPARISON_HORIZON.md",
     "V11_SUMMARY.md",
     "UPDATE_DENSITY.md",
+    "RESULTS_v12_10b.md",
+    "RESULTS_v12_1b_hd.md",
 ]
 
 
