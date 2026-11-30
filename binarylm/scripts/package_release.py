@@ -34,6 +34,7 @@ EXTRA_DOCS = [
     "V11_SUMMARY.md",
     "UPDATE_DENSITY.md",
     "RESULTS_v12_10b.md",
+    "RESULTS_v12_10b_hd.md",
     "RESULTS_v12_1b_hd.md",
 ]
 
