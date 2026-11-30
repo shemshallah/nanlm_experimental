@@ -22,31 +22,35 @@ import numpy as np
 
 def build(bits: int, a_bits: int, gap_max: int, seed: int) -> tuple[bytes, dict]:
     rng = np.random.default_rng(seed)
-    out = rng.integers(0, 2, bits, dtype=np.uint8)
-    pos = 0
+    pieces = []
+    total = 0
     episodes = 0
     payload = 0
-    gaps = []
-    while True:
-        gap = int(rng.integers(0, gap_max + 1))
-        piece_len = a_bits + 1 + gap + a_bits + 1
-        if pos + piece_len > bits:
-            break
-        a = rng.integers(0, 2, a_bits, dtype=np.uint8)
-        b = rng.integers(0, 2, 1, dtype=np.uint8)
-        noise = rng.integers(0, 2, gap, dtype=np.uint8)
-        piece = np.concatenate([a, b, noise, a, b])
-        out[pos : pos + piece.size] = piece
-        pos += piece.size
-        episodes += 1
-        payload += piece.size
-        gaps.append(gap)
+    gap_sum = 0
+    gap_n = 0
+    batch = max(1, min(100_000, bits // ((gap_max + 1) * 40) + 1))
+    while total < bits:
+        for g in rng.permutation(gap_max + 1):
+            g = int(g)
+            a = rng.integers(0, 2, (batch, a_bits), dtype=np.uint8)
+            b = rng.integers(0, 2, (batch, 1), dtype=np.uint8)
+            noise = rng.integers(0, 2, (batch, g), dtype=np.uint8)
+            ep = np.concatenate([a, b, noise, a, b], axis=1).reshape(-1)
+            pieces.append(ep)
+            total += ep.size
+            episodes += batch
+            payload += ep.size
+            gap_sum += g * batch
+            gap_n += batch
+            if total >= bits:
+                break
+    out = np.concatenate(pieces)[:bits]
     return np.packbits(out).tobytes(), {
         "bits": bits,
         "episodes": episodes,
-        "payload_bits": payload,
-        "payload_fraction": payload / bits,
-        "mean_gap": float(np.mean(gaps)) if gaps else 0.0,
+        "payload_bits": min(payload, bits),
+        "payload_fraction": min(payload, bits) / bits,
+        "mean_gap": gap_sum / max(1, gap_n),
         "gap_max": gap_max,
         "a_bits": a_bits,
     }
