@@ -23,7 +23,22 @@ import torch
 import torch.nn.functional as F
 
 from binarylm.model import BinaryLM
-from memory_retrieval import bootstrap_ci, sample_motifs
+
+
+def sample_motifs(n, m, rng, excluded=None):
+    out = rng.integers(0, 2, (n, m), dtype=np.uint8)
+    if m <= 8 and excluded:
+        weights = 1 << np.arange(m - 1, -1, -1)
+        for i in range(n):
+            while int(out[i].dot(weights)) in excluded:
+                out[i] = rng.integers(0, 2, m, dtype=np.uint8)
+    return out
+
+
+def bootstrap_ci(x, n=1000):
+    rng = np.random.default_rng(0)
+    means = [x[rng.integers(0, len(x), len(x))].mean() for _ in range(n)]
+    return float(np.quantile(means, 0.025)), float(np.quantile(means, 0.975))
 
 
 def score_variant(
