@@ -69,11 +69,19 @@ reports `cumulative_v2: 10.000B bits, B=4096 T=64, 38,146 windows`.
 - First window loss: 0.9128 (new corpus draw).
 - At 1.6B bits: 0.7965.
 - At 1.8B bits: 0.8004.
-- Throughput: ~11.8M bits/s.
+- At 5.4B bits: 0.7941 (the prior endpoint loss).
+- At 8.8B bits: 0.7948.
+- Final at 9.9997B bits: **0.79254**.
+- Final validation: 0.84792 bits/bit, accuracy 0.61557.
+- Text probe: clean-context byte top-1 0.333, mixed-context 0.083.
+- Throughput: ~11.9M bits/s; wall 864.9s (14.4 min).
 
 The loss returns to the prior 0.794–0.800 range, confirming the rebuilt corpus
 is distributionally consistent with the original primary stream. The first
 window was a cold-start artifact, not a wrong corpus.
 
-The run is in progress. Final checkpoint and loss will be added when it
-completes; expected endpoint is ~49.99B bits / ~70,600 updates.
+The run completed at **49,988,763,648 bits / 101,878 updates**, phase
+`cumulative_v2`, 38,145 windows. The final checkpoint is
+`artifacts/run_v14_10b_cont/final.pt`. The loss returned to the prior range and
+improved slightly (0.7941 → 0.79254 training; validation 0.84792). This is a
+distributional continuation on a rebuilt corpus, not a bit-exact resume.
