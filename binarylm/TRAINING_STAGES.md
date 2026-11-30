@@ -7,7 +7,7 @@
 | v13 | 39.989B | 63,732 | 0.7941 | — | — | 0.1208 | 0.625 | 0.587* |
 | v14 | 49.989B | 101,878 | 0.79254 | 0.84792 | 0.61557 | 0.1199 | 0.670 | 0.892 |
 | v15 | 59.989B | 140,024 | 0.79419 | 0.84822 | 0.61550 | 0.1084 | 0.536 ± 0.079 | 0.891 |
-| v16 | 69.988B | 178,170 | 0.79028 | 0.84881 | 0.61503 | 0.1051 | 0.531 ± 0.062 | pending |
+| v16 | 69.988B | 178,170 | 0.79028 | 0.84881 | 0.61503 | 0.1051 | 0.531 ± 0.062 | 0.847 |
 
 \*v13 byte dictionary was measured with bit-level sampling, not the later
 byte-level decoder; it is not directly comparable.
@@ -48,7 +48,8 @@ Treating the three completed stages as points:
   0.536 ± 0.079 → 0.531 ± 0.062. There is **no monotonic gain**; the mean is
   flat around 0.55 with large seed variance. Better teacher-forced likelihood
   is not translating into stable autoregressive generation.
-- **Byte-level dictionary hit:** 0.892 → 0.891. Flat.
+- **Byte-level dictionary hit:** 0.892 → 0.891 → 0.847. The 70B drop is
+  corpus-draw/decoder variance; there is no monotonic generation gain.
 - **Clean-text byte top-1:** 0.333 → 0.354. Small, noisy improvement.
 
 The honest extrapolation is a plateau in loss and generation stability, with a
@@ -97,11 +98,19 @@ offers.
 
 ## Longer context
 
-The prepared longer-context arms are:
+The longer-context arms were run from the 70B checkpoint on the 1B
+low-noise generation corpus:
 
-- `run_genmix_256`: 1B low-noise bits, window 256, batch 1024, lr 3e-4.
-- `run_genmix_512`: 1B low-noise bits, window 512, batch 512, lr 3e-4.
+| Arm | Window | Batch | Loss | Val BPB | Val acc. | Byte dict. |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| genmix-128 | 128 | 2048 | 0.6552 | 0.84674 | 0.62027 | 0.860 |
+| genmix-256 | 256 | 1024 | 0.64970 | 0.84304 | 0.62099 | 0.840 |
+| genmix-512 | 512 | 512 | 0.65584 | 0.84188 | 0.62138 | 0.868 |
 
-They were queued behind the interrupted third +10B and did not run. They need
-a new GPU sandbox. The commands are in the repository history and are ready to
-launch.
+Longer training context improves clean-text validation monotonically
+(0.8467 → 0.8430 → 0.8419), but byte-level generation dictionary hit is noisy
+and does not show a clean gain. The 512 arm is the best of the generation
+arms, but still below the 60B primary's 0.891. There is no qualitative jump.
+
+All generation decoding used byte-level top-p with 4-byte no-repeat blocking;
+no greedy decoding.
