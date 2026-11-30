@@ -36,7 +36,7 @@ jobs:
           mkdir books
           tar --zstd -xf corpus/short_stories-0004.tar.zst -C books
       - name: Train discriminative associative address and value field
-        run: python -u tests/nancm_raw161/audit160.py --parent raw158/raw158.pt --steps 2048 --books books --out results/raw161.json
+        run: python -u tests/nancm_raw161/audit161.py --parent raw158/raw158.pt --steps 2048 --books books --out results/raw161.json
       - uses: actions/upload-artifact@v4
         with:
           name: raw161-address-field
