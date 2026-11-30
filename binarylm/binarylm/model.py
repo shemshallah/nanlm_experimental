@@ -1,0 +1,263 @@
+"""GPU implementation of the NaNGenesis binary language model.
+
+Architecture (identical state size to v0.27):
+
+    bit x_t -> GRU(1, 48) -> z_t
+    bank 0:  m_t = scan(tanh(W0 z_t),  .001  + .249  * sigmoid(G0 z_t), m_{t-1})
+    bank 1:  u_t = scan(tanh(W1 m_t),  .0001 + .2499 * sigmoid(G1 m_t), u_{t-1})
+    bank 2:  v_t = scan(tanh(W2 u_t),  .0001 + .2499 * sigmoid(G2 u_t), v_{t-1})
+    bank 3:  p_t = scan(tanh(W3 v_t),  .0001 + .2499 * sigmoid(G3 v_t), p_{t-1})
+    bank 4:  r_t = scan(tanh(W4 p_t),  .0001 + .2499 * sigmoid(G4 p_t), r_{t-1})
+    logits  = readout([z, m, u, v, p, r])
+
+The forward pass is parallel along time for all five banks, and the GRU is
+computed by PyTorch's native (non-cuDNN) GRU.  cuDNN's GRU is intentionally
+disabled because the current Blackwell/cuDNN combination fails on this
+container; the native path is deterministic and fast enough for 10B bits.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Iterable
+
+import torch
+from torch import Tensor, nn
+
+from .scan import linear_scan
+
+
+RATE_LO = (0.001, 0.0001, 0.0001, 0.0001, 0.0001)
+RATE_SPAN = (0.249, 0.2499, 0.2499, 0.2499, 0.2499)
+RATE_CENTERS_0 = (0.125, 0.03125, 0.0078125, 0.001953125)
+RATE_CENTERS = (0.03125, 0.0078125, 0.001953125, 0.00048828125)
+
+
+def _gate_bias(lo: float, span: float, dim: int, index: int = 0) -> Tensor:
+    centers = RATE_CENTERS_0 if index == 0 else RATE_CENTERS
+    rates = torch.tensor(centers).repeat((dim + 3) // 4)[:dim]
+    ratio = ((rates - lo) / span).clamp(1e-6, 1.0 - 1e-6)
+    return torch.logit(ratio)
+
+
+class Bank(nn.Module):
+    def __init__(self, dim: int = 16, index: int = 0, in_dim: int | None = None):
+        super().__init__()
+        self.index = index
+        self.dim = dim
+        in_dim = dim if in_dim is None else in_dim
+        self.write = nn.Linear(in_dim, dim)
+        self.gate = nn.Linear(in_dim, dim)
+        with torch.no_grad():
+            self.gate.weight.zero_()
+            self.gate.bias.copy_(_gate_bias(RATE_LO[index], RATE_SPAN[index], dim, index))
+        self.lo = RATE_LO[index]
+        self.span = RATE_SPAN[index]
+
+    def rates(self, inp: Tensor) -> tuple[Tensor, Tensor]:
+        w = torch.tanh(self.write(inp))
+        a = self.lo + self.span * torch.sigmoid(self.gate(inp))
+        return w, a
+
+
+@dataclass
+class State:
+    """Recurrent state carried across windows.
+
+    h:     (1, batch, hidden)
+    banks: (n_banks, batch, bank_dim)
+    """
+
+    h: Tensor
+    banks: Tensor
+
+    def detach(self) -> "State":
+        return State(self.h.detach(), self.banks.detach())
+
+    def to(self, device: torch.device | str, dtype: torch.dtype | None = None) -> "State":
+        if dtype is None:
+            return State(self.h.to(device), self.banks.to(device))
+        return State(self.h.to(device=device, dtype=dtype), self.banks.to(device=device, dtype=dtype))
+
+    def clone(self) -> "State":
+        return State(self.h.clone(), self.banks.clone())
+
+    @property
+    def batch(self) -> int:
+        return self.h.shape[1]
+
+
+class BinaryLM(nn.Module):
+    def __init__(
+        self,
+        hidden: int = 48,
+        bank_dim: int = 16,
+        n_banks: int = 5,
+        seed: int = 1234,
+        scan_block: int = 32,
+    ):
+        super().__init__()
+        self.hidden = hidden
+        self.bank_dim = bank_dim
+        self.n_banks = n_banks
+        self.scan_block = scan_block
+
+        with torch.random.fork_rng():
+            torch.manual_seed(seed)
+            self.gru = nn.GRU(1, hidden, batch_first=True)
+            self.banks = nn.ModuleList(
+                [
+                    Bank(bank_dim, i, in_dim=hidden if i == 0 else bank_dim)
+                    for i in range(n_banks)
+                ]
+            )
+            self.readout = nn.Linear(hidden + n_banks * bank_dim, 1)
+            # A small readout keeps the initial logits near zero.  The
+            # original v0.27 readout was inherited from a trained model;
+            # fresh runs benefit from a calmer start.
+            nn.init.normal_(self.readout.weight, std=0.02)
+            nn.init.zeros_(self.readout.bias)
+
+    # ------------------------------------------------------------------
+    # state helpers
+    # ------------------------------------------------------------------
+    def init_state(
+        self,
+        batch: int,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float32,
+    ) -> State:
+        return State(
+            torch.zeros(1, batch, self.hidden, device=device, dtype=dtype),
+            torch.zeros(self.n_banks, batch, self.bank_dim, device=device, dtype=dtype),
+        )
+
+    # ------------------------------------------------------------------
+    # forward
+    # ------------------------------------------------------------------
+    def forward(self, x: Tensor, state: State | None = None) -> tuple[Tensor, State]:
+        """x: (batch, time) values in {-1, +1}.  Returns logits and new state."""
+        if x.ndim != 2:
+            raise ValueError("x must be (batch, time)")
+        batch, time = x.shape
+        if state is None:
+            state = self.init_state(batch, x.device, x.dtype)
+        if state.batch != batch:
+            raise ValueError("state batch does not match input")
+
+        z, h = self.gru(x.unsqueeze(-1), state.h)
+        # z: (batch, time, hidden)
+
+        bank_inputs: list[Tensor] = [z]
+        bank_states: list[Tensor] = []
+        inp = z
+        for i, bank in enumerate(self.banks):
+            w, a = bank.rates(inp)
+            out, s = linear_scan(
+                w,
+                a,
+                state.banks[i],
+                block=self.scan_block,
+            )
+            bank_states.append(s)
+            bank_inputs.append(out)
+            inp = out
+
+        logits = self.readout(torch.cat(bank_inputs, dim=-1)).squeeze(-1)
+        return logits, State(h, torch.stack(bank_states, dim=0))
+
+    def state_logits(self, state: State) -> Tensor:
+        """Next-bit logits from the state alone, without consuming a bit."""
+        vec = torch.cat(
+            [state.h[0]]
+            + [state.banks[i] for i in range(self.n_banks)],
+            dim=-1,
+        )
+        return self.readout(vec).squeeze(-1)
+
+    # ------------------------------------------------------------------
+    # legacy v0.27 compatibility
+    # ------------------------------------------------------------------
+    @torch.no_grad()
+    def load_legacy_state_dict(self, sd: dict[str, Tensor], strict: bool = False) -> None:
+        """Load a NaNGenesis v0.27 ``model`` state dict.
+
+        The original readout is a sum of four linears; we concatenate them
+        into one linear.  Banks map as follows:
+
+            memory bank      -> banks[0]
+            writes[0]        -> banks[1]
+            writes[1]        -> banks[2]
+            new_writes[0]    -> banks[3]
+            new_writes[1]    -> banks[4]
+        """
+        own = self.state_dict()
+        mapping: dict[str, str] = {
+            "rnn.weight_ih_l0": "gru.weight_ih_l0",
+            "rnn.weight_hh_l0": "gru.weight_hh_l0",
+            "rnn.bias_ih_l0": "gru.bias_ih_l0",
+            "rnn.bias_hh_l0": "gru.bias_hh_l0",
+        }
+        bank_prefixes = [
+            ("", 0),
+            ("writes.0.", 1),
+            ("writes.1.", 2),
+            ("new_writes.0.", 3),
+            ("new_writes.1.", 4),
+        ]
+        gate_prefixes = [
+            ("gate.", 0),
+            ("gates.0.", 1),
+            ("gates.1.", 2),
+            ("new_gates.0.", 3),
+            ("new_gates.1.", 4),
+        ]
+        for prefix, i in bank_prefixes:
+            mapping[f"{prefix}weight"] = f"banks.{i}.write.weight"
+            mapping[f"{prefix}bias"] = f"banks.{i}.write.bias"
+        for prefix, i in gate_prefixes:
+            mapping[f"{prefix}weight"] = f"banks.{i}.gate.weight"
+            mapping[f"{prefix}bias"] = f"banks.{i}.gate.bias"
+
+        for src, dst in mapping.items():
+            if src in sd and dst in own:
+                own[dst].copy_(sd[src])
+
+        readout_parts = []
+        for key, shape in (
+            ("readout.weight", (1, self.hidden)),
+            ("memory_read.weight", (1, self.bank_dim)),
+            ("abstract_read.weight", (1, 2 * self.bank_dim)),
+            ("new_read.weight", (1, 2 * self.bank_dim)),
+        ):
+            if key in sd:
+                part = sd[key]
+                if part.shape != shape:
+                    raise ValueError(f"{key} has shape {tuple(part.shape)}, expected {shape}")
+                readout_parts.append(part)
+        if readout_parts and sum(p.shape[1] for p in readout_parts) == own["readout.weight"].shape[1]:
+            own["readout.weight"].copy_(torch.cat(readout_parts, dim=1))
+            if "readout.bias" in sd:
+                own["readout.bias"].copy_(sd["readout.bias"])
+
+        if strict:
+            missing = [k for k in own if k not in sd and not k.startswith("banks.")]
+            if missing:
+                raise ValueError(f"missing legacy keys: {missing}")
+
+    @classmethod
+    def from_legacy_checkpoint(
+        cls,
+        path: str,
+        key: str = "model",
+        **kwargs,
+    ) -> "BinaryLM":
+        ck = torch.load(path, map_location="cpu", weights_only=True)
+        sd = ck[key] if isinstance(ck, dict) and key in ck else ck
+        model = cls(**kwargs)
+        model.load_legacy_state_dict(sd)
+        return model
+
+
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters())

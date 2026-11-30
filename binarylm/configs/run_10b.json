@@ -1,0 +1,33 @@
+{
+  "data_dir": "artifacts/corpora",
+  "raw_dir": "artifacts/raw",
+  "out_dir": "artifacts/run",
+  "device": "cuda",
+  "batch_lanes": 8192,
+  "window_bits": 512,
+  "grad_accum": 1,
+  "lr": 0.001,
+  "min_lr": 0.0001,
+  "weight_decay": 0.01,
+  "beta1": 0.9,
+  "beta2": 0.95,
+  "clip": 1.0,
+  "warmup_bits": 20000000,
+  "phase_warmup_bits": 5000000,
+  "eval_every_bits": 250000000,
+  "save_every_bits": 250000000,
+  "log_every_bits": 25000000,
+  "max_bits": null,
+  "seed": 1234,
+  "scan_block": 32,
+  "carry_state_across_phases": false,
+  "compile": false,
+  "phases": [
+    "phase1_letters",
+    "phase2_bytes",
+    "phase3_subwords",
+    "phase4_interleaved",
+    "phase5_sentences",
+    "phase6_paragraphs"
+  ]
+}

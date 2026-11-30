@@ -1,0 +1,137 @@
+{
+  "phases": [
+    {
+      "name": "phase1_letters",
+      "bits": 500000000,
+      "block_bits": 8192,
+      "gap_mean": 24,
+      "gap_min": 1,
+      "gap_max": 256,
+      "long_gap_prob": 0.03,
+      "long_gap_max": 1024,
+      "pure_noise_prob": 0.05,
+      "pure_signal_prob": 0.03,
+      "inner_gap_mean": 6,
+      "inner_gap_max": 32,
+      "unit_weights": {
+        "letter_space": 0.3,
+        "letter": 0.2,
+        "space": 0.1,
+        "byte_pattern": 0.2,
+        "short_letters": 0.2
+      },
+      "seed": 101,
+      "gap_growth": 0.2
+    },
+    {
+      "name": "phase2_bytes",
+      "bits": 1000000000,
+      "block_bits": 8192,
+      "gap_mean": 24,
+      "gap_min": 1,
+      "gap_max": 512,
+      "long_gap_prob": 0.04,
+      "long_gap_max": 2048,
+      "pure_noise_prob": 0.05,
+      "pure_signal_prob": 0.03,
+      "inner_gap_mean": 6,
+      "inner_gap_max": 48,
+      "unit_weights": {
+        "word": 0.5,
+        "letter_space": 0.15,
+        "byte_pattern": 0.1,
+        "word_prefix": 0.15,
+        "space": 0.1
+      },
+      "seed": 202,
+      "gap_growth": 0.2
+    },
+    {
+      "name": "phase3_subwords",
+      "bits": 1500000000,
+      "block_bits": 16384,
+      "gap_mean": 32,
+      "gap_min": 1,
+      "gap_max": 1024,
+      "long_gap_prob": 0.05,
+      "long_gap_max": 4096,
+      "pure_noise_prob": 0.05,
+      "pure_signal_prob": 0.03,
+      "inner_gap_mean": 8,
+      "inner_gap_max": 64,
+      "unit_weights": {
+        "components_word": 0.4,
+        "word": 0.2,
+        "subword": 0.15,
+        "phrase": 0.25
+      },
+      "seed": 303,
+      "gap_growth": 0.2
+    },
+    {
+      "name": "phase4_interleaved",
+      "bits": 2000000000,
+      "block_bits": 16384,
+      "gap_mean": 32,
+      "gap_min": 1,
+      "gap_max": 2048,
+      "long_gap_prob": 0.04,
+      "long_gap_max": 4096,
+      "pure_noise_prob": 0.06,
+      "pure_signal_prob": 0.03,
+      "inner_gap_mean": 10,
+      "inner_gap_max": 128,
+      "unit_weights": {
+        "interleaved_word": 0.5,
+        "components_word": 0.25,
+        "word": 0.15,
+        "subword": 0.1
+      },
+      "seed": 404,
+      "gap_growth": 0.2
+    },
+    {
+      "name": "phase5_sentences",
+      "bits": 2500000000,
+      "block_bits": 32768,
+      "gap_mean": 80,
+      "gap_min": 1,
+      "gap_max": 4096,
+      "long_gap_prob": 0.08,
+      "long_gap_max": 12288,
+      "pure_noise_prob": 0.06,
+      "pure_signal_prob": 0.03,
+      "inner_gap_mean": 24,
+      "inner_gap_max": 256,
+      "unit_weights": {
+        "sentence": 0.35,
+        "sentence_components": 0.35,
+        "synthetic_sentence": 0.15,
+        "word_chain": 0.15
+      },
+      "seed": 505,
+      "gap_growth": 0.2
+    },
+    {
+      "name": "phase6_paragraphs",
+      "bits": 2500000000,
+      "block_bits": 65536,
+      "gap_mean": 384,
+      "gap_min": 1,
+      "gap_max": 16384,
+      "long_gap_prob": 0.12,
+      "long_gap_max": 32768,
+      "pure_noise_prob": 0.1,
+      "pure_signal_prob": 0.03,
+      "inner_gap_mean": 48,
+      "inner_gap_max": 1024,
+      "unit_weights": {
+        "paragraph": 0.35,
+        "paragraph_sentences": 0.4,
+        "sentence": 0.25
+      },
+      "seed": 606,
+      "gap_growth": 0.2
+    }
+  ]
+}

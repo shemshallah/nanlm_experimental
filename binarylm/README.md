@@ -1,0 +1,236 @@
+# BinaryLM GPU — NaNGenesis v1.0
+
+A GPU edition of the NaNGenesis binary language-model experiment. The learner
+sees **only a binary stream**: no tokenizer, no word boundaries, no source
+labels, no offsets. Five linear memory banks and a small GRU learn next-bit
+prediction from a deliberately noisy, phase-shifted corpus.
+
+This repository is the starting point for the **10B-bit saturation run** on a
+single NVIDIA RTX PRO 6000 Blackwell (97 GB). The CPU v0.27 lineage stopped at
+1.0B bits; this edition keeps the same model scale (11,217 parameters, 128
+state dimensions) and replaces the sequential CPU scan with a parallel GPU
+scan.
+
+---
+
+## What changed from v0.27
+
+| Area | v0.27 (CPU) | v1.0 (GPU) |
+| --- | --- | --- |
+| Backend | C++/OpenBLAS native recurrences, 1 thread | PyTorch CUDA, 188 SMs |
+| Memory banks | Python loop over time | Blockwise parallel linear scan, exact reverse-time backward |
+| GRU | PyTorch CPU | PyTorch CUDA native GRU (cuDNN disabled on this Blackwell container) |
+| Corpus | one layered environment, repeated excerpts | six phase corpora + streaming fetcher + BPE/subword/sentence/paragraph pools |
+| Budget | 1.0B bits | 10.0B bits across six phases |
+| State | 32 lanes × 128 dims | 4k–16k lanes × 128 dims, carried and detached between windows |
+
+The model equations are unchanged:
+
+```
+z_t      = GRU(x_t)
+m_t      = scan(tanh(W0 z_t),     .001  + .249  * sigmoid(G0 z_t), m_{t-1})
+u_t      = scan(tanh(W1 m_t),     .0001 + .2499 * sigmoid(G1 m_t), u_{t-1})
+v_t      = scan(tanh(W2 u_t),     .0001 + .2499 * sigmoid(G2 u_t), v_{t-1})
+p_t      = scan(tanh(W3 v_t),     .0001 + .2499 * sigmoid(G3 v_t), p_{t-1})
+r_t      = scan(tanh(W4 p_t),     .0001 + .2499 * sigmoid(G4 p_t), r_{t-1})
+logits_t = readout([z_t, m_t, u_t, v_t, p_t, r_t])
+```
+
+The five banks use geometric timescales initialized around 1/32, 1/128,
+1/512, and 1/2048. The model has **no explicit tokenizer**; bytes and words
+are patterns in the bit stream.
+
+---
+
+## Phase curriculum (10.0B bits)
+
+The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
+previous phase's skills in the stream but shifts the focus and raises the
+amount of local uncertainty.
+
+| Phase | Bits | Payload target | What is in the stream | Noise design |
+| --- | ---: | ---: | --- | --- |
+| 1 `phase1_letters` | 0.5B | ~49% | single letters, letter+ASCII space, short letter runs, structured 8-bit bytes (00, FF, 55, AA, 0F, F0, …), bit-reversal/Gray partners | geometric gaps around 24 bits, rare gaps up to 1,024 bits; 5% pure-noise blocks |
+| 2 `phase2_bytes` | 1.0B | ~37% | whole words as bytes, word prefixes, letters+space, structured bytes | gaps around 24 bits, rare up to 2,048 bits |
+| 3 `phase3_subwords` | 1.5B | ~31% | BPE/morpheme components separated by noise, then the full word, then a space; standalone subwords; short phrases | inner gaps ~8 bits, outer gaps ~32 bits, long gaps up to 4,096 bits |
+| 4 `phase4_interleaved` | 2.0B | ~31% | components `a`, `b`, `c` with noise between them; then `abc`; then a partial `ab`; then the next word's components and full word | inner gaps ~10 bits, outer gaps ~32 bits, 4% long gaps up to 4,096 bits |
+| 5 `phase5_sentences` | 2.5B | ~33% | real sentences, subword-decomposed sentences with noise between words, synthetic word-list sentences, word chains, then a delayed contiguous copy of the sentence | inner gaps ~24 bits, outer gaps ~80 bits, 8% long gaps up to 12,288 bits |
+| 6 `phase6_paragraphs` | 2.5B | ~32% | natural paragraphs, sentence-by-sentence paragraphs with noise, then the full paragraph and a random sentence from it | inner gaps ~48 bits, outer gaps ~384 bits, 12% long gaps up to 32,768 bits |
+
+### Noise as a variable, not a constant
+
+- Every gap length is drawn from a geometric distribution with a phase-specific
+  mean, then clipped and occasionally replaced by a long gap.
+- 3–12% of blocks are pure noise; 3% are almost pure payload. The local
+  signal-to-noise ratio therefore varies from block to block.
+- Payload units are placed at random offsets, with no markers or delimiters
+  visible to the model.
+- The builder reports the measured payload fraction, unit counts, pure-noise
+  blocks, and mean gap in `artifacts/corpora/*.json`.
+- The phase boundary is a real shift in focus: the model keeps its weights and
+  optimizer moments, but the environment changes from letters to bytes, then
+  subwords, then interleaved components, then sentences, then paragraphs.
+
+The point is to bootstrap from **absence and presence**: the model must learn
+when structure is present, when it is absent, and how long to hold a binding
+across unpredictable noise.
+
+---
+
+## Corpus sources
+
+`binarylm/corpus/sources.py` streams public HuggingFace datasets. The default
+mix is deliberately broad:
+
+- books: PG-19, Project Gutenberg, BookCorpusOpen
+- encyclopedic prose: Wikipedia in English, French, German, Spanish, Italian,
+  Portuguese, Dutch, Polish, Russian, Japanese, Chinese; WikiText-103
+- web/news: FineWeb sample, OpenWebText, CC-News
+- science: OpenAlex/arXiv abstracts
+- poetry: Gutenberg poetry corpus
+- code: CodeParrot Clean
+
+The fetcher caps each source independently, normalizes text, removes common
+Gutenberg boilerplate, deduplicates by a content hash, and assigns a
+deterministic 90/5/5 train/val/test split by document ID.
+
+---
+
+## GPU implementation
+
+### Parallel scan
+
+Only the GRU is genuinely sequential. The five banks are first-order linear
+recurrences:
+
+```
+s_t = (1 - a_t) s_{t-1} + a_t w_t
+```
+
+`binarylm/scan.py` computes each bank with a blockwise parallel scan
+(block = 32) using `cumprod`/`cumsum`, then carries the block boundary state
+sequentially. The backward pass is an exact reverse-time scan:
+
+```
+g_t = dS_t + (1 - a_{t+1}) g_{t+1}
+dw_t = a_t g_t
+da_t = g_t (w_t - s_{t-1})
+```
+
+The block formulation avoids float32 underflow: with `a_t <= 0.25`,
+`0.75**32 ~= 1e-4`, comfortably inside float32.
+
+### Why cuDNN is disabled
+
+The Molab Blackwell container ships PyTorch 2.11.0+cu130 and cuDNN 9.19.
+`nn.GRU` on this combination raises `CUDNN_STATUS_EXECUTION_FAILED` for the
+sizes used here. The trainer sets `torch.backends.cudnn.enabled = False` and
+uses PyTorch's native GRU path, which is deterministic and benchmarked below.
+This is an environment workaround, not a model change.
+
+### Geometry
+
+The default run uses 8,192 parallel lanes and 512-bit windows. That is
+4.19M bits per optimizer step, 2,384 updates for 10B bits. The scan and the
+GRU are computed over the whole window; state is carried and detached at the
+window boundary (truncated BPTT), matching the v0.27 convention.
+
+`scripts/benchmark.py --sweep` measures the actual GPU. The trainer logs
+bits/s, GPU memory, gradient norm, and ETA every 25M bits.
+
+---
+
+## Quick start on Molab
+
+```sh
+# 1. clone
+git clone https://github.com/shemshallah/nanlm_experimental.git
+cd nanlm_experimental/binarylm
+
+# 2. fetch a diverse corpus (~1 GB uncompressed)
+python -m binarylm.corpus.fetch --raw-dir artifacts/raw
+
+# 3. build pools + all phase corpora
+python scripts/build_corpora.py --workers 20
+
+# 4. benchmark the GPU
+python scripts/benchmark.py --sweep --iters 10
+
+# 5. train the full 10B-bit schedule
+python -m binarylm.train \
+  --data-dir artifacts/corpora \
+  --raw-dir artifacts/raw \
+  --out-dir artifacts/run \
+  --batch-lanes 8192 --window-bits 512 \
+  --log-every-bits 25000000
+```
+
+For a smoke test:
+
+```sh
+python scripts/build_corpora.py --workers 2 --scale 0.002 --val-bits 1048576
+python -m binarylm.train --max-bits 20000000 --batch-lanes 256 --window-bits 128
+```
+
+---
+
+## Outputs
+
+```
+artifacts/
+  raw/                     # streamed source JSONL.GZ + manifest.json
+  corpora/
+    pools.pkl              # words, BPE subwords, sentences, paragraphs
+    phase*_train.bin       # packed phase streams (model sees only these)
+    phase*_val.bin
+    phase*_train.json      # measured payload/noise statistics
+  run/
+    latest.pt              # model + optimizer + lane state
+    phase*.pt              # phase endpoints
+    final.pt
+    report.json            # rows, evals, throughput, saturation curves
+    val_text.bin           # held-out clean text for probes
+```
+
+`report.json` contains:
+
+- per-log-window loss in bits/bit, learning rate, gradient norm, bits/s, GPU GB
+- clean-context and mixed-context byte top-1/top-5, mean rank, ASCII-space AUC
+- phase validation bits/bit and accuracy
+- phase boundaries and total wall time
+
+The evaluation probes intentionally ask the model to predict **bytes**, even
+though it was trained on bits. They are diagnostics, not the training target.
+
+---
+
+## Tests
+
+```sh
+python -m pytest tests/            # if pytest is available
+# or run the individual test functions
+python -m unittest discover -s tests
+```
+
+The scan tests compare the blockwise implementation to a naive loop and to
+autograd, including `gradcheck`. The model test compares the parallel forward
+to a literal per-step reference.
+
+---
+
+## Status and claims
+
+- This is a research workbench, not a production model.
+- Fresh weights, single seed, public corpus, no tokenizer.
+- The 10B-bit run is a saturation/diversity experiment. A plateau in
+  bits/bit across phases is evidence of saturation under this recipe; it is
+  not evidence of a general scaling law.
+- The `space_auc`/`byte_top1` probes measure whether the model learned
+  byte-level structure from the bit stream. They are not a downstream
+  benchmark.
+- Throughput and saturation numbers will be filled in from the actual Molab
+  run (`RESULTS.md`).
+
+## License
+
+BSD 3-Clause. See `LICENSE`.
