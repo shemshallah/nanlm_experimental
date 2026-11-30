@@ -245,10 +245,12 @@ def phases_by_name() -> dict[str, PhaseConfig]:
             CUMULATIVE_V2_PHASE,
             CUMULATIVE_VARIANTS,
         )
+        from .retrieval import RETRIEVAL_PHASE
 
         table[CUMULATIVE_PHASE.name] = CUMULATIVE_PHASE
         table[CUMULATIVE_V2_PHASE.name] = CUMULATIVE_V2_PHASE
         table.update(CUMULATIVE_VARIANTS)
+        table[RETRIEVAL_PHASE.name] = RETRIEVAL_PHASE
     except Exception:
         pass
     return table

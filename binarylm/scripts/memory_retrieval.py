@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from binarylm.model import BinaryLM
 
-GAPS = [0, 32, 128, 512, 2048, 8192, 16384, 32768]
+GAPS = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
 
 
 def score_sequences(
@@ -72,6 +72,7 @@ def main() -> int:
     ap.add_argument("--md", type=Path, default=Path("MEMORY_RETRIEVAL.md"))
     ap.add_argument("--trials", type=int, default=64)
     ap.add_argument("--motif-bits", type=int, default=64)
+    ap.add_argument("--gaps", default="", help="comma-separated gap lengths; default is the full sweep")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
     device = torch.device(args.device)
@@ -82,8 +83,9 @@ def main() -> int:
     model.eval()
 
     rng = np.random.default_rng(2026)
+    gaps = [int(x) for x in args.gaps.split(",") if x] if args.gaps else GAPS
     results = []
-    for gap in GAPS:
+    for gap in gaps:
         n = args.trials
         m = args.motif_bits
         motif = rng.integers(0, 2, (n, m), dtype=np.uint8)
