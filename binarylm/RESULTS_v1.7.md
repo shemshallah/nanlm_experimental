@@ -1,3 +1,9 @@
+> **Correction (v1.8):** the novel-motif control was contaminated. The motif
+> subset was regenerated per chunk, so the 64-training-motif exclusion was not
+> global. A strict probe with a global 64-motif set gives a **negative** gap-4
+> first-bit advantage (−0.249, CI [−0.427, −0.058]). The v1.7 gap-4 result is
+> not confirmed. See `RESULTS_v1.8.md` and `STRICT_PROBE.md`.
+
 # NaNGenesis v1.7 — a narrow, gap-specific copy effect
 
 v1.7 implements the smallest selective-read mechanism from the v2 plan: a

@@ -219,6 +219,9 @@ def build_retrieval(
     tmp = out_path.with_suffix(".bin.tmp")
     stats_path = out_dir / f"{cfg.name}_{split}.json"
     t0 = time.time()
+    motif_rng = np.random.default_rng(cfg.motif_seed)
+    motifs = _motif_set(motif_rng, cfg)
+    _init_worker(asdict(cfg), motifs)
     agg = {
         "name": cfg.name,
         "split": split,
@@ -241,9 +244,6 @@ def build_retrieval(
         },
     }
     sha = hashlib.sha256()
-    motif_rng = np.random.default_rng(cfg.motif_seed)
-    motifs = _motif_set(motif_rng, cfg)
-    _init_worker(asdict(cfg), motifs)
     with tmp.open("wb") as f:
         if workers <= 1:
             for args in tasks:
