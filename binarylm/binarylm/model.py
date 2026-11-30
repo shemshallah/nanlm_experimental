@@ -278,6 +278,7 @@ class BinaryLM(nn.Module):
         return_gate_means: bool = False,
         return_attention: bool = False,
         return_shared_attention: bool = False,
+        return_components: bool = False,
     ):
         """x: (batch, time) values in {-1, +1}.
 
@@ -300,6 +301,7 @@ class BinaryLM(nn.Module):
 
         copy_logit = None
         attn = None
+        copy_attn = None
         if self.use_copy_attention:
             # Values are the observed raw bits in the causal window.
             x_pad = torch.nn.functional.pad(x, (self.copy_window - 1, 0))
@@ -339,6 +341,7 @@ class BinaryLM(nn.Module):
             copied = (attn * values).sum(-1)  # (B,T)
             gate = torch.sigmoid(self.copy_gate(z)).squeeze(-1)
             copy_logit = self.copy_scale * gate * copied
+            copy_attn = attn
 
         bank_inputs: list[Tensor] = [z]
         bank_states: list[Tensor] = []
@@ -359,7 +362,8 @@ class BinaryLM(nn.Module):
             bank_inputs.append(bank.read(out))
             inp = out
 
-        logits = self.readout(torch.cat(bank_inputs, dim=-1)).squeeze(-1)
+        base_logits = self.readout(torch.cat(bank_inputs, dim=-1)).squeeze(-1)
+        logits = base_logits
         shared_attn = None
         shared_logit = None
         if self.shared_head is not None:
@@ -388,6 +392,14 @@ class BinaryLM(nn.Module):
             if shared_logit is not None:
                 logits = logits + shared_logit
         new_state = State(h, torch.stack(bank_states, dim=0))
+        if return_components:
+            return logits, new_state, {
+                "base": base_logits,
+                "copy": copy_logit,
+                "shared": shared_logit,
+                "copy_attn": copy_attn,
+                "shared_attn": shared_attn,
+            }
         if return_shared_attention:
             if self.shared_head is None:
                 raise ValueError("return_shared_attention requires a shared head")
