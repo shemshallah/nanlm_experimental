@@ -18,7 +18,7 @@ per bit while holding total sensory exposure fixed.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `density-6144` | 6,144 | 12.58M | 80 | 75 s | 0.9981 | 0.9981 | 0.9922 |
 | `density-1024` | 1,024 | 2.10M | 477 | 263 s | 0.9575 | 0.9631 | 0.9763 |
-| `density-512` | 512 | 1.05M | 953 | pending | pending | pending | pending |
+| `density-512` | 512 | 1.05M | 954 | 515 s | 0.8816 | 0.8962 | 0.9506 |
 
 The 6,144-lane run is almost at chance after 1B bits: 80 updates are not
 enough for a fresh 11k-parameter model to learn this environment. The
