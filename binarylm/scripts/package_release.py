@@ -16,6 +16,8 @@ EXTRA_DOCS = [
     "BANK_ANALYSIS_v10.md",
     "BANK_ANALYSIS_v11.md",
     "RESULTS_v1.1.md",
+    "RESULTS_cum2048.md",
+    "RESULTS_cum512.md",
     "COMPARISON.md",
 ]
 

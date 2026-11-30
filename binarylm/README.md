@@ -94,8 +94,11 @@ v1.1 adds:
 - `binarylm/corpus/cumulative.py` and `scripts/build_cumulative.py`
 - `scripts/bank_analysis.py` (rank, entropy, persistence, CKA, causal ablation)
 - `scripts/alphabet_probe.py` (linear/cluster byte-code probes)
-- `--init-from` for new runs from inherited weights
+- `--init-from` for new runs from inherited weights (model **and** AdamW moments)
+- `--scheduler-bits` so a smoke-test stop does not collapse the LR schedule
+- explicit `lifetime_bits` / `lifetime_updates` counters
 - a matched 512-vs-2,048-bit horizon ablation on the same cumulative stream
+  (both at 12.58M bits per optimizer update)
 
 ---
 
