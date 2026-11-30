@@ -1,81 +1,107 @@
-# Generation test: primary 39.99B vs 49.99B
+# Generation tests: bit level, byte level, adaptation and drift
 
-The primary model is bit-level. Generation feeds a UTF-8 prompt as bits, then
-samples the next bit autoregressively from the Bernoulli logit. The generated
-bits are decoded back to UTF-8 with replacement for invalid sequences.
+The primary model is a bit-level next-bit predictor. Generation is hard:
+errors compound, and the model was trained on a cumulative stream with 45%
+noise. These tests establish the baseline and the first decoder improvements.
+No greedy decoding is used.
 
-This is the first generation test, not a claim of fluent text generation.
+## 1. Bit-level sampling
 
-## Setup
+Prompt as UTF-8 bits, sample each next bit, decode bytes with replacement.
+5 prompts, seeds 1–3, temperatures 0.6/0.8, 32 bytes.
 
-- Checkpoints: `run_v13_10b_64/final.pt` (39.99B) and
-  `run_v14_10b_cont/final.pt` (49.99B).
-- Prompts: `The `, `In the beginning, `, `Memory is `, `It is a truth `,
-  `When the `.
-- Seeds 1, 2, 3; temperatures 0.6 and 0.8; 32 bytes per continuation.
-- Greedy run: temperature 0.01.
-- Teacher-forced score on:
-  `The history of human knowledge is a history of memory and of the tools that carry it.`
+| Model | Printable | Dict. hit | Rep4 | Replacement | BPB | Byte acc. |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 39.99B | 0.842 | 0.587 | 0.017 | 2.07 | 0.2708 | 0.3765 |
+| 49.99B | 0.858 | 0.636 | 0.006 | 1.47 | 0.2741 | 0.4000 |
 
-## Metrics
+Samples are word-like but incoherent; greedy becomes printable but loops.
 
-| Model | Sampling | Printable | Dict. hit | Rep4 | Replacement chars | BPB | Byte acc. |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 39.99B | T=0.6/0.8 | 0.842 | 0.587 | 0.017 | 2.07 | 0.2708 | 0.3765 |
-| 49.99B | T=0.6/0.8 | 0.858 | 0.636 | 0.006 | 1.47 | 0.2741 | 0.4000 |
-| 39.99B | greedy | 1.000 | 0.947 | 0.568 | 0.00 | — | — |
-| 49.99B | greedy | 1.000 | 0.860 | 0.407 | 0.00 | — | — |
+## 2. Byte-level top-p decoding, no greedy
 
-The 10B continuation improves surface statistics: more printable output,
-higher dictionary hit rate, fewer invalid bytes and less four-gram repetition.
-Teacher-forced BPB is essentially flat; byte accuracy improves from 0.3765 to
-0.4000. The model has strong local byte/word structure—random byte accuracy is
-~0.004.
+At each byte, all 256 candidate bytes are scored by running the model over
+their eight bits. A nucleus is sampled from the byte scores, with a repetition
+penalty over recent bytes. This guarantees valid printable ASCII and removes
+bit-level invalid-byte drift.
 
-## Samples
+Primary 49.99B, 5 prompts, seeds 1–2, temperatures 0.3/0.5, 32 bytes:
 
-39.99B, T=0.6/0.8:
+- printable **1.000**
+- letters **0.855**
+- dictionary hit **0.892**
+- four-gram repetition **0.021**
+- replacement characters **0**
 
-- `The ` → `of the anal potentially genera o`
-- `The ` → `of vagheries, we quarbree dess m`
-- `The ` → `produced memary the condited and`
-- `In the beginning, ` → `states of higher`
-- `Memory is ` → `production +�C)\x03`
+Examples:
 
-49.99B, T=0.6/0.8:
+- `The ` → `consideration of the such discus`
+- `The ` → `consideration for the standing f`
+- `The ` → `of consideration of the energy o`
+- `Memory is ` → `and for the invariant superconsi`
+- `Memory is ` → `and for the invariant allowing o`
 
-- `The ` → `of we conserved with resule the `
-- `The ` → `of vae ence invariants formula m`
-- `The ` → `produced memary tomucimants dark`
-- `In the beginning, ` → `superstable conf`
-- `Memory is ` → `the present obta`
+This is a major surface improvement: valid words, no invalid bytes, much higher
+dictionary hit. It is still local word salad, not sentence-level composition.
 
-Greedy:
+Beam search (beam 4, non-greedy) is printable but collapses to loops such as
+`construction of the construction`; top-p with repetition penalty is better.
 
-- 39.99B `The ` → `consider construction of the con`
-- 39.99B `In the beginning, ` → `and and and and and and and and `
-- 49.99B `The ` → `considered are and and and and a`
-- 49.99B `In the beginning, ` → `the consideration of the conside`
+## 3. Text-only adaptation
 
-## What this establishes
+A clean text-only bitstream was built from the same raw sources (UTF-8 bytes,
+no noise, no relational layers) and used to fine-tune the 49.99B primary for
+500M bits at window 128.
 
-- The model has learned local English morphology and word statistics; the
-  samples are not random bytes.
-- Sampling produces diverse but incoherent fragments; greedy produces
-  printable but repetitive loops.
-- Free-running generation drifts. The 64-bit window, the 45% noise share of the
-  cumulative stream, and independent bit sampling all limit coherence.
-- The 10B continuation improves surface quality and byte accuracy, not
-  long-range composition.
+- Final clean-text validation: **0.37874 bits/bit**, accuracy **0.87773**
+- Teacher-forced text probe: clean-context byte top-1 **0.365**, mixed **0.0625**
+- Byte-level top-p generation: printable 1.000, letters 0.819, dictionary hit
+  **0.737**, repetition 0.040
 
-## Next
+Adaptation improved clean-text BPB but **did not improve generation** over the
+primary: dictionary hit fell from 0.892 to 0.737. The adapted model overfits
+common clean-text fragments and loses some of the primary's lexical diversity.
+500M bits at 1,907 updates is a short adaptation, not a replacement for the
+cumulative lineage.
 
-1. **Byte-level beam/constrained decoding.** Score all 256 byte patterns under
-   the model and keep a beam; this prevents invalid bytes and reduces drift.
-2. **Text-only adaptation phase.** Fine-tune on clean text with a low noise
-   share for generation, while preserving the primary representation.
-3. **Larger generation context.** The 64-bit window is 8 bytes; a longer window
-   or a byte-level head is needed for sentence-scale coherence.
-4. **Repetition penalty / top-p at byte level** to address greedy loops.
-5. **Free-running drift curve.** Compare teacher-forced vs free-running bit
-   accuracy over positions to quantify compounding error.
+## 4. Teacher-forced vs free-running drift
+
+A held-out validation passage (conformal field theory) was used with a 16-byte
+prompt and 512 generated bits.
+
+| Model | Teacher acc. | Free-running acc. | Teacher BPB |
+| --- | ---: | ---: | ---: |
+| 39.99B | 0.965 | 0.625 | 0.1208 |
+| 49.99B | 0.957 | **0.670** | 0.1199 |
+| Text-adapt | 0.932 | 0.686 | 0.1730 |
+
+The 10B continuation improves free-running stability (0.625 → 0.670) and the
+teacher-forced BPB slightly. The drift curve shows the 39.99B model collapsing
+to ~0.44–0.53 bit accuracy after 350 generated bits; the 49.99B model stays
+around 0.59–0.72. The text-adapted model is stable but has worse teacher BPB.
+
+## 5. What this establishes
+
+- The model has strong local byte/word structure: byte accuracy 0.40 vs ~0.004
+  random; byte-level dictionary hit 0.89.
+- Byte-level top-p decoding is the right first decoder: it removes invalid
+  bytes and produces real words.
+- There is no sentence-level coherence yet. The 64-bit window (8 bytes), the
+  45% noise share, the 11k-parameter model, and independent local decoding all
+  limit composition.
+- Clean-text adaptation alone does not solve generation; it can reduce lexical
+  diversity.
+- The 10B continuation improves free-running stability, not just surface
+  statistics.
+
+## 6. Next
+
+1. **Diverse beam / coherence-aware decoding.** Top-p is local; add a
+   sentence-level score or a byte n-gram diversity penalty.
+2. **Longer context or byte-level head.** The current model sees 8 bytes; a
+   byte-level recurrent head or a larger window is needed for phrase planning.
+3. **Clean-text adaptation with a lower LR, more data and regularization.**
+   500M bits is too short and overfits common fragments.
+4. **Train on text with less noise for a dedicated generation arm**, keeping the
+   cumulative primary separate.
+5. **Evaluate on held-out text with BPB, byte accuracy, repetition and human
+   readability**, not samples alone.
