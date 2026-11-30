@@ -48,14 +48,14 @@ The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
 previous phase's skills in the stream but shifts the focus and raises the
 amount of local uncertainty.
 
-| Phase | Bits | Payload target | What is in the stream | Noise design |
-| --- | ---: | ---: | --- | --- |
-| 1 `phase1_letters` | 0.5B | ~49% | single letters, letter+ASCII space, short letter runs, structured 8-bit bytes (00, FF, 55, AA, 0F, F0, …), bit-reversal/Gray partners | geometric gaps around 24 bits, rare gaps up to 1,024 bits; 5% pure-noise blocks |
-| 2 `phase2_bytes` | 1.0B | ~37% | whole words as bytes, word prefixes, letters+space, structured bytes | gaps around 24 bits, rare up to 2,048 bits |
-| 3 `phase3_subwords` | 1.5B | ~31% | BPE/morpheme components separated by noise, then the full word, then a space; standalone subwords; short phrases | inner gaps ~8 bits, outer gaps ~32 bits, long gaps up to 4,096 bits |
-| 4 `phase4_interleaved` | 2.0B | ~31% | components `a`, `b`, `c` with noise between them; then `abc`; then a partial `ab`; then the next word's components and full word | inner gaps ~10 bits, outer gaps ~32 bits, 4% long gaps up to 4,096 bits |
-| 5 `phase5_sentences` | 2.5B | ~33% | real sentences, subword-decomposed sentences with noise between words, synthetic word-list sentences, word chains, then a delayed contiguous copy of the sentence | inner gaps ~24 bits, outer gaps ~80 bits, 8% long gaps up to 12,288 bits |
-| 6 `phase6_paragraphs` | 2.5B | ~32% | natural paragraphs, sentence-by-sentence paragraphs with noise, then the full paragraph and a random sentence from it | inner gaps ~48 bits, outer gaps ~384 bits, 12% long gaps up to 32,768 bits |
+| Phase | Bits | B / T | Payload target | What is in the stream | Noise design |
+| --- | ---: | --- | ---: | --- | --- |
+| 1 `phase1_letters` | 0.5B | 6144 / 128 | ~47% | single letters, letter+ASCII space, short letter runs, structured 8-bit bytes (00, FF, 55, AA, 0F, F0, …), bit-reversal/Gray partners | geometric gaps around 24 bits, rare gaps up to 1,024 bits; 5% pure-noise blocks |
+| 2 `phase2_bytes` | 1.0B | 6144 / 128 | ~47% | whole words as bytes, word prefixes, letters+space, structured bytes | gaps around 24 bits, rare up to 2,048 bits |
+| 3 `phase3_subwords` | 1.5B | 6144 / 256 | ~40% | BPE/morpheme components separated by noise, then the full word, then a space; standalone subwords; short phrases | inner gaps ~8 bits, outer gaps ~32 bits, long gaps up to 4,096 bits |
+| 4 `phase4_interleaved` | 2.0B | 6144 / 256 | ~42% | components `a`, `b`, `c` with noise between them; then `abc`; then a partial `ab`; then the next word's components and full word | inner gaps ~10 bits, outer gaps ~32 bits, 4% long gaps up to 4,096 bits |
+| 5 `phase5_sentences` | 2.5B | 6144 / 512 | ~42% | real sentences, subword-decomposed sentences with noise between words, synthetic word-list sentences, word chains, then a delayed contiguous copy of the sentence | inner gaps ~24 bits, outer gaps ~80 bits, 8% long gaps up to 12,288 bits |
+| 6 `phase6_paragraphs` | 2.5B | 6144 / 512 | ~44% | natural paragraphs, sentence-by-sentence paragraphs with noise, then the full paragraph and a random sentence from it | inner gaps ~48 bits, outer gaps ~384 bits, 12% long gaps up to 32,768 bits |
 
 ### Noise as a variable, not a constant
 
@@ -130,10 +130,13 @@ This is an environment workaround, not a model change.
 
 ### Geometry
 
-The default run uses 6,144 parallel lanes and 512-bit windows. That is
-3.15M bits per optimizer step and 3,175 updates for 10B bits. The scan and the
-GRU are computed over the whole window; state is carried and detached at the
-window boundary (truncated BPTT), matching the v0.27 convention.
+The default run uses 6,144 parallel lanes. Early phases use 128-bit windows
+(local byte structure, many updates), phase 3–4 use 256-bit windows, and
+phases 5–6 use 512-bit windows for longer-range binding. The scan and GRU are
+computed over the whole window; state is carried and detached at the window
+boundary (truncated BPTT), matching the v0.27 convention. The per-phase
+geometry is in `configs/phases.json`; pass `--no-phase-geometry` to force one
+global geometry.
 
 `scripts/benchmark.py --sweep` measures the actual GPU. The trainer logs
 bits/s, GPU memory, gradient norm, and ETA every 25M bits.
@@ -156,13 +159,15 @@ python scripts/build_corpora.py --workers 20
 # 4. benchmark the GPU
 python scripts/benchmark.py --sweep --iters 10
 
-# 5. train the full 10B-bit schedule
+# 5. train the full 10B-bit schedule (per-phase B/T from configs/phases.json)
 python -m binarylm.train \
   --data-dir artifacts/corpora \
   --raw-dir artifacts/raw \
-  --out-dir artifacts/run \
-  --batch-lanes 6144 --window-bits 512 \
-  --log-every-bits 25000000
+  --out-dir artifacts/run
+
+# 6. write RESULTS.md and package the release
+python scripts/make_report.py
+python scripts/package_release.py
 ```
 
 For a smoke test:

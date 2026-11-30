@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Package the source, report, manifests, and checkpoints into a release zip."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import zipfile
+from pathlib import Path
+
+INCLUDE_DIRS = ["binarylm", "configs", "scripts", "tests", "legacy"]
+INCLUDE_FILES = ["README.md", "LICENSE", "pyproject.toml", "requirements.txt"]
+
+
+def add_tree(zf: zipfile.ZipFile, root: Path, rel: Path) -> None:
+    for p in sorted((root / rel).rglob("*")):
+        if p.is_dir():
+            continue
+        if "__pycache__" in p.parts:
+            continue
+        arc = p.relative_to(root)
+        zf.write(p, arc.as_posix())
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", type=Path, default=Path("."))
+    ap.add_argument("--run-dir", type=Path, default=Path("artifacts/run"))
+    ap.add_argument("--corpora-dir", type=Path, default=Path("artifacts/corpora"))
+    ap.add_argument("--raw-dir", type=Path, default=Path("artifacts/raw"))
+    ap.add_argument("--out", type=Path, default=Path("dist/binarylm_gpu_v1.0.zip"))
+    args = ap.parse_args()
+    root = args.root.resolve()
+    out = (root / args.out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for d in INCLUDE_DIRS:
+            if (root / d).exists():
+                add_tree(zf, root, Path(d))
+        for f in INCLUDE_FILES:
+            if (root / f).exists():
+                zf.write(root / f, f)
+        if (root / "RESULTS.md").exists():
+            zf.write(root / "RESULTS.md", "RESULTS.md")
+
+        run_dir = root / args.run_dir
+        if run_dir.exists():
+            for name in ("report.json", "final.pt", "latest.pt"):
+                p = run_dir / name
+                if p.exists():
+                    zf.write(p, f"artifacts/run/{name}")
+            for p in sorted(run_dir.glob("phase*.pt")):
+                zf.write(p, f"artifacts/run/{p.name}")
+            for p in sorted((run_dir / "plots").glob("*.png")) if (run_dir / "plots").exists() else []:
+                zf.write(p, f"artifacts/run/plots/{p.name}")
+
+        corpora = root / args.corpora_dir
+        if corpora.exists():
+            for p in sorted(corpora.glob("*.json")):
+                zf.write(p, f"artifacts/corpora/{p.name}")
+            readme = (
+                "# Phase corpora\n\n"
+                "The packed `.bin` streams are deliberately excluded from this zip.\n"
+                "They are 1.2 GB and fully reproducible from the public sources:\n\n"
+                "```sh\n"
+                "python -m binarylm.corpus.fetch --raw-dir artifacts/raw\n"
+                "python scripts/build_corpora.py --workers 20\n"
+                "```\n\n"
+                "`build_summary.json` and the per-phase JSON files record the exact\n"
+                "payload fractions, gap statistics, seeds, and SHA-256 hashes.\n"
+            )
+            zf.writestr("artifacts/corpora/README.md", readme)
+
+        raw_manifest = root / args.raw_dir / "manifest.json"
+        if raw_manifest.exists():
+            zf.write(raw_manifest, "artifacts/raw/manifest.json")
+
+    h = hashlib.sha256(out.read_bytes()).hexdigest()
+    (out.parent / (out.name + ".sha256")).write_text(f"{h}  {out.name}\n")
+    print(json.dumps({"zip": str(out), "bytes": out.stat().st_size, "sha256": h}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
