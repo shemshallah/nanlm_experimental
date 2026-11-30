@@ -51,6 +51,7 @@ EXTRA_DOCS = [
     "RESULTS_v1.10.md",
     "ANALYSIS_v1.9.md",
     "NATIVE_SHARED_ADDRESS.md",
+    "PERSISTENT_DELTA.md",
     "SEED_MOTIF_SETS.json",
     "MEMORY8_STRICT.md", "MEMORY8_STRICT_1024.md",
     "MEMORY8_STRICT_SEED2.md", "MEMORY8_STRICT_SEED3.md",
@@ -154,13 +155,14 @@ def main() -> int:
                 "run_shared_scalemax", "run_shared_hwgate",
                 "run_shared_hwbgate", "run_shared_scaffold",
                 "run_shared_dualrouter",
+                "run_delta128", "run_delta512",
             )
         ]
         for run_rel in run_dirs:
             run_dir = root / run_rel
             if not run_dir.exists():
                 continue
-            for name in ("report.json", "cross_eval.json", "alphabet_probe.json", "bank_analysis.json", "bank_density.json", "final.pt", "latest.pt"):
+            for name in ("report.json", "cross_eval.json", "alphabet_probe.json", "bank_analysis.json", "bank_density.json", "calibration.json", "final.pt", "latest.pt"):
                 p = run_dir / name
                 if p.exists():
                     zf.write(p, f"{run_rel.as_posix()}/{name}")
@@ -214,7 +216,7 @@ def main() -> int:
             "train_copy_ctxhyb_init2345.log", "train_copy_ctxhyb_init3456.log",
             "train_copy_ctxhyb_init4567.log",
             "train_retrieval_nocopy.log", "train_retrieval_nocopy_fresh.log",
-            "train_copy_randgap.log",
+            "train_copy_randgap.log", "train_delta128.log", "train_delta512.log",
         ):
             train_log = root / "artifacts" / log_name
             if train_log.exists():
