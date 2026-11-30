@@ -277,6 +277,33 @@ read — not merely how slowly to leak.** See [`RESULTS_v1.5.md`](RESULTS_v1.5.m
 
 ---
 
+## v1.6 — retrieval fails on the easy curriculum
+
+A 10B retrieval curriculum (8/16-bit motifs, gaps 0–64) started from the 38k
+checkpoint but stayed flat at ~0.9996 bits/bit through 2B bits; it was stopped
+rather than run to another chance result.
+
+The easy curriculum was built to remove every excuse: **8-bit motifs only,
+0–4-bit gaps, 16.87% payload, 7M episodes, 3,814 updates**. It still fails:
+
+| Gap | First-bit advantage | 95% CI |
+| ---: | ---: | ---: |
+| 0 | **−0.125** | [−0.193, −0.057] |
+| 2 | **−0.083** | [−0.166, −0.001] |
+| 4 | +0.023 | crosses zero |
+| 8 | +0.035 | crosses zero |
+
+The bottleneck is not exposure, curriculum density, motif length, gap length,
+read gating, or passive persistence. The linear leaky-integrator banks do not
+learn selective copy from next-bit prediction alone.
+
+The next arm is a content-dependent write/preserve/read or metastable
+mechanism. More banks (16 fast, 8 mid, 4 long) should wait until the selective
+gate works; otherwise they add redundant modes. See
+[`RESULTS_v1.6.md`](RESULTS_v1.6.md).
+
+---
+
 ## Phase curriculum (10.0B bits)
 
 The phase budgets sum to exactly 10,000,000,000 bits. Each phase keeps the
