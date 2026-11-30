@@ -350,8 +350,13 @@ appear on the training distribution; generalized addressing is unproven.
 
 ## v1.9 — clean held-out copy effect across six seeds
 
+> **Correction (v1.10).** All six runs shared the initialization seed
+> `1234`; only the motif set and corpus/noise stream varied. Seed-level
+> intervals and leave-one-out checks are in
+> [`ANALYSIS_v1.9.md`](ANALYSIS_v1.9.md).
+
 The global 64-motif retrain was run six times with different motif sets and
-copy-head initializations, probing only the held-out 192 8-bit motifs.
+corpus/noise streams, probing only the held-out 192 8-bit motifs.
 
 Gap-4 first-bit advantage:
 
@@ -364,14 +369,15 @@ Gap-4 first-bit advantage:
 | 5 | **+0.161** | [0.049, 0.267] |
 | 6 | +0.008 | [−0.022, 0.034] |
 
-The **full-motif gap-4 effect is positive in all six seeds**. The first-bit
+The **full-motif gap-4 effect is positive in all six runs**. The first-bit
 effect is significant in four of six. Seed 3 also generalizes across gaps
 3–16, with first-bit advantages from +0.106 down to +0.038. Shuffled-prefix
 controls (seeds 3 and 5) confirm the model uses the matching motif content:
 correct prefix beats shuffled prefix at gap 4 and gap 8.
 
-This is a real short-gap copy capability, but it is seed-sensitive. See
-[`RESULTS_v1.9.md`](RESULTS_v1.9.md) and `SEED_MOTIF_SETS.json`.
+This is a real short-gap copy capability, but it is corpus/motif-sensitive.
+See [`RESULTS_v1.9.md`](RESULTS_v1.9.md),
+[`ANALYSIS_v1.9.md`](ANALYSIS_v1.9.md), and `SEED_MOTIF_SETS.json`.
 
 ---
 

@@ -90,6 +90,8 @@ def main() -> int:
                     help="curriculum JSON whose motif_set is excluded from sampling")
     ap.add_argument("--shuffle-prefix", action="store_true",
                     help="add a shuffled-prefix history control")
+    ap.add_argument("--prefix-bits", type=int, default=0,
+                    help="random bits before the first motif (location control)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
     device = torch.device(args.device)
@@ -119,15 +121,16 @@ def main() -> int:
             while np.array_equal(motif[i], other[i]):
                 other[i] = sample_motifs(1, m, rng, excluded)[0]
         noise = rng.integers(0, 2, (n, gap), dtype=np.uint8)
-        same = np.concatenate([motif, noise, motif], axis=1)
-        diff = np.concatenate([motif, noise, other], axis=1)
+        prefix = rng.integers(0, 2, (n, args.prefix_bits), dtype=np.uint8)
+        same = np.concatenate([prefix, motif, noise, motif], axis=1)
+        diff = np.concatenate([prefix, motif, noise, other], axis=1)
         shuf = same.copy()
         if args.shuffle_prefix:
             for i in range(n):
-                rng.shuffle(shuf[i, :m])
+                rng.shuffle(shuf[i, args.prefix_bits : args.prefix_bits + m])
         blocks = [same, diff, shuf] if args.shuffle_prefix else [same, diff]
         seqs = torch.from_numpy(np.concatenate(blocks, axis=0).copy()).to(device)
-        target_start = m + gap
+        target_start = args.prefix_bits + m + gap
         losses = score_sequences(model, seqs, target_start, m)
         same = losses[:n]
         diff = losses[n : 2 * n]

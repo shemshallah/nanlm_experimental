@@ -1,10 +1,17 @@
 # NaNGenesis v1.9 — clean held-out copy effect across six seeds
 
+> **Correction (v1.10).** All six runs used the same model initialization seed
+> (`--seed 1234`). What varied was the motif set and the corpus/noise stream,
+> not the copy-head initialization. The correct description is "six
+> corpus/motif draws with one fixed initialization." See
+> [`ANALYSIS_v1.9.md`](ANALYSIS_v1.9.md) for seed-level intervals, sign tests,
+> leave-one-out analysis, and the gap-8 labeling clarification.
+
 v1.9 reruns the copy-attention arm with a **global 64-motif set** and probes
 only the **192 held-out 8-bit motifs**. This is the strict test that v1.7
 lacked and v1.8 demanded.
 
-The result is real but seed-sensitive:
+The result is real but corpus/motif-sensitive:
 
 - the **full-motif gap-4 effect** is positive and significant in all six seeds;
 - the **first-bit gap-4 effect** is significant in four of six seeds;
@@ -51,7 +58,7 @@ Full-motif advantage at gap 4 is positive and significant in **all six seeds**:
 | 6 | +0.0615 [0.0538, 0.0700] |
 
 The full-motif effect is robust. The first-bit effect is the harder test and is
-initialization-dependent.
+corpus/motif-dependent.
 
 ## 3. Seed 3 generalizes across gaps
 
@@ -100,8 +107,9 @@ not a generic delay-line bias.
 | Content dependence (shuffled control) | confirmed in seeds 3 and 5 |
 | Seed robustness | **not yet** |
 
-The result is a real short-gap copy capability, but it is initialization- and
-seed-sensitive. It is not yet a universal memory mechanism.
+The result is a real short-gap copy capability, but it is corpus/motif-sensitive.
+Initialization sensitivity has not yet been measured: all six runs shared one
+initialization. It is not yet a universal memory mechanism.
 
 ## 6. What to do next
 
