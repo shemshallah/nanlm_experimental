@@ -167,6 +167,19 @@ CUMULATIVE_V2_PHASE = PhaseConfig(
     unit_weights={"noise": 1.0},
 )
 
+CUMULATIVE_VARIANTS = {
+    name: PhaseConfig(
+        name=name,
+        bits=1_000_000_000,
+        block_bits=131072,
+        batch_lanes=4096,
+        window_bits=128,
+        seed=900 + i,
+        unit_weights={"noise": 1.0},
+    )
+    for i, name in enumerate(("cum_a", "cum_b", "cum_c", "cum_b_shuf"))
+}
+
 
 # ----------------------------------------------------------------------
 # per-layer unit configurations
