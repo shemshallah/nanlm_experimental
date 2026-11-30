@@ -73,6 +73,10 @@ def main() -> int:
             )
             zf.writestr("artifacts/corpora/README.md", readme)
 
+        train_log = root / "artifacts" / "train_10b.log"
+        if train_log.exists():
+            zf.write(train_log, "artifacts/train_10b.log")
+
         raw_manifest = root / args.raw_dir / "manifest.json"
         if raw_manifest.exists():
             zf.write(raw_manifest, "artifacts/raw/manifest.json")
