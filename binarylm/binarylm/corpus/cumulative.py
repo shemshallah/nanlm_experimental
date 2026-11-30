@@ -38,6 +38,7 @@ from .build import (
     _pick_sentence,
     _pick_paragraph,
     _sample_unit,
+    _split_sentences,
     _word_bits,
     _WORKER,
 )
@@ -47,6 +48,7 @@ LAYER_NAMES = (
     "noise",
     "abstract",
     "recurring",
+    "relational",
     "subword",
     "word",
     "phrase",
@@ -58,6 +60,19 @@ DEFAULT_LAYER_WEIGHTS = {
     "noise": 0.50,
     "abstract": 0.05,
     "recurring": 0.05,
+    "subword": 0.05,
+    "word": 0.05,
+    "phrase": 0.05,
+    "sentence": 0.10,
+    "paragraph": 0.15,
+}
+
+# v1.2: spend more of the sensorium on relationships that span noise, and
+# keep every other layer present.  The relational layer is 10% of blocks.
+DEFAULT_LAYER_WEIGHTS_V2 = {
+    "noise": 0.45,
+    "abstract": 0.05,
+    "relational": 0.10,
     "subword": 0.05,
     "word": 0.05,
     "phrase": 0.05,
@@ -120,6 +135,28 @@ CUMULATIVE_PHASE = PhaseConfig(
     batch_lanes=6144,
     window_bits=2048,
     seed=777,
+    unit_weights={"noise": 1.0},
+)
+
+CUMULATIVE_V2 = CumulativeConfig(
+    name="cumulative_v2",
+    bits=10_000_000_000,
+    block_bits=131072,
+    seed=888,
+    layer_weights=dict(DEFAULT_LAYER_WEIGHTS_V2),
+    recurring_motif_min=64,
+    recurring_motif_max=512,
+    recurring_min_reps=2,
+    recurring_max_reps=3,
+)
+
+CUMULATIVE_V2_PHASE = PhaseConfig(
+    name="cumulative_v2",
+    bits=10_000_000_000,
+    block_bits=131072,
+    batch_lanes=6144,
+    window_bits=2048,
+    seed=888,
     unit_weights={"noise": 1.0},
 )
 
@@ -278,6 +315,74 @@ def _recurring_unit(
     return np.concatenate(parts), payload, "recurring", band_idx
 
 
+def _relational_unit(
+    rng: np.random.Generator,
+    cfg: CumulativeConfig,
+    pools: dict,
+) -> tuple[np.ndarray, int, str, int]:
+    """A relationship between two bit configurations across a long gap."""
+    band_idx = _pick_band(rng)
+    lo, hi = cfg.long_range_bands[band_idx]
+    kinds = ("recurrence", "inversion", "reversal", "composition", "passage", "surface")
+    probs = np.array([0.24, 0.12, 0.10, 0.18, 0.20, 0.16])
+    probs = probs / probs.sum()
+    kind = kinds[int(rng.choice(len(kinds), p=probs))]
+
+    def gap() -> np.ndarray:
+        return rng.integers(0, 2, int(rng.integers(lo, hi + 1)), dtype=np.uint8)
+
+    if kind in ("recurrence", "inversion", "reversal"):
+        motif = _motif_bits(rng, cfg, pools)
+        if kind == "inversion":
+            second = 1 - motif
+        elif kind == "reversal":
+            second = motif[::-1].copy()
+        else:
+            second = motif.copy()
+            if rng.random() < 0.30:
+                k = int(rng.integers(1, 5))
+                pos = rng.integers(0, second.size, size=k)
+                second[pos] ^= 1
+        parts = [motif, gap(), second]
+        return np.concatenate(parts), int(motif.size + second.size), kind, band_idx
+    if kind == "composition":
+        a = _motif_bits(rng, cfg, pools)
+        b = _motif_bits(rng, cfg, pools)
+        combo = np.concatenate([a, b])
+        parts = [a, gap(), b, gap(), combo]
+        return np.concatenate(parts), int(a.size + b.size + combo.size), kind, band_idx
+    if kind == "passage":
+        para = _pick_paragraph(rng, pools)
+        sents = _split_sentences(para)
+        if len(sents) < 2:
+            a = para[: max(32, len(para) // 2)]
+            b = para[max(0, len(para) // 2) :]
+        else:
+            i, j = rng.choice(len(sents), size=2, replace=False)
+            a, b = sents[int(i)], sents[int(j)]
+        ab = encode_bits(a)
+        bb = encode_bits(b)
+        parts = [ab, gap(), bb]
+        return np.concatenate(parts), int(ab.size + bb.size), kind, band_idx
+    # surface pair: a word and its subword decomposition
+    word = pools["words"][int(rng.integers(len(pools["words"])))]
+    wb = _word_bits(word, pools, _WORKER["cache"])
+    parts_bits = [_part_bits(p, _WORKER["part_cache"]) for p in _word_parts(word, pools)]
+    sb = np.concatenate(parts_bits) if parts_bits else wb
+    parts = [wb, gap(), sb]
+    return np.concatenate(parts), int(wb.size + sb.size), kind, band_idx
+
+
+def _word_parts(word: str, pools: dict) -> list[bytes]:
+    parts = pools.get("word_parts", {}).get(word)
+    if parts:
+        return parts
+    if len(word) >= 4:
+        k = max(1, len(word) // 2)
+        return [word[:k].encode(), word[k:].encode()]
+    return [word.encode()]
+
+
 def _fill_layer_block(
     out: np.ndarray,
     lo: int,
@@ -296,10 +401,13 @@ def _fill_layer_block(
     }
     if layer == "noise":
         return stats
-    if layer == "recurring":
+    if layer in ("recurring", "relational"):
         cursor = lo + int(rng.integers(0, max(1, int(cfg.gap_mean))))
         while cursor < hi:
-            unit, payload, kind, band = _recurring_unit(rng, cfg, pools)
+            if layer == "relational":
+                unit, payload, kind, band = _relational_unit(rng, cfg, pools)
+            else:
+                unit, payload, kind, band = _recurring_unit(rng, cfg, pools)
             take = min(unit.size, hi - cursor)
             out[cursor : cursor + take] = unit[:take]
             stats["payload_bits"] += int(round(payload * take / unit.size))
