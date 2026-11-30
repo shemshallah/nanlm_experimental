@@ -16,6 +16,12 @@ Both v1.1 runs use the same 10B cumulative file, the same 6,144 lanes, the
 same optimizer cadence (one update per 12.58M bits), and the same inherited
 AdamW moments. The only intended difference is the gradient horizon.
 
+**Lifetime is aggregate exposure, not a continuous history.** The 19.99B
+lifetime bits are the v1.0 10B episode plus the v1.1 10B episode. The v1.1 run
+resets lane state at the episode boundary; it does not carry a 20B continuous
+sensory context. Within each episode, state is carried across windows, so the
+continuous history is the episode length, not the lifetime counter.
+
 ## Retention matrix
 
 Each checkpoint is scored on every held-out phase validation stream. Lower is
@@ -84,7 +90,7 @@ truncated 512-bit gradients are a better developmental signal than one
 ## Update density
 
 The v1.1 runs are still extremely update-sparse: 795 optimizer updates for 10B
-bits. The next experiment holds total exposure fixed and changes the number of
+bits (12.58M bits/update), versus 5,718 updates in the v1.0 sequential run. The next experiment holds total exposure fixed and changes the number of
 parallel lanes (6,144 vs 1,024 vs 512), which changes updates per bit without
 changing the corpus. That is the direct test of developmental update density.
 
