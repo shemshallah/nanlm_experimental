@@ -141,6 +141,7 @@ class Trainer:
         self._window_count = 0
         self._last_time = time.time()
         self._last_bits = 0
+        self._last_grad_norm = 0.0
         self._interrupted = False
 
     # ------------------------------------------------------------------
@@ -386,12 +387,16 @@ class Trainer:
                 self._window_count += 1
                 if (wi + 1) % cfg.grad_accum == 0 or wi == n_windows - 1:
                     gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), cfg.clip)
+                    self._last_grad_norm = float(gn)
                     self._set_lr()
                     self.opt.step()
                     self.opt.zero_grad(set_to_none=True)
                     self.updates += 1
                 else:
-                    gn = torch.tensor(0.0)
+                    # With gradient accumulation, most logging windows do not
+                    # perform an optimizer step.  Report the most recent
+                    # measured norm rather than a misleading zero.
+                    gn = torch.tensor(self._last_grad_norm)
                 # ---- logging ----
                 if self.bits_seen - self._last_log_bits >= cfg.log_every_bits or wi == n_windows - 1:
                     now = time.time()
