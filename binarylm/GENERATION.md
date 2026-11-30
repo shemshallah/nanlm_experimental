@@ -124,3 +124,31 @@ composition.
    cumulative primary separate.
 5. **Evaluate on held-out text with BPB, byte accuracy, repetition and human
    readability**, not samples alone.
+
+
+## 8. Byte attention over state sequences
+
+A causal transformer over the **sequence** of 128-d binary states at byte
+boundaries is the readout that works. Full held-out text:
+
+| Byte readout | History | Byte top-1 | Byte CE |
+| --- | ---: | ---: | ---: |
+| Bit-product baseline | 64 B | 0.4819 | 1.9775 |
+| Single state, 25k head | 1 state | 0.386 | 2.216 |
+| Attention | 128 B | 0.5286 | 1.6500 |
+| Attention | 256 B | 0.5372 | 1.6123 |
+| Attention | 512 B | 0.5449 | 1.5804 |
+| Joint bit + byte attention | 64 B | 0.5574 | 1.5337 |
+
+Joint training gives the best local composition: 3-gram hit 0.397 versus
+0.16–0.32 for bit decoders, but 4-gram hit is still only ~0.03. Samples at
+temperature 0.3:
+
+- `The ` → `state for the continues of this producti`
+- `In the beginning, ` → `and I was to her and, I said too my face`
+- `The theory of ` → `the proposed theory of this because in t`
+- Attention 512 B, `The ` → `state for the string of this constructio`
+
+This is phrase- and clause-level improvement, not sentence planning. The
+single-state bottleneck was temporal compression; attention over states fixes
+part of it. See `BYTE_ATTENTION.md`. No greedy decoding was used.

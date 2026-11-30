@@ -138,6 +138,18 @@ Feeding a **compressed 128-dim recurrent state** into a byte softmax loses too
 much byte-level information. The head also adds more parameters (25k) than the
 entire binary base (11k), yet does not improve composition.
 
-The useful byte-level result is therefore the **bit-composition decoder**, not
-the state head. A state-fed byte head would need a larger or more structured
-state, or joint training with the base, to be competitive.
+The single-state head was followed by a causal attention head over the
+**sequence** of 128-d states. That readout is competitive and better:
+
+| Byte readout | History | Byte top-1 | Byte CE |
+| --- | ---: | ---: | ---: |
+| Bit-product baseline | 64 B | 0.4819 | 1.9775 |
+| Single state, 25k head | 1 state | 0.386 | 2.216 |
+| Attention | 128 B | 0.5286 | 1.6500 |
+| Attention | 256 B | 0.5372 | 1.6123 |
+| Attention | 512 B | 0.5449 | 1.5804 |
+| Joint attention | 64 B | 0.5574 | 1.5337 |
+
+The single-state bottleneck is temporal compression, not just state dimension.
+See `BYTE_ATTENTION.md` for the full comparison and the joint-training
+tradeoff.
