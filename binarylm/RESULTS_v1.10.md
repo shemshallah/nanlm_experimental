@@ -242,7 +242,7 @@ bias, is required for longer gaps.
 | --- | --- |
 | Global held-out motif control | fixed and used |
 | Gap-4 full/induction effect | positive in 3/3 pre, 3/3 hybrid, and 4/4 init runs; run-level CI excludes zero |
-| Content-specific source attention at gap 4 | 3/3 pre, 3/3 hybrid, 4/4 init runs |
+| Content-specific source attention at gap 4 | 3/3 post, 3/3 pre, 3/3 hybrid, 4/4 init runs |
 | First-bit gap-4 effect | positive in 3/3 corpus draws and 2/4 inits; run-level CI includes zero |
 | Gap-8 retrieval | **not established** in the fixed-gap model; trained in the randomized-gap run but not beyond |
 | Unseen-gap extrapolation | **not established**; source attention collapses at gap 9 |
