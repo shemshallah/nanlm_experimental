@@ -209,6 +209,7 @@ class BinaryLM(nn.Module):
         state: State | None = None,
         return_banks: bool = False,
         return_gate_means: bool = False,
+        return_attention: bool = False,
     ):
         """x: (batch, time) values in {-1, +1}.
 
@@ -230,6 +231,7 @@ class BinaryLM(nn.Module):
         # z: (batch, time, hidden)
 
         copy_logit = None
+        attn = None
         if self.use_copy_attention:
             # Values are the observed raw bits in the causal window.
             x_pad = torch.nn.functional.pad(x, (self.copy_window - 1, 0))
@@ -286,6 +288,12 @@ class BinaryLM(nn.Module):
         if copy_logit is not None:
             logits = logits + copy_logit
         new_state = State(h, torch.stack(bank_states, dim=0))
+        if return_attention:
+            if return_banks or return_gate_means:
+                raise ValueError("return_attention cannot be combined with bank outputs")
+            if attn is None:
+                raise ValueError("return_attention requires copy attention")
+            return logits, new_state, attn
         if return_banks and return_gate_means:
             return logits, new_state, torch.stack(bank_outputs, dim=0), gate_means
         if return_banks:
