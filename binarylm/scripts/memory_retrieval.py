@@ -98,7 +98,9 @@ def main() -> int:
     torch.backends.cudnn.enabled = False
     ck = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model = BinaryLM.from_state_dict(
-        ck["model"], seed=ck.get("config", {}).get("seed", 1234)
+        ck["model"],
+        seed=ck.get("config", {}).get("seed", 1234),
+        shared_config=ck.get("shared_config"),
     ).to(device)
     model.eval()
 

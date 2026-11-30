@@ -59,6 +59,7 @@ def main() -> int:
     ap.add_argument("--gaps", default="4,8")
     ap.add_argument("--exclude-json", type=Path, default=None)
     ap.add_argument("--prefix-bits", type=int, default=0)
+    ap.add_argument("--head", choices=["copy", "shared"], default="copy")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -67,11 +68,15 @@ def main() -> int:
     torch.backends.cudnn.enabled = False
     ck = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model = BinaryLM.from_state_dict(
-        ck["model"], seed=ck.get("config", {}).get("seed", 1234)
+        ck["model"],
+        seed=ck.get("config", {}).get("seed", 1234),
+        shared_config=ck.get("shared_config"),
     ).to(device)
     model.eval()
-    if not model.use_copy_attention:
+    if args.head == "copy" and not model.use_copy_attention:
         raise SystemExit("checkpoint has no copy attention")
+    if args.head == "shared" and model.shared_head is None:
+        raise SystemExit("checkpoint has no shared address head")
 
     m = args.motif_bits
     g_values = [int(v) for v in args.gaps.split(",") if v]
@@ -106,7 +111,10 @@ def main() -> int:
         prev = torch.zeros(y.shape[0], 1, device=device)
         x = torch.cat([prev, y[:, :-1] * 2 - 1], dim=1)
         with torch.no_grad():
-            _, _, attn = model(x, return_attention=True)
+            if args.head == "shared":
+                _, _, attn = model(x, return_shared_attention=True)
+            else:
+                _, _, attn = model(x, return_attention=True)
         # attn: (3n, T, W)
         target_start = args.prefix_bits + m + gap
         src_idx = model.copy_window - m - gap
@@ -175,6 +183,7 @@ def main() -> int:
                 "checkpoint": str(args.checkpoint),
                 "motif_bits": m,
                 "contextual": bool(model.copy_contextual),
+                "head": args.head,
                 "results": results,
             },
             indent=2,

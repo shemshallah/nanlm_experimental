@@ -25,6 +25,7 @@ import torch
 from torch import Tensor, nn
 
 from .scan import linear_scan
+from .address import SharedAddressConfig, SharedAddressHead
 
 
 RATE_LO = (0.001, 0.0001, 0.0001, 0.0001, 0.0001)
@@ -119,6 +120,8 @@ class BinaryLM(nn.Module):
         copy_pos_vector: bool = False,
         copy_window: int = 64,
         copy_dim: int = 16,
+        use_shared_address: bool = False,
+        shared_config: dict | None = None,
     ):
         super().__init__()
         self.hidden = hidden
@@ -132,6 +135,8 @@ class BinaryLM(nn.Module):
         self.copy_pos_vector = copy_pos_vector
         self.copy_window = copy_window
         self.copy_dim = copy_dim
+        self.use_shared_address = use_shared_address
+        self.shared_config = dict(shared_config) if shared_config else {}
 
         with torch.random.fork_rng():
             torch.manual_seed(seed)
@@ -173,6 +178,18 @@ class BinaryLM(nn.Module):
                 else:
                     self.copy_key = nn.Parameter(torch.randn(copy_dim) * 0.1)
                     self.copy_pos = nn.Parameter(torch.randn(copy_window, copy_dim) * 0.1)
+            if use_shared_address:
+                shared_cfg = SharedAddressConfig(**self.shared_config).normalized()
+                self.shared_head = SharedAddressHead(
+                    shared_cfg,
+                    hidden=hidden,
+                    bank_dim=bank_dim,
+                    n_banks=n_banks,
+                    window=copy_window,
+                )
+                self.shared_config = shared_cfg.as_dict()
+            else:
+                self.shared_head = None
 
     @classmethod
     def from_state_dict(cls, state_dict: dict, **kwargs) -> "BinaryLM":
@@ -183,12 +200,21 @@ class BinaryLM(nn.Module):
         flag = state_dict.get("copy_ctx_pre_flag")
         ctx_pre = bool(flag.item()) if flag is not None else False
         pos_vector = any("copy_pos_vec" in k for k in state_dict)
+        use_shared = any(k.startswith("shared_head.") for k in state_dict)
+        shared_config = kwargs.pop("shared_config", None)
+        if use_shared and not shared_config:
+            raise ValueError(
+                "shared-address checkpoint needs its shared_config; load it from "
+                "the checkpoint dict"
+            )
         model = cls(
             use_read_gates=use_read,
             use_copy_attention=use_copy,
             copy_contextual=contextual,
             copy_ctx_pre=ctx_pre,
             copy_pos_vector=pos_vector,
+            use_shared_address=use_shared,
+            shared_config=shared_config,
             **kwargs,
         )
         if contextual and "copy_ctx_pre_flag" not in state_dict:
@@ -222,6 +248,7 @@ class BinaryLM(nn.Module):
         return_banks: bool = False,
         return_gate_means: bool = False,
         return_attention: bool = False,
+        return_shared_attention: bool = False,
     ):
         """x: (batch, time) values in {-1, +1}.
 
@@ -306,7 +333,19 @@ class BinaryLM(nn.Module):
         logits = self.readout(torch.cat(bank_inputs, dim=-1)).squeeze(-1)
         if copy_logit is not None:
             logits = logits + copy_logit
+        shared_attn = None
+        if self.shared_head is not None:
+            shared_logit, shared_attn = self.shared_head(
+                x, z, torch.stack(bank_outputs, dim=0)
+            )
+            logits = logits + shared_logit
         new_state = State(h, torch.stack(bank_states, dim=0))
+        if return_shared_attention:
+            if self.shared_head is None:
+                raise ValueError("return_shared_attention requires a shared head")
+            if return_banks or return_gate_means or return_attention:
+                raise ValueError("return_shared_attention cannot be combined")
+            return logits, new_state, shared_attn
         if return_attention:
             if return_banks or return_gate_means:
                 raise ValueError("return_attention cannot be combined with bank outputs")

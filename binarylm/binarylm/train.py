@@ -59,6 +59,23 @@ class TrainConfig:
     copy_contextual: bool = False
     copy_ctx_pre: bool = True
     copy_pos_vector: bool = False
+    use_shared_address: bool = False
+    shared_views: str = "h"
+    shared_window_bits: str = "12"
+    shared_dim: int = 8
+    shared_independent_qk: bool = False
+    shared_lag: str = "none"
+    shared_fourier_k: int = 6
+    shared_gate: str = "state"
+    shared_layernorm: bool = True
+    shared_center: bool = False
+    shared_whiten: bool = False
+    shared_orth_init: bool = True
+    shared_expand_dim: int = 0
+    shared_topk: int = 0
+    shared_transforms: bool = False
+    shared_steps: int = 1
+    shared_gain: float = 0.0
     fresh_optimizer: bool = False
     carry_state_across_phases: bool = False
     use_phase_geometry: bool = True
@@ -107,6 +124,26 @@ class Trainer:
         self.out_dir = Path(cfg.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.device = torch.device(cfg.device)
+        shared_config = {
+            "views": tuple(v.strip() for v in cfg.shared_views.split(",") if v.strip()),
+            "window_bits": tuple(
+                int(v) for v in cfg.shared_window_bits.split(",") if v.strip()
+            ),
+            "dim": cfg.shared_dim,
+            "independent_qk": cfg.shared_independent_qk,
+            "lag": cfg.shared_lag,
+            "fourier_k": cfg.shared_fourier_k,
+            "gate": cfg.shared_gate,
+            "layernorm": cfg.shared_layernorm,
+            "center": cfg.shared_center,
+            "whiten": cfg.shared_whiten,
+            "orth_init": cfg.shared_orth_init,
+            "expand_dim": cfg.shared_expand_dim,
+            "topk": cfg.shared_topk,
+            "transforms": cfg.shared_transforms,
+            "steps": cfg.shared_steps,
+            "residual_gain": cfg.shared_gain,
+        }
         self.model = BinaryLM(
             seed=cfg.seed,
             scan_block=cfg.scan_block,
@@ -115,6 +152,8 @@ class Trainer:
             copy_contextual=cfg.copy_contextual,
             copy_ctx_pre=cfg.copy_ctx_pre,
             copy_pos_vector=cfg.copy_pos_vector,
+            use_shared_address=cfg.use_shared_address,
+            shared_config=shared_config if cfg.use_shared_address else None,
         ).to(self.device)
         self.opt = torch.optim.AdamW(
             self.model.parameters(),
@@ -180,6 +219,7 @@ class Trainer:
             "window_index": self.window_index,
             "phase_name": self.phase_name,
             "config": self.cfg.to_json(),
+            "shared_config": self.model.shared_config,
             "report": self.report,
         }
 
@@ -208,13 +248,21 @@ class Trainer:
         has_pos_vec = any(
             "copy_pos_vec" in k for k in ck.get("model", {})
         )
+        has_shared = any(
+            k.startswith("shared_head.") for k in ck.get("model", {})
+        )
         copy_mode_mismatch = self.cfg.use_copy_attention and (
             not has_copy
             or (self.cfg.copy_contextual != has_ctx)
             or (self.cfg.copy_contextual and self.cfg.copy_ctx_pre != has_pre)
             or (self.cfg.copy_pos_vector != has_pos_vec)
         )
-        new_params = (self.cfg.use_read_gates and not has_read_gates) or copy_mode_mismatch
+        shared_mismatch = self.cfg.use_shared_address and not has_shared
+        new_params = (
+            (self.cfg.use_read_gates and not has_read_gates)
+            or copy_mode_mismatch
+            or shared_mismatch
+        )
         self.model.load_state_dict(ck["model"], strict=not new_params)
         inherited_bits = int(ck.get("lifetime_bits", ck.get("bits_seen", 0)))
         inherited_updates = int(ck.get("lifetime_updates", ck.get("updates", 0)))
@@ -576,6 +624,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--copy-contextual", action="store_true")
     ap.add_argument("--copy-contextual-post", action="store_true")
     ap.add_argument("--copy-pos-vector", action="store_true")
+    ap.add_argument("--shared-address", action="store_true")
+    ap.add_argument("--shared-views", default="h",
+                    help="comma list: h,window,banks,innovation")
+    ap.add_argument("--shared-window-bits", default="12",
+                    help="comma list of window widths for the window view")
+    ap.add_argument("--shared-dim", type=int, default=8)
+    ap.add_argument("--shared-independent-qk", action="store_true")
+    ap.add_argument("--shared-lag", default="none", choices=["none", "fourier", "scalar"])
+    ap.add_argument("--shared-fourier-k", type=int, default=6)
+    ap.add_argument("--shared-gate", default="state", choices=["state", "confidence"])
+    ap.add_argument("--shared-no-layernorm", action="store_true")
+    ap.add_argument("--shared-center", action="store_true")
+    ap.add_argument("--shared-whiten", action="store_true")
+    ap.add_argument("--shared-no-orth-init", action="store_true")
+    ap.add_argument("--shared-expand-dim", type=int, default=0)
+    ap.add_argument("--shared-topk", type=int, default=0)
+    ap.add_argument("--shared-transforms", action="store_true")
+    ap.add_argument("--shared-steps", type=int, default=1)
+    ap.add_argument("--shared-gain", type=float, default=0.0)
     ap.add_argument("--fresh-optimizer", action="store_true")
     ap.add_argument("--carry-state", action="store_true")
     ap.add_argument("--no-phase-geometry", action="store_true", help="use one global B/T for every phase")
@@ -610,6 +677,23 @@ def main(argv: list[str] | None = None) -> int:
         copy_contextual=args.copy_contextual,
         copy_ctx_pre=not args.copy_contextual_post,
         copy_pos_vector=args.copy_pos_vector,
+        use_shared_address=args.shared_address,
+        shared_views=args.shared_views,
+        shared_window_bits=args.shared_window_bits,
+        shared_dim=args.shared_dim,
+        shared_independent_qk=args.shared_independent_qk,
+        shared_lag=args.shared_lag,
+        shared_fourier_k=args.shared_fourier_k,
+        shared_gate=args.shared_gate,
+        shared_layernorm=not args.shared_no_layernorm,
+        shared_center=args.shared_center,
+        shared_whiten=args.shared_whiten,
+        shared_orth_init=not args.shared_no_orth_init,
+        shared_expand_dim=args.shared_expand_dim,
+        shared_topk=args.shared_topk,
+        shared_transforms=args.shared_transforms,
+        shared_steps=args.shared_steps,
+        shared_gain=args.shared_gain,
         fresh_optimizer=args.fresh_optimizer,
         carry_state_across_phases=args.carry_state,
         use_phase_geometry=not args.no_phase_geometry,
