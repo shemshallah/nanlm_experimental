@@ -126,6 +126,14 @@ def decode_bytes(
             state = select_state(states, torch.tensor([pick], device=device))
             logits = last_logits[pick]
             sampled_out.append(byte)
+            beams = [
+                {
+                    "state": state,
+                    "logits": logits,
+                    "score": 0.0,
+                    "out": list(sampled_out),
+                }
+            ]
         else:
             k = min(beam, scores.numel())
             top = torch.topk(scores, k)
