@@ -139,8 +139,9 @@ def main() -> int:
     device = torch.device(args.device)
     torch.backends.cudnn.enabled = False
     ck = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    model = BinaryLM(seed=ck.get("config", {}).get("seed", 1234)).to(device)
-    model.load_state_dict(ck["model"])
+    model = BinaryLM.from_state_dict(
+        ck["model"], seed=ck.get("config", {}).get("seed", 1234)
+    ).to(device)
     model.eval()
 
     bits = load_bits(args.val_bits)

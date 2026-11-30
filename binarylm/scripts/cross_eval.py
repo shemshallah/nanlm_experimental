@@ -57,13 +57,13 @@ def main() -> int:
 
     results = {"phases": phases, "checkpoints": [], "matrix": []}
     for path, ck in unique:
-        model = BinaryLM(
+        model = BinaryLM.from_state_dict(
+            ck["model"],
             hidden=48,
             bank_dim=16,
             n_banks=5,
             seed=ck.get("config", {}).get("seed", 1234),
         ).to(device)
-        model.load_state_dict(ck["model"])
         row = {
             "checkpoint": path.name,
             "bits": int(ck.get("bits_seen", 0)),

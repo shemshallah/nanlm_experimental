@@ -142,6 +142,14 @@ class BinaryLM(nn.Module):
             nn.init.normal_(self.readout.weight, std=0.02)
             nn.init.zeros_(self.readout.bias)
 
+    @classmethod
+    def from_state_dict(cls, state_dict: dict, **kwargs) -> "BinaryLM":
+        """Build a model, auto-detecting the optional read-gate arm."""
+        use_read = any("read_gate" in k for k in state_dict)
+        model = cls(use_read_gates=use_read, **kwargs)
+        model.load_state_dict(state_dict)
+        return model
+
     # ------------------------------------------------------------------
     # state helpers
     # ------------------------------------------------------------------
