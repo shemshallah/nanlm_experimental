@@ -60,7 +60,7 @@ def evaluate(model, head, bits, device, batch, window, joint):
     bit_n = 0
     chunks = bits.size // (batch * window)
     with torch.no_grad():
-        for c in range(min(chunks, 64)):
+        for c in range(chunks):
             block = bits[c * batch * window : (c + 1) * batch * window]
             b = torch.from_numpy(block.reshape(batch, window).copy()).to(device)
             x = torch.cat([torch.zeros(batch, 1, device=device, dtype=b.dtype), b[:, :-1]], 1)
