@@ -87,6 +87,31 @@ Expected comparisons:
 | 19,073 | 128 | 0.8000 | 0.8973 | +0.0476 |
 | 38,146 | 64 | pending | pending | pending |
 
+## 3b. Relational density sweep
+
+We built five matched 1B-bit corpora with the relational layer varied while
+keeping 50% pure-noise blocks. The measured relational payload is:
+
+| Variant | Relational block share | Relational bits / total | Total payload |
+| --- | ---: | ---: | ---: |
+| Control (`cumulative_v2`) | 10% | 1.51% | 36.25% |
+| A (`cum_a`) | 20% | **3.02%** | 26.22% |
+| B (`cum_b`) | 40% | **5.91%** | 13.83% |
+| C (`cum_c`) | 45% | **6.63%** | 10.87% |
+| B shuffled (`cum_b_shuf`) | 40% | **5.87%** | 13.78% |
+
+The 3% and 6% targets are matched. The proposed 12% target is not reachable
+with 50% pure-noise blocks and the current relational payload density; 6.63%
+is the maximum under that constraint. A denser relational unit (longer motifs,
+shorter gaps) would be required for 12%.
+
+All five variants start from the same 19,073-update checkpoint, use 4,096
+lanes × 128-bit windows, 1B bits, and 1,908 updates. The shuffled control
+preserves relationship type, length, gap, and marginal payload statistics but
+replaces the related second item with an unrelated item of the same type.
+
+Results will be added after the sweep completes.
+
 ## 4. What this changes
 
 The v1.2 result is real: update density and relational structure improve
