@@ -118,7 +118,13 @@ class CumulativeConfig:
         if total <= 0:
             raise ValueError("layer_weights must be positive")
         self.layer_weights = {k: v / total for k, v in self.layer_weights.items()}
-        missing = set(LAYER_NAMES) - set(self.layer_weights)
+        required = {
+            "noise", "abstract", "subword", "word",
+            "phrase", "sentence", "paragraph",
+        }
+        missing = required - set(self.layer_weights)
+        if not ({"recurring", "relational"} & set(self.layer_weights)):
+            missing.add("recurring_or_relational")
         if missing:
             raise ValueError(f"missing layer weights: {sorted(missing)}")
         if len(self.recurring_band_weights) != len(self.long_range_bands):
