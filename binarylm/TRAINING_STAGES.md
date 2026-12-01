@@ -60,8 +60,8 @@ Treating the completed stages as points:
   A small, controlled improvement.
 - **Free-running accuracy (5 seeds):** 0.540 ± 0.041 → 0.581 ± 0.052 →
   0.536 ± 0.079 → 0.531 ± 0.062 → 0.586 ± 0.082. There is **no monotonic
-  gain**; the v17 jump is about 1.5 standard errors and may reflect corpus
-  coverage of the drift passage. The mean stays near 0.55 with large seed
+  gain**; the v17 jump is about 1.2 standard errors (mean difference 0.055,
+  combined SE 0.046) and may reflect corpus coverage of the drift passage. The mean stays near 0.55 with large seed
   variance.
 - **Byte-level dictionary hit:** 0.892 → 0.891 → 0.847 → 0.826. The decline is
   corpus-draw/decoder variance; there is no monotonic generation gain.
