@@ -22,46 +22,58 @@ import torch
 from binarylm.model import BinaryLM
 
 
-def expand_hidden(state: dict, old_h: int, new_h: int) -> dict:
-    if new_h <= old_h:
-        raise ValueError("new hidden width must be larger than the old width")
+def expand_hidden(
+    state: dict, old_h: int, new_h: int, noise_std: float = 0.0
+) -> dict:
+    if new_h <= old_h or new_h % old_h != 0:
+        raise ValueError("new hidden width must be a larger multiple of the old width")
+    k = new_h // old_h
     sd = dict(state)
     wih = torch.zeros(3 * new_h, 1)
     whh = torch.zeros(3 * new_h, new_h)
     bih = torch.zeros(3 * new_h)
     bhh = torch.zeros(3 * new_h)
-    for gate in range(3):
-        o0, o1 = gate * old_h, (gate + 1) * old_h
-        n0 = gate * new_h
-        n0d = n0 + old_h
-        n1d = n0 + 2 * old_h
 
-        wih[n0:n0d] = state["gru.weight_ih_l0"][o0:o1]
-        wih[n0d:n1d] = state["gru.weight_ih_l0"][o0:o1]
+    for c in range(k):
+        for oj in range(old_h):
+            j = c * old_h + oj
+            for gate in range(3):
+                row = gate * new_h + j
+                old_row = gate * old_h + oj
+                wih[row] = state["gru.weight_ih_l0"][old_row]
+                bih[row] = state["gru.bias_ih_l0"][old_row]
+                bhh[row] = state["gru.bias_hh_l0"][old_row]
+                whh[row, c * old_h : (c + 1) * old_h] = state[
+                    "gru.weight_hh_l0"
+                ][old_row]
 
-        whh[n0:n0d, :old_h] = state["gru.weight_hh_l0"][o0:o1, :old_h]
-        whh[n0d:n1d, old_h:new_h] = state["gru.weight_hh_l0"][o0:o1, :old_h]
-
-        bih[n0:n0d] = state["gru.bias_ih_l0"][o0:o1]
-        bih[n0d:n1d] = state["gru.bias_ih_l0"][o0:o1]
-        bhh[n0:n0d] = state["gru.bias_hh_l0"][o0:o1]
-        bhh[n0d:n1d] = state["gru.bias_hh_l0"][o0:o1]
+    if noise_std > 0 and k > 1:
+        gen = torch.Generator().manual_seed(1234)
+        for c in range(1, k):
+            for gate in range(3):
+                r0 = gate * new_h + c * old_h
+                r1 = r0 + old_h
+                wih[r0:r1] += noise_std * torch.randn(old_h, 1, generator=gen)
+                bih[r0:r1] += noise_std * torch.randn(old_h, generator=gen)
+                bhh[r0:r1] += noise_std * torch.randn(old_h, generator=gen)
+                whh[r0:r1, c * old_h : (c + 1) * old_h] += noise_std * torch.randn(
+                    old_h, old_h, generator=gen
+                )
 
     sd["gru.weight_ih_l0"] = wih
     sd["gru.weight_hh_l0"] = whh
     sd["gru.bias_ih_l0"] = bih
     sd["gru.bias_hh_l0"] = bhh
 
-    # The first bank reads the GRU state.  It keeps the old columns and
-    # ignores the new units at initialization.
+    # The first bank reads the first GRU copy and ignores the rest at init.
     for name in ("banks.0.write.weight", "banks.0.gate.weight"):
         old = state[name]
         new = torch.zeros(old.shape[0], new_h)
         new[:, :old_h] = old
         sd[name] = new
 
-    # Readout is [GRU, bank0, bank1, ...].  Shift the bank block and leave the
-    # new GRU dimensions at zero.
+    # Readout is [GRU, bank0, bank1, ...].  Only the first GRU copy contributes
+    # at init; the bank block is shifted and new GRU dimensions stay zero.
     old_w = state["readout.weight"]
     n_banks = max(int(k.split(".")[1]) for k in state if k.startswith("banks.")) + 1
     bank_dim = state["banks.0.write.weight"].shape[0]
@@ -79,6 +91,7 @@ def main() -> int:
     ap.add_argument("--hidden", type=int, required=True)
     ap.add_argument("--bank-dim", type=int, default=None)
     ap.add_argument("--n-banks", type=int, default=None)
+    ap.add_argument("--noise-std", type=float, default=0.0)
     args = ap.parse_args()
 
     ck = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
@@ -93,7 +106,7 @@ def main() -> int:
     if args.hidden <= old_h:
         raise SystemExit("--hidden must be larger than the source width")
 
-    new_state = expand_hidden(state, old_h, args.hidden)
+    new_state = expand_hidden(state, old_h, args.hidden, args.noise_std)
     out = dict(ck)
     out["model"] = new_state
     cfg = dict(ck.get("config", {}))
