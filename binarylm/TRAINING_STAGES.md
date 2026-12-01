@@ -202,3 +202,30 @@ matched ctx64 control also rises to 0.903.
 
 The 64-bit context remains the primary. Context 32 is a generation-tilted
 branch, not a replacement. See `CONTEXT_ARMS.md`.
+
+
+## State-scaling branch
+
+The 11k plateau was largely a **state-capacity** limit, not a data or objective
+limit. Widening the GRU from 48 to 96/144/192/240/... units, initialized by
+exact block duplication from v18, produced a monotonic 1B improvement:
+
+| Hidden | State | Params | Val BPB | Teacher BPB |
+| ---: | ---: | ---: | ---: | ---: |
+| 48 | 128 | 11k | 0.84603 | 0.10521 |
+| 96 | 176 | 34k | 0.84251 | 0.09485 |
+| 192 | 272 | 121k | 0.83831 | 0.07994 |
+| 240 | 320 | 185k | 0.83606 | 0.07892 |
+| 576 | 656 | 1.02M | 0.82724 | 0.07067 |
+| 960 | 1040 | 2.81M | 0.82600 | 0.06902 |
+| 1152 | 1232 | 4.03M | 0.82741 | 0.06540 |
+
+Validation peaks at **960 hidden / 1040 state / 2.8M parameters**; 1152
+overfits at 1B adaptation. The efficiency knee is **192–240 hidden** (121k–185k
+parameters).
+
+A 10B continuation at 240 hidden reached **val 0.82933, teacher BPB 0.06855,
+free-run 0.683 ± 0.035, fixed-text byte top-1 0.6096**. That is a **35%**
+teacher-BPB reduction relative to the 11k 90B model. The 11k primary lineage
+remains v18 at 90B; the state models are a separate architecture branch. See
+`STATE_SCALING.md`.

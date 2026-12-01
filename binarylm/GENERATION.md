@@ -171,3 +171,24 @@ dictionary hit, while losing teacher-forced BPB (0.10706 vs 0.10464),
 free-running bit accuracy (0.560 vs 0.600) and fixed-text byte top-1 (0.48009
 vs 0.48466). The 64-bit context remains the primary; context 32 is a
 generation-tilted branch. See `CONTEXT_ARMS.md`.
+
+
+## 10. State-scaled generation
+
+Widening the recurrent state to 320 dimensions (185k parameters) and continuing
+for 10B bits produced the best generation so far:
+
+| Model | Params | Byte top-1 | Dict. hit | Rep4 |
+| --- | ---: | ---: | ---: | ---: |
+| v18, 11k, 90B | 11,217 | 0.4847 | 0.903 | 0.000 |
+| state-176, 100B | 33,969 | — | 0.909 | 0.000 |
+| state-240, 100B | 185,169 | **0.6096** | **0.956** | 0.000 |
+
+Samples at T=0.3:
+
+- `The ` → `constraints on the corresponding`
+- `The ` → `continuum formulation of constra`
+- `The ` → `algebraic structure for the case`
+
+The fragments are still not sentences, but the byte-level readout and word
+validity improve substantially. See `STATE_SCALING.md`.
