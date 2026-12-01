@@ -1,0 +1,174 @@
+"""Bit-focal token language model.
+
+The raw bit stream stays primary: a bank/GRU encoder consumes the bits of every
+byte and exposes a state at each byte boundary.  A causal token Transformer then
+reads the byte sequence and, at every layer, cross-attends to the sequence of
+bit states.  Per-layer gates and noise rates let early layers use the raw/noisy
+bit state while later layers rely more on the clean token context.
+
+This is the byte-token version; a BPE vocabulary can replace the 256-way byte
+embedding without changing the interface.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from binarylm.model import BinaryLM
+
+
+@dataclass
+class BitFocalConfig:
+    vocab: int = 256
+    dim: int = 384
+    layers: int = 6
+    heads: int = 6
+    ff: int = 1536
+    context: int = 1024
+    bit_dim: int = 320
+    bit_dropout: tuple[float, ...] = (0.20, 0.15, 0.10, 0.07, 0.04, 0.02)
+    gate_init: tuple[float, ...] = (1.5, 1.2, 0.9, 0.6, 0.3, 0.0)
+    use_bit_cross: bool = True
+
+
+def _causal_mask(n: int, device: torch.device) -> Tensor:
+    return torch.triu(torch.ones(n, n, dtype=torch.bool, device=device), diagonal=1)
+
+
+class BitEncoder(nn.Module):
+    """Existing bank/GRU binary model, exposing states at byte boundaries."""
+
+    def __init__(self, model: BinaryLM, freeze: bool = True):
+        super().__init__()
+        self.model = model
+        self.hidden = model.hidden
+        self.state_dim = model.hidden + model.n_banks * model.bank_dim
+        if freeze:
+            for p in self.model.parameters():
+                p.requires_grad_(False)
+
+    def forward(self, byte_ids: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """byte_ids: (B, T) long. Returns bit logits, byte states, bit targets."""
+        shifts = torch.arange(7, -1, -1, device=byte_ids.device)
+        bits = ((byte_ids.unsqueeze(-1) >> shifts) & 1).float()
+        b, t, _ = bits.shape
+        flat = bits.reshape(b, t * 8)
+        x = torch.cat(
+            [torch.zeros(b, 1, device=flat.device), flat * 2 - 1], dim=1
+        )
+        captured = {}
+
+        def hook(_m, _i, out):
+            captured["z"] = out[0]
+
+        handle = self.model.gru.register_forward_hook(hook)
+        logits, _, banks = self.model(x, return_banks=True)
+        handle.remove()
+        z = captured["z"]
+        bank = banks.permute(1, 2, 0, 3).reshape(b, x.shape[1], -1)
+        feat = torch.cat([z, bank], dim=-1)
+        # State after each byte: positions 8, 16, ..., 8T.
+        states = feat[:, 8::8, :]
+        return logits[:, : t * 8], states, flat
+
+
+class BitCrossBlock(nn.Module):
+    def __init__(self, cfg: BitFocalConfig, layer: int):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(cfg.dim)
+        self.self_attn = nn.MultiheadAttention(
+            cfg.dim, cfg.heads, batch_first=True
+        )
+        self.ln2 = nn.LayerNorm(cfg.dim)
+        self.use_bit_cross = cfg.use_bit_cross
+        self.cross_attn = (
+            nn.MultiheadAttention(cfg.dim, cfg.heads, batch_first=True)
+            if cfg.use_bit_cross
+            else None
+        )
+        self.ln3 = nn.LayerNorm(cfg.dim)
+        self.ff = nn.Sequential(
+            nn.Linear(cfg.dim, cfg.ff),
+            nn.GELU(),
+            nn.Linear(cfg.ff, cfg.dim),
+        )
+        self.gate = nn.Parameter(torch.tensor(float(cfg.gate_init[layer])))
+        self.bit_dropout = float(cfg.bit_dropout[layer])
+
+    def forward(
+        self,
+        x: Tensor,
+        bit_kv: Tensor,
+        self_mask: Tensor,
+        cross_mask: Tensor,
+    ) -> Tensor:
+        h = self.ln1(x)
+        a, _ = self.self_attn(h, h, h, attn_mask=self_mask, need_weights=False)
+        x = x + a
+        if self.cross_attn is not None:
+            h = self.ln2(x)
+            b, _ = self.cross_attn(
+                h, bit_kv, bit_kv, attn_mask=cross_mask, need_weights=False
+            )
+            if self.training and self.bit_dropout > 0:
+                b = F.dropout(b, p=self.bit_dropout)
+            x = x + torch.sigmoid(self.gate) * b
+        x = x + self.ff(self.ln3(x))
+        return x
+
+
+class BitFocalLM(nn.Module):
+    def __init__(
+        self,
+        cfg: BitFocalConfig,
+        bit_model: BinaryLM,
+        freeze_bit_encoder: bool = True,
+    ):
+        super().__init__()
+        self.cfg = cfg
+        self.bit_encoder = BitEncoder(bit_model, freeze=freeze_bit_encoder)
+        self.emb = nn.Embedding(cfg.vocab, cfg.dim)
+        self.pos = nn.Embedding(cfg.context, cfg.dim)
+        self.bit_proj = (
+            nn.Linear(self.bit_encoder.state_dim, cfg.dim)
+            if cfg.use_bit_cross
+            else None
+        )
+        self.blocks = nn.ModuleList(
+            [BitCrossBlock(cfg, i) for i in range(cfg.layers)]
+        )
+        self.ln_f = nn.LayerNorm(cfg.dim)
+        self.head = nn.Linear(cfg.dim, cfg.vocab, bias=False)
+        self.head.weight = self.emb.weight
+        self.byte_from_bit = nn.Linear(self.bit_encoder.state_dim, cfg.vocab)
+        nn.init.normal_(self.emb.weight, std=0.02)
+        nn.init.normal_(self.pos.weight, std=0.02)
+        nn.init.normal_(self.bit_proj.weight, std=0.02)
+        nn.init.zeros_(self.bit_proj.bias)
+        nn.init.normal_(self.head.weight, std=0.02)
+
+    def forward(self, byte_ids: Tensor) -> dict[str, Tensor]:
+        b, t = byte_ids.shape
+        if t > self.cfg.context:
+            raise ValueError(f"sequence {t} exceeds context {self.cfg.context}")
+        bit_logits, bit_states, bit_targets = self.bit_encoder(byte_ids)
+        x = self.emb(byte_ids) + self.pos(
+            torch.arange(t, device=byte_ids.device)
+        ).unsqueeze(0)
+        bit_kv = self.bit_proj(bit_states) if self.bit_proj is not None else None
+        self_mask = _causal_mask(t, byte_ids.device)
+        cross_mask = _causal_mask(t, byte_ids.device)
+        for block in self.blocks:
+            x = block(x, bit_kv, self_mask, cross_mask)
+        logits = self.head(self.ln_f(x))
+        return {
+            "logits": logits,
+            "bit_logits": bit_logits,
+            "bit_targets": bit_targets,
+            "bit_states": bit_states,
+            "byte_from_bit": self.byte_from_bit(bit_states),
+        }
