@@ -225,7 +225,9 @@ overfits at 1B adaptation. The efficiency knee is **192–240 hidden** (121k–1
 parameters).
 
 A 10B continuation at 240 hidden reached **val 0.82933, teacher BPB 0.06855,
-free-run 0.683 ± 0.035, fixed-text byte top-1 0.6096**. That is a **35%**
-teacher-BPB reduction relative to the 11k 90B model. The 11k primary lineage
+free-run 0.683 ± 0.035, fixed-text byte top-1 0.6096**. A second 10B block
+(110B total) reached **val 0.82892, teacher BPB 0.06623, fixed-text byte top-1
+0.6140**, but generation dictionary hit fell from 0.956 to 0.924. That is a
+**37%** teacher-BPB reduction relative to the 11k 90B model. The 11k primary lineage
 remains v18 at 90B; the state models are a separate architecture branch. See
 `STATE_SCALING.md`.

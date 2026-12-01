@@ -79,7 +79,25 @@ The state-240 model is the strongest model produced so far: teacher BPB falls
 **35%** relative to the 11k 90B model, free-run accuracy becomes both higher and
 much more stable, and fixed-text byte top-1 rises from 0.485 to 0.610.
 
-Samples at T=0.3:
+### More bits at 240 (100B → 110B)
+
+A second 10B block at the same 240 width:
+
+| Metric | 100B | 110B |
+| --- | ---: | ---: |
+| Train loss | 0.74160 | **0.73833** |
+| Val BPB | 0.82933 | **0.82892** |
+| Teacher BPB | 0.06855 | **0.06623** |
+| Free-run acc. | 0.683 ± 0.035 | 0.641 ± 0.075 |
+| Fixed-text byte top-1 | 0.6096 | **0.6140** |
+| Byte dict. hit | **0.956** | 0.924 |
+
+Likelihood and fixed-text readout still improve slightly, but generation
+dictionary hit regresses. The 100B checkpoint is the better generator; the
+110B checkpoint is the better predictor. Another 10B at 240 is low-yield —
+this is the speed-oriented stopping point.
+
+Samples at T=0.3 (100B):
 
 - `The ` → `constraints on the corresponding`
 - `The ` → `continuum formulation of constra`
