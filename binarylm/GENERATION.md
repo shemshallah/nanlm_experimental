@@ -152,3 +152,16 @@ temperature 0.3:
 This is phrase- and clause-level improvement, not sentence planning. The
 single-state bottleneck was temporal compression; attention over states fixes
 part of it. See `BYTE_ATTENTION.md`. No greedy decoding was used.
+
+
+## 9. Context-32 branch
+
+A 10B continuation from v17 at 32-bit BPTT context improved byte-level
+generation over the 64-bit primary: dictionary hit **0.926 vs 0.866** over 30
+samples (five prompts, three seeds, two temperatures), printable 1.000,
+four-gram repetition 0.000. It also improved clean-byte top-1 (0.34375 vs
+0.33333), but teacher-forced BPB worsened (0.10706 vs 0.10470) and free-running
+bit accuracy fell (0.560 vs 0.586). More valid words, not grammar.
+
+The 64-bit 10B control was interrupted by sandbox termination, so this is a
+branch result, not a controlled context win. See `CONTEXT_ARMS.md`.

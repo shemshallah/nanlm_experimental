@@ -168,3 +168,28 @@ The single-state head was followed by a causal attention head over the
 The single-state bottleneck is temporal compression, not just state dimension.
 See `BYTE_ATTENTION.md` for the full comparison and the joint-training
 tradeoff.
+
+
+## Context-length branch
+
+A controlled 1B sweep from v17 compared BPTT contexts 32, 64, 128, 256 and
+512 at the same bits-per-update. The spread was small: native-context val BPB
+0.84593–0.84658, teacher BPB 0.10443–0.10522. No context won every metric.
+
+A full 10B branch at context 32 completed at **89,987,743,744 lifetime bits /
+254,462 updates**:
+
+| Metric | v17, context 64 | ctx32, 90B |
+| --- | ---: | ---: |
+| Train loss | 0.78984 | 0.79192 |
+| Val BPB | 0.84653 | 0.84616 |
+| Teacher BPB | 0.10470 | 0.10706 |
+| Free-run acc. | 0.586 ± 0.082 | 0.560 ± 0.100 |
+| Byte dict. (30 samples) | 0.866 | **0.926** |
+
+Context 32 is a generation-oriented trade: more valid words and slightly
+better clean-byte readout, but worse teacher-forced likelihood and free-running
+bit accuracy. The same 10B block at context 64 (the decisive control) reached
+5.2B bits before the Molab sandbox terminated; its final checkpoint was not
+recoverable. The 10B context comparison is therefore unresolved. See
+`CONTEXT_ARMS.md`.
