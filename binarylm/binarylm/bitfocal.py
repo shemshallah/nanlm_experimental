@@ -33,6 +33,7 @@ class BitFocalConfig:
     bit_dropout: tuple[float, ...] = (0.20, 0.15, 0.10, 0.07, 0.04, 0.02)
     gate_init: tuple[float, ...] = (1.5, 1.2, 0.9, 0.6, 0.3, 0.0)
     use_bit_cross: bool = True
+    states_per_token: int = 4
 
 
 def _causal_mask(n: int, device: torch.device) -> Tensor:
@@ -152,17 +153,51 @@ class BitFocalLM(nn.Module):
             nn.init.zeros_(self.bit_proj.bias)
         nn.init.normal_(self.head.weight, std=0.02)
 
-    def forward(self, byte_ids: Tensor) -> dict[str, Tensor]:
-        b, t = byte_ids.shape
+    def _gather_states(
+        self, states: Tensor, spans: Tensor, k: int
+    ) -> Tensor:
+        """states: (B, L, S); spans: (B, T, 2) byte offsets; returns (B, T*k, S)."""
+        b, length, dim = states.shape
+        t = spans.shape[1]
+        starts = spans[..., 0].clamp(0, length - 1)
+        ends = spans[..., 1].clamp(1, length)
+        width = (ends - starts).clamp(min=1)
+        offsets = torch.arange(k, device=states.device, dtype=width.dtype)
+        pos = starts[..., None] + (width[..., None] * offsets / k).long()
+        pos = pos.clamp(max=length - 1).reshape(b, t * k)
+        out = states.gather(
+            1, pos[..., None].expand(-1, -1, dim)
+        )
+        return out
+
+    def forward(
+        self,
+        ids: Tensor,
+        byte_ids: Tensor | None = None,
+        spans: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        if byte_ids is None:
+            byte_ids = ids
+        b, t = ids.shape
         if t > self.cfg.context:
             raise ValueError(f"sequence {t} exceeds context {self.cfg.context}")
-        bit_logits, bit_states, bit_targets = self.bit_encoder(byte_ids)
-        x = self.emb(byte_ids) + self.pos(
-            torch.arange(t, device=byte_ids.device)
+        bit_logits, byte_states, bit_targets = self.bit_encoder(byte_ids)
+        x = self.emb(ids) + self.pos(
+            torch.arange(t, device=ids.device)
         ).unsqueeze(0)
+        k = self.cfg.states_per_token if spans is not None else 1
+        if spans is not None and k > 1:
+            bit_states = self._gather_states(byte_states, spans, k)
+            key = torch.arange(t * k, device=ids.device)
+            end = torch.arange(t, device=ids.device) * k + (k - 1)
+            cross_mask = key.unsqueeze(0) > end.unsqueeze(1)
+            pooled = bit_states.reshape(b, t, k, -1).mean(2)
+        else:
+            bit_states = byte_states[:, :t, :]
+            cross_mask = _causal_mask(t, ids.device)
+            pooled = bit_states
         bit_kv = self.bit_proj(bit_states) if self.bit_proj is not None else None
-        self_mask = _causal_mask(t, byte_ids.device)
-        cross_mask = _causal_mask(t, byte_ids.device)
+        self_mask = _causal_mask(t, ids.device)
         for block in self.blocks:
             x = block(x, bit_kv, self_mask, cross_mask)
         logits = self.head(self.ln_f(x))
@@ -171,5 +206,5 @@ class BitFocalLM(nn.Module):
             "bit_logits": bit_logits,
             "bit_targets": bit_targets,
             "bit_states": bit_states,
-            "byte_from_bit": self.byte_from_bit(bit_states),
+            "byte_from_bit": self.byte_from_bit(pooled),
         }
