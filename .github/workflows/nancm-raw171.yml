@@ -1,0 +1,48 @@
+name: NaNCM Raw171 native latent-segment Bayesian decoder
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_raw171/**','.github/workflows/nancm-raw171.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-raw171
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112:tests/nancm_chat115:tests/nancm_chat116:tests/nancm_chat117:tests/nancm_chat118:tests/nancm_chat119:tests/nancm_chat120:tests/nancm_chat122:tests/nancm_chat123:tests/nancm_chat124:tests/nancm_chat125:tests/nancm_chat126:tests/nancm_chat127:tests/nancm_raw128:tests/nancm_raw129:tests/nancm_raw130:tests/nancm_raw131:tests/nancm_raw132:tests/nancm_raw133:tests/nancm_raw134:tests/nancm_raw135:tests/nancm_raw137:tests/nancm_raw138:tests/nancm_raw139:tests/nancm_raw142:tests/nancm_raw144:tests/nancm_raw145:tests/nancm_raw148:tests/nancm_raw149:tests/nancm_raw150:tests/nancm_raw151:tests/nancm_raw153:tests/nancm_raw154:tests/nancm_raw156:tests/nancm_raw157:tests/nancm_raw158:tests/nancm_raw161:tests/nancm_raw162:tests/nancm_raw166:tests/nancm_raw167:tests/nancm_raw170
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m py_compile tests/nancm_raw171/audit171.py
+      - name: Recover checkpoint and verified independent books
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46552298802 -R "${{ github.repository }}" -n raw170-hierarchical-diagnostic -D raw170
+          gh release download corpora-short-stories-0004 -R shemshallah/NaNROUTER -D corpus
+          (cd corpus && sha256sum -c short_stories-0004.SHA256SUMS)
+          mkdir books
+          tar --zstd -xf corpus/short_stories-0004.tar.zst -C books
+      - name: Matched native latent-segment law and restored continuation
+        run: python -u tests/nancm_raw171/audit171.py --parent raw170/raw170.pt --steps 512 --books books --out results/raw171.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw171-latent-segment-diagnostic
+          path: |
+            results/raw171.json
+            results/raw171.pt
+            results/raw171-preaudit.pt
+          if-no-files-found: warn
