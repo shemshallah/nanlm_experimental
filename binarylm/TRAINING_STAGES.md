@@ -8,13 +8,20 @@
 | v14 | 49.989B | 101,878 | 0.79254 | 0.84792 | 0.61557 | 0.1199 | 0.670 | 0.892 |
 | v15 | 59.989B | 140,024 | 0.79419 | 0.84822 | 0.61550 | 0.1084 | 0.536 ± 0.079 | 0.891 |
 | v16 | 69.988B | 178,170 | 0.79028 | 0.84881 | 0.61503 | 0.1051 | 0.531 ± 0.062 | 0.847 |
+| v17 | 79.988B | 216,316 | 0.78984 | 0.84653* | 0.61612* | 0.1047 | 0.586 ± 0.082 | 0.826 |
 
 \*v13 byte dictionary was measured with bit-level sampling, not the later
 byte-level decoder; it is not directly comparable.
 
+\*v17 validation is on the fresh seed-1003 corpus draw, so its BPB/accuracy are
+not directly comparable to the seed-1002 v16 validation. The fixed-text
+readout below is comparable across checkpoints.
+
 The third +10B (60B→70B) was relaunched on a new sandbox with a fresh seed-1002
 corpus and completed at **69,988,253,696 bits / 178,170 updates**. The earlier
-attempt was lost when the previous sandbox terminated.
+attempt was lost when the previous sandbox terminated. The fourth +10B
+(70B→80B) used a fresh seed-1003 `cumulative_v2` draw and completed at
+**79,987,998,720 bits / 216,316 updates**.
 
 Free-running accuracy is now reported as the mean and standard deviation over
 five sampling seeds on the same held-out passage. The single-seed values used
@@ -28,41 +35,49 @@ The 10B blocks have the same shape:
 - cold-start first window ~0.91–0.92;
 - ~0.80 at 1–2B bits;
 - ~0.79 by 5B;
-- final 0.792–0.794.
+- final 0.7898–0.794.
 
-The second 10B did not produce a new loss regime.
+Neither the second, third nor fourth 10B produced a new loss regime.
 
 ## Extrapolation
 
-Treating the three completed stages as points:
+Treating the completed stages as points:
 
-- **Training loss:** 0.7941 → 0.7925 → 0.7942. Slope is effectively zero
-  within corpus-draw noise. A 70B and 100B projection is **0.793 ± 0.002**;
-  no phase transition is supported.
-- **Validation BPB:** 0.8479 → 0.8482. Projection **0.848 ± 0.001**.
-- **Teacher-forced BPB:** 0.11265 → 0.10934 → 0.10841 → 0.10514. This is the
-  one metric with a consistent trend, roughly **−0.00025 per billion bits**;
-  a 100B projection is **~0.1035**. The model is becoming a better
-  teacher-forced next-bit predictor.
+- **Training loss:** 0.7941 → 0.7925 → 0.7942 → 0.7903 → 0.7898. Slope is
+  effectively zero within corpus-draw noise. A 90B and 100B projection is
+  **0.790 ± 0.002**; no phase transition is supported.
+- **Validation BPB:** 0.8479 → 0.8482 → 0.8488 on the seed-1002 draw, then
+  0.8465 on the fresh seed-1003 draw. The apparent v17 improvement is mostly a
+  different validation set; do not read it as a gain. Projection **0.848 ±
+  0.001**.
+- **Teacher-forced BPB (fixed passage):** 0.11265 → 0.10934 → 0.10841 →
+  0.10514 → 0.10470. The first three blocks improved by ~0.00025–0.00033 per
+  billion bits; the fourth improved by only **0.000044 per billion bits**, a
+  ~7× slowdown. A 100B projection is **~0.104 ± 0.001**; the curve is
+  saturating, not linear.
+- **Fixed-text byte readout:** on the same 4M-bit text bin, independent-bit
+  byte top-1 moved 0.4815 (v16) → **0.4843** (v17), and CE 1.9797 → 1.9665.
+  A small, controlled improvement.
 - **Free-running accuracy (5 seeds):** 0.540 ± 0.041 → 0.581 ± 0.052 →
-  0.536 ± 0.079 → 0.531 ± 0.062. There is **no monotonic gain**; the mean is
-  flat around 0.55 with large seed variance. Better teacher-forced likelihood
-  is not translating into stable autoregressive generation.
-- **Byte-level dictionary hit:** 0.892 → 0.891 → 0.847. The 70B drop is
+  0.536 ± 0.079 → 0.531 ± 0.062 → 0.586 ± 0.082. There is **no monotonic
+  gain**; the v17 jump is about 1.5 standard errors and may reflect corpus
+  coverage of the drift passage. The mean stays near 0.55 with large seed
+  variance.
+- **Byte-level dictionary hit:** 0.892 → 0.891 → 0.847 → 0.826. The decline is
   corpus-draw/decoder variance; there is no monotonic generation gain.
-- **Clean-text byte top-1:** 0.333 → 0.354. Small, noisy improvement.
+- **In-run clean-text byte top-1:** 0.333 → 0.354 → 0.333. Noisy, no trend.
 
-The honest extrapolation is a plateau in loss and generation stability, with a
-slow teacher-forced likelihood improvement. More bits of the same cumulative
-stream at the same architecture are unlikely to change the qualitative
-behavior.
+The honest extrapolation is a plateau in loss, validation and generation
+stability, with teacher-forced likelihood now improving very slowly. The fourth
+10B is the strongest evidence yet that the same stream and architecture have
+largely saturated. More bits are unlikely to change the qualitative behavior.
 
 ## Does it exceed what 11k parameters should allow?
 
 The primary model has **11,217 parameters**, a **128-dimensional recurrent
 state** (48 GRU + 5 × 16 bank dimensions), and a **64-bit raw history
-window**. Per bit it performs roughly 11k multiply-accumulates; over 60B bits
-that is ~6.7 × 10^14 operations. The parameters are the program; the state,
+window**. Per bit it performs roughly 11k multiply-accumulates; over 80B bits
+that is ~8.8 × 10^14 operations. The parameters are the program; the state,
 buffer and data are the runtime.
 
 The apparent “beyond 11k” capability has four sources:
@@ -74,7 +89,7 @@ The apparent “beyond 11k” capability has four sources:
 2. **Explicit short-term memory.** The 64-bit window lets the model copy
    recent bits directly; the banks add slower state. The A→B delta experiments
    add a separate fixed-size associative state.
-3. **Massive structured data.** 60B bits of noise, motifs, relations and text
+3. **Massive structured data.** 80B bits of noise, motifs, relations and text
    is a huge training signal for an 11k-parameter program. The model learns a
    compressed statistical program for this stream.
 4. **Inductive bias.** Binary next-bit prediction, GRU, slow banks and the
