@@ -34,7 +34,10 @@ def make(c,lex,separate):
     original=opts[0]
     group=next(g for g in original.param_groups if any(p is m.wordhead.weight for p in g['params']))
     config={k:copy.deepcopy(v) for k,v in group.items() if k!='params'}
-    aux=torch.optim.AdamW(m.memory173.parameters(),**config)
+    # Checkpoint parameter groups may include internal AdamW keys not accepted
+    # by the constructor (e.g. decoupled_weight_decay). Restore via state_dict.
+    aux=torch.optim.AdamW(m.memory173.parameters(),lr=group['lr'])
+    aux.param_groups[0].update(config)
     for p,q in zip(m.wordhead.parameters(),m.memory173.parameters()):
         assert torch.equal(p,q)
         aux.state[q]=copy.deepcopy(original.state[p])
