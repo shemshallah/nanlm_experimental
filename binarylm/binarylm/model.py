@@ -242,6 +242,20 @@ class BinaryLM(nn.Module):
     @classmethod
     def from_state_dict(cls, state_dict: dict, **kwargs) -> "BinaryLM":
         """Build a model, auto-detecting the optional read-gate arm."""
+        hidden = kwargs.pop("hidden", None)
+        bank_dim = kwargs.pop("bank_dim", None)
+        n_banks = kwargs.pop("n_banks", None)
+        if hidden is None and "gru.weight_hh_l0" in state_dict:
+            hidden = int(state_dict["gru.weight_hh_l0"].shape[1])
+        if bank_dim is None and "banks.0.write.weight" in state_dict:
+            bank_dim = int(state_dict["banks.0.write.weight"].shape[0])
+        if n_banks is None:
+            ids = [
+                int(k.split(".")[1])
+                for k in state_dict
+                if k.startswith("banks.") and k.split(".")[1].isdigit()
+            ]
+            n_banks = max(ids) + 1 if ids else 5
         use_read = any("read_gate" in k for k in state_dict)
         use_copy = any("copy_query" in k for k in state_dict)
         contextual = any("copy_ctx_key" in k for k in state_dict)
@@ -271,6 +285,9 @@ class BinaryLM(nn.Module):
                 "the checkpoint dict"
             )
         model = cls(
+            hidden=hidden or 48,
+            bank_dim=bank_dim or 16,
+            n_banks=n_banks or 5,
             use_read_gates=use_read,
             use_copy_attention=use_copy,
             copy_contextual=contextual,

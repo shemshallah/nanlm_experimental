@@ -52,6 +52,9 @@ class TrainConfig:
     max_bits: int | None = None
     scheduler_bits: int | None = None
     seed: int = 1234
+    hidden: int = 48
+    bank_dim: int = 16
+    n_banks: int = 5
     scan_block: int = 32
     gate_l1: float = 0.0
     use_read_gates: bool = False
@@ -168,6 +171,9 @@ class Trainer:
             "residual_gain": cfg.shared_gain,
         }
         self.model = BinaryLM(
+            hidden=cfg.hidden,
+            bank_dim=cfg.bank_dim,
+            n_banks=cfg.n_banks,
             seed=cfg.seed,
             scan_block=cfg.scan_block,
             use_read_gates=cfg.use_read_gates,
@@ -680,6 +686,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--phases", default="all")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--scan-block", type=int, default=32)
+    ap.add_argument("--hidden", type=int, default=48)
+    ap.add_argument("--bank-dim", type=int, default=16)
+    ap.add_argument("--n-banks", type=int, default=5)
     ap.add_argument("--gate-l1", type=float, default=0.0)
     ap.add_argument("--read-gates", action="store_true")
     ap.add_argument("--copy-attention", action="store_true")
@@ -749,6 +758,9 @@ def main(argv: list[str] | None = None) -> int:
         max_bits=args.max_bits,
         scheduler_bits=args.scheduler_bits,
         seed=args.seed,
+        hidden=args.hidden,
+        bank_dim=args.bank_dim,
+        n_banks=args.n_banks,
         scan_block=args.scan_block,
         gate_l1=args.gate_l1,
         use_read_gates=args.read_gates,
