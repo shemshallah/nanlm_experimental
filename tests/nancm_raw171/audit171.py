@@ -228,7 +228,8 @@ def main():
     arms=[recover(cycle,lex,False),recover(cycle,lex,True)]
     assert not pointers(arms[0][1])&pointers(arms[1][1])
     x=torch.randint(0,256,(3,97))
-    with torch.no_grad():assert torch.equal(arms[0][0](x),parent(x))
+    with torch.no_grad():
+        assert torch.equal(arms[0][0](x),parent(x))
         torch.testing.assert_close(arms[1][0](x).softmax(-1),parent(x).softmax(-1),rtol=3e-5,atol=2e-7)
     parity(arms[1][0]); mixed_test(arms[1][0],parent)
     source=[c for c in more if len(c)>2305];assert source
@@ -277,6 +278,11 @@ def main():
     for j,(m,opts) in enumerate(arms):
         assert steps(opts)==expected+([a.steps] if j else [])
         m.eval().requires_grad_(False);parity(m);event_check(m,source,lex,rng)
+    # Preserve the trained state before expensive independent audits.
+    a.out.parent.mkdir(parents=True,exist_ok=True)
+    torch.save(dict(ck,architecture='Raw171PreAudit',parent_sha256=sha,
+        variants={name:dict(state=m.state_dict(),optimizers=[o.state_dict() for o in opts],optimizer_steps=steps(opts))
+            for name,(m,opts) in zip(('control','latent'),arms)}),a.out.with_name('raw171-preaudit.pt'))
     # Calibration only: compare both arms with frozen starting model.
     cv={};fr=fresh(a.books,dm,rows)
     variants=[('raw170_control',parent),('control',arms[0][0]),('latent',arms[1][0])]
@@ -302,7 +308,7 @@ def main():
             v['base_first_byte_top1']=v.pop('first_byte_top1');v['base_first_byte_bpb']=v.pop('first_byte_bpb')
         results[name]=dict(fixed=fixed,field=field,cert=cert,fresh=freshbyte,generation=gen,oracle=oracle)
         print('RAW171_RESULT '+json.dumps(dict(model=name,field=field,cert=cert,fresh=freshbyte,
-            generation_repetition=gen['repetition'],retrieval={k:v for k,v in oracle['native'].items() if not k.startswith('first_byte')})),flush=True)
+            generation_repetition=gen['repetition'],retrieval={k:v for k,v in oracle['native'].items() if not k.startswith('base_first_byte')})),flush=True)
         for v in gen['records'][:4]:print('RAW171_SAMPLE '+json.dumps(dict(model=name,**v)),flush=True)
     assert digest(a.parent)==sha
     ablation=depth_ablation(arms[1][0],fr)
