@@ -147,8 +147,9 @@ class BitFocalLM(nn.Module):
         self.byte_from_bit = nn.Linear(self.bit_encoder.state_dim, cfg.vocab)
         nn.init.normal_(self.emb.weight, std=0.02)
         nn.init.normal_(self.pos.weight, std=0.02)
-        nn.init.normal_(self.bit_proj.weight, std=0.02)
-        nn.init.zeros_(self.bit_proj.bias)
+        if self.bit_proj is not None:
+            nn.init.normal_(self.bit_proj.weight, std=0.02)
+            nn.init.zeros_(self.bit_proj.bias)
         nn.init.normal_(self.head.weight, std=0.02)
 
     def forward(self, byte_ids: Tensor) -> dict[str, Tensor]:
