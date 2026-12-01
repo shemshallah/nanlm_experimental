@@ -156,12 +156,18 @@ part of it. See `BYTE_ATTENTION.md`. No greedy decoding was used.
 
 ## 9. Context-32 branch
 
-A 10B continuation from v17 at 32-bit BPTT context improved byte-level
-generation over the 64-bit primary: dictionary hit **0.926 vs 0.866** over 30
-samples (five prompts, three seeds, two temperatures), printable 1.000,
-four-gram repetition 0.000. It also improved clean-byte top-1 (0.34375 vs
-0.33333), but teacher-forced BPB worsened (0.10706 vs 0.10470) and free-running
-bit accuracy fell (0.560 vs 0.586). More valid words, not grammar.
+Matched 30-sample byte-level generation (five prompts, three seeds, two
+temperatures, 4-byte n-gram blocking):
 
-The 64-bit 10B control was interrupted by sandbox termination, so this is a
-branch result, not a controlled context win. See `CONTEXT_ARMS.md`.
+| Model | Printable | Rep4 | Dictionary hit |
+| --- | ---: | ---: | ---: |
+| v17, ctx64, 80B | 1.000 | 0.000 | 0.866 |
+| ctx64, 90B control | 1.000 | 0.000 | 0.903 |
+| ctx32, 90B | 1.000 | 0.000 | **0.926** |
+
+Most of the apparent context-32 generation gain was the extra 10B of training:
+the matched 64-bit control also improves to 0.903. Context 32 adds only ~0.023
+dictionary hit, while losing teacher-forced BPB (0.10706 vs 0.10464),
+free-running bit accuracy (0.560 vs 0.600) and fixed-text byte top-1 (0.48009
+vs 0.48466). The 64-bit context remains the primary; context 32 is a
+generation-tilted branch. See `CONTEXT_ARMS.md`.

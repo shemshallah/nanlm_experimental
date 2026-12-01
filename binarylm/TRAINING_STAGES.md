@@ -9,19 +9,22 @@
 | v15 | 59.989B | 140,024 | 0.79419 | 0.84822 | 0.61550 | 0.1084 | 0.536 ± 0.079 | 0.891 |
 | v16 | 69.988B | 178,170 | 0.79028 | 0.84881 | 0.61503 | 0.1051 | 0.531 ± 0.062 | 0.847 |
 | v17 | 79.988B | 216,316 | 0.78984 | 0.84653* | 0.61612* | 0.1047 | 0.586 ± 0.082 | 0.826 |
+| v18 | 89.988B | 254,462 | 0.78906 | 0.84623* | 0.61628* | 0.1046 | 0.600 ± 0.076 | 0.903 |
 
 \*v13 byte dictionary was measured with bit-level sampling, not the later
 byte-level decoder; it is not directly comparable.
 
-\*v17 validation is on the fresh seed-1003 corpus draw, so its BPB/accuracy are
-not directly comparable to the seed-1002 v16 validation. The fixed-text
-readout below is comparable across checkpoints.
+\*v17 and v18 validation are on the fresh seed-1003 corpus draw, so their
+BPB/accuracy are not directly comparable to the seed-1002 v16 validation. The
+fixed-text readout below is comparable across checkpoints.
 
 The third +10B (60B→70B) was relaunched on a new sandbox with a fresh seed-1002
 corpus and completed at **69,988,253,696 bits / 178,170 updates**. The earlier
 attempt was lost when the previous sandbox terminated. The fourth +10B
 (70B→80B) used a fresh seed-1003 `cumulative_v2` draw and completed at
-**79,987,998,720 bits / 216,316 updates**.
+**79,987,998,720 bits / 216,316 updates**. The fifth +10B (80B→90B) returned
+to the standard 64-bit context and completed at **89,987,743,744 bits /
+254,462 updates**.
 
 Free-running accuracy is now reported as the mean and standard deviation over
 five sampling seeds on the same held-out passage. The single-seed values used
@@ -35,49 +38,50 @@ The 10B blocks have the same shape:
 - cold-start first window ~0.91–0.92;
 - ~0.80 at 1–2B bits;
 - ~0.79 by 5B;
-- final 0.7898–0.794.
+- final 0.7891–0.794.
 
-Neither the second, third nor fourth 10B produced a new loss regime.
+None of the second through fifth 10B blocks produced a new loss regime.
 
 ## Extrapolation
 
 Treating the completed stages as points:
 
-- **Training loss:** 0.7941 → 0.7925 → 0.7942 → 0.7903 → 0.7898. Slope is
-  effectively zero within corpus-draw noise. A 90B and 100B projection is
-  **0.790 ± 0.002**; no phase transition is supported.
+- **Training loss:** 0.7941 → 0.7925 → 0.7942 → 0.7903 → 0.7898 → 0.7891.
+  The slope is effectively zero within corpus-draw noise. A 100B projection is
+  **0.789 ± 0.002**; no phase transition is supported.
 - **Validation BPB:** 0.8479 → 0.8482 → 0.8488 on the seed-1002 draw, then
   0.8465 on the fresh seed-1003 draw. The apparent v17 improvement is mostly a
   different validation set; do not read it as a gain. Projection **0.848 ±
   0.001**.
 - **Teacher-forced BPB (fixed passage):** 0.11265 → 0.10934 → 0.10841 →
-  0.10514 → 0.10470. The first three blocks improved by ~0.00025–0.00033 per
-  billion bits; the fourth improved by only **0.000044 per billion bits**, a
-  ~7× slowdown. A 100B projection is **~0.104 ± 0.001**; the curve is
-  saturating, not linear.
+  0.10514 → 0.10470 → 0.10464. The last two 10B blocks moved by 0.00044 and
+  0.00006 total, versus 0.0033 in the earlier strong blocks. The curve is
+  essentially flat; a 100B projection is **~0.1045 ± 0.001**.
 - **Fixed-text byte readout:** on the same 4M-bit text bin, independent-bit
-  byte top-1 moved 0.4815 (v16) → **0.4843** (v17), and CE 1.9797 → 1.9665.
-  A small, controlled improvement.
+  byte top-1 moved 0.4815 (v16) → 0.4843 (v17) → **0.4847** (v18), and CE
+  1.9797 → 1.9665 → 1.9605. A small but consistent improvement.
 - **Free-running accuracy (5 seeds):** 0.540 ± 0.041 → 0.581 ± 0.052 →
-  0.536 ± 0.079 → 0.531 ± 0.062 → 0.586 ± 0.082. There is **no monotonic
-  gain**; the v17 jump is about 1.2 standard errors (mean difference 0.055,
-  combined SE 0.046) and may reflect corpus coverage of the drift passage. The mean stays near 0.55 with large seed
-  variance.
-- **Byte-level dictionary hit:** 0.892 → 0.891 → 0.847 → 0.826. The decline is
-  corpus-draw/decoder variance; there is no monotonic generation gain.
-- **In-run clean-text byte top-1:** 0.333 → 0.354 → 0.333. Noisy, no trend.
+  0.536 ± 0.079 → 0.531 ± 0.062 → 0.586 ± 0.082 → 0.600 ± 0.076. There is
+  **no monotonic gain**; the last three means are within about one standard
+  error. The mean stays near 0.56–0.60 with large seed variance.
+- **Byte-level dictionary hit:** 0.892 → 0.891 → 0.847 → 0.826 → 0.903. The
+  swing is corpus-draw/decoder variance; there is no monotonic generation
+  gain.
+- **In-run clean-text byte top-1:** 0.333 → 0.354 → 0.333 → 0.323. Noisy, no
+  trend.
 
 The honest extrapolation is a plateau in loss, validation and generation
-stability, with teacher-forced likelihood now improving very slowly. The fourth
-10B is the strongest evidence yet that the same stream and architecture have
-largely saturated. More bits are unlikely to change the qualitative behavior.
+stability, with teacher-forced likelihood now essentially flat. The fourth and
+fifth 10B blocks are the strongest evidence yet that the same stream and
+architecture have saturated. More bits are unlikely to change the qualitative
+behavior.
 
 ## Does it exceed what 11k parameters should allow?
 
 The primary model has **11,217 parameters**, a **128-dimensional recurrent
 state** (48 GRU + 5 × 16 bank dimensions), and a **64-bit raw history
-window**. Per bit it performs roughly 11k multiply-accumulates; over 80B bits
-that is ~8.8 × 10^14 operations. The parameters are the program; the state,
+window**. Per bit it performs roughly 11k multiply-accumulates; over 90B bits
+that is ~9.9 × 10^14 operations. The parameters are the program; the state,
 buffer and data are the runtime.
 
 The apparent “beyond 11k” capability has four sources:
@@ -89,7 +93,7 @@ The apparent “beyond 11k” capability has four sources:
 2. **Explicit short-term memory.** The 64-bit window lets the model copy
    recent bits directly; the banks add slower state. The A→B delta experiments
    add a separate fixed-size associative state.
-3. **Massive structured data.** 80B bits of noise, motifs, relations and text
+3. **Massive structured data.** 90B bits of noise, motifs, relations and text
    is a huge training signal for an 11k-parameter program. The model learns a
    compressed statistical program for this stream.
 4. **Inductive bias.** Binary next-bit prediction, GRU, slow banks and the
@@ -176,20 +180,25 @@ A controlled 1B sweep from v17 compared BPTT contexts 32, 64, 128, 256 and
 512 at the same bits-per-update. The spread was small: native-context val BPB
 0.84593–0.84658, teacher BPB 0.10443–0.10522. No context won every metric.
 
-A full 10B branch at context 32 completed at **89,987,743,744 lifetime bits /
-254,462 updates**:
+The decisive 10B head-to-head used the same v17 checkpoint, the same seed-1003
+corpus (identical SHA-256), the same schedule and the same 10B budget. Only the
+context changed:
 
-| Metric | v17, context 64 | ctx32, 90B |
-| --- | ---: | ---: |
-| Train loss | 0.78984 | 0.79192 |
-| Val BPB | 0.84653 | 0.84616 |
-| Teacher BPB | 0.10470 | 0.10706 |
-| Free-run acc. | 0.586 ± 0.082 | 0.560 ± 0.100 |
-| Byte dict. (30 samples) | 0.866 | **0.926** |
+| Metric | v17, ctx64, 80B | ctx64, 90B | ctx32, 90B |
+| --- | ---: | ---: | ---: |
+| Train loss | 0.78984 | **0.78906** | 0.79192 |
+| Val BPB | 0.84653 | 0.84623 | **0.84616** |
+| Val accuracy | 0.61612 | **0.61628** | 0.61606 |
+| Teacher BPB | 0.10470 | **0.10464** | 0.10706 |
+| Free-run acc. | 0.586 ± 0.082 | **0.600 ± 0.076** | 0.560 ± 0.100 |
+| Byte dict. (30 samples) | 0.866 | 0.903 | **0.926** |
+| Fixed-text byte top-1 | 0.48434 | **0.48466** | 0.48009 |
 
-Context 32 is a generation-oriented trade: more valid words and slightly
-better clean-byte readout, but worse teacher-forced likelihood and free-running
-bit accuracy. The same 10B block at context 64 (the decisive control) reached
-5.2B bits before the Molab sandbox terminated; its final checkpoint was not
-recoverable. The 10B context comparison is therefore unresolved. See
-`CONTEXT_ARMS.md`.
+Context 32 is **not better overall**. It wins validation BPB by 0.00007 and
+dictionary hit by 0.023, but loses training loss, teacher-forced BPB,
+free-running accuracy and the fixed-text byte readout. The apparent generation
+gain over v17 (0.866 → 0.926) was mostly the extra 10B of training: the
+matched ctx64 control also rises to 0.903.
+
+The 64-bit context remains the primary. Context 32 is a generation-tilted
+branch, not a replacement. See `CONTEXT_ARMS.md`.
