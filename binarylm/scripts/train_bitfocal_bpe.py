@@ -158,6 +158,7 @@ def main() -> int:
     ap.add_argument("--bit-lr", type=float, default=1e-4)
     ap.add_argument("--lambda-bit", type=float, default=0.1)
     ap.add_argument("--train-bit", action="store_true")
+    ap.add_argument("--no-bit-cross", action="store_true")
     ap.add_argument("--warmup", type=int, default=200)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--eval-every", type=int, default=500)
@@ -192,6 +193,7 @@ def main() -> int:
         ff=args.ff,
         context=args.context,
         states_per_token=args.states_per_token,
+        use_bit_cross=not args.no_bit_cross,
         bit_dropout=tuple(
             max(0.0, 0.20 * (1 - i / max(1, args.layers - 1)))
             for i in range(args.layers)
