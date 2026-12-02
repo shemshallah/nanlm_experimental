@@ -54,6 +54,29 @@ Held-out text (last 2% of the corpus):
 | Params | 26.0M |
 | Training speed | 3.7 steps/s frozen; 0.3 steps/s with bit fine-tune |
 
+### Scaling to 47M params / 70M tokens
+
+| Part | Value |
+| --- | --- |
+| Token model | 8 layers, d=512, 8 heads, FFN 2048 |
+| Params | 47.6M |
+| Data | 232.7M chars / 70.4M tokens, all 21 sources |
+| Steps | 6,000 (frozen bit encoder) |
+| Held-out token BPB | **8.81** |
+| Token accuracy | **13.5%** |
+
+The token BPB is essentially unchanged from the 26M FineWeb model (8.71),
+but this run is on a 10x more diverse and harder corpus. Sample:
+
+> The
+>
+> Nos is after the negative other discbackless work from the wooden design is
+> general objects. The construction of guuomal (Pels) can be often used to the
+> very black couined-time andable and and the lattled a userology (na de All
+
+More varied structure and punctuation, still invented words and no global
+coherence. 70M tokens is still ~10-30x too little for a general LM.
+
 For comparison, the 15M byte-level bit-focal model reached 2.456 bits/byte.
 The BPE model is better per byte and much more text-like, at 26M params.
 

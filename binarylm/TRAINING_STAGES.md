@@ -247,4 +247,9 @@ token-model scale are the bottleneck.
 Sample: `The  The Presseter for the year in the "ECwithrel" and many of the
 potential is some ways with a case, a top of the city is created...`
 
+A 47.6M / 8-layer version trained on 232.7M chars / 70.4M tokens from all 21
+sources reached **8.81 bits/token, 13.5% token accuracy** — the same loss on a
+much harder, 10x more diverse corpus. The sample is more varied but still not
+coherent. Data scale remains the limit.
+
 See `BITFOCAL.md`. The 11k/185k binary primary lineage is unchanged.
