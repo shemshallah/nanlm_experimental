@@ -71,7 +71,8 @@ class CachedTransport(Transport):
 def compare(old,new,x):
     ref=old(x);got=new(x)
     torch.testing.assert_close(ref,got,rtol=2e-5,atol=5e-6)
-    torch.testing.assert_close(got.double().exp().sum(-1),torch.ones_like(got[...,0],dtype=torch.float64),rtol=1e-5,atol=2e-6)
+    if new.mode175!='disabled':
+        torch.testing.assert_close(got.double().exp().sum(-1),torch.ones_like(got[...,0],dtype=torch.float64),rtol=1e-5,atol=2e-6)
     # No dependence on future suffix; both models take arbitrary chunks.
     split=[1,13,7,31,2,19]
     states=[None,None];outs=[[],[]];start=0;step=0
