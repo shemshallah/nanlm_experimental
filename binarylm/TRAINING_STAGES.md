@@ -231,3 +231,20 @@ free-run 0.683 ± 0.035, fixed-text byte top-1 0.6096**. A second 10B block
 **37%** teacher-BPB reduction relative to the 11k 90B model. The 11k primary lineage
 remains v18 at 90B; the state models are a separate architecture branch. See
 `STATE_SCALING.md`.
+
+
+## Bit-focal token branch
+
+A separate architecture keeps the bank/GRU bit encoder as the raw intake but
+moves prediction to 16k BPE tokens. Every token contributes four bit states to
+causal cross-attention at every layer, with per-layer gates and noise.
+
+First run: 26.0M params, 6.7M tokens of FineWeb, 3,600 frozen-bit steps plus a
+150-step bit-encoder fine-tune. Held-out: **8.71 bits/token (~2.12 bits/byte),
+13.1% token accuracy**. The bit fine-tune did not move the token loss; data and
+token-model scale are the bottleneck.
+
+Sample: `The  The Presseter for the year in the "ECwithrel" and many of the
+potential is some ways with a case, a top of the city is created...`
+
+See `BITFOCAL.md`. The 11k/185k binary primary lineage is unchanged.
