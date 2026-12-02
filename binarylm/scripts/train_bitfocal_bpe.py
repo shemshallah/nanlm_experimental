@@ -142,6 +142,8 @@ def main() -> int:
     ap.add_argument("--vocab", type=int, default=16000)
     ap.add_argument("--bit-checkpoint", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--init-from", type=Path, default=None)
+    ap.add_argument("--save-every", type=int, default=250)
     ap.add_argument("--max-bytes", type=int, default=200_000_000)
     ap.add_argument("--context", type=int, default=1024)
     ap.add_argument("--batch", type=int, default=16)
@@ -198,6 +200,10 @@ def main() -> int:
         ),
     )
     model = BitFocalLM(cfg, bit_model, freeze_bit_encoder=not args.train_bit).to(device)
+    if args.init_from is not None:
+        ck = torch.load(args.init_from, map_location=device, weights_only=False)
+        model.load_state_dict(ck["model"])
+        print(f"[bitfocal-bpe] resumed {args.init_from}", flush=True)
     token_params = [
         p
         for n, p in model.named_parameters()
@@ -259,19 +265,19 @@ def main() -> int:
                 model, ids[split:], offsets[split:], data, args, device
             )
             print(f"[bitfocal-bpe] eval {json.dumps(ev)}", flush=True)
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "config": cfg.__dict__,
-            "bit_checkpoint": str(args.bit_checkpoint),
-            "tokenizer": str(args.tokenizer),
-            "steps": args.steps,
-        },
-        args.out,
-    )
-    print(f"wrote {args.out}", flush=True)
+        if step % args.save_every == 0 or step == args.steps:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "config": cfg.__dict__,
+                    "bit_checkpoint": str(args.bit_checkpoint),
+                    "tokenizer": str(args.tokenizer),
+                    "steps": step,
+                },
+                args.out,
+            )
+            print(f"[bitfocal-bpe] saved {args.out}", flush=True)
     return 0
 
 
