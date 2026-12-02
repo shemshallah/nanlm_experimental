@@ -93,8 +93,8 @@ def make_batch(ids, offsets, data, tokens, batch, rng):
         sp[:, 1] = np.clip(sp[:, 1], sp[:, 0] + 1, len(b))
         span_t[i] = torch.from_numpy(sp.astype(np.int64))
     return (
-        torch.from_numpy(np.stack(tok_in)),
-        torch.from_numpy(np.stack(tok_tgt)),
+        torch.from_numpy(np.stack(tok_in)).long(),
+        torch.from_numpy(np.stack(tok_tgt)).long(),
         byte_t,
         span_t,
         mask,
