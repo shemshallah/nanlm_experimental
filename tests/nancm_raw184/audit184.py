@@ -3,9 +3,10 @@ No state format or parameter changes relative to CachedTransport.
 Fall back to original implementation for training, oracle/capture,
 missing state, multi-byte chunks, or any boundary in the batch.
 """
-import argparse,json,statistics,time
+import argparse,json,statistics,time,math
 from pathlib import Path
 import torch
+from torch.nn import functional as F
 from audit128 import fixtures
 from audit129 import corpus
 from audit133 import Lexicon
@@ -22,6 +23,57 @@ class EventFast(CachedTransport):
         self.fast184=True
         self.hits184=0
         self.calls184=0
+    def core(self,x,state=None,remote=True):
+        z,st,r,lp=self.features(x,None if state is None else state[:13],remote)
+        base=self.byte(z)
+        B,T=x.shape
+        if state is None:
+            c0=z.new_zeros(B,self.trie175.n+1,dtype=torch.float64)
+            escape0=z.new_zeros(B,dtype=torch.float64)
+            e0=z.new_zeros(B,dtype=torch.float64)
+            prev=z.new_full((B,256),-math.log(256),dtype=torch.float64)
+            node=torch.zeros(B,dtype=torch.long,device=x.device)
+        else:c0,escape0,e0,prev,node=state[13:]
+        boundary=~self.letters[x]
+        ix=torch.arange(1,T+1,device=x.device)[None].expand(B,T)
+        last=torch.where(boundary,ix,0).cummax(1).values
+        # One distribution per observed delimiter, not per byte.
+        bz=z[boundary]
+        q=self.wordhead(bz).double().softmax(-1)[:,1:]*self.gate175(bz).double().sigmoid()
+        if self.mode175=='shuffled':q=q.roll(137,-1)
+        if len(q):
+            cumulative=torch.cat((c0,F.pad(q.cumsum(-1),(1,0))),0)
+            escape=torch.cat((escape0,(1-q.sum(-1)).clamp_min(1e-15).log()),0)
+        else:
+            cumulative=c0
+            escape=escape0
+        lut=torch.zeros_like(x)
+        lut[boundary]=torch.arange(B,B+len(q),device=x.device)
+        row=torch.cat((torch.arange(B,device=x.device)[:,None],lut),1).gather(1,last)
+        nodes=self.trie175.walk(x,node)
+        # Sorted prefix ranges give exact next-letter and termination mass.
+        lo=self.trie175.lo[nodes];hi=self.trie175.hi[nodes]
+        mass=(cumulative[row[...,None],hi]-cumulative[row[...,None],lo]).clamp_min(0.)
+        prefix=mass.sum(-1)
+        native=base.double().log_softmax(-1)
+        past=torch.cat((prev[:,None],native[:,:-1]),1)
+        observed=past.gather(-1,x[...,None]).squeeze(-1).masked_fill(boundary,0.)
+        sums=F.pad(observed.cumsum(1),(1,0))
+        evidence=sums[:,1:]-sums.gather(1,last)+torch.where(last==0,e0[:,None],0.)
+        # Escape includes class zero and the (1-alpha) native mass.
+        logb=escape[row]+evidence
+        weight=torch.sigmoid(prefix.clamp_min(1e-300).log()-logb)
+        weight=torch.where(prefix>0,weight,0.)
+        cond=mass/prefix.clamp_min(1e-300)[...,None]
+        wordlaw=torch.zeros_like(native)
+        wordlaw[...,self.letters175]=cond[...,:52]
+        wordlaw[...,self.other175]=cond[...,52:]*native[...,self.other175].softmax(-1)
+        law=((1-weight[...,None])*native.exp()+weight[...,None]*wordlaw).clamp_min(1e-300).log().to(base.dtype)
+        if self.mode175=='disabled':law=base
+        # No whole-vocabulary copy during letter-only incremental calls.
+        cnext=cumulative[row[:,-1]] if len(q) else c0
+        enext=escape[row[:,-1]] if len(q) else escape0
+        return z,(*st,cnext,enext,evidence[:,-1],native[:,-1],nodes[:,-1]),r,lp,law
     def features(self,x,state=None,remote=True):
         self.calls184+=1
         if (not self.fast184 or self.training or torch.is_grad_enabled() or state is None
