@@ -35,6 +35,7 @@ class BitFocalConfig:
     use_bit_cross: bool = True
     states_per_token: int = 4
     use_byte_from_bit: bool = True
+    learned_gate: bool = False
 
 
 def _causal_mask(n: int, device: torch.device) -> Tensor:
@@ -107,6 +108,7 @@ class BitCrossBlock(nn.Module):
         bit_kv: Tensor,
         self_mask: Tensor,
         cross_mask: Tensor,
+        gate: Tensor | float = 1.0,
     ) -> Tensor:
         h = self.ln1(x)
         a, _ = self.self_attn(h, h, h, attn_mask=self_mask, need_weights=False)
@@ -118,7 +120,7 @@ class BitCrossBlock(nn.Module):
             )
             if self.training and self.bit_dropout > 0:
                 b = F.dropout(b, p=self.bit_dropout)
-            x = x + torch.sigmoid(self.gate) * b
+            x = x + torch.sigmoid(self.gate) * gate * b
         x = x + self.ff(self.ln3(x))
         return x
 
@@ -138,6 +140,15 @@ class BitFocalLM(nn.Module):
         self.bit_proj = (
             nn.Linear(self.bit_encoder.state_dim, cfg.dim)
             if cfg.use_bit_cross
+            else None
+        )
+        self.noise_gate = (
+            nn.Sequential(
+                nn.Linear(self.bit_encoder.state_dim, 64),
+                nn.GELU(),
+                nn.Linear(64, 1),
+            )
+            if cfg.learned_gate
             else None
         )
         self.blocks = nn.ModuleList(
@@ -180,6 +191,7 @@ class BitFocalLM(nn.Module):
         ids: Tensor,
         byte_ids: Tensor | None = None,
         spans: Tensor | None = None,
+        gate_target: Tensor | None = None,
     ) -> dict[str, Tensor]:
         if byte_ids is None:
             byte_ids = ids
@@ -202,9 +214,19 @@ class BitFocalLM(nn.Module):
             cross_mask = _causal_mask(t, ids.device)
             pooled = bit_states
         bit_kv = self.bit_proj(bit_states) if self.bit_proj is not None else None
+        if self.noise_gate is not None:
+            gate = torch.sigmoid(self.noise_gate(pooled.mean(1)))
+        else:
+            gate = 1.0
+        gate_loss = None
+        if gate_target is not None and self.noise_gate is not None:
+            gate_loss = F.binary_cross_entropy(
+                gate.squeeze(-1), gate_target.float()
+            )
+        gate_b = gate.unsqueeze(-1) if isinstance(gate, Tensor) else gate
         self_mask = _causal_mask(t, ids.device)
         for block in self.blocks:
-            x = block(x, bit_kv, self_mask, cross_mask)
+            x = block(x, bit_kv, self_mask, cross_mask, gate_b)
         logits = self.head(self.ln_f(x))
         return {
             "logits": logits,
@@ -216,4 +238,6 @@ class BitFocalLM(nn.Module):
                 if self.byte_from_bit is not None
                 else None
             ),
+            "gate": gate if isinstance(gate, Tensor) else None,
+            "gate_loss": gate_loss,
         }

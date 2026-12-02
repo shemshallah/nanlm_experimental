@@ -81,7 +81,7 @@ def corrupt(x: torch.Tensor, rate: float) -> torch.Tensor:
 
 def evaluate(model, data, batch, context, device, n_batches=8, flip=0.0):
     model.eval()
-    ce_sum = bit_sum = correct = total = 0
+    ce_sum = bit_sum = correct = total = gate_sum = gate_n = 0
     for seq in batches(data, batch, context, n_batches, seed=12345):
         seq = seq.to(device)
         inp = corrupt(seq[:, :-1], flip)
@@ -95,8 +95,11 @@ def evaluate(model, data, batch, context, device, n_batches=8, flip=0.0):
         bit = F.binary_cross_entropy_with_logits(
             out["bit_logits"], out["bit_targets"], reduction="sum"
         )
-        ce_sum += float(ce)
-        bit_sum += float(bit)
+        ce_sum += float(ce.detach())
+        bit_sum += float(bit.detach())
+        if out.get("gate") is not None:
+            gate_sum += float(out["gate"].mean())
+            gate_n += 1
         correct += int((out["logits"].argmax(-1) == tgt).sum())
         total += tgt.numel()
     model.train()
@@ -105,6 +108,7 @@ def evaluate(model, data, batch, context, device, n_batches=8, flip=0.0):
         "byte_bpb": ce_sum / max(1, total) / math.log(2),
         "bit_bpb": bit_sum / max(1, total * 8) / math.log(2),
         "accuracy": correct / max(1, total),
+        "gate": gate_sum / max(1, gate_n) if gate_n else None,
     }
 
 
@@ -129,6 +133,8 @@ def main() -> int:
     ap.add_argument("--no-bit-cross", action="store_true")
     ap.add_argument("--bit-flip", type=float, default=0.0)
     ap.add_argument("--eval-flips", default="0")
+    ap.add_argument("--learned-gate", action="store_true")
+    ap.add_argument("--gate-weight", type=float, default=0.1)
     ap.add_argument("--warmup", type=int, default=200)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--eval-every", type=int, default=500)
@@ -165,6 +171,7 @@ def main() -> int:
             1.5 - 1.5 * i / max(1, args.layers - 1) for i in range(args.layers)
         ),
         use_bit_cross=not args.no_bit_cross,
+        learned_gate=args.learned_gate,
     )
     model = BitFocalLM(cfg, bit_model, freeze_bit_encoder=not args.train_bit).to(device)
     token_params = [
@@ -190,8 +197,15 @@ def main() -> int:
     for seq in batches(train, args.batch, args.context, total_steps, seed=7):
         seq = seq.to(device)
         inp, tgt = seq[:, :-1], seq[:, 1:]
-        inp = corrupt(inp, args.bit_flip)
-        out = model(inp)
+        noisy = bool(torch.rand(1).item() < 0.5) if args.learned_gate else True
+        flip = args.bit_flip if noisy else 0.0
+        inp = corrupt(inp, flip)
+        gate_target = None
+        if args.learned_gate:
+            gate_target = torch.full(
+                (inp.shape[0],), 1.0 if noisy else 0.0, device=device
+            )
+        out = model(inp, gate_target=gate_target)
         ce = F.cross_entropy(
             out["logits"].reshape(-1, 256), tgt.reshape(-1)
         )
@@ -202,6 +216,8 @@ def main() -> int:
             out["byte_from_bit"][:, :-1].reshape(-1, 256), tgt[:, 1:].reshape(-1)
         )
         loss = ce + args.lambda_bit * bit + args.lambda_align * align
+        if out.get("gate_loss") is not None:
+            loss = loss + args.gate_weight * out["gate_loss"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(token_params + bit_params, 1.0)
