@@ -104,7 +104,7 @@ def make_batch(ids, offsets, data, tokens, batch, rng):
 @torch.no_grad()
 def evaluate(model, ids, offsets, data, args, device, n_batches=8):
     model.eval()
-    ce_sum = bits = total = 0
+    ce_sum = bits = total = bit_count = 0
     correct = 0
     rng = np.random.default_rng(999)
     for _ in range(n_batches):
@@ -126,11 +126,12 @@ def evaluate(model, ids, offsets, data, args, device, n_batches=8):
             out["bit_logits"], out["bit_targets"], reduction="none"
         )
         bits += float(bit.masked_select(bit_mask).sum())
+        bit_count += int(bit_mask.sum())
     model.train()
     return {
         "tokens": total,
         "token_bpb": ce_sum / max(1, total) / math.log(2),
-        "bit_bpb": bits / max(1, total * 8),
+        "bit_bpb": bits / max(1, bit_count) / math.log(2),
         "accuracy": correct / max(1, total),
     }
 
