@@ -34,6 +34,7 @@ class BitFocalConfig:
     gate_init: tuple[float, ...] = (1.5, 1.2, 0.9, 0.6, 0.3, 0.0)
     use_bit_cross: bool = True
     states_per_token: int = 4
+    use_byte_from_bit: bool = True
 
 
 def _causal_mask(n: int, device: torch.device) -> Tensor:
@@ -145,7 +146,11 @@ class BitFocalLM(nn.Module):
         self.ln_f = nn.LayerNorm(cfg.dim)
         self.head = nn.Linear(cfg.dim, cfg.vocab, bias=False)
         self.head.weight = self.emb.weight
-        self.byte_from_bit = nn.Linear(self.bit_encoder.state_dim, cfg.vocab)
+        self.byte_from_bit = (
+            nn.Linear(self.bit_encoder.state_dim, cfg.vocab)
+            if cfg.use_byte_from_bit
+            else None
+        )
         nn.init.normal_(self.emb.weight, std=0.02)
         nn.init.normal_(self.pos.weight, std=0.02)
         if self.bit_proj is not None:
@@ -206,5 +211,9 @@ class BitFocalLM(nn.Module):
             "bit_logits": bit_logits,
             "bit_targets": bit_targets,
             "bit_states": bit_states,
-            "byte_from_bit": self.byte_from_bit(pooled),
+            "byte_from_bit": (
+                self.byte_from_bit(pooled)
+                if self.byte_from_bit is not None
+                else None
+            ),
         }

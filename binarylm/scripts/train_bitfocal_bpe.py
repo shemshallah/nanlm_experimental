@@ -193,7 +193,8 @@ def main() -> int:
         ff=args.ff,
         context=args.context,
         states_per_token=args.states_per_token,
-        use_bit_cross=not args.no_bit_cross,
+        use_bit_cross=not getattr(args, "no_bit_cross", False),
+        use_byte_from_bit=False,
         bit_dropout=tuple(
             max(0.0, 0.20 * (1 - i / max(1, args.layers - 1)))
             for i in range(args.layers)
