@@ -66,12 +66,29 @@ def batches(data: np.ndarray, batch: int, context: int, steps: int, seed: int = 
 
 
 @torch.no_grad()
-def corrupt(x: torch.Tensor, rate: float) -> torch.Tensor:
+def corrupt(x: torch.Tensor, rate: float, mode: str = "bitflip") -> torch.Tensor:
     if rate <= 0:
         return x
     b, t = x.shape
+    if mode == "bitrev":
+        bits = ((x.unsqueeze(-1) >> torch.arange(7, -1, -1, device=x.device)) & 1)
+        bits = bits.flip(-1)
+        out = torch.zeros(b, t, dtype=torch.long, device=x.device)
+        for j in range(8):
+            out = (out << 1) | bits[..., j]
+        return out
+    if mode == "erase":
+        mask = torch.rand(b, t, device=x.device) < rate
+        return x.masked_fill(mask, 0)
     bits = ((x.unsqueeze(-1) >> torch.arange(7, -1, -1, device=x.device)) & 1)
-    flip = torch.rand(b, t, 8, device=x.device) < rate
+    if mode == "burst":
+        width = max(1, int(t * rate))
+        start = torch.randint(0, max(1, t - width), (b, 1), device=x.device)
+        pos = torch.arange(t, device=x.device).unsqueeze(0)
+        mask = (pos >= start) & (pos < start + width)
+        flip = mask.unsqueeze(-1).expand(b, t, 8).clone()
+    else:
+        flip = torch.rand(b, t, 8, device=x.device) < rate
     bits = bits ^ flip.long()
     out = torch.zeros(b, t, dtype=torch.long, device=x.device)
     for j in range(8):
@@ -79,12 +96,14 @@ def corrupt(x: torch.Tensor, rate: float) -> torch.Tensor:
     return out
 
 
-def evaluate(model, data, batch, context, device, n_batches=8, flip=0.0):
+def evaluate(model, data, batch, context, device, n_batches=8, flip=0.0, mode="bitflip"):
+    import time as _time
+    _t0 = _time.time()
     model.eval()
     ce_sum = bit_sum = correct = total = gate_sum = gate_n = 0
     for seq in batches(data, batch, context, n_batches, seed=12345):
         seq = seq.to(device)
-        inp = corrupt(seq[:, :-1], flip)
+        inp = corrupt(seq[:, :-1], flip, mode)
         out = model(inp)
         tgt = seq[:, 1:]
         ce = F.cross_entropy(
@@ -109,6 +128,7 @@ def evaluate(model, data, batch, context, device, n_batches=8, flip=0.0):
         "bit_bpb": bit_sum / max(1, total * 8) / math.log(2),
         "accuracy": correct / max(1, total),
         "gate": gate_sum / max(1, gate_n) if gate_n else None,
+        "seconds": _time.time() - _t0,
     }
 
 
@@ -135,6 +155,9 @@ def main() -> int:
     ap.add_argument("--eval-flips", default="0")
     ap.add_argument("--learned-gate", action="store_true")
     ap.add_argument("--gate-weight", type=float, default=0.1)
+    ap.add_argument("--noisy-fraction", type=float, default=0.5)
+    ap.add_argument("--hard-gate", action="store_true")
+    ap.add_argument("--eval-modes", default="")
     ap.add_argument("--warmup", type=int, default=200)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--eval-every", type=int, default=500)
@@ -172,6 +195,7 @@ def main() -> int:
         ),
         use_bit_cross=not args.no_bit_cross,
         learned_gate=args.learned_gate,
+        hard_gate=args.hard_gate,
     )
     model = BitFocalLM(cfg, bit_model, freeze_bit_encoder=not args.train_bit).to(device)
     token_params = [
@@ -197,9 +221,13 @@ def main() -> int:
     for seq in batches(train, args.batch, args.context, total_steps, seed=7):
         seq = seq.to(device)
         inp, tgt = seq[:, :-1], seq[:, 1:]
-        noisy = bool(torch.rand(1).item() < 0.5) if args.learned_gate else True
+        noisy = (
+            bool(torch.rand(1).item() < args.noisy_fraction)
+            if args.learned_gate
+            else True
+        )
         flip = args.bit_flip if noisy else 0.0
-        inp = corrupt(inp, flip)
+        inp = corrupt(inp, flip, "bitflip")
         gate_target = None
         if args.learned_gate:
             gate_target = torch.full(
@@ -247,6 +275,21 @@ def main() -> int:
                     model, val, min(16, args.batch), args.context, device, flip=flip
                 )
                 ev["bit_flip"] = flip
+                ev["mode"] = "bitflip"
+                print(f"[bitfocal] eval {json.dumps(ev)}", flush=True)
+            for spec in [x for x in args.eval_modes.split(",") if ":" in x]:
+                mode, rate = spec.split(":", 1)
+                ev = evaluate(
+                    model,
+                    val,
+                    min(16, args.batch),
+                    args.context,
+                    device,
+                    flip=float(rate),
+                    mode=mode,
+                )
+                ev["mode"] = mode
+                ev["bit_flip"] = float(rate)
                 print(f"[bitfocal] eval {json.dumps(ev)}", flush=True)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

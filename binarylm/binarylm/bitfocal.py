@@ -36,6 +36,7 @@ class BitFocalConfig:
     states_per_token: int = 4
     use_byte_from_bit: bool = True
     learned_gate: bool = False
+    hard_gate: bool = False
 
 
 def _causal_mask(n: int, device: torch.device) -> Tensor:
@@ -113,7 +114,9 @@ class BitCrossBlock(nn.Module):
         h = self.ln1(x)
         a, _ = self.self_attn(h, h, h, attn_mask=self_mask, need_weights=False)
         x = x + a
-        if self.cross_attn is not None:
+        if self.cross_attn is not None and not (
+            isinstance(gate, float) and gate == 0.0
+        ):
             h = self.ln2(x)
             b, _ = self.cross_attn(
                 h, bit_kv, bit_kv, attn_mask=cross_mask, need_weights=False
@@ -223,7 +226,15 @@ class BitFocalLM(nn.Module):
             gate_loss = F.binary_cross_entropy(
                 gate.squeeze(-1), gate_target.float()
             )
-        gate_b = gate.unsqueeze(-1) if isinstance(gate, Tensor) else gate
+        if (
+            not self.training
+            and self.cfg.hard_gate
+            and isinstance(gate, Tensor)
+            and float(gate.mean().detach()) < 0.5
+        ):
+            gate_b = 0.0
+        else:
+            gate_b = gate.unsqueeze(-1) if isinstance(gate, Tensor) else gate
         self_mask = _causal_mask(t, ids.device)
         for block in self.blocks:
             x = block(x, bit_kv, self_mask, cross_mask, gate_b)
