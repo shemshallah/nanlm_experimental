@@ -85,7 +85,7 @@ observed 47M throughput there was ~14k tokens/s; a realistic T4 range is
 | Model | T4 1x | T4 x2 |
 | --- | ---: | ---: |
 | 26M, 6 layers, 4 states | 45–90 h | 25–50 h |
-| 47M, 8 layers, 4 states | 70–140 h | 40–80 h |
+| ~50M (32k vocab), 8 layers, 4 states | 75–150 h | 45–90 h |
 
 So **1B tokens does not fit one 12-hour Kaggle session**. Plan on 4–10 sessions
 (T4 x2, checkpointed), and remember the 30 GPU-hours/week quota.
