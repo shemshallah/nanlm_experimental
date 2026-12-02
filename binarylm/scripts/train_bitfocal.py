@@ -66,12 +66,26 @@ def batches(data: np.ndarray, batch: int, context: int, steps: int, seed: int = 
 
 
 @torch.no_grad()
-def evaluate(model, data, batch, context, device, n_batches=8):
+def corrupt(x: torch.Tensor, rate: float) -> torch.Tensor:
+    if rate <= 0:
+        return x
+    b, t = x.shape
+    bits = ((x.unsqueeze(-1) >> torch.arange(7, -1, -1, device=x.device)) & 1)
+    flip = torch.rand(b, t, 8, device=x.device) < rate
+    bits = bits ^ flip.long()
+    out = torch.zeros(b, t, dtype=torch.long, device=x.device)
+    for j in range(8):
+        out = (out << 1) | bits[..., j]
+    return out
+
+
+def evaluate(model, data, batch, context, device, n_batches=8, flip=0.0):
     model.eval()
     ce_sum = bit_sum = correct = total = 0
     for seq in batches(data, batch, context, n_batches, seed=12345):
         seq = seq.to(device)
-        out = model(seq[:, :-1])
+        inp = corrupt(seq[:, :-1], flip)
+        out = model(inp)
         tgt = seq[:, 1:]
         ce = F.cross_entropy(
             out["logits"].reshape(-1, out["logits"].shape[-1]),
@@ -113,6 +127,8 @@ def main() -> int:
     ap.add_argument("--lambda-align", type=float, default=0.1)
     ap.add_argument("--train-bit", action="store_true")
     ap.add_argument("--no-bit-cross", action="store_true")
+    ap.add_argument("--bit-flip", type=float, default=0.0)
+    ap.add_argument("--eval-flips", default="0")
     ap.add_argument("--warmup", type=int, default=200)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--eval-every", type=int, default=500)
@@ -174,6 +190,7 @@ def main() -> int:
     for seq in batches(train, args.batch, args.context, total_steps, seed=7):
         seq = seq.to(device)
         inp, tgt = seq[:, :-1], seq[:, 1:]
+        inp = corrupt(inp, args.bit_flip)
         out = model(inp)
         ce = F.cross_entropy(
             out["logits"].reshape(-1, 256), tgt.reshape(-1)
@@ -209,8 +226,12 @@ def main() -> int:
             )
             ce_run = bit_run = align_run = 0.0
         if step % args.eval_every == 0 or step == total_steps:
-            ev = evaluate(model, val, min(16, args.batch), args.context, device)
-            print(f"[bitfocal] eval {json.dumps(ev)}", flush=True)
+            for flip in [float(x) for x in args.eval_flips.split(",") if x]:
+                ev = evaluate(
+                    model, val, min(16, args.batch), args.context, device, flip=flip
+                )
+                ev["bit_flip"] = flip
+                print(f"[bitfocal] eval {json.dumps(ev)}", flush=True)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
