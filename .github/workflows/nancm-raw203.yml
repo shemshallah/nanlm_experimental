@@ -1,0 +1,96 @@
+name: NaNCM Raw203 coupled recurrent field reconstruction
+on:
+  push:
+    branches: [nancm-structural-base]
+    paths: ['tests/nancm_raw203/**','.github/workflows/nancm-raw203.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nancm-raw203
+  cancel-in-progress: false
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112:tests/nancm_chat115:tests/nancm_chat116:tests/nancm_chat117:tests/nancm_chat118:tests/nancm_chat119:tests/nancm_chat120:tests/nancm_chat122:tests/nancm_chat123:tests/nancm_chat124:tests/nancm_chat125:tests/nancm_chat126:tests/nancm_chat127:tests/nancm_raw128:tests/nancm_raw129:tests/nancm_raw130:tests/nancm_raw131:tests/nancm_raw132:tests/nancm_raw133:tests/nancm_raw134:tests/nancm_raw135:tests/nancm_raw137:tests/nancm_raw138:tests/nancm_raw139:tests/nancm_raw142:tests/nancm_raw144:tests/nancm_raw145:tests/nancm_raw148:tests/nancm_raw149:tests/nancm_raw150:tests/nancm_raw151:tests/nancm_raw153:tests/nancm_raw154:tests/nancm_raw156:tests/nancm_raw157:tests/nancm_raw158:tests/nancm_raw161:tests/nancm_raw162:tests/nancm_raw166:tests/nancm_raw167:tests/nancm_raw170:tests/nancm_raw171:tests/nancm_raw175:tests/nancm_raw146:tests/nancm_raw165:tests/nancm_raw178:tests/nancm_raw176:tests/nancm_raw180:tests/nancm_raw188:tests/nancm_raw189:tests/nancm_raw187:tests/nancm_raw181:tests/nancm_raw191:tests/nancm_raw193:tests/nancm_raw194:tests/nancm_raw195:tests/nancm_raw203
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m py_compile tests/nancm_raw203/audit203.py
+      - name: Recover checkpoint and verified independent books
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46980235139 -R "${{ github.repository }}" -n raw189-native-spelling-diagnostic -D raw189
+          gh release download wikitext103 -R shemshallah/NaNROUTER -p wiki.test.raw -D wiki
+          echo '173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08  wiki/wiki.test.raw' | sha256sum -c -
+          gh release download corpora-short-stories-0004 -R shemshallah/NaNROUTER -D corpus
+          (cd corpus && sha256sum -c short_stories-0004.SHA256SUMS)
+          mkdir books
+          tar --zstd -xf corpus/short_stories-0004.tar.zst -C books
+      - name: Train matched isolated and reciprocally coupled recurrent fields
+        run: |
+          set -o pipefail
+          mkdir -p results
+          timeout --signal=TERM --kill-after=30s 25m python -u tests/nancm_raw203/audit203.py --parent raw189/raw189.pt --steps 512 --books books --wiki wiki/wiki.test.raw --out results/raw203.json --progress results/raw203-progress.pt --phase train 2>&1 | tee results/train.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw203-training-checkpoint
+          path: |
+            results/raw203-progress.pt
+            results/train.log
+          if-no-files-found: warn
+  audit:
+    needs: train
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: tests/nancm_chat96:tests/nancm_chat97:tests/nancm_chat99:tests/nancm_chat100:tests/nancm_chat103:tests/nancm_chat106:tests/nancm_chat111:tests/nancm_chat112:tests/nancm_chat115:tests/nancm_chat116:tests/nancm_chat117:tests/nancm_chat118:tests/nancm_chat119:tests/nancm_chat120:tests/nancm_chat122:tests/nancm_chat123:tests/nancm_chat124:tests/nancm_chat125:tests/nancm_chat126:tests/nancm_chat127:tests/nancm_raw128:tests/nancm_raw129:tests/nancm_raw130:tests/nancm_raw131:tests/nancm_raw132:tests/nancm_raw133:tests/nancm_raw134:tests/nancm_raw135:tests/nancm_raw137:tests/nancm_raw138:tests/nancm_raw139:tests/nancm_raw142:tests/nancm_raw144:tests/nancm_raw145:tests/nancm_raw148:tests/nancm_raw149:tests/nancm_raw150:tests/nancm_raw151:tests/nancm_raw153:tests/nancm_raw154:tests/nancm_raw156:tests/nancm_raw157:tests/nancm_raw158:tests/nancm_raw161:tests/nancm_raw162:tests/nancm_raw166:tests/nancm_raw167:tests/nancm_raw170:tests/nancm_raw171:tests/nancm_raw175:tests/nancm_raw146:tests/nancm_raw165:tests/nancm_raw178:tests/nancm_raw176:tests/nancm_raw180:tests/nancm_raw188:tests/nancm_raw189:tests/nancm_raw187:tests/nancm_raw181:tests/nancm_raw191:tests/nancm_raw193:tests/nancm_raw194:tests/nancm_raw195:tests/nancm_raw203
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m py_compile tests/nancm_raw203/audit203.py
+      - name: Recover checkpoint and verified independent books
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 46980235139 -R "${{ github.repository }}" -n raw189-native-spelling-diagnostic -D raw189
+          gh release download wikitext103 -R shemshallah/NaNROUTER -p wiki.test.raw -D wiki
+          echo '173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08  wiki/wiki.test.raw' | sha256sum -c -
+          gh release download corpora-short-stories-0004 -R shemshallah/NaNROUTER -D corpus
+          (cd corpus && sha256sum -c short_stories-0004.SHA256SUMS)
+          mkdir books
+          tar --zstd -xf corpus/short_stories-0004.tar.zst -C books
+      - uses: actions/download-artifact@v4
+        with:
+          name: raw203-training-checkpoint
+          path: results
+      - name: Independent corpus evaluation from frozen trained adapters
+        run: |
+          set -o pipefail
+          timeout --signal=TERM --kill-after=30s 30m python -u tests/nancm_raw203/audit203.py --parent raw189/raw189.pt --steps 512 --books books --wiki wiki/wiki.test.raw --out results/raw203.json --progress results/raw203-progress.pt --phase audit 2>&1 | tee results/audit.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw203-coupled-field-audit
+          path: |
+            results/raw203.json
+            results/raw203.pt
+            results/audit.log
+          if-no-files-found: warn
