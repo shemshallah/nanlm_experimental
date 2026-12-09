@@ -153,6 +153,7 @@ def train_distill(student, teacher, tok, examples, opt, cfg, device,
 def evaluate_cot(model, tok, test, device, steps=48):
     model.eval()
     ok = 0
+    by_cat = {}
     for ex in test:
         ids = tok.encode(ex['prompt']).ids
         x = torch.tensor([ids], dtype=torch.long, device=device)
@@ -160,7 +161,13 @@ def evaluate_cot(model, tok, test, device, steps=48):
             out = model.generate(x, steps=steps, greedy=True, repetition_penalty=1.1,
                                  no_repeat_ngram=4)
         text = tok.decode(out[0].tolist()[len(ids):])
-        ok += is_correct(extract_answer(text), ex['answer'])
+        good = is_correct(extract_answer(text), ex['answer'])
+        ok += good
+        c = ex.get('category', 'word')
+        tot, hit = by_cat.get(c, (0, 0))
+        by_cat[c] = (tot + 1, hit + int(good))
+    parts = ' '.join(f'{c}={h}/{t}' for c, (t, h) in sorted(by_cat.items()))
+    print(f'per-category: {parts}', flush=True)
     return ok
 
 
@@ -180,6 +187,8 @@ def main():
     ap.add_argument('--epochs', type=int, default=1)
     ap.add_argument('--lr', type=float, default=None)
     ap.add_argument('--test-n', type=int, default=100)
+    ap.add_argument('--cot-only', action='store_true',
+                    help='keep only responses containing = (old synth.py files)')
     ap.add_argument('--train-file', default='/kaggle/working/sft_train.jsonl')
     ap.add_argument('--test-file', default='/kaggle/working/sft_test.jsonl')
     ap.add_argument('--out', default=None)
@@ -190,7 +199,7 @@ def main():
     device = a.device
     tok = Tokenizer.from_file(find_tokenizer())
     test = [json.loads(l) for l in open(a.test_file)][:a.test_n]
-    examples = load_examples(a.train_file, cot_only=True, limit=a.limit)
+    examples = load_examples(a.train_file, cot_only=a.cot_only, limit=a.limit)
     print(f'phase={a.phase} examples={len(examples)} test={len(test)} device={device}', flush=True)
 
     if a.phase == 'sidecar':

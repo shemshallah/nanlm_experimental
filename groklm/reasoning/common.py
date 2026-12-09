@@ -6,10 +6,16 @@ from collections import Counter
 
 def extract_answer(text):
     """Pull the final answer out of a generated trace."""
-    m = re.findall(r'(?:the answer is|answer:)\s*([-\d.,]+)', text, re.I)
+    m = re.search(r'the answer is\s+(-?\d[\d,]*(?:\.\d+)?(?:/\d+)?)', text, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r'the answer is\s+(yes|no|[a-z][a-z\']*)', text, re.I)
+    if m:
+        return m.group(1)
+    m = re.findall(r'answer:\s*(-?\d[\d,]*(?:\.\d+)?(?:/\d+)?)', text, re.I)
     if m:
         return m[-1].strip().rstrip('.')
-    nums = re.findall(r'-?\d+(?:\.\d+)?', text)
+    nums = re.findall(r'-?\d+(?:\.\d+)?(?:/\d+)?', text)
     if nums:
         return nums[-1]
     lines = [l.strip() for l in text.strip().splitlines() if l.strip()]
@@ -19,6 +25,13 @@ def extract_answer(text):
 def normalize_answer(a):
     a = str(a).strip().lower().rstrip('.')
     a = a.replace(',', '')
+    if '/' in a:
+        try:
+            from fractions import Fraction
+            fr = Fraction(a)
+            return str(fr.numerator) if fr.denominator == 1 else f'{fr.numerator}/{fr.denominator}'
+        except Exception:
+            pass
     try:
         f = float(a)
         return str(int(f)) if f == int(f) else str(f)

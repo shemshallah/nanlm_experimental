@@ -74,6 +74,15 @@ reliable; the 110M cannot integrate the observation. `reasoning/synth.py` genera
 synthetic tool-integration + chain-of-thought data and `reasoning/sft.py` fine-tunes
 the checkpoint on it, re-measuring the same bench (`tool` and `cot` exact match).
 
+## Dense reasoning corpus
+
+`reasoning/dense.py` generates 60k pure-reasoning examples (11 categories:
+multi-step arithmetic with decomposition traces, 1-/2-step word problems,
+linear algebra, sequences, gcd/lcm/remainder, percent/rate/average, ordering
+and boolean logic, permutations/combinations/probability, code evaluation).
+Every trace is computed by the generator and was verified (72,058 equations,
+0 mismatches). The held-out test set is balanced across categories.
+
 ## Reasoning sidecar (experiment)
 
 `reasoning/sidecar.py` adds three extra transformer blocks (~21M params) on top of
