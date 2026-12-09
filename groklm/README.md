@@ -74,6 +74,16 @@ reliable; the 110M cannot integrate the observation. `reasoning/synth.py` genera
 synthetic tool-integration + chain-of-thought data and `reasoning/sft.py` fine-tunes
 the checkpoint on it, re-measuring the same bench (`tool` and `cot` exact match).
 
+## Reasoning sidecar (experiment)
+
+`reasoning/sidecar.py` adds three extra transformer blocks (~21M params) on top of
+the 110M base, zero-initialized so the model is unchanged at start. Phase
+`sidecar` freezes the base and trains only the extra blocks on chain-of-thought
+word problems. Phase `joint` unfreezes everything at low LR so the base learns
+to use the sidecar. Phase `distill` transfers the joint teacher back into a plain
+110M student (CE + KL). Each phase evaluates held-out CoT exact-match; the
+plain CoT-SFT baseline is 35/100.
+
 ## Layout
 
 ```
@@ -84,6 +94,8 @@ prep_data.py          word-level preprocessing (legacy path)
 build_bpe.py          byte-level BPE tokenizer + corpus builder
 concept/              probe / steer / dose / specificity experiment scripts
 reasoning/            general tool loop (calc / python / retrieval) + benchmark
+sidecar.py (in reasoning/)  ~21M reasoning sidecar: train-on-reasoning-only,
+                      then joint incorporation, then distillation back to 110M
 docs/                 CONCEPT_PROBE.md, RADICAL_IDEAS.md, DENSE_SYMBIOSIS.md, KNN_REPORT.md
 results/              probe and specificity JSON results
 ```

@@ -29,6 +29,7 @@ class LMConfig:
     latent_weight: float = 0.1
     recur: int = 1
     head_rank: int = 0
+    extra_layers: int = 0
     pkm_slots: int = 0
     pkm_dim: int = 32
     pkm_topk: int = 4
@@ -247,7 +248,8 @@ class CausalLM(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.emb = nn.Embedding(cfg.vocab, cfg.d, padding_idx=cfg.pad_id)
-        self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.layers)])
+        self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.layers)]
+                                    + [Block(cfg) for _ in range(cfg.extra_layers)])
         self.ln = nn.LayerNorm(cfg.d)
         if cfg.head_rank > 0:
             self.head = nn.Sequential(
@@ -269,6 +271,16 @@ class CausalLM(nn.Module):
                          if cfg.recur > 1 else None)
         self.apply(self._init)
         nn.init.normal_(self.emb.weight, std=0.02)
+        if cfg.extra_layers:
+            self._zero_extra()
+
+    def _zero_extra(self):
+        """Make the extra blocks identity at init: x + 0."""
+        for b in self.blocks[self.cfg.layers:]:
+            with torch.no_grad():
+                b.attn.out.weight.zero_()
+                if b.mlp is not None:
+                    b.mlp[2].weight.zero_()
 
     def _init(self, m):
         if isinstance(m, nn.Linear):
