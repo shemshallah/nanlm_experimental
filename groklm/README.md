@@ -26,6 +26,11 @@ and has real concept geometry, but facts and reasoning are unreliable at this si
 
 ## Concept system
 
+By default the controller parses instruction cues ("be more positive",
+"explain simply", "be more abstract", ...) and applies the matching direction
+automatically; flags are only for experiments. The directions are built lazily per
+concept and can be cached.
+
 `concept_system.py` builds linear concept directions from antonym word pairs, measures
 their effect on next-token logits, and steers generation by adding
 `beta * mean_hidden_norm * direction` to the final hidden state.
@@ -33,8 +38,10 @@ their effect on next-token logits, and steers generation by adding
 ```bash
 python concept_system.py --selftest --checkpoint /path/to/ema_step28212.pt \
     --tokenizer tokenizer.json
-python concept_system.py --prompt "The movie was" --concept valence --beta 0.6
-python concept_system.py --prompt "The idea is" --concept abstraction --beta 0.6
+python concept_system.py --prompt "Be more positive: The movie was"      # auto directive
+python concept_system.py --prompt "Be more abstract: The idea is"        # auto directive
+python concept_system.py --prompt "Explain simply: The concept is"       # auto directive
+python concept_system.py --prompt "The movie was" --concept valence --beta 0.6  # experiment
 python concept_system.py --list
 ```
 

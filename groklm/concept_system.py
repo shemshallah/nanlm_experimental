@@ -6,6 +6,7 @@ effect on next-token logits, and steers generation by adding
 
 Usage:
     python concept_system.py --selftest --checkpoint <dir-or-file> --tokenizer <json>
+    python concept_system.py --prompt "Be more positive: The movie was"   # auto
     python concept_system.py --prompt "The movie was" --concept valence --beta 0.5
     python concept_system.py --list
 """
@@ -59,6 +60,36 @@ EVAL = {
 }
 
 TEMPLATES = ['The word {}', 'This is {}', 'Consider {}']
+
+# Instruction cues -> (concept, sign). Matched in the user prompt; the first hit wins.
+DIRECTIVES = [
+    ('valence', +1, ['be more positive', 'make it more positive', 'more positive tone',
+                     'be happier', 'uplifting tone', 'cheerful tone']),
+    ('valence', -1, ['be more negative', 'make it more negative', 'more negative tone',
+                     'be sadder', 'darker tone', 'depressing tone']),
+    ('abstraction', +1, ['be more abstract', 'make it more abstract', 'conceptual terms',
+                         'theoretical terms', 'philosophical terms']),
+    ('abstraction', -1, ['be more concrete', 'make it more concrete', 'more specific',
+                         'practical terms', 'tangible terms', 'hands-on']),
+    ('difficulty', -1, ['explain simply', 'in plain language', 'for a child',
+                        'be simpler', 'make it easier', 'simple terms']),
+    ('difficulty', +1, ['go in depth', 'be more technical', 'more detailed',
+                        'advanced explanation', 'technical terms']),
+    ('speed', +1, ['make it faster', 'faster pace', 'quickly']),
+    ('speed', -1, ['make it slower', 'slower pace', 'gradually']),
+    ('size', +1, ['make it bigger', 'make it larger', 'bigger scale']),
+    ('size', -1, ['make it smaller', 'make it tiny', 'smaller scale']),
+    ('temperature', +1, ['make it hotter', 'make it warmer', 'warmer tone']),
+    ('temperature', -1, ['make it colder', 'make it cooler', 'colder tone']),
+    ('brightness', +1, ['make it brighter', 'brighter tone']),
+    ('brightness', -1, ['make it darker', 'darker scene', 'dimmer']),
+    ('arousal', +1, ['more excited', 'more energetic', 'more intense']),
+    ('arousal', -1, ['calmer tone', 'more peaceful', 'more relaxed']),
+    ('time', +1, ['more modern', 'futuristic tone']),
+    ('time', -1, ['more ancient', 'more historical']),
+    ('animacy', +1, ['more alive', 'more living']),
+    ('animacy', -1, ['more inanimate', 'more object-like']),
+]
 PROMPTS = ['The movie was', 'The experience was', 'The food was', 'The book was',
            'The idea is', 'The plan is', 'The concept is', 'The story is',
            'The result was', 'The answer is']
@@ -116,6 +147,11 @@ class ConceptSpace:
             self.dirs[name] = self._mean_dir(*LEXICON[name])
         return self.dirs
 
+    def ensure(self, concept):
+        if concept not in self.dirs:
+            self.dirs[concept] = self._mean_dir(*LEXICON[concept])
+        return self.dirs[concept]
+
     # ---- steering ----
     def _hook(self, module, inp, out):
         if self.vec is None:
@@ -125,7 +161,7 @@ class ConceptSpace:
         return h
 
     def set_steer(self, concept, beta):
-        d = self.dirs[concept]
+        d = self.ensure(concept)
         self.vec = torch.tensor(beta * self.mean_norm * d, dtype=torch.float32,
                                 device=self.device)
 
@@ -239,6 +275,31 @@ class ConceptSpace:
         return ok
 
 
+class ConceptController:
+    """Default inference policy: parse an instruction cue and steer automatically.
+
+    No flags are needed in normal use. The experimental CLI still exposes
+    --concept/--beta for controlled tests.
+    """
+
+    def __init__(self, space, default_beta=0.6):
+        self.space = space
+        self.default_beta = default_beta
+
+    def parse(self, prompt):
+        p = ' ' + prompt.lower() + ' '
+        for concept, sign, phrases in DIRECTIVES:
+            if any(ph in p for ph in phrases):
+                return concept, sign * self.default_beta
+        return None
+
+    def respond(self, prompt, steps=60):
+        d = self.parse(prompt)
+        if d is None:
+            return self.space.generate(prompt, None, 0.0, steps)
+        return self.space.generate(prompt, d[0], d[1], steps)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--checkpoint', default='/kaggle/input')
@@ -247,7 +308,7 @@ def main():
     ap.add_argument('--selftest', action='store_true')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--prompt', default=None)
-    ap.add_argument('--concept', default='valence')
+    ap.add_argument('--concept', default='auto')
     ap.add_argument('--beta', type=float, default=0.5)
     ap.add_argument('--steps', type=int, default=60)
     a = ap.parse_args()
@@ -268,7 +329,12 @@ def main():
     if a.selftest:
         sys.exit(0 if cs.selftest() else 1)
     if a.prompt:
-        print(cs.generate(a.prompt, a.concept, a.beta, a.steps))
+        if a.concept == 'auto':
+            ctrl = ConceptController(cs)
+            print('directive', ctrl.parse(a.prompt), flush=True)
+            print(ctrl.respond(a.prompt, a.steps))
+        else:
+            print(cs.generate(a.prompt, a.concept, a.beta, a.steps))
         return
     for name in ('valence', 'abstraction'):
         print(name, {b: round(v, 2) for b, v in cs.dose(name, [-1, 0, 1]).items()})
