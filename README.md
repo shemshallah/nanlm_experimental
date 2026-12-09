@@ -167,3 +167,11 @@ The repository's root [LICENSE](LICENSE) is **BSD 3-Clause**. Individual data, d
 **Maintainer:** Justin Howard-Stanley · Independent Researcher · Santa Cruz, California, USA.
 
 *Research software; experimental and provided without production, performance, or fitness guarantees.*
+
+## groklm: dense BPE language model + concept-space steering
+
+A separate dense-LM track: a 110M decoder with a 32k byte-level BPE vocabulary,
+4096-token context, trained on FineWeb-Edu. At step 28,212 it reaches
+val 3.2665 / EMA 3.2571. The model has linearly separable and causally specific
+concept directions (valence slope 5.19, abstraction 2.35 logits per beta, well
+outside random-direction baselines). See [groklm/](groklm/).

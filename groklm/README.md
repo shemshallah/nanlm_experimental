@@ -1,0 +1,76 @@
+# groklm — dense language-model experiments
+
+Part of `nanlm_experimental`. groklm is the dense language-model path: a decoder-only
+transformer trained on packed FineWeb-Edu, with a 32k **byte-level BPE** vocabulary
+(no `<unk>`), 4096-token context, and **no routing, MoE, or conditional capacity**.
+The dense block is the foundation; every architectural add-on tested so far (MoE,
+shared MoE, hash routing, low-rank residuals, product-key memory, latent MTP,
+recurrent depth, factorized head) lost at matched compute.
+
+## Current checkpoint
+
+| item | value |
+|---|---|
+| model | dense 110M (d=768, 12 layers, ffn=3072, tied 32k head) |
+| data | FineWeb-Edu sample/10BT, 9.3B words → 10,004,287,127 BPE tokens |
+| context | 4096 |
+| training | 2 × 6h Kaggle T4 sessions (fp16), resumable |
+| step | **28,212** |
+| val / EMA | **3.2665 / 3.2571** |
+| target | 33,500 steps (2.2B tokens) |
+| checkpoint | `shem42/groklm-dense-bpe110m` on Kaggle |
+| code/tokenizer | `shem42/groklm-bpe-code` on Kaggle; this directory |
+
+The model is a **base LM**, not instruction-tuned. It writes fluent, formatted text
+and has real concept geometry, but facts and reasoning are unreliable at this size.
+
+## Concept system
+
+`concept_system.py` builds linear concept directions from antonym word pairs, measures
+their effect on next-token logits, and steers generation by adding
+`beta * mean_hidden_norm * direction` to the final hidden state.
+
+```bash
+python concept_system.py --selftest --checkpoint /path/to/ema_step28212.pt \
+    --tokenizer tokenizer.json
+python concept_system.py --prompt "The movie was" --concept valence --beta 0.6
+python concept_system.py --prompt "The idea is" --concept abstraction --beta 0.6
+python concept_system.py --list
+```
+
+The self-test checks the valence/abstraction dose slopes, the cross-axis specificity
+against random directions, and prints steered samples. On the step-28,212 checkpoint:
+
+| axis | slope (logits / beta) | random-direction max |
+|---|--:|--:|
+| valence | **+5.19** | 1.16 |
+| abstraction | **+2.35** | 1.07 |
+
+Valence steering moves valence logits with an abstraction effect inside noise;
+abstraction steering does the converse. Full tables, LOO separability, frequency/length
+residualization, and caveats: [`docs/CONCEPT_PROBE.md`](docs/CONCEPT_PROBE.md).
+
+Available dimensions: size, valence, temperature, speed, time, abstraction, animacy,
+difficulty, brightness, arousal.
+
+## Layout
+
+```
+concept_system.py     concept directions, dose response, steering, self-test
+lm_model.py           dense decoder (RoPE, tied embeddings, BPE vocab)
+train_lm.py           sharded-uint16 trainer, grad accumulation, fp16/bf16, EMA
+prep_data.py          word-level preprocessing (legacy path)
+build_bpe.py          byte-level BPE tokenizer + corpus builder
+concept/              probe / steer / dose / specificity experiment scripts
+docs/                 CONCEPT_PROBE.md, RADICAL_IDEAS.md, DENSE_SYMBIOSIS.md, KNN_REPORT.md
+results/              probe and specificity JSON results
+```
+
+## Reproducing the concept probe
+
+The probes run on a CPU or GPU kernel with two inputs: the code/tokenizer dataset and
+the checkpoint dataset. `concept/probe.py` does the leave-one-word-out separability
+test; `concept/dose.py` and `concept/cross.py` do the dose response and specificity
+tests; `concept/steer.py` generates qualitative steered samples. They are standalone
+scripts that locate `lm_model.py` and the highest `*ema_step*.pt` under
+`/kaggle/input`.

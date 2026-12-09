@@ -1,0 +1,5 @@
+*.pt
+*.pt.tmp
+data/
+probe_ck/
+__pycache__/
