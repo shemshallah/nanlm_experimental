@@ -201,10 +201,13 @@ class ConceptSpace:
         report('valence slope', val_slope, 2.0)
         report('abstraction slope', abs_slope, 1.0)
 
-        vv = self.effect_for('valence', 'valence', 0.5)
-        va = self.effect_for('valence', 'abstraction', 0.5)
-        av = self.effect_for('abstraction', 'valence', 0.5)
-        aa = self.effect_for('abstraction', 'abstraction', 0.5)
+        def delta(dir_concept, eval_concept):
+            return (self.effect_for(dir_concept, eval_concept, 0.5)
+                    - self.effect_for(dir_concept, eval_concept, 0.0))
+        vv = delta('valence', 'valence')
+        va = delta('valence', 'abstraction')
+        av = delta('abstraction', 'valence')
+        aa = delta('abstraction', 'abstraction')
         if verbose:
             print(f'specificity: val->val {vv:.2f} val->abs {va:.2f} '
                   f'abs->val {av:.2f} abs->abs {aa:.2f}', flush=True)
@@ -225,9 +228,10 @@ class ConceptSpace:
         report('random direction |slope|', abs(rand_slope), 1.5, '<')
 
         if verbose:
-            for concept in ('valence', 'abstraction'):
+            for concept, sample_prompt in [('valence', PROMPTS[0]),
+                                           ('abstraction', PROMPTS[4])]:
                 for beta in (-0.75, 0.75):
-                    text = self.generate(PROMPTS[0], concept, beta, steps=30)
+                    text = self.generate(sample_prompt, concept, beta, steps=30)
                     print(f'SAMPLE {concept} beta={beta:+.2f}: '
                           f'{text[:200].replace(chr(10), " | ")}', flush=True)
         if verbose:
