@@ -53,6 +53,7 @@ def main():
     ap.add_argument('--limit', type=int, default=0, help='cap training examples')
     ap.add_argument('--epochs', type=int, default=1)
     ap.add_argument('--test-n', type=int, default=300)
+    ap.add_argument('--cot-only', action='store_true')
     args = ap.parse_args()
     ck = torch.load(find_ckpt(), map_location=DEV, weights_only=False)
     cfg = LMConfig(**ck['config'])
@@ -66,6 +67,9 @@ def main():
     print('base step', ck.get('step'), 'val', ck.get('val_loss'), 'device', DEV, flush=True)
 
     train = [json.loads(l) for l in open(f'{WORK}/sft_train.jsonl')]
+    if args.cot_only:
+        train = [e for e in train if '=' in e['response']]
+        print('cot-only examples', len(train), flush=True)
     if args.limit:
         train = train[:args.limit]
     test = [json.loads(l) for l in open(f'{WORK}/sft_test.jsonl')][:args.test_n]
