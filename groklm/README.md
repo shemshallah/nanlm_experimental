@@ -60,6 +60,15 @@ residualization, and caveats: [`docs/CONCEPT_PROBE.md`](docs/CONCEPT_PROBE.md).
 Available dimensions: size, valence, temperature, speed, time, abstraction, animacy,
 difficulty, brightness, arousal.
 
+## Reasoning / tool loop
+
+`reasoning/loop.py` is a general tool loop: a deterministic router sends arithmetic to
+a safe AST calculator, `python:` questions to a sandboxed subprocess, and other
+questions to a BM25 retriever. The tool observation is the ground truth; the LM
+explains it. `reasoning/bench.py` compares direct generation against the loop on 12
+questions (arithmetic, Python, retrieval). The model-driven mode (`run_model`) also
+parses `<calc>`, `<py>`, `<search>` tags when the LM can emit them.
+
 ## Layout
 
 ```
@@ -69,6 +78,7 @@ train_lm.py           sharded-uint16 trainer, grad accumulation, fp16/bf16, EMA
 prep_data.py          word-level preprocessing (legacy path)
 build_bpe.py          byte-level BPE tokenizer + corpus builder
 concept/              probe / steer / dose / specificity experiment scripts
+reasoning/            general tool loop (calc / python / retrieval) + benchmark
 docs/                 CONCEPT_PROBE.md, RADICAL_IDEAS.md, DENSE_SYMBIOSIS.md, KNN_REPORT.md
 results/              probe and specificity JSON results
 ```
