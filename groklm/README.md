@@ -93,6 +93,14 @@ to use the sidecar. Phase `distill` transfers the joint teacher back into a plai
 110M student (CE + KL). Each phase evaluates held-out CoT exact-match; the
 plain CoT-SFT baseline is 35/100.
 
+## Latent reasoning sidecar
+
+ dedicates the same 3 extra blocks (~21M) plus a small
+projection to *latent* reasoning: k continuous thought tokens (the last hidden
+state fed back as the next token embedding) are computed before the answer,
+Coconut-style. The base stays frozen and the model is unchanged when latents
+are unused.  then unfreezes everything to incorporate it.
+
 ## Layout
 
 ```

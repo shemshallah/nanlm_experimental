@@ -30,6 +30,7 @@ class LMConfig:
     recur: int = 1
     head_rank: int = 0
     extra_layers: int = 0
+    latent_proj: bool = False
     pkm_slots: int = 0
     pkm_dim: int = 32
     pkm_topk: int = 4
@@ -269,6 +270,11 @@ class CausalLM(nn.Module):
             self.latent_heads = None
         self.pass_emb = (nn.Parameter(torch.zeros(cfg.recur, cfg.d))
                          if cfg.recur > 1 else None)
+        if cfg.latent_proj:
+            self.latent_proj = nn.Linear(cfg.d, cfg.d, bias=False)
+            nn.init.normal_(self.latent_proj.weight, std=0.002)
+        else:
+            self.latent_proj = None
         self.apply(self._init)
         nn.init.normal_(self.emb.weight, std=0.02)
         if cfg.extra_layers:
@@ -289,7 +295,9 @@ class CausalLM(nn.Module):
                 nn.init.zeros_(m.bias)
 
     def trunk(self, idx):
-        x = self.emb(idx)
+        return self.trunk_from_emb(self.emb(idx), idx)
+
+    def trunk_from_emb(self, x, idx):
         aux = 0.0
         pos = torch.arange(idx.shape[1], device=idx.device).expand_as(idx)
         for r in range(self.cfg.recur):
@@ -303,6 +311,33 @@ class CausalLM(nn.Module):
         if self.cfg.experts:
             aux = aux / (len(self.blocks) * self.cfg.recur)
         return self.ln(x), aux
+
+    def latent_prefix(self, idx, k):
+        """k continuous thoughts: feed the last hidden state back as the next
+        token embedding (Coconut-style), projected to token scale."""
+        prefix_ids = idx
+        prefix_emb = self.emb(idx)
+        latents = []
+        for _ in range(k):
+            h, _ = self.trunk_from_emb(prefix_emb, prefix_ids)
+            last = h[:, -1]
+            z = self.latent_proj(last) if self.latent_proj is not None else last
+            latents.append(z)
+            prefix_emb = torch.cat([prefix_emb, z.unsqueeze(1)], 1)
+            pad = torch.full_like(prefix_ids[:, :1], self.cfg.pad_id)
+            prefix_ids = torch.cat([prefix_ids, pad], 1)
+        if latents:
+            return torch.stack(latents, 1)
+        return prefix_emb.new_empty((idx.shape[0], 0, idx.shape[2]))
+
+    def forward_latent_answer(self, prompt_ids, answer_ids, k):
+        lat = self.latent_prefix(prompt_ids, k)
+        seq_emb = torch.cat([self.emb(prompt_ids), lat, self.emb(answer_ids)], 1)
+        pads = torch.full_like(prompt_ids[:, :1].expand(-1, k), self.cfg.pad_id) \
+            if k else prompt_ids.new_empty((prompt_ids.shape[0], 0))
+        seq_ids = torch.cat([prompt_ids, pads, answer_ids], 1)
+        h, _ = self.trunk_from_emb(seq_emb, seq_ids)
+        return self.head(h), lat
 
     def forward(self, idx, targets=None):
         h, aux = self.trunk(idx)
