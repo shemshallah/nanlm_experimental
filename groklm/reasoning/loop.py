@@ -62,6 +62,12 @@ class PythonTool(Tool):
             return 'timeout'
 
 
+STOP = {'what', 'is', 'the', 'of', 'in', 'a', 'an', 'to', 'at', 'for', 'and', 'or',
+        'how', 'many', 'much', 'who', 'which', 'when', 'where', 'why', 'does', 'do',
+        'did', 'was', 'were', 'be', 'are', 'it', 'its', 'on', 'by', 'with', 'from',
+        'that', 'this', 'as', 'into', 'than', 'then', 'there', 'their', 'they'}
+
+
 class Retriever(Tool):
     name = 'search'
 
@@ -76,7 +82,7 @@ class Retriever(Tool):
 
     @staticmethod
     def _tok(s):
-        return re.findall(r'[a-z0-9]+', s.lower())
+        return [t for t in re.findall(r'[a-z0-9]+', s.lower()) if t not in STOP]
 
     def run(self, query):
         q = self._tok(query)
@@ -101,13 +107,26 @@ class ReasoningLoop:
             self.tools['search'] = retriever
         self.generator = generator
 
+    @staticmethod
+    def _parses(expr):
+        try:
+            ast.parse(expr, mode='eval')
+            return True
+        except SyntaxError:
+            return False
+
     def route(self, question):
         q = question.strip()
         m = re.search(r'(?:python|code)\s*:\s*(.+)$', q, re.I | re.S)
         if m and 'python' in self.tools:
             return 'python', m.group(1).strip()
-        m = re.search(r'(-?\d[\d\s+\-*/().]*\d)', q)
-        if m and re.search(r'[+\-*/]', m.group(1)):
+        m = re.search(r'(?:what is|calculate|compute|evaluate)\s+(.+)$', q, re.I)
+        if m:
+            expr = m.group(1).strip().rstrip('?. ')
+            if re.search(r'[+\-*/]', expr) and re.search(r'\d', expr) and self._parses(expr):
+                return 'calc', expr
+        m = re.search(r'(\(?-?\d[\d\s+\-*/().]*\)?)', q)
+        if m and re.search(r'[+\-*/]', m.group(1)) and self._parses(m.group(1).strip()):
             return 'calc', m.group(1).strip()
         if 'search' in self.tools:
             return 'search', q
