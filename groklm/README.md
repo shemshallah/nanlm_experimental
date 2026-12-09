@@ -69,6 +69,11 @@ explains it. `reasoning/bench.py` compares direct generation against the loop on
 questions (arithmetic, Python, retrieval). The model-driven mode (`run_model`) also
 parses `<calc>`, `<py>`, `<search>` tags when the LM can emit them.
 
+Baseline at step 28,212: **direct 0/12, tool 12/12, explain 1/12**. The tools are
+reliable; the 110M cannot integrate the observation. `reasoning/synth.py` generates
+synthetic tool-integration + chain-of-thought data and `reasoning/sft.py` fine-tunes
+the checkpoint on it, re-measuring the same bench (`tool` and `cot` exact match).
+
 ## Layout
 
 ```
