@@ -1,4 +1,5 @@
 """Fine-tune the 110M checkpoint on synthetic tool-integration + CoT data."""
+import argparse
 import glob
 import json
 import math
@@ -48,6 +49,11 @@ def find_ckpt():
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--limit', type=int, default=0, help='cap training examples')
+    ap.add_argument('--epochs', type=int, default=1)
+    ap.add_argument('--test-n', type=int, default=300)
+    args = ap.parse_args()
     ck = torch.load(find_ckpt(), map_location=DEV, weights_only=False)
     cfg = LMConfig(**ck['config'])
     model = CausalLM(cfg).to(DEV)
@@ -60,31 +66,34 @@ def main():
     print('base step', ck.get('step'), 'val', ck.get('val_loss'), 'device', DEV, flush=True)
 
     train = [json.loads(l) for l in open(f'{WORK}/sft_train.jsonl')]
-    test = [json.loads(l) for l in open(f'{WORK}/sft_test.jsonl')]
+    if args.limit:
+        train = train[:args.limit]
+    test = [json.loads(l) for l in open(f'{WORK}/sft_test.jsonl')][:args.test_n]
     random.Random(0).shuffle(train)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.01)
     model.train()
     t0 = 0
-    for i, ex in enumerate(train):
-        p = tok.encode(ex['prompt']).ids
-        r = tok.encode(ex['response']).ids
-        ids = p + r
-        if len(ids) < 4 or len(ids) > 512:
-            continue
-        x = torch.tensor([ids[:-1]], device=DEV)
-        y = torch.tensor([ids[1:]], device=DEV)
-        with torch.autocast(DEV, dtype=torch.float16, enabled=(DEV == 'cuda')):
-            out = model(x)
-            logits = out[0] if isinstance(out, tuple) else out
-            start = max(0, len(p) - 1)
-            loss = F.cross_entropy(logits[:, start:].reshape(-1, cfg.vocab),
-                                   y[:, start:].reshape(-1))
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
-        if i % 500 == 0:
-            print(f'step {i}/{len(train)} loss {float(loss):.4f}', flush=True)
+    for epoch in range(args.epochs):
+      for i, ex in enumerate(train):
+          p = tok.encode(ex['prompt']).ids
+          r = tok.encode(ex['response']).ids
+          ids = p + r
+          if len(ids) < 4 or len(ids) > 512:
+              continue
+          x = torch.tensor([ids[:-1]], device=DEV)
+          y = torch.tensor([ids[1:]], device=DEV)
+          with torch.autocast(DEV, dtype=torch.float16, enabled=(DEV == 'cuda')):
+              out = model(x)
+              logits = out[0] if isinstance(out, tuple) else out
+              start = max(0, len(p) - 1)
+              loss = F.cross_entropy(logits[:, start:].reshape(-1, cfg.vocab),
+                                     y[:, start:].reshape(-1))
+          opt.zero_grad(set_to_none=True)
+          loss.backward()
+          torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+          opt.step()
+          if i % 500 == 0:
+              print(f'epoch {epoch} step {i}/{len(train)} loss {float(loss):.4f}', flush=True)
 
     model.eval()
     torch.save({'model': model.state_dict(), 'config': ck['config'],
@@ -115,13 +124,13 @@ def main():
         print(f'TOOL [{ok}] {q} -> {text[:90].replace(chr(10), " | ")}', flush=True)
 
     cot_ok = 0
-    for e in test[:300]:
+    for e in test:
         text = gen(e['prompt'], 48)
         nums = re.findall(r'-?\d+(?:\.\d+)?', text)
         pred = nums[-1] if nums else ''
         ok = pred == e['answer']
         cot_ok += ok
-    print(f'SFT_EVAL tool={tool_ok}/{len(BENCH)} cot={cot_ok}/300', flush=True)
+    print(f'SFT_EVAL tool={tool_ok}/{len(BENCH)} cot={cot_ok}/{len(test)}', flush=True)
 
 
 if __name__ == '__main__':
