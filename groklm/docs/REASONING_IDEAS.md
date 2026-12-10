@@ -111,3 +111,18 @@ So the reasoning gap is *using an observation*, not *computing* it.
 
 Rule: every candidate must be measured on the same bench (12 tool questions,
 300 held-out CoT word problems) with pass@1, pass@k, and tool-integration accuracy.
+
+## Update: short tests at 110M (arith suite, ~10 min each)
+
+| test | budget | result |
+|---|---|---:|
+| digit SFT (aligned traces) | 3,000 ex x 2 epochs | 0/100 |
+| pause tokens k=8 | 1,000 ex x 1 epoch | 0/100 |
+| latent sidecar k=8 (21M) | 500 ex x 1 epoch | 0/100 |
+| teacher distillation (Qwen3B, CE) | 17 rounds, 5h45m | 4/200 (baseline 5/200) |
+| verbal sidecar -> joint -> distill | 6,000+1,500+1,500 | 9 -> 12 -> 12 /200 |
+
+Arithmetic stays at 0 across all mechanisms at short budgets, while logic
+reaches ~50%. The missing ingredient appears to be serial depth (see below),
+not width: a fixed-depth transformer cannot run algorithms whose step count
+grows with problem size unless it gets to iterate.
