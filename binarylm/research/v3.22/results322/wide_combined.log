@@ -1,0 +1,4 @@
+step 0 {'grad_norm': 0.739076554775238}
+expansion logp max error 1.1920928955078125e-07
+step 1 {'grad_norm': 2.04132342338562}
+DONE {'width': 1052, 'ff_target': 8000, 'addresses': [1056, 1056, 1056, 1056, 1056, 1056], 'before': 50209389, 'after': 128008605, 'training_bits': 16, 'history': [{'grad_norm': 0.739076554775238}, {'grad_norm': 2.04132342338562}], 'logp_max_error': 1.1920928955078125e-07, 'seconds': 2.871022906999997, 'peak_rss_mib': 2750.8828125}
