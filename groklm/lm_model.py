@@ -31,6 +31,10 @@ class LMConfig:
     head_rank: int = 0
     extra_layers: int = 0
     latent_proj: bool = False
+    sidecar_recur: int = 0
+    sidecar_state: int = 0
+    sidecar_place: int = 0
+    verifier_dim: int = 0
     pkm_slots: int = 0
     pkm_dim: int = 32
     pkm_topk: int = 4
@@ -275,9 +279,33 @@ class CausalLM(nn.Module):
             nn.init.normal_(self.latent_proj.weight, std=0.002)
         else:
             self.latent_proj = None
+        # --- symbiotic reasoning sidecar (v2): shared recurrent blocks +
+        # --- tied state/place/digit embeddings + verifier head.
+        self.sidecar_blocks = None
+        self.state_emb = None
+        self.place_emb = None
+        self.digit_emb = None
+        self.verifier = None
+        if cfg.sidecar_recur > 0:
+            nb = max(1, cfg.extra_layers // max(cfg.sidecar_recur, 1)) if cfg.extra_layers else 3
+            self.sidecar_blocks = nn.ModuleList([Block(cfg) for _ in range(nb)])
+            if cfg.sidecar_state > 0:
+                self.state_emb = nn.Embedding(cfg.sidecar_state, cfg.d)
+                nn.init.normal_(self.state_emb.weight, std=0.02)
+            if cfg.sidecar_place > 0:
+                self.place_emb = nn.Embedding(cfg.sidecar_place, cfg.d)
+                nn.init.normal_(self.place_emb.weight, std=0.02)
+            self.digit_emb = nn.Embedding(10, cfg.d)
+            nn.init.normal_(self.digit_emb.weight, std=0.02)
+            if cfg.verifier_dim > 0:
+                self.verifier = nn.Sequential(
+                    nn.Linear(cfg.d, cfg.verifier_dim), nn.GELU(),
+                    nn.Linear(cfg.verifier_dim, 1))
+                nn.init.zeros_(self.verifier[-1].weight)
+                nn.init.zeros_(self.verifier[-1].bias)
         self.apply(self._init)
         nn.init.normal_(self.emb.weight, std=0.02)
-        if cfg.extra_layers:
+        if cfg.extra_layers or self.sidecar_blocks is not None:
             self._zero_extra()
 
     def _zero_extra(self):
@@ -287,6 +315,12 @@ class CausalLM(nn.Module):
                 b.attn.out.weight.zero_()
                 if b.mlp is not None:
                     b.mlp[2].weight.zero_()
+        if self.sidecar_blocks is not None:
+            for b in self.sidecar_blocks:
+                with torch.no_grad():
+                    b.attn.out.weight.zero_()
+                    if b.mlp is not None:
+                        b.mlp[2].weight.zero_()
 
     def _init(self, m):
         if isinstance(m, nn.Linear):
@@ -338,6 +372,33 @@ class CausalLM(nn.Module):
         seq_ids = torch.cat([prompt_ids, pads, answer_ids], 1)
         h, _ = self.trunk_from_emb(seq_emb, seq_ids)
         return self.head(h), lat
+
+    def sidecar_trunk(self, x, idx, loops=None):
+        """Base blocks once, then the shared sidecar blocks `loops` times.
+
+        Uses only the first `cfg.layers` blocks so the frozen base path is
+        bit-identical to the plain model; `extra_layers` blocks are ignored.
+        """
+        h = x
+        for b in self.blocks[:self.cfg.layers]:
+            h, _ = b(h, idx, None)
+        h = self.ln(h)
+        if self.sidecar_blocks is None:
+            return h
+        n = loops if loops is not None else self.cfg.sidecar_recur
+        for _ in range(max(1, n)):
+            for b in self.sidecar_blocks:
+                h, _ = b(h, idx, None)
+        return h
+
+    def sidecar_logits(self, idx, loops=None):
+        return self.head(self.sidecar_trunk(self.emb(idx), idx, loops))
+
+    def verifier_logits(self, idx, loops=None):
+        if self.verifier is None:
+            return None
+        h = self.sidecar_trunk(self.emb(idx), idx, loops)
+        return self.verifier(h[:, -1]).squeeze(-1)
 
     def forward(self, idx, targets=None):
         h, aux = self.trunk(idx)

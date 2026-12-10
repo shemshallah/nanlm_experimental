@@ -101,6 +101,14 @@ state fed back as the next token embedding) are computed before the answer,
 Coconut-style. The base stays frozen and the model is unchanged when latents
 are unused.  then unfreezes everything to incorporate it.
 
+## Symbiotic sidecar v2
+
+ allocates ~45M extra parameters tied together:
+shared recurrent blocks (applied  times), state/place/digit
+embeddings, and a verifier head (d -> 256 -> 1). The base trunk is frozen in
+the  phase;  unfreezes everything;  transfers the
+joint teacher back into a plain 110M student (CE + KL). Total 154.8M < 200M.
+
 ## Layout
 
 ```
