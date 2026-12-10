@@ -79,12 +79,17 @@ def set_trainable(model, mode):
     return total
 
 
-def load_examples(path, cot_only=True, limit=0):
+def load_examples(path, cot_only=True, limit=0, second_path=None, second_n=0):
     rows = [json.loads(l) for l in open(path)]
     if cot_only:
         rows = [r for r in rows if '=' in r['response']]
     random.Random(0).shuffle(rows)
     ex = [(r['prompt'], r['response']) for r in rows]
+    if second_path and second_n:
+        rows2 = [json.loads(l) for l in open(second_path)]
+        random.Random(1).shuffle(rows2)
+        ex = ex + [(r['prompt'], r['response']) for r in rows2[:second_n]]
+        random.Random(2).shuffle(ex)
     return ex[:limit] if limit else ex
 
 
@@ -171,6 +176,14 @@ def evaluate_cot(model, tok, test, device, steps=48):
     return ok
 
 
+def load_tests(paths, per_file_n):
+    out = []
+    for p in paths:
+        if p:
+            out.extend([json.loads(l) for l in open(p)][:per_file_n])
+    return out
+
+
 def save(model, path, base_step, tag):
     from dataclasses import asdict
     torch.save({'model': model.state_dict(), 'config': asdict(model.cfg),
@@ -189,6 +202,9 @@ def main():
     ap.add_argument('--test-n', type=int, default=100)
     ap.add_argument('--cot-only', action='store_true',
                     help='keep only responses containing = (old synth.py files)')
+    ap.add_argument('--second-file', default=None)
+    ap.add_argument('--second-n', type=int, default=0)
+    ap.add_argument('--second-test-file', default=None)
     ap.add_argument('--train-file', default='/kaggle/working/sft_train.jsonl')
     ap.add_argument('--test-file', default='/kaggle/working/sft_test.jsonl')
     ap.add_argument('--out', default=None)
@@ -198,8 +214,9 @@ def main():
 
     device = a.device
     tok = Tokenizer.from_file(find_tokenizer())
-    test = [json.loads(l) for l in open(a.test_file)][:a.test_n]
-    examples = load_examples(a.train_file, cot_only=a.cot_only, limit=a.limit)
+    test = load_tests([a.test_file, a.second_test_file], a.test_n)
+    examples = load_examples(a.train_file, cot_only=a.cot_only, limit=a.limit,
+                              second_path=a.second_file, second_n=a.second_n)
     print(f'phase={a.phase} examples={len(examples)} test={len(test)} device={device}', flush=True)
 
     if a.phase == 'sidecar':

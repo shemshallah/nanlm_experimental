@@ -4,6 +4,28 @@ import math
 from collections import Counter
 
 
+def extract_digits(text):
+    """Digits from the model's aligned output onward (after '->'), else all digits."""
+    if '->' in text:
+        text = text.split('->', 1)[1]
+    return ''.join(ch for ch in text if ch.isdigit())
+
+
+def digit_accuracy(text, gold):
+    """Prefix digit accuracy: positions before the first wrong digit count."""
+    g = ''.join(ch for ch in str(gold) if ch.isdigit())
+    if not g:
+        return 0.0
+    t = extract_digits(text)
+    n = 0
+    for i in range(min(len(g), len(t))):
+        if t[i] == g[i]:
+            n += 1
+        else:
+            break
+    return n / len(g)
+
+
 def extract_answer(text):
     """Pull the final answer out of a generated trace."""
     m = re.search(r'the answer is\s+(-?\d[\d,]*(?:\.\d+)?(?:/\d+)?)', text, re.I)
