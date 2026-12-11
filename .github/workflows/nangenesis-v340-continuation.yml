@@ -1,0 +1,54 @@
+name: NaNGenesis v3.40 continued native curriculum
+on:
+  push:
+    paths:
+      - '.github/workflows/nangenesis-v340-continuation.yml'
+      - 'binarylm/research/v3.22/continue340.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  continuation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: [50, 128]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: resume339-${{ matrix.scale }}
+          run-id: 48723070902
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/parent
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy numba
+      - name: Continue verified full checkpoint
+        working-directory: binarylm/research/v3.22
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+        run: |
+          python -u continue340.py --scale ${{ matrix.scale }} --parent "${RUNNER_TEMP}/parent/resume339.pt" --train ../../legacy/v0.27/data/train.txt --dev ../../legacy/v0.27/data/dev.txt --threads 4 --eval-bits 16384 --checkpoint "${RUNNER_TEMP}/resume340.pt" --out "${RUNNER_TEMP}/wide340.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wide340-${{ matrix.scale }}
+          path: ${{ runner.temp }}/wide340.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resume340-${{ matrix.scale }}
+          path: ${{ runner.temp }}/resume340.pt
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: warn
