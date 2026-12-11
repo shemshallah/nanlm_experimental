@@ -1,0 +1,59 @@
+name: NaNGenesis v3.39 exact developmental continuation
+on:
+  workflow_run:
+    workflows: ["NaNGenesis v3.38 cross corpus native validation"]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      parent_run:
+        description: Successful v3.38 run ID containing episodic weights
+        required: true
+        default: '48701938124'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  continuation:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: [50, 128]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: weights338-${{ matrix.scale }}-episodic
+          run-id: ${{ github.event.workflow_run.id || inputs.parent_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/parent
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy numba
+      - name: Continue actual learned weights and verify exact restart
+        working-directory: binarylm/research/v3.22
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+        run: |
+          python -u continue339.py --scale ${{ matrix.scale }} --parent "${RUNNER_TEMP}/parent/wide338.pt" --parent-run "${{ github.event.workflow_run.id || inputs.parent_run }}" --steps 4096 --chunk 256 --threads 4 --eval-bits 16384 --train ../../legacy/v0.27/data/train.txt --dev ../../legacy/v0.27/data/dev.txt --resume-out "${RUNNER_TEMP}/resume339.pt" --out "${RUNNER_TEMP}/wide339.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wide339-${{ matrix.scale }}
+          path: ${{ runner.temp }}/wide339.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: resume339-${{ matrix.scale }}
+          path: ${{ runner.temp }}/resume339.pt
+          retention-days: 3
+          compression-level: 0
