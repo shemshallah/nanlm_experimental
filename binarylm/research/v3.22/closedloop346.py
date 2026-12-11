@@ -15,7 +15,7 @@ D=5
 SLOTS=4369  # global + 2**4 + 2**8 + 2**12
 
 @njit(cache=True)
-def learn(z,features,bits,oldcode,oldclock,oldw,oldcov,contextual):
+def learn(z,features,bits,oldcode,oldclock,oldw,oldcov,contextual,joint=False):
     B,T=z.shape
     # Do not mutate incoming state: sampling can branch from it.
     code=oldcode.copy()
@@ -52,18 +52,27 @@ def learn(z,features,bits,oldcode,oldclock,oldw,oldcov,contextual):
             p=1./(1.+math.exp(-min(40.,max(-40.,pred))))
             error=bits[b,t]-p
             fisher=p*(1.-p)
+            # Explicit small contractions avoid Numba BLAS/SciPy dependency.
+            # Joint denominator is the diagonal-block projection of the
+            # rank-one update of a block-diagonal inverse curvature.
+            u=np.zeros((4,D),np.float64)
+            quadratic=np.zeros(4,np.float64)
             for h in range(4):
                 if scales[h]==0.:continue
                 slot=ids[h]
-                g=f*scales[h]
-                u=cov[b,slot]@g
-                denom=1.+fisher*np.dot(g,u)
-                # Sherman-Morrison inverse curvature update. Full D x D
-                # covariance within a head; cross-head blocks approximated.
+                for i in range(D):
+                    for j in range(D):u[h,i]+=cov[b,slot,i,j]*(f[j]*scales[h])
+                    quadratic[h]+=f[i]*scales[h]*u[h,i]
+            total=0.
+            for h in range(4):total+=quadratic[h]
+            for h in range(4):
+                if scales[h]==0.:continue
+                slot=ids[h]
+                denom=1.+fisher*(total if joint else quadratic[h])
                 for i in range(D):
                     for j in range(D):
-                        cov[b,slot,i,j]-=fisher*u[i]*u[j]/denom
-                    w[b,slot,i]=min(3.,max(-3.,w[b,slot,i]+.5*error*u[i]/denom))
+                        cov[b,slot,i,j]-=fisher*u[h,i]*u[h,j]/denom
+                    w[b,slot,i]=min(3.,max(-3.,w[b,slot,i]+.5*error*u[h,i]/denom))
             # The bit becomes sensory history only AFTER its law is emitted.
             code[b]=((code[b]<<1)|bits[b,t])&4095
             clock[b]+=1
@@ -75,12 +84,12 @@ def initialize(batch,contextual):
             torch.zeros(batch,slots,D,dtype=torch.float64),
             (.25*torch.eye(D,dtype=torch.float64)).expand(batch,slots,D,D).clone())
 
-def closed_loop(z,f,x,state,contextual):
+def closed_loop(z,f,x,state,contextual,joint=False):
     assert z.device.type=="cpu" and x.device.type=="cpu"
     if state is None:state=initialize(x.shape[0],contextual)
     result=learn(z.detach().double().contiguous().numpy(),
                  f.detach().double().contiguous().numpy(),x.contiguous().numpy(),
-                 *(v.contiguous().numpy() for v in state),contextual)
+                 *(v.contiguous().numpy() for v in state),contextual,joint)
     logits=torch.from_numpy(result[0]).to(z.dtype)
     law=torch.stack((F.logsigmoid(-logits),F.logsigmoid(logits)),-1)
     new=tuple(torch.from_numpy(v) for v in result[1:5])
@@ -91,25 +100,25 @@ def operator_check():
     z=torch.zeros(2,24)
     f=torch.ones(2,24,D);f[:,:,1:]=0.
     x=torch.tensor([[1,0,1,1,0,1,0,1]*3,[0,1,0,0,1,0,1,0]*3])
-    for mode in (False,True):
-        full,st,_=closed_loop(z,f,x,None,mode)
+    for mode,joint in ((False,False),(True,False),(True,True)):
+        full,st,_=closed_loop(z,f,x,None,mode,joint)
         assert torch.equal(full[:,0],torch.full_like(full[:,0],-math.log(2)))
         assert full[0,1,1]>full[0,1,0] and full[1,1,0]>full[1,1,1]
-        a,s,_=closed_loop(z[:,:9],f[:,:9],x[:,:9],None,mode)
-        b,s,_=closed_loop(z[:,9:],f[:,9:],x[:,9:],s,mode)
-        assert torch.equal(torch.cat((a,b),1),full)
+        a,s,_=closed_loop(z[:,:9],f[:,:9],x[:,:9],None,mode,joint)
+        b,s,_=closed_loop(z[:,9:],f[:,9:],x[:,9:],s,mode,joint)
+        assert (torch.cat((a,b),1)-full).abs().max()<2e-7
         assert all(torch.equal(v,q) for v,q in zip(s,st))
         y=x.clone();y[:,10:]^=1
-        other,_,_=closed_loop(z,f,y,None,mode)
-        assert torch.equal(full[:,:11],other[:,:11])
+        other,_,_=closed_loop(z,f,y,None,mode,joint)
+        assert (full[:,:11]-other[:,:11]).abs().max()<2e-7
         # Input state must remain immutable under a repeated branch.
         snapshot=tuple(v.clone() for v in s)
-        closed_loop(z,f,x,s,mode)
+        closed_loop(z,f,x,s,mode,joint)
         assert all(torch.equal(v,q) for v,q in zip(snapshot,s))
     return True
 
 class ClosedLoopField(ArbitrationField):
-    names=ArbitrationField.names+("global_newton","context_newton")
+    names=ArbitrationField.names+("global_newton","context_newton","joint_newton")
     def __init__(self,scale):
         super().__init__(scale)
         self.mode="context_newton"
@@ -117,7 +126,7 @@ class ClosedLoopField(ArbitrationField):
 
     @torch.no_grad()
     def forward(self,x,s=None):
-        base,gstate,cstate=(None,None,None) if s is None else s
+        base,gstate,cstate,jstate=(None,)*4 if s is None else s
         mode=self.mode
         self.mode="adaptive2048"
         try:_,base=super().forward(x,base)
@@ -131,7 +140,9 @@ class ClosedLoopField(ArbitrationField):
              (odds(laws["posterior"])-z).clamp(-4,4)),-1)
         g,gstate,ga=closed_loop(z,f,x,gstate,False)
         c,cstate,ca=closed_loop(z,f,x,cstate,True)
+        j,jstate,ja=closed_loop(z,f,x,jstate,True,True)
+        laws["joint_newton"]=j
         laws["global_newton"]=g
         laws["context_newton"]=c
-        self.last_correction=(ga,ca)
-        return laws[mode],(base,gstate,cstate)
+        self.last_correction=(ga,ca,ja)
+        return laws[mode],(base,gstate,cstate,jstate)

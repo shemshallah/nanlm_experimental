@@ -1,4 +1,4 @@
-"""v3.46: closed-loop native prediction audit and generation."""
+"""v3.47: repaired closed-loop and joint curvature audit."""
 import argparse,json,math,time,hashlib,resource
 from pathlib import Path
 import numpy as np
@@ -54,7 +54,7 @@ def evaluate(model,data,chunk,length,noisy,external):
         x=torch.tensor(arr,dtype=torch.long)[None]
         s=None;names=model.names
         sums=np.zeros((4,len(names)));hits=sums.copy();byte=sums.copy()
-        weights=np.zeros((2,3));corrections=np.zeros(2)
+        weights=np.zeros((2,3));corrections=np.zeros(3)
         for i in range(0,length,chunk):
             b=x[:,i:i+chunk]
             _,s=model(b,s);s=detach(s)
@@ -108,7 +108,7 @@ def main():
        ("wiki_valid_clean",wiki,False,True),("wiki_valid_noise",wiki,True,True))}
     generation={}
     # Same prompts and seeds across each intervention. No decoding constraint.
-    for mode in ("residual","adaptive2048","global_newton","context_newton"):
+    for mode in ("residual","adaptive2048","global_newton","context_newton","joint_newton"):
         model.mode=mode
         generation[mode]=[sample(model,prompt,seed,32,1.) for prompt,seed in (
             ("The meaning of ",34501),("There was a time when ",34502))]
@@ -119,7 +119,7 @@ def main():
     assert fingerprint(model.state_dict())==initial
     report=dict(scale=a.scale,training_bits=0,parent_run=48723070902,persistent_run=48834382920,
          parent_sha256=original,delta_sha256=delta_hashes,dev_sha256=dh,wiki_valid_sha256=wh,
-         checks=checks,operator_check=True,results=results,generation=generation,weights_unchanged=True,
+         checks=checks,operator_check=True,version='3.47',results=results,generation=generation,weights_unchanged=True,
          seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)
     Path(a.out).parent.mkdir(parents=True,exist_ok=True)
     Path(a.out).write_text(json.dumps(report,indent=2,allow_nan=False))
