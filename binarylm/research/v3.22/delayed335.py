@@ -120,7 +120,7 @@ class DelayedField(DepthField):
             observed=F.one_hot(groups[0],256).float()
             target=observed-ls[:,:T].exp()
             values=target[:,None].expand(-1,4,-1,-1)
-            read,_,new=solve(wk,values,m,valid,beta=.5)
+            read,_,new=getattr(self,'solve_operator',solve)(wk,values,m,valid,beta=.5)
             residual=read(q).mean(1)
             # Subtract residual common mode and bound logit corrections.
             residual=residual-residual.mean(-1,keepdim=True)

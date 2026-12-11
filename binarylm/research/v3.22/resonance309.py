@@ -54,7 +54,7 @@ class ModeBank(nn.Module):
         q=F.normalize(z,dim=-1)
         wk=torch.cat((torch.zeros_like(q[:,:,:1]) if pk is None else pk,q[:,:,:-1]),2)
         valid=(wk.square().sum(-1,keepdim=True)>0).float()
-        read,_,m=solve(wk,v,m,valid,beta=.5 if self.policy=='ema_multi_half' else 1.)
+        read,_,m=getattr(self,'solve_operator',solve)(wk,v,m,valid,beta=.5 if self.policy=='ema_multi_half' else 1.)
         y=x+torch.sigmoid(self.g(h))*self.o(read(q).transpose(1,2).reshape(B,T,D).to(x.dtype))
         return y+self.ff(y),(q[:,:,-1:],None,m,(real[...,-1:,:],imag[...,-1:,:]))
 
