@@ -75,6 +75,9 @@ class PersistentField(nn.Module):
         base,mem=(None,None) if s is None else s
         with torch.no_grad():
             n,base,e,k,ob=self.trunk(x,base)
+        return self.predict_from_trunk(x,n,base,k,mem)
+
+    def predict_from_trunk(self,x,n,base,k,mem):
         self.last_base=n
         self.last_support=self.last_routes=self.last_correction=None
         if self.disabled:return n,(base,None)
