@@ -1,0 +1,59 @@
+name: NaNGenesis v3.44 predictive equivalence
+on:
+  push:
+    paths:
+      - '.github/workflows/nangenesis-v344-equivalence.yml'
+      - 'binarylm/research/v3.22/equivalence344.py'
+      - 'binarylm/research/v3.22/train344.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  equivalence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: [50, 128]
+        mode: [all, cross]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: resume339-${{ matrix.scale }}
+          run-id: 48723070902
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/parent
+      - uses: actions/download-artifact@v4
+        with:
+          name: wide343-${{ matrix.scale }}-residual
+          run-id: 48834382920
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/persistent
+      - run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy numba
+      - name: Verified WikiText validation
+        run: |
+          curl --fail --location --retry 3 'https://github.com/shemshallah/NaNROUTER/releases/download/wikitext103/wiki.valid.raw' -o "${RUNNER_TEMP}/wiki.valid.raw"
+          echo "4cd0f6876d07a413aa911261ff6d363c72d757d47f0fdd6015702014c89cb9c7  ${RUNNER_TEMP}/wiki.valid.raw" | sha256sum -c -
+      - name: Full-size learned transfer over frozen persistent architecture
+        working-directory: binarylm/research/v3.22
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+        run: |
+          python -u train344.py --scale ${{ matrix.scale }} --mode ${{ matrix.mode }} --steps 2048 --chunk 256 --eval-bits 16384 --threads 4 --parent "${RUNNER_TEMP}/parent/resume339.pt" --persistent-delta "${RUNNER_TEMP}/persistent/delta343.pt" --train ../../legacy/v0.27/data/train.txt --dev ../../legacy/v0.27/data/dev.txt --wiki-valid "${RUNNER_TEMP}/wiki.valid.raw" --out "${RUNNER_TEMP}/wide344.json" --delta "${RUNNER_TEMP}/delta344.pt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wide344-${{ matrix.scale }}-${{ matrix.mode }}
+          path: |
+            ${{ runner.temp }}/wide344.json
+            ${{ runner.temp }}/delta344.pt
+          if-no-files-found: warn
