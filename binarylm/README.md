@@ -1,3 +1,9 @@
+# NaNGenesis — current native development (v3.41)
+
+The promoted research entry point is [NaNGenesis v3.41](research/v3.22/README_v341.md): native raw-bit prediction at 50M and 128M, with resonant associative memory, signed prediction, aligned feedback, categorical residuals and learned episodic retrieval. CPU continuation and exact restart are verified; GPU acceptance is pending. See the linked guide for the Kaggle trainer and evidence. The historical v1.x GPU work below is a separate earlier lineage, not the current architecture.
+
+---
+
 # BinaryLM GPU — NaNGenesis v1.0
 
 A GPU edition of the NaNGenesis binary language-model experiment. The learner

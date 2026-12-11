@@ -1,0 +1,43 @@
+name: NaNGenesis v3.41 promoted native trainer acceptance
+on:
+  push:
+    paths:
+      - '.github/workflows/nangenesis-v341-acceptance.yml'
+      - 'binarylm/research/v3.22/nangenesis341.py'
+      - 'binarylm/research/v3.22/train341_native.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: [50, 128]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: resume339-${{ matrix.scale }}
+          run-id: 48723070902
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/parent
+      - run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy numba
+      - name: Full-size trained-checkpoint trainer acceptance
+        working-directory: binarylm/research/v3.22
+        run: |
+          python -u train341_native.py --scale ${{ matrix.scale }} --device cpu --parent "${RUNNER_TEMP}/parent/resume339.pt" --train ../../legacy/v0.27/data/train.txt --valid ../../legacy/v0.27/data/dev.txt --start-byte 600000 --steps 32 --batch 2 --chunk 256 --eval-steps 16 --save-every 32 --out "${RUNNER_TEMP}/accept341.json" --checkpoint "${RUNNER_TEMP}/accept341.pt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: accept341-${{ matrix.scale }}
+          path: ${{ runner.temp }}/accept341.json
+          if-no-files-found: warn
