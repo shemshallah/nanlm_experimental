@@ -122,7 +122,7 @@ def main():
     assert original==(PARENT if a.lineage=="339" else MATURE)[a.scale]
     # Old interface provenance always checked against original v3.39,
     # even for intentional transfer to the more-trained v3.40 weights.
-    hashes={mode:load_interface(getattr(model,mode),getattr(a,mode),a.scale,PARENT[a.scale],pm["train_sha256"]) for mode in ("residual","posterior")}
+    hashes={mode:load_interface(getattr(model,mode),getattr(a,mode),a.scale,mode,PARENT[a.scale],pm["train_sha256"]) for mode in ("residual","posterior")}
     model.sync_interfaces();model.eval();initial=fingerprint(model.state_dict())
     checks=check(model,torch.tensor(dev[:128],dtype=torch.long)[None])
     results={name:evaluate(model,data,a.chunk,a.eval_bits,noisy,external) for name,data,noisy,external in (

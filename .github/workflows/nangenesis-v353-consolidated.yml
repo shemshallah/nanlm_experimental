@@ -1,4 +1,4 @@
-name: NaNGenesis v3.53 consolidated protected experience
+name: NaNGenesis v3.54 repaired consolidated protected experience
 on:
   push:
     paths:
@@ -7,6 +7,7 @@ on:
       - 'binarylm/research/v3.22/evidence_persistent353.py'
       - 'binarylm/research/v3.22/evidence_newton353.py'
       - 'binarylm/research/v3.22/evaluate353.py'
+      - 'binarylm/research/v3.22/check354.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -58,13 +59,16 @@ jobs:
           retention-days: 30
           compression-level: 0
           if-no-files-found: error
+      - name: Protected operator preflight
+        working-directory: binarylm/research/v3.22
+        run: python -u check354.py
       - name: Full-size consolidated acquisition and generation
         working-directory: binarylm/research/v3.22
         run: |
-          python -u evaluate353.py --scale ${{ matrix.scale }} --lineage ${{ matrix.lineage }} --parent "${RUNNER_TEMP}/parent/resume${{ matrix.lineage }}.pt" --residual "${RUNNER_TEMP}/residual/delta343.pt" --posterior "${RUNNER_TEMP}/posterior/delta343.pt" --dev ../../legacy/v0.27/data/dev.txt --wiki-valid "${RUNNER_TEMP}/wiki.valid.raw" --eval-bits 65536 --chunk 256 --threads 4 --out "${RUNNER_TEMP}/wide353.json"
+          python -u evaluate353.py --scale ${{ matrix.scale }} --lineage ${{ matrix.lineage }} --parent "${RUNNER_TEMP}/parent/resume${{ matrix.lineage }}.pt" --residual "${RUNNER_TEMP}/residual/delta343.pt" --posterior "${RUNNER_TEMP}/posterior/delta343.pt" --dev ../../legacy/v0.27/data/dev.txt --wiki-valid "${RUNNER_TEMP}/wiki.valid.raw" --eval-bits 65536 --chunk 256 --threads 4 --out "${RUNNER_TEMP}/wide354.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: wide353-${{ matrix.scale }}-${{ matrix.lineage }}
-          path: ${{ runner.temp }}/wide353.json
+          name: wide354-${{ matrix.scale }}-${{ matrix.lineage }}
+          path: ${{ runner.temp }}/wide354.json
           if-no-files-found: warn

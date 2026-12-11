@@ -87,7 +87,7 @@ def initialize(batch,contextual):
             torch.zeros(batch,slots,D,dtype=torch.float64),
             (.25*torch.eye(D,dtype=torch.float64)).expand(batch,slots,D,D).clone())
 
-def closed_loop(z,f,x,state,contextual,joint=False):
+def closed_loop(z,f,x,state,contextual,joint=False,trusted=True):
     assert z.device.type=="cpu" and x.device.type=="cpu"
     if state is None:state=initialize(x.shape[0],contextual)
     result=learn(z.detach().double().contiguous().numpy(),

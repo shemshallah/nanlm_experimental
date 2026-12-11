@@ -8,14 +8,14 @@ from torch import nn
 from arbitration345 import arbitrate
 from persistent343 import PersistentField
 from evidence_persistent353 import EvidencePersistent
-from evidence_newton353 import closed_loop as protected_newton
+from evidence_newton353 import closed_loop as protected_newton,operator_check as check_protected_newton
 from closedloop346 import closed_loop
 from evidence351 import predict,operator_check as check_evidence
 from trajectory348 import run
 from symbiotic349 import odds,features,operator_check as check_symbiotic
 
 def operator_check():
-    return check_evidence() and check_symbiotic()
+    return check_evidence() and check_symbiotic() and check_protected_newton()
 
 def choose(laws,x,hist,trusted):
     if trusted:return arbitrate(laws,x,hist,2048)
