@@ -1,0 +1,53 @@
+name: NaNGenesis v3.52 hierarchical temporal abstraction
+on:
+  push:
+    paths:
+      - '.github/workflows/nangenesis-v352-hierarchy.yml'
+      - 'binarylm/research/v3.22/hierarchy352.py'
+      - 'binarylm/research/v3.22/train352.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  equivalence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: [50, 128]
+        mode: [local, hierarchical]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: resume340-${{ matrix.scale }}
+          run-id: 48824363073
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/parent
+      - run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy numba
+      - name: Verified WikiText validation
+        run: |
+          curl --fail --location --retry 3 'https://github.com/shemshallah/NaNROUTER/releases/download/wikitext103/wiki.valid.raw' -o "${RUNNER_TEMP}/wiki.valid.raw"
+          echo "4cd0f6876d07a413aa911261ff6d363c72d757d47f0fdd6015702014c89cb9c7  ${RUNNER_TEMP}/wiki.valid.raw" | sha256sum -c -
+      - name: Full-size learned hierarchical temporal state
+        working-directory: binarylm/research/v3.22
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+        run: |
+          python -u train352.py --scale ${{ matrix.scale }} --mode ${{ matrix.mode }} --steps 4096 --chunk 256 --eval-bits 16384 --threads 4 --parent "${RUNNER_TEMP}/parent/resume340.pt" --train ../../legacy/v0.27/data/train.txt --dev ../../legacy/v0.27/data/dev.txt --wiki-valid "${RUNNER_TEMP}/wiki.valid.raw" --out "${RUNNER_TEMP}/wide352.json" --delta "${RUNNER_TEMP}/delta352.pt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wide352-${{ matrix.scale }}-${{ matrix.mode }}
+          path: |
+            ${{ runner.temp }}/wide352.json
+            ${{ runner.temp }}/delta352.pt
+          if-no-files-found: warn
