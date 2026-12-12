@@ -30,6 +30,7 @@ from train337_wide import rawbits
 from train342_native import verify as native_verify,sha
 from continue339 import fingerprint
 from transport365 import Transport,Integrated,Fusion,collect,fit
+from consolidate365 import consolidate
 
 def neural(parent,x,base):
     trunk=parent.residual.trunk
@@ -107,16 +108,21 @@ def main():
     p.add_argument("--fusion-in");p.add_argument("--fusion-out")
     p.add_argument("--probe-seeds",type=int,default=0)
     p.add_argument("--probe-bytes",type=int,default=64)
+    p.add_argument("--distill-bits",type=int,default=0,help="bits per each of four training spans")
+    p.add_argument("--distill-out")
+    p.add_argument("--distill-lr",type=float,default=1e-4)
     a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(36401)
     assert a.fusion_bits>0 and a.fusion_bits%a.chunk==0 and a.fusion_bits<=8000000
     assert a.probe_seeds>=0 and a.probe_bytes>0
+    assert 0<=a.distill_bits<=8000000 and a.distill_bits%a.chunk==0
+    assert bool(a.distill_bits)==bool(a.distill_out) and 0<a.distill_lr<=.0003
     assert a.chunk>=64 and a.chunk%8==0 and LENGTH%a.chunk==0 and CAL_BITS%a.chunk==0 and a.eval_bits%a.chunk==0
     paths=[a.primes,a.delta62,a.delta63]
     assert not any(paths) or all(paths),"supply all three verified promotion artifacts or none"
     known=all(paths)
     assert not(known and (a.adapted_in or a.adapted_out))
     protected_paths={Path(x).resolve() for x in [a.parent,a.residual,a.posterior,a.train,a.valid,a.legacy_train,a.dev,*paths,a.adapted_in,a.fusion_in] if x}
-    outputs=[Path(x).resolve() for x in (a.out,a.adapted_out,a.fusion_out) if x]
+    outputs=[Path(x).resolve() for x in (a.out,a.adapted_out,a.fusion_out,a.distill_out) if x]
     assert len(outputs)==len(set(outputs)) and not protected_paths.intersection(outputs),"refuse to overwrite input"
     if a.device=="cuda":
         assert torch.cuda.is_available(),"CUDA unavailable"
@@ -225,6 +231,23 @@ def main():
     panels=[("wiki_valid_clean",wiki,False,True)]
     if a.all_panels:panels += [("wiki_valid_noise",wiki,True,True),("dev_clean",dev,False,False),("dev_noise",dev,True,False)]
     results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
+    deltas={k:v["metrics"]["transport365"]["bits_per_8bits"]-v["metrics"]["contextual3"]["bits_per_8bits"] for k,v in results.items()}
+    clean=results["wiki_valid_clean"]["metrics"]["transport365"]["bits_per_8bits"]
+    target=dict(clean_bpb=clean,target_bpb=1.5,target_met=clean<=1.5,
+                all_panels_run=a.all_panels,delta_vs_contextual3=deltas,
+                no_regression=all(v<=.03 for v in deltas.values()))
+    print("TARGET_GATE",json.dumps(target),flush=True)
+    # Persist the measured panels before the slower optional training/sampling.
+    def stage_report(stage,distillation=None):
+        path=Path(a.out);path.parent.mkdir(parents=True,exist_ok=True)
+        tmp=path.with_suffix(path.suffix+".tmp")
+        tmp.write_text(json.dumps(dict(version="3.65",status=stage,transport_metadata=signature,
+            target=target,results=results,transport_parity=transport_parity,checks=checks,
+            distillation=distillation),indent=2,allow_nan=False))
+        os.replace(tmp,path)
+    stage_report("evaluation_complete")
+    distillation=consolidate(a,model,source,original,atomic_save) if a.distill_bits else None
+    if distillation:stage_report("consolidation_complete",distillation)
     generation={}
     prompts=(("The meaning of ",34501),("There was a time when ",34502),("The history of ",34903),("In the beginning, ",34904),
              ("A man walked ",35605),("The world is ",35606),("One day, ",35607),("I would like ",35608))
@@ -240,16 +263,10 @@ def main():
                          for prompt in ("I would like ","I want ","I wish ","I hope ")
                          for i in range(a.probe_seeds)]
             print("FOCUS_PROBE",mode,json.dumps(focus[mode]),flush=True)
-    deltas={k:v["metrics"]["transport365"]["bits_per_8bits"]-v["metrics"]["contextual3"]["bits_per_8bits"] for k,v in results.items()}
-    clean=results["wiki_valid_clean"]["metrics"]["transport365"]["bits_per_8bits"]
-    target=dict(clean_bpb=clean,target_bpb=1.5,target_met=clean<=1.5,
-                all_panels_run=a.all_panels,delta_vs_contextual3=deltas,
-                no_regression=all(v<=.03 for v in deltas.values()))
-    print("TARGET_GATE",json.dumps(target),flush=True)
     assert fingerprint(trunk.state_dict())==original
     assert tuple(evidence_hash(v) for v in primes)==prime_hashes
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
-    report=dict(version="3.65",transport_metadata=signature,transport_parity=transport_parity,target=target,focus_probe=focus,device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,
+    report=dict(version="3.65",status="complete",distillation=distillation,transport_metadata=signature,transport_parity=transport_parity,target=target,focus_probe=focus,device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
         calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
