@@ -1,0 +1,60 @@
+name: NaNGenesis v3.56 native predictive recovery
+on:
+  push:
+    paths:
+      - '.github/workflows/nangenesis-v356-recovery.yml'
+      - 'binarylm/research/v3.22/recovery356.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: [50, 128]
+        mode: [control, recovery]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: retained340-${{ matrix.scale }}
+          run-id: 48895310917
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/parent
+      - run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy numba
+      - name: Verified WikiText training and validation
+        run: |
+          curl --fail --location --retry 3 'https://github.com/shemshallah/NaNROUTER/releases/download/wikitext103/wiki.train.raw' -o "${RUNNER_TEMP}/wiki.train.raw"
+          curl --fail --location --retry 3 'https://github.com/shemshallah/NaNROUTER/releases/download/wikitext103/wiki.valid.raw' -o "${RUNNER_TEMP}/wiki.valid.raw"
+          echo "654bc80019123bc43d7438bf067061cefb6c9f5136d0aa4d74a72dee5198ee41  ${RUNNER_TEMP}/wiki.train.raw" | sha256sum -c -
+          echo "4cd0f6876d07a413aa911261ff6d363c72d757d47f0fdd6015702014c89cb9c7  ${RUNNER_TEMP}/wiki.valid.raw" | sha256sum -c -
+      - name: Full-scale native predictive recovery
+        working-directory: binarylm/research/v3.22
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+        run: |
+          python -u recovery356.py --scale ${{ matrix.scale }} --mode ${{ matrix.mode }} --parent "${RUNNER_TEMP}/parent/resume340.pt" --train "${RUNNER_TEMP}/wiki.train.raw" --valid "${RUNNER_TEMP}/wiki.valid.raw" --dev ../../legacy/v0.27/data/dev.txt --steps 2048 --eval-bits 32768 --threads 4 --out "${RUNNER_TEMP}/wide356.json" --checkpoint "${RUNNER_TEMP}/resume356.pt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wide356-${{ matrix.scale }}-${{ matrix.mode }}
+          path: ${{ runner.temp }}/wide356.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resume356-${{ matrix.scale }}-${{ matrix.mode }}
+          path: ${{ runner.temp }}/resume356.pt
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: warn
