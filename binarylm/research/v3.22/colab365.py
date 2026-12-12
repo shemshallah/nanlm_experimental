@@ -56,7 +56,7 @@ def main():
             stage=dest.with_suffix(".tmp");shutil.copy2(local,stage);os.replace(stage,dest)
         assert dest.stat().st_size
     # Local synthetic gate before spending GPU time.
-    subprocess.run([sys.executable,str(code/"transport365.py")],cwd=code,check=True)
+    subprocess.run([sys.executable,str(code/"test_transport365.py")],cwd=code,check=True)
     stamp=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run=f"hybrid365_chunk02_{a.retrieval_mib}mib_{stamp}"
     fusion=ckpt/f"fusion365_chunk02_{a.retrieval_mib}mib_{a.fusion_bits}bits.pt"
