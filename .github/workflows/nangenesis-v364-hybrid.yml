@@ -1,0 +1,103 @@
+name: NaNGenesis v3.64 hybrid device acceptance
+on:
+  push:
+    paths:
+      - '.github/workflows/nangenesis-v364-hybrid.yml'
+      - 'binarylm/research/v3.22/gpu364.py'
+      - 'binarylm/research/v3.22/promoted363.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  arbitration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scale: 50
+            lineage: recovery
+            kind: known
+          - scale: 128
+            lineage: control
+            kind: known
+          - scale: 50
+            lineage: recovery
+            kind: adapted
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: promoted356-${{ matrix.scale }}-${{ matrix.lineage }}
+          run-id: 48986037285
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/parent
+      - uses: actions/download-artifact@v4
+        with:
+          name: wide343-${{ matrix.scale }}-residual
+          run-id: 48834382920
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/residual
+      - uses: actions/download-artifact@v4
+        with:
+          name: wide343-${{ matrix.scale }}-posterior
+          run-id: 48834382920
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/posterior
+      - uses: actions/download-artifact@v4
+        with:
+          name: promoted361-${{ matrix.scale }}-${{ matrix.lineage }}
+          run-id: 48986037285
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/primes
+      - uses: actions/download-artifact@v4
+        with:
+          name: wide362-${{ matrix.scale }}-${{ matrix.lineage }}
+          run-id: 48986037285
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: wide363-${{ matrix.scale }}-${{ matrix.lineage }}
+          run-id: 48998251980
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/extended
+      - run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy numba
+      - name: Verified WikiText validation
+        run: |
+          curl --fail --location --retry 3 'https://github.com/shemshallah/NaNROUTER/releases/download/wikitext103/wiki.valid.raw' -o "${RUNNER_TEMP}/wiki.valid.raw"
+          echo "4cd0f6876d07a413aa911261ff6d363c72d757d47f0fdd6015702014c89cb9c7  ${RUNNER_TEMP}/wiki.valid.raw" | sha256sum -c -
+          curl --fail --location --retry 3 "https://github.com/shemshallah/NaNROUTER/releases/download/wikitext103/wiki.train.raw" -o "${RUNNER_TEMP}/wiki.train.raw"
+          echo "654bc80019123bc43d7438bf067061cefb6c9f5136d0aa4d74a72dee5198ee41  ${RUNNER_TEMP}/wiki.train.raw" | sha256sum -c -
+      - name: Protected operator preflight
+        working-directory: binarylm/research/v3.22
+        run: python -u check354.py
+      - name: Full-size consolidated acquisition and generation
+        working-directory: binarylm/research/v3.22
+        run: |
+          args=()
+          if [ "${{ matrix.kind }}" = known ]; then
+            args+=(--primes "${RUNNER_TEMP}/primes/prime361.pt" --delta62 "${RUNNER_TEMP}/prior/delta362.pt" --delta63 "${RUNNER_TEMP}/extended/delta363.pt")
+          else
+            args+=(--adapted-out "${RUNNER_TEMP}/adapted364.pt")
+          fi
+          python -u gpu364.py --device cpu --scale ${{ matrix.scale }} --lineage ${{ matrix.lineage }} --parent "${RUNNER_TEMP}/parent/resume356.pt" --residual "${RUNNER_TEMP}/residual/delta343.pt" --posterior "${RUNNER_TEMP}/posterior/delta343.pt" --train "${RUNNER_TEMP}/wiki.train.raw" --valid "${RUNNER_TEMP}/wiki.valid.raw" --eval-bits 65536 --chunk 256 --threads 4 --samples 0 --out "${RUNNER_TEMP}/wide364.json" "${args[@]}"
+          if [ "${{ matrix.kind }}" = known ]; then
+            python -c 'import json,sys; r=json.load(open(sys.argv[1])); expected={50:1.83658802649,128:1.83295696089}[r["scale"]]; v=r["results"]["wiki_valid_clean"]["metrics"]["contextual3"]["bits_per_8bits"]; assert abs(v-expected)<.0001,(v,expected); print("PROMOTED_BPB_PARITY_PASS",v)' "${RUNNER_TEMP}/wide364.json"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wide364-${{ matrix.scale }}-${{ matrix.lineage }}-${{ matrix.kind }}
+          path: |
+            ${{ runner.temp }}/wide364.json
+            ${{ runner.temp }}/adapted364.pt
+          if-no-files-found: warn
+          retention-days: 30
