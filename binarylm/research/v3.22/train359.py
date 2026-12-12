@@ -99,7 +99,7 @@ def main():
     arr=np.unpackbits(train[off//8:(off+L)//8]);assert len(arr)==L
     arr=np.concatenate((arr[:L//2],gaps(arr,L//2,L//2,np.random.default_rng(35901))))
     x=torch.tensor(arr,dtype=torch.long)[None]
-    model=LearnedGeometry(a.scale)
+    model=LearnedGeometry(a.scale,a.mode)
     q=torch.load(a.parent,map_location="cpu",weights_only=True);pm=q["metadata"]
     assert pm["scale"]==a.scale and pm["dev_sha256"]==dh
     model.parent.residual.trunk.load_state_dict(q["weights"],strict=True)
