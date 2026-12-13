@@ -194,6 +194,7 @@ class RobustEvidence(torch.nn.Module):
         self.last_router = None
         self.integrity_prior = None
         self.last_integrity_bad_probability = None
+        self.integrity_enabled = True
 
     @torch.no_grad()
     def forward(self, x, s=None):
@@ -232,7 +233,7 @@ class RobustEvidence(torch.nn.Module):
             # corrupted calibration spans, evaluated strictly pre-target.
             integrity_prior = getattr(self, "integrity_prior", None)
             required = ("native", "contextual3", "transport365")
-            if integrity_prior is not None and all(name in laws for name in required):
+            if self.integrity_enabled and integrity_prior is not None and all(name in laws for name in required):
                 integrity_laws = torch.stack([laws[name] for name in required], dim=-2)
                 evidence = integrity_features(integrity_laws, transport_features)
                 learned_bias = integrity_prior(evidence)
