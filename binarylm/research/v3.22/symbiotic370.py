@@ -122,7 +122,7 @@ def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
     out[..., :3] = (weights[..., None] * retrieved).sum(2)
     max_sim = top_sims[..., 0]
     confidence = torch.sigmoid(10.0 * (max_sim - 0.55))
-    out[..., 3] = confidence * top_valid.any(-1).to(dtype)
+    out[..., 3] = confidence * (top_valid.sum(-1).to(dtype) / 4.0).clamp(max=1.0)
 
     if trusted:
         # Ring-buffer update is chunk-parallel and occurs only after retrieval.
