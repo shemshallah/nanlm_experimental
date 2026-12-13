@@ -194,7 +194,8 @@ def operator_check():
     ctx[:, 768:, 0] = math.log(.90); ctx[:, 768:, 1] = math.log(.10)
     tf = torch.zeros((b, t, 3, 3))
     tf[..., 1] = .35
-    tf[:, 384:768, :, 1] = 0.0
+    # Corrupted retrieval loses support; this is available before the target.
+    tf[:, 384:768, :, 1] = -1.0
     whole, sw, dw = observer_route(sym, ctx, y, tf)
     a, sa, _ = observer_route(sym[:, :384], ctx[:, :384], y[:, :384], tf[:, :384])
     z, sz, _ = observer_route(sym[:, 384:], ctx[:, 384:], y[:, 384:], tf[:, 384:], sa)
@@ -229,7 +230,7 @@ def operator_check():
         if use_corrupt:
             alt_sym[..., 0] = math.log(.01); alt_sym[..., 1] = math.log(.99)
             alt_ctx[..., 0] = math.log(.99); alt_ctx[..., 1] = math.log(.01)
-            alt_tf[..., 1] = 0.0
+            alt_tf[..., 1] = -1.0
         else:
             alt_sym[..., 0] = math.log(.97); alt_sym[..., 1] = math.log(.03)
             alt_ctx[..., 0] = math.log(.90); alt_ctx[..., 1] = math.log(.10)
