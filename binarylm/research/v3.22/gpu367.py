@@ -122,9 +122,12 @@ def main():
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--samples",type=int,default=1,choices=(0,1,2,4,8))
     p.add_argument("--symbiotic-only",action="store_true")
+    p.add_argument("--correction-ablation",action="store_true",help="evaluate matched v3.75 with its residual correction head disabled")
     p.add_argument("--observer372",action="store_true")
     p.add_argument("--all-panels",action="store_true")
-    a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(36701)
+    a=p.parse_args()
+    assert not a.correction_ablation or (a.symbiotic_only and not a.observer372), "--correction-ablation requires --symbiotic-only and the default v3.71 outer router"
+    torch.set_num_threads(a.threads);torch.manual_seed(36701)
     assert a.chunk>=64 and a.chunk%8==0 and LENGTH%a.chunk==0 and CAL_BITS%a.chunk==0 and a.eval_bits%a.chunk==0
     paths=[a.primes,a.delta62,a.delta63]
     assert not any(paths) or all(paths),"supply all three verified promotion artifacts or none"
@@ -261,6 +264,26 @@ def main():
     if a.symbiotic_only:
         results={"wiki_valid_clean":evaluate_symbiotic(wiki,False,"wiki_valid_clean"),
                  "wiki_valid_noise":evaluate_symbiotic(wiki,True,"wiki_valid_noise")}
+        if a.correction_ablation:
+            # Paired ablation: same fitted gate, memory, native checkpoint,
+            # transport cache, offsets, and corruption seed. Only the final
+            # bounded log-odds correction is disabled for the control pass.
+            head=model.base.fusion.innovation_corrector[-1]
+            saved_weight=head.weight.detach().clone()
+            saved_bias=head.bias.detach().clone()
+            try:
+                with torch.no_grad():
+                    head.weight.zero_();head.bias.zero_()
+                ablated={"wiki_valid_clean":evaluate_symbiotic(wiki,False,"wiki_valid_clean_correction_disabled"),
+                         "wiki_valid_noise":evaluate_symbiotic(wiki,True,"wiki_valid_noise_correction_disabled")}
+            finally:
+                with torch.no_grad():
+                    head.weight.copy_(saved_weight);head.bias.copy_(saved_bias)
+            results["innovation_corrector_disabled"]=ablated
+            print("V375_PAIRED_CORRECTION_ABLATION",json.dumps({
+                "enabled":{k:v["bits_per_8bits"] for k,v in results.items() if k.startswith("wiki_valid_")},
+                "disabled":{k:v["bits_per_8bits"] for k,v in ablated.items()},
+                "same_fitted_fusion_and_streams":True}),flush=True)
     else:
         panels=[("wiki_valid_clean",wiki,False,True)]
         if a.all_panels:panels += [("wiki_valid_noise",wiki,True,True),("dev_clean",dev,False,False),("dev_noise",dev,True,False)]
