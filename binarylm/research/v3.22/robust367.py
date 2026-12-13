@@ -269,6 +269,9 @@ def wrapper_check():
     bits = torch.randint(0, 2, (1, 96))
     law, state = wrapped(bits, None)
     assert len(state) == 3 and state[0] == 1
+    names = wrapped.last_router["experts"]
+    weights = wrapped.last_router["mean_weights"]
+    assert weights[names.index("contextual3")] > weights[names.index("transport365")]
     law2, state2 = wrapped(bits, state)
     assert len(state2) == 3 and state2[0] == 2
     assert torch.isfinite(law).all() and torch.isfinite(law2).all()
