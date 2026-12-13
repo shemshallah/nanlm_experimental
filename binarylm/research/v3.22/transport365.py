@@ -15,22 +15,30 @@ from numba import njit
 BASE=('native','adaptive','contextual5','calibrated_small','calibrated_large','global3','contextual3')
 NEX=3
 
+INDEX_DTYPE = np.dtype([("key", np.uint64), ("next", np.uint8)])
+
 @njit(cache=True)
-def build_keys(raw):
-    keys=np.empty(len(raw)-8,np.uint64)
-    dense=np.zeros((65536,256),np.uint32)
-    code=np.uint64(0)
+def build_index(raw):
+    # One 9-byte record per 8-byte history: key + following byte.
+    # This avoids the old 64-bit argsort permutation and duplicate sorted-key
+    # allocation, which could push host RSS beyond a Colab T4 runtime.
+    records = np.empty(len(raw)-8, dtype=INDEX_DTYPE)
+    dense = np.zeros((65536,256), np.uint32)
+    code = np.uint64(0)
     for i in range(len(raw)):
-        y=raw[i]
-        if i>=2: dense[int(code & np.uint64(65535)),y]+=1
-        if i>=8: keys[i-8]=code
-        code=(code<<np.uint64(8))|np.uint64(y)
-    for i in range(len(keys)):
-        v=keys[i]; w=np.uint64(0)
-        for j in range(8):
-            w=(w<<np.uint64(8))|(v&np.uint64(255));v>>=np.uint64(8)
-        keys[i]=w
-    return keys,dense
+        y = raw[i]
+        if i >= 2:
+            dense[int(code & np.uint64(65535)), y] += 1
+        if i >= 8:
+            v = code
+            w = np.uint64(0)
+            for j in range(8):
+                w = (w << np.uint64(8)) | (v & np.uint64(255))
+                v >>= np.uint64(8)
+            records[i-8]["key"] = w
+            records[i-8]["next"] = y
+        code = (code << np.uint64(8)) | np.uint64(y)
+    return records, dense
 
 @njit(cache=True)
 def interval(keys,key,n):
@@ -41,7 +49,7 @@ def interval(keys,key,n):
     return np.searchsorted(keys,lo,'left'),np.searchsorted(keys,hi,'right')
 
 @njit(cache=True)
-def retrieve(raw,keys,pos,dense,one,zero,hist,used):
+def retrieve(keys,nextbyte,dense,one,zero,hist,used):
     p=zero.copy(); laws=np.empty((3,256),np.float64); support=np.zeros(3,np.float64)
     if used>=1:
         c=one[hist[used-1]].astype(np.float64);p=(c+8*p)/(c.sum()+8)
@@ -57,13 +65,7 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
         if count:
             c=np.zeros(256,np.float64); k=min(count,512)
             for j in range(k):
-                at=int(pos[lo+(j*count)//k])+8
-                weight=1.
-                if n==8:
-                    extra=0
-                    while extra<min(56,used-8,at-8) and hist[used-9-extra]==raw[at-9-extra]:extra+=1
-                    weight=1.+min(32.,float(extra)*2.)
-                c[raw[at]]+=weight
+                c[nextbyte[lo+(j*count)//k]]+=1.
             p=(c+6*p)/(c.sum()+6)
         if n<=5:support[1]=count
         else:support[2]=count
@@ -73,12 +75,12 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
     return laws,support
 
 @njit(cache=True)
-def scan(x,raw,keys,pos,dense,one,zero,old):
+def scan(x,keys,nextbyte,dense,one,zero,old):
     hist,used,phase,prefix,dist,support=old
     hist=hist.copy();dist=dist.copy();support=support.copy()
     f=np.empty((len(x),3,3),np.float32)
     for t in range(len(x)):
-        if phase==0:dist,support=retrieve(raw,keys,pos,dense,one,zero,hist,used)
+        if phase==0:dist,support=retrieve(keys,nextbyte,dense,one,zero,hist,used)
         width=1<<(8-phase);lo=prefix*width;mid=lo+width//2;hi=lo+width
         for e in range(3):
             a=dist[e,lo:mid].sum();b=dist[e,mid:hi].sum();q=min(1-1e-7,max(1e-7,b/(a+b)))
@@ -94,20 +96,23 @@ def scan(x,raw,keys,pos,dense,one,zero,old):
     return f,(hist,used,phase,prefix,dist,support)
 
 class Transport:
-    """Read-only transport index with an optional persistent mmap cache."""
-    ARRAY_NAMES = ("keys", "pos", "dense", "one", "zero")
+    """Compact sorted key/next-byte index with persistent read-only mmap cache."""
+    ARRAY_NAMES = ("records", "dense", "one", "zero")
+    FORMAT = 2
 
     def __init__(self, raw, cache_dir=None, cache_key=None):
-        self.raw = np.ascontiguousarray(raw, dtype=np.uint8)
-        assert 8 < len(self.raw) < 2**32
+        raw = np.ascontiguousarray(raw, dtype=np.uint8)
+        assert 8 < len(raw) < 2**32
         self.cache_hit = False
         cache = Path(cache_dir) if cache_dir else None
         manifest = cache / "manifest.json" if cache else None
-        expected = {"cache_key": cache_key, "raw_bytes": int(len(self.raw))}
+        expected = {"format": self.FORMAT, "cache_key": cache_key,
+                    "raw_bytes": int(len(raw))}
         if cache and manifest.exists():
             try:
                 saved = json.loads(manifest.read_text())
-                complete = all((cache / (name + ".npy")).is_file() for name in self.ARRAY_NAMES)
+                complete = all((cache / (name + ".npy")).is_file()
+                               for name in self.ARRAY_NAMES)
                 if saved == expected and complete:
                     for name in self.ARRAY_NAMES:
                         setattr(self, name, np.load(cache / (name + ".npy"), mmap_mode="r"))
@@ -115,40 +120,38 @@ class Transport:
             except (OSError, ValueError, json.JSONDecodeError):
                 self.cache_hit = False
         if not self.cache_hit:
-            keys, dense = build_keys(self.raw)
-            order = np.argsort(keys, kind="stable")
-            sorted_keys = keys[order]
-            positions = order.astype(np.uint32)
-            one = dense.reshape(256, 256, 256).sum(axis=0, dtype=np.uint64)
-            zero = np.bincount(self.raw, minlength=256).astype(np.float64) + .5
+            records, dense = build_index(raw)
+            # In-place quicksort avoids the multi-gigabyte argsort index.
+            records.sort(order="key", kind="quicksort")
+            one = dense.reshape(256,256,256).sum(axis=0,dtype=np.uint64)
+            zero = np.bincount(raw,minlength=256).astype(np.float64)+.5
             zero /= zero.sum()
             if cache:
-                cache.mkdir(parents=True, exist_ok=True)
-                arrays = {"keys": sorted_keys, "pos": positions,
-                          "dense": dense, "one": one, "zero": zero}
-                for name, value in arrays.items():
-                    tmp = cache / (name + ".tmp.npy")
-                    np.save(tmp, value)
-                    os.replace(tmp, cache / (name + ".npy"))
-                manifest.write_text(json.dumps(expected, sort_keys=True))
+                cache.mkdir(parents=True,exist_ok=True)
+                arrays={"records":records,"dense":dense,"one":one,"zero":zero}
+                for name,value in arrays.items():
+                    tmp=cache/(name+".tmp.npy")
+                    np.save(tmp,value)
+                    os.replace(tmp,cache/(name+".npy"))
+                manifest.write_text(json.dumps(expected,sort_keys=True))
                 for name in self.ARRAY_NAMES:
-                    setattr(self, name, np.load(cache / (name + ".npy"), mmap_mode="r"))
-                del arrays, sorted_keys, positions, dense, one, zero
+                    setattr(self,name,np.load(cache/(name+".npy"),mmap_mode="r"))
+                del arrays,records,dense,one,zero
             else:
-                self.keys, self.pos, self.dense = sorted_keys, positions, dense
-                self.one, self.zero = one, zero
-            del keys, order
-        for value in (self.raw, self.keys, self.pos, self.dense, self.one, self.zero):
-            value.flags.writeable = False
+                self.records,self.dense=records,dense
+                self.one,self.zero=one,zero
+            del raw
+        if self.cache_hit:
+            del raw
+        self.keys = self.records["key"]
+        self.nextbyte = self.records["next"]
+        for value in (self.records,self.keys,self.nextbyte,self.dense,self.one,self.zero):
+            value.flags.writeable=False
 
-    def read(self, x, state=None):
+    def read(self,x,state=None):
         if state is None:
-            state = tuple((np.zeros(64, np.uint8), 0, 0, 0,
-                           np.full((3, 256), 1/256.), np.zeros(3))
-                          for _ in range(len(x)))
-        rows = [scan(b, self.raw, self.keys, self.pos, self.dense,
-                     self.one, self.zero, s)
-                for b, s in zip(x.contiguous().numpy(), state)]
-        return (torch.from_numpy(np.stack([v[0] for v in rows])),
-                tuple(v[1] for v in rows))
+            state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
+        rows=[scan(b,self.keys,self.nextbyte,self.dense,self.one,self.zero,s)
+              for b,s in zip(x.contiguous().numpy(),state)]
+        return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
 
