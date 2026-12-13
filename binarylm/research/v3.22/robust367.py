@@ -84,7 +84,7 @@ def route(laws, targets, state=None, trusted=True, decay=0.997,
     new_state = {"global": g, "context": c, "counts": n, "code": code, "clock": clock}
     diag = {"mean_weights": (weight_sum / max(1, bsz * steps)).cpu().tolist(),
             "context_seen_fraction": context_used / max(1, bsz * steps),
-            "accepted_positions": int((weight_sum > 0).sum().item())}
+            "positions": int(bsz * steps)}
     return out, new_state, diag
 
 
