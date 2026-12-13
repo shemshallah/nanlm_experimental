@@ -28,8 +28,11 @@ class RobustSymbioticPredictor(torch.nn.Module):
 
     @torch.no_grad()
     def forward(self, x, state=None):
-        base_state = None if state is None else state[0]
-        router_state = None if state is None else state[1]
+        # Keep the established flat evidence-state tuple intact and append
+        # the outer router state as its final element. Existing verification
+        # and generation helpers rely on the original state indices.
+        base_state = None if state is None else tuple(state[:-1])
+        router_state = None if state is None else state[-1]
         self.base.generated = self.generated
         self.base.mode = "symbiotic370"
         _, next_base = self.base(x, base_state)
@@ -54,7 +57,7 @@ class RobustSymbioticPredictor(torch.nn.Module):
             selected = laws[self.mode]
         else:
             raise KeyError("unknown v3.71 evidence mode: " + str(self.mode))
-        return selected, (next_base, next_router)
+        return selected, (*next_base, next_router)
 
 
 def operator_check():
