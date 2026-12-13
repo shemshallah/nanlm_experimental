@@ -18,8 +18,9 @@ from transfer358 import detach_query
 from promoted361 import load as load_known,unpack
 from promoted362 import load_calibrator
 from promoted363 import dictionaries,load_extended,DICTIONARY_HASHES
+from extended363 import ExtendedEvidence
 from robust367 import RobustEvidence,operator_check as robust_check
-from symbiotic369 import SymbioticPredictor,collect_calibration,fit_symbiotic,operator_check as symbiotic_check
+from symbiotic370 import SymbioticPredictor,collect_calibration,fit_symbiotic,operator_check as symbiotic_check
 from transport365 import Transport,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
 from large362 import Calibration,operator_check
 from evaluate349 import load_interface
