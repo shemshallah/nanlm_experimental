@@ -160,7 +160,25 @@ def operator_check():
     _, st, _ = route(clean[:, :256], target[:, :256])
     _, _, diag = route(shifted[:, 256:], target[:, 256:], st)
     assert diag["mean_weights"][1] < 0.40, diag
+
+    # Dynamic transport-integrity biases must preserve causal and chunked parity.
+    bias = torch.randn(b, t, e) * 0.08
+    biased, sb, _ = route(laws, x, dynamic_bias=bias)
+    ba, sba, _ = route(laws[:, :173], x[:, :173], dynamic_bias=bias[:, :173])
+    bz, sbz, _ = route(laws[:, 173:], x[:, 173:], sba,
+                       dynamic_bias=bias[:, 173:])
+    assert torch.equal(biased, torch.cat((ba, bz), 1))
+    assert np.array_equal(sb["global"], sbz["global"])
+    altered_bias = bias.clone()
+    altered_bias[:, 200:] += 0.5
+    changed_prefix, _, _ = route(laws, x, dynamic_bias=altered_bias)
+    assert torch.equal(biased[:, :200], changed_prefix[:, :200])
+    _, frozen_bias_state, _ = route(laws, x, sb, trusted=False,
+                                    dynamic_bias=bias)
+    assert np.array_equal(frozen_bias_state["global"], sb["global"])
+    assert torch.allclose(biased.exp().sum(-1), torch.ones(b, t), atol=2e-6)
     print("ROUTER367_PREFLIGHT_PASS", diag, flush=True)
+    print("ROUTER367_DYNAMIC_BIAS_CAUSAL_SPLIT_PASS", flush=True)
     return True
 
 class RobustEvidence(torch.nn.Module):
