@@ -166,7 +166,8 @@ class RobustEvidence(torch.nn.Module):
 
     @torch.no_grad()
     def forward(self, x, s=None):
-        base_state = None if s is None else s[:-1]\n        router_state = None if s is None else s[-1]
+        base_state = None if s is None else s[:-1]
+        router_state = None if s is None else s[-1]
         requested = self.mode
         self.base.generated = self.generated
         # Integrated transport sets its own underlying base to contextual3.
