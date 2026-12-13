@@ -8,4 +8,4 @@ Two research tracks:
   val 3.2665) with concept-space steering and tool-use reasoning
   experiments. See `groklm/README.md` and `groklm/docs/CONCEPT_PROBE.md`.
 
-Independent research by Justin Howard-Stanley.
+Independent research by Justin Howard
