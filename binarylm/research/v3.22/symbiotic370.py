@@ -92,9 +92,8 @@ def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
     kk = keys.detach().float().cpu().numpy()
     yy = targets.detach().cpu().numpy().astype(np.int64, copy=False)
     out = np.zeros((b, t, ASSOCIATIVE_FEATURES), dtype=np.float32)
-    if trusted:
-        for i in range(t):
-            for j in range(b):
+    for i in range(t):
+        for j in range(b):
                 occupied = st["used"][j] > 0
                 if occupied.any():
                     q = kk[j, i]
@@ -115,7 +114,8 @@ def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
                         out[j, i, 3] = confidence * min(1.0, len(chosen) / 4.0)
                 # Only after emitting this position's retrieval do we reveal
                 # its target and store the experts' relative predictive loss.
-                losses = np.asarray([
+                if trusted:
+                    losses = np.asarray([
                     -lp[j, i, k, int(yy[j, i])] / math.log(2.0)
                     for k in range(3)
                 ], dtype=np.float32)
