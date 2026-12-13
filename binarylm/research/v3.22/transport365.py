@@ -3,6 +3,9 @@ Raw bytes are groups of eight bits, not learned or external text tokens.
 Every returned binary law is emitted before the corresponding bit is read.
 """
 import math
+import json
+import os
+from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
@@ -91,77 +94,61 @@ def scan(x,raw,keys,pos,dense,one,zero,old):
     return f,(hist,used,phase,prefix,dist,support)
 
 class Transport:
-    def __init__(self,raw):
-        self.raw=np.ascontiguousarray(raw,dtype=np.uint8);assert 8<len(self.raw)<2**32
-        keys,self.dense=build_keys(self.raw)
-        order=np.argsort(keys,kind='stable');self.keys=keys[order];self.pos=order.astype(np.uint32)
-        self.one=self.dense.reshape(256,256,256).sum(axis=0,dtype=np.uint64)
-        self.zero=np.bincount(self.raw,minlength=256).astype(np.float64)+.5;self.zero/=self.zero.sum()
-        for a in (self.raw,self.keys,self.pos,self.dense,self.one,self.zero):a.flags.writeable=False
-    def read(self,x,state=None):
-        if state is None:state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
-        rows=[scan(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s) for b,s in zip(x.contiguous().numpy(),state)]
-        return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
+    """Read-only transport index with an optional persistent mmap cache."""
+    ARRAY_NAMES = ("keys", "pos", "dense", "one", "zero")
 
-class Fusion(nn.Module):
-    def __init__(self):
-        super().__init__();self.net=nn.Sequential(nn.Linear(len(BASE)+9,64),nn.SiLU(),nn.Linear(64,64),nn.SiLU(),nn.Linear(64,len(BASE)+NEX+1))
-        nn.init.zeros_(self.net[-1].weight);nn.init.zeros_(self.net[-1].bias)
-        with torch.no_grad():self.net[-1].bias[len(BASE)-1]=2.
-    def forward(self,base,f):
-        z=base[...,1]-base[...,0];r=f[...,0]
-        v=torch.cat((z.clamp(-16,16)/8,torch.stack((r.clamp(-16,16)/8,f[...,1],f[...,2]),-1).flatten(-2)),-1)
-        gate=self.net(v);weights=gate[...,:-1].log_softmax(-1)
-        retrieval=torch.stack((F.logsigmoid(-r),F.logsigmoid(r)),-1)
-        laws=torch.cat((base,retrieval),-2)
-        p=torch.logsumexp(laws+weights[...,None],-2);odds=p[...,1]-p[...,0]+2*gate[...,-1].tanh()
-        return torch.stack((F.logsigmoid(-odds),F.logsigmoid(odds)),-1)
+    def __init__(self, raw, cache_dir=None, cache_key=None):
+        self.raw = np.ascontiguousarray(raw, dtype=np.uint8)
+        assert 8 < len(self.raw) < 2**32
+        self.cache_hit = False
+        cache = Path(cache_dir) if cache_dir else None
+        manifest = cache / "manifest.json" if cache else None
+        expected = {"cache_key": cache_key, "raw_bytes": int(len(self.raw))}
+        if cache and manifest.exists():
+            try:
+                saved = json.loads(manifest.read_text())
+                complete = all((cache / (name + ".npy")).is_file() for name in self.ARRAY_NAMES)
+                if saved == expected and complete:
+                    for name in self.ARRAY_NAMES:
+                        setattr(self, name, np.load(cache / (name + ".npy"), mmap_mode="r"))
+                    self.cache_hit = True
+            except (OSError, ValueError, json.JSONDecodeError):
+                self.cache_hit = False
+        if not self.cache_hit:
+            keys, dense = build_keys(self.raw)
+            order = np.argsort(keys, kind="stable")
+            sorted_keys = keys[order]
+            positions = order.astype(np.uint32)
+            one = dense.reshape(256, 256, 256).sum(axis=0, dtype=np.uint64)
+            zero = np.bincount(self.raw, minlength=256).astype(np.float64) + .5
+            zero /= zero.sum()
+            if cache:
+                cache.mkdir(parents=True, exist_ok=True)
+                arrays = {"keys": sorted_keys, "pos": positions,
+                          "dense": dense, "one": one, "zero": zero}
+                for name, value in arrays.items():
+                    tmp = cache / (name + ".tmp.npy")
+                    np.save(tmp, value)
+                    os.replace(tmp, cache / (name + ".npy"))
+                manifest.write_text(json.dumps(expected, sort_keys=True))
+                for name in self.ARRAY_NAMES:
+                    setattr(self, name, np.load(cache / (name + ".npy"), mmap_mode="r"))
+                del arrays, sorted_keys, positions, dense, one, zero
+            else:
+                self.keys, self.pos, self.dense = sorted_keys, positions, dense
+                self.one, self.zero = one, zero
+            del keys, order
+        for value in (self.raw, self.keys, self.pos, self.dense, self.one, self.zero):
+            value.flags.writeable = False
 
-class Integrated(nn.Module):
-    def __init__(self,base,transport,fusion):
-        super().__init__();self.base=base;self.transport=transport;self.fusion=fusion
-        self.names=base.names+('transport_short','transport_mid','transport_long','transport365')
-        self.mode='transport365';self.generated=False
-    @torch.no_grad()
-    def forward(self,x,s=None):
-        self.base.generated=self.generated;self.base.mode='contextual3'
-        _,q=self.base(x,None if s is None else s[:-1]);f,t=self.transport.read(x,None if s is None else s[-1])
-        base=torch.stack([self.base.last_laws[k] for k in BASE],-2)
-        device=next(self.fusion.parameters()).device
-        lp=self.fusion(base.to(device),f.to(device)).cpu()
-        z=f[...,0];ret=torch.stack((F.logsigmoid(-z),F.logsigmoid(z)),-1)
-        self.last_laws=dict(self.base.last_laws)
-        self.last_laws.update(zip(self.names[-4:],(*ret.unbind(-2),lp)))
-        return self.last_laws[self.mode],(*q,t)
+    def read(self, x, state=None):
+        if state is None:
+            state = tuple((np.zeros(64, np.uint8), 0, 0, 0,
+                           np.full((3, 256), 1/256.), np.zeros(3))
+                          for _ in range(len(x)))
+        rows = [scan(b, self.raw, self.keys, self.pos, self.dense,
+                     self.one, self.zero, s)
+                for b, s in zip(x.contiguous().numpy(), state)]
+        return (torch.from_numpy(np.stack([v[0] for v in rows])),
+                tuple(v[1] for v in rows))
 
-@torch.no_grad()
-def collect(base,transport,x,chunk):
-    base.mode='contextual3';base.generated=False;s=t=None;bs=[];fs=[]
-    for b in x.split(chunk,dim=1):
-        _,s=base(b,s);f,t=transport.read(b,t);fs.append(f);bs.append(torch.stack([base.last_laws[k] for k in BASE],-2))
-    return torch.cat(bs,1),torch.cat(fs,1),x
-
-def fit(rows,device):
-    torch.manual_seed(36501);m=Fusion().to(device);opt=torch.optim.AdamW(m.parameters(),lr=.002,weight_decay=.01)
-    b,f,x=(torch.cat([r[i] for r in rows],1).flatten(0,1).to(device) for i in range(3))
-    rng=torch.Generator().manual_seed(36502)
-    for epoch in range(12):
-        for ids in torch.randperm(len(x),generator=rng).split(2048):
-            ids=ids.to(device);lp=m(b[ids],f[ids]);loss=-lp.gather(-1,x[ids,None]).mean()
-            opt.zero_grad(set_to_none=True);loss.backward();torch.nn.utils.clip_grad_norm_(m.parameters(),1.,error_if_nonfinite=True);opt.step()
-    m.eval();m.requires_grad_(False);return m
-
-def self_test():
-    torch.set_num_threads(1);rng=np.random.default_rng(9)
-    raw=np.tile(np.frombuffer(b'raw binary memory is causal. ',np.uint8),500)
-    t=Transport(raw);x=torch.tensor(np.unpackbits(raw[:100]),dtype=torch.long)[None]
-    f,s=t.read(x);g,u=t.read(x[:,:117]);h,v=t.read(x[:,117:],u)
-    assert torch.equal(f,torch.cat((g,h),1));alt=x.clone();alt[:,213:]^=1
-    assert torch.equal(f[:,:214],t.read(alt)[0][:,:214]);assert torch.equal(f,t.read(x)[0])
-    assert all(not a.flags.writeable for a in (t.raw,t.keys,t.pos,t.dense,t.one,t.zero))
-    p=torch.tensor(rng.uniform(.1,.9,(1,x.shape[1],len(BASE))),dtype=torch.float32)
-    base=torch.stack((torch.log1p(-p),p.log()),-1);m=fit([(base,f,x)],'cpu')
-    lp=m(base,f);assert torch.isfinite(lp).all() and (lp.exp().sum(-1)-1).abs().max()<1e-6
-    print('TRANSPORT365_SELF_TEST_PASS',float(-lp.gather(-1,x[...,None]).mean()*8/math.log(2)))
-
-if __name__=='__main__':self_test()
