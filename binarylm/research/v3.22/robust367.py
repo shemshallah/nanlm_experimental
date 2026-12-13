@@ -153,34 +153,44 @@ if __name__ == "__main__":
     if p.parse_args().self_test:
         operator_check()
 
-class RobustExtendedEvidence(ExtendedEvidence):
-    """v3.67 prequential router over native and outer evidence laws."""
-    names = ExtendedEvidence.names + ("robust367",)
-    router_experts = ("native", "contextual5", "calibrated_small",
-                      "calibrated_large", "contextual3")
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+class RobustEvidence(torch.nn.Module):
+    """Wrap any v3.63/v3.65 evidence stack without changing its experts."""
+    def __init__(self, base):
+        super().__init__()
+        self.base = base
+        self.names = tuple(base.names) + ("robust367",)
         self.mode = "robust367"
+        self.generated = False
+        self.last_laws = {}
         self.last_router = None
 
     @torch.no_grad()
     def forward(self, x, s=None):
-        from robust367 import route
-        base_state = None if s is None else s[:5]
-        router_state = None if s is None or len(s) < 6 else s[5]
+        base_state, router_state = (None, None) if s is None else s
         requested = self.mode
-        self.mode = requested if requested in ExtendedEvidence.names else "contextual3"
-        try:
-            selected, new_base = super().forward(x, base_state)
-        finally:
-            self.mode = requested
-        available = [k for k in self.router_experts if k in self.last_laws]
-        available += [k for k in self.last_laws if k.startswith("transport")]
-        laws = torch.stack([self.last_laws[k] for k in available], -2)
-        fused, new_router, diag = route(laws, x, router_state,
-                                        trusted=not self.generated)
+        self.base.generated = self.generated
+        # Integrated transport sets its own underlying base to contextual3.
+        if hasattr(self.base, "mode") and not hasattr(self.base, "transport"):
+            self.base.mode = "contextual3"
+        _, next_base = self.base(x, base_state)
+        laws = dict(self.base.last_laws)
+        keys = [k for k in self.base.names if k in laws]
+        if not keys:
+            raise RuntimeError("no expert laws were published by evidence stack")
+        stacked = torch.stack([laws[k] for k in keys], dim=-2)
+        fused, next_router, diag = route(
+            stacked, x, router_state, trusted=not self.generated)
+        self.last_laws = dict(laws)
         self.last_laws["robust367"] = fused
-        self.last_router = dict(experts=available, **diag)
-        result = fused if requested == "robust367" else selected
-        return result, (*new_base, new_router)
+        self.last_router = {"experts": keys, **diag}
+        if requested == "robust367":
+            selected = fused
+        elif requested in laws:
+            selected = laws[requested]
+        else:
+            raise KeyError("unknown evidence mode: " + str(requested))
+        return selected, (next_base, next_router)
+
+
+# Backward-compatible name for callers using the original adapter.
+RobustExtendedEvidence = RobustEvidence
