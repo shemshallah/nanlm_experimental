@@ -249,7 +249,8 @@ def main():
     prompts=(("The meaning of ",34501),("There was a time when ",34502),("The history of ",34903),("In the beginning, ",34904),
              ("A man walked ",35605),("The world is ",35606),("One day, ",35607),("I would like ",35608))
     if a.samples:
-        for mode in ("native","calibrated_small","calibrated_large","contextual3","transport365","robust367","symbiotic369"): 
+        modes=("symbiotic370",) if a.symbiotic_only else ("native","calibrated_small","calibrated_large","contextual3","transport365","robust367","symbiotic370")
+        for mode in modes:
             model.mode=mode;generation[mode]=[sample(model,prompt,seed) for prompt,seed in prompts[:a.samples]]
             print("GENERATION",mode,json.dumps(generation[mode]),flush=True)
     assert fingerprint(trunk.state_dict())==original
