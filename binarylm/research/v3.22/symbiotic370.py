@@ -297,7 +297,7 @@ def operator_check():
     right, sr = wrapped(bits[:, 113:], sl)
     assert torch.allclose(whole, torch.cat((left, right), 1), atol=1e-7, rtol=0)
     assert sw[0] == 1 and sr[0] == 2
-    assert np.array_equal(sw[-1], sr[-1]) is False or sw[-1].shape == sr[-1].shape
+    assert np.allclose(sw[-1], sr[-1]), "chunked innovation state differs"
     wrapped.generated = True
     _, frozen_state = wrapped(bits[:, :64], sw)
     assert np.array_equal(sw[-1], frozen_state[-1]), "generation changed symbiotic innovation memory"
