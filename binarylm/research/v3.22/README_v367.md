@@ -8,14 +8,14 @@ The old contextual/global selectors choose among predictors using
 their existing online evidence. v3.67 adds a second arbitration layer:
 
 - Global expert skill is updated from proper log score, relative to the
-  contemporaneous expert mean, with a 0.985 decay for faster shift response.
+  contemporaneous expert mean, with a promoted 0.97 decay for faster shift response and temperature 0.7 for sharper evidence weighting.
 - Cold start favors contextual3, then native/calibrated-large; transport
   experts must earn additional weight from observed prequential performance.
 - Context skill is tracked for the preceding 8-bit context, with
   shrinkage until enough observations exist.
 - Reliability is updated only AFTER the current bit has been predicted.
 - A small nonzero weight floor prevents total expert lockout.
-- The router freezes during generation and whenever `trusted=False`.
+- The router freezes during generation and whenever `trusted=False`. Promoted defaults are `temperature=0.7` and `decay=0.97`; explicit function arguments remain available for controlled ablations.
 - The fused output is a probability mixture, not an unnormalized vote.
 
 The runner builds the actual `Transport` index from WikiText training bytes, excluding the separate fusion-calibration span, trains the v3.65 `Fusion` on that train-only span, and exposes `transport_short`, `transport_mid`, `transport_long`, and `transport365` as separate router experts. The router also sees the native, adaptive, contextual, dictionary, and calibrated laws. No validation bytes are used to build or fit the transport system.
