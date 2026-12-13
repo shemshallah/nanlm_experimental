@@ -97,7 +97,7 @@ def main():
     p.add_argument("--device",choices=("cpu","cuda"),default="cuda")
     p.add_argument("--lineage",choices=("control","recovery"),default="recovery")
     p.add_argument("--primes");p.add_argument("--delta62");p.add_argument("--delta63")
-    p.add_argument("--adapted-in");p.add_argument("--adapted-out")
+    p.add_argument("--adapted-in");p.add_argument("--adapted-out");p.add_argument("--expected-weights-hash")
     p.add_argument("--chunk",type=int,default=256);p.add_argument("--eval-bits",type=int,default=65536)
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
@@ -125,7 +125,7 @@ def main():
     else:
         parent,interfaces=adapted_parent(a);ref_parent=None
     trunk=parent.residual.trunk
-    original=fingerprint(trunk.state_dict())
+    original=fingerprint(trunk.state_dict())\n    if a.expected_weights_hash:\n        assert original.startswith(a.expected_weights_hash),("native checkpoint hash mismatch",original,a.expected_weights_hash)
     cpu_ref,cpu_checks=native_verify(trunk,probe)
     trunk.to(a.device)
     device_ref,device_checks=native_verify(trunk,probe.to(a.device))
@@ -204,7 +204,7 @@ def main():
     assert fingerprint(trunk.state_dict())==original
     assert tuple(evidence_hash(v) for v in primes)==prime_hashes
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
-    report=dict(version="3.67",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,
+    report=dict(version="3.67",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
         calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
         router_diagnostics=model.last_router,transport_experts=list(BASE),gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
