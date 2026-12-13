@@ -246,7 +246,8 @@ def main():
                                  "mean_corruption_probability":rd.get("mean_corruption_probability"),
                                  "final_corruption_probability":rd.get("final_corruption_probability"),
                                  "entry_trace":rd.get("entry_trace"),
-                                 "recovery_trace":rd.get("recovery_trace")})
+                                 "recovery_trace":rd.get("recovery_trace"),
+                                 "pooling_alpha_mean":float(model.last_pooling.mean()) if getattr(model,"last_pooling",None) is not None else None})
         outer_mean=np.asarray([v["mean_weights"] for v in weight_trace],dtype=np.float64).mean(0).tolist()
         result={"label":label,"offset":off,"bits":a.eval_bits,
                 "bits_per_8bits":8*total/a.eval_bits,
@@ -277,6 +278,7 @@ def main():
     report=dict(version=("3.72" if a.observer372 else "3.71"),device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,three_way_fusion=("symbiotic370_transport_primary_log_opinion_pool_with_bidirectional_observer" if a.observer372 else "symbiotic370_transport_primary_log_opinion_pool_with_prequential_outer_router"),symbiotic_calibration_bits=int(symbiotic_bits.numel()),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
         calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
+        inner_fusion_version="3.73",pooling_alpha_mean=float(model.last_pooling.mean()) if getattr(model,"last_pooling",None) is not None else None,
         router_diagnostics=model.last_router,inner_router_diagnostics=model.last_inner_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),symbiotic_calibration_mean_weights=calibration_weights.tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
         cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated() if a.device=="cuda" else None)
