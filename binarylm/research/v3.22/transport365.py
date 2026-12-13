@@ -3,6 +3,10 @@ Raw bytes are groups of eight bits, not learned or external text tokens.
 Every returned binary law is emitted before the corresponding bit is read.
 """
 import math
+import json
+import os
+import tempfile
+from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
@@ -12,22 +16,30 @@ from numba import njit
 BASE=('native','adaptive','contextual5','calibrated_small','calibrated_large','global3','contextual3')
 NEX=3
 
+INDEX_DTYPE = np.dtype([("key", np.uint64), ("pos", np.uint32)])
+
 @njit(cache=True)
-def build_keys(raw):
-    keys=np.empty(len(raw)-8,np.uint64)
-    dense=np.zeros((65536,256),np.uint32)
-    code=np.uint64(0)
+def build_index(raw):
+    # One 12-byte record per 8-byte history: reversed key + raw position.
+    # Sorting records in place removes the old argsort permutation and the
+    # second full sorted-key copy while retaining exact long-context weights.
+    records = np.empty(len(raw)-8, dtype=INDEX_DTYPE)
+    dense = np.zeros((65536,256), np.uint32)
+    code = np.uint64(0)
     for i in range(len(raw)):
-        y=raw[i]
-        if i>=2: dense[int(code & np.uint64(65535)),y]+=1
-        if i>=8: keys[i-8]=code
-        code=(code<<np.uint64(8))|np.uint64(y)
-    for i in range(len(keys)):
-        v=keys[i]; w=np.uint64(0)
-        for j in range(8):
-            w=(w<<np.uint64(8))|(v&np.uint64(255));v>>=np.uint64(8)
-        keys[i]=w
-    return keys,dense
+        y = raw[i]
+        if i >= 2:
+            dense[int(code & np.uint64(65535)), y] += 1
+        if i >= 8:
+            v = code
+            w = np.uint64(0)
+            for j in range(8):
+                w = (w << np.uint64(8)) | (v & np.uint64(255))
+                v >>= np.uint64(8)
+            records[i-8]["key"] = w
+            records[i-8]["pos"] = np.uint32(i-8)
+        code = (code << np.uint64(8)) | np.uint64(y)
+    return records, dense
 
 @njit(cache=True)
 def interval(keys,key,n):
@@ -91,16 +103,60 @@ def scan(x,raw,keys,pos,dense,one,zero,old):
     return f,(hist,used,phase,prefix,dist,support)
 
 class Transport:
-    def __init__(self,raw):
-        self.raw=np.ascontiguousarray(raw,dtype=np.uint8);assert 8<len(self.raw)<2**32
-        keys,self.dense=build_keys(self.raw)
-        order=np.argsort(keys,kind='stable');self.keys=keys[order];self.pos=order.astype(np.uint32)
-        self.one=self.dense.reshape(256,256,256).sum(axis=0,dtype=np.uint64)
-        self.zero=np.bincount(self.raw,minlength=256).astype(np.float64)+.5;self.zero/=self.zero.sum()
-        for a in (self.raw,self.keys,self.pos,self.dense,self.one,self.zero):a.flags.writeable=False
+    """Stable-order sorted transport index with persistent read-only mmap cache."""
+    ARRAY_NAMES = ("records", "dense", "one", "zero")
+    FORMAT = 3
+
+    def __init__(self, raw, cache_dir=None, cache_key=None):
+        self.raw = np.ascontiguousarray(raw, dtype=np.uint8)
+        assert 8 < len(self.raw) < 2**32
+        self.cache_hit = False
+        cache = Path(cache_dir) if cache_dir else None
+        manifest = cache / "manifest.json" if cache else None
+        expected = {"format": self.FORMAT, "cache_key": cache_key,
+                    "raw_bytes": int(len(self.raw))}
+        if cache and manifest.exists():
+            try:
+                saved = json.loads(manifest.read_text())
+                complete = all((cache / (name + ".npy")).is_file()
+                               for name in self.ARRAY_NAMES)
+                if saved == expected and complete:
+                    for name in self.ARRAY_NAMES:
+                        setattr(self, name, np.load(cache / (name + ".npy"), mmap_mode="r"))
+                    self.cache_hit = True
+            except (OSError, ValueError, json.JSONDecodeError):
+                self.cache_hit = False
+        if not self.cache_hit:
+            records, dense = build_index(self.raw)
+            # Position is the stable tie-break, preserving original corpus order.
+            records.sort(order=("key", "pos"), kind="quicksort")
+            one = dense.reshape(256,256,256).sum(axis=0,dtype=np.uint64)
+            zero = np.bincount(self.raw,minlength=256).astype(np.float64)+.5
+            zero /= zero.sum()
+            if cache:
+                cache.mkdir(parents=True,exist_ok=True)
+                arrays={"records":records,"dense":dense,"one":one,"zero":zero}
+                for name,value in arrays.items():
+                    tmp=cache/(name+".tmp.npy")
+                    np.save(tmp,value)
+                    os.replace(tmp,cache/(name+".npy"))
+                manifest.write_text(json.dumps(expected,sort_keys=True))
+                for name in self.ARRAY_NAMES:
+                    setattr(self,name,np.load(cache/(name+".npy"),mmap_mode="r"))
+                del arrays,records,dense,one,zero
+            else:
+                self.records,self.dense=records,dense
+                self.one,self.zero=one,zero
+        self.keys = self.records["key"]
+        self.pos = self.records["pos"]
+        for value in (self.raw,self.records,self.keys,self.pos,self.dense,self.one,self.zero):
+            value.flags.writeable=False
+
     def read(self,x,state=None):
-        if state is None:state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
-        rows=[scan(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s) for b,s in zip(x.contiguous().numpy(),state)]
+        if state is None:
+            state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
+        rows=[scan(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s)
+              for b,s in zip(x.contiguous().numpy(),state)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
 
 class Fusion(nn.Module):
@@ -126,6 +182,8 @@ class Integrated(nn.Module):
     def forward(self,x,s=None):
         self.base.generated=self.generated;self.base.mode='contextual3'
         _,q=self.base(x,None if s is None else s[:-1]);f,t=self.transport.read(x,None if s is None else s[-1])
+        # Prediction-time retrieval support/coverage features for outer arbitration.
+        self.last_transport_features=f
         base=torch.stack([self.base.last_laws[k] for k in BASE],-2)
         device=next(self.fusion.parameters()).device
         lp=self.fusion(base.to(device),f.to(device)).cpu()
@@ -159,6 +217,12 @@ def self_test():
     assert torch.equal(f,torch.cat((g,h),1));alt=x.clone();alt[:,213:]^=1
     assert torch.equal(f[:,:214],t.read(alt)[0][:,:214]);assert torch.equal(f,t.read(x)[0])
     assert all(not a.flags.writeable for a in (t.raw,t.keys,t.pos,t.dense,t.one,t.zero))
+    with tempfile.TemporaryDirectory() as cache:
+        first=Transport(raw,cache_dir=cache,cache_key="cache-self-test")
+        second=Transport(raw,cache_dir=cache,cache_key="cache-self-test")
+        assert not first.cache_hit and second.cache_hit
+        cached_law,_=second.read(x)
+        assert torch.equal(f,cached_law)
     p=torch.tensor(rng.uniform(.1,.9,(1,x.shape[1],len(BASE))),dtype=torch.float32)
     base=torch.stack((torch.log1p(-p),p.log()),-1);m=fit([(base,f,x)],'cpu')
     lp=m(base,f);assert torch.isfinite(lp).all() and (lp.exp().sum(-1)-1).abs().max()<1e-6
