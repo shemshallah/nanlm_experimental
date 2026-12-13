@@ -270,6 +270,10 @@ def operator_check():
     def panel_bpb(law, lo, hi):
         return float(-law[:, lo:hi].gather(-1, y[:, lo:hi, None]).sum()
                      * (8.0 / ((hi - lo) * b)) / math.log(2.0))
+    q_trace = np.asarray(dw["corruption_probability_trace"], dtype=np.float64)
+    transition_q = {"clean": float(q_trace[:384].mean()),
+                    "corrupt": float(q_trace[384:768].mean()),
+                    "recovered_clean": float(q_trace[768:].mean())}
     transition_bpb = {
         "observer372": {"clean": panel_bpb(whole, 0, 384),
                         "corrupt": panel_bpb(whole, 384, 768),
@@ -281,13 +285,13 @@ def operator_check():
     # The observer must not trade away the v3.71 noisy advantage on this
     # controlled transition while preserving clean and recovery performance.
     for phase in ("clean", "corrupt", "recovered_clean"):
-        assert transition_bpb["observer372"][phase] <= transition_bpb["v371_t03"][phase] + 0.10, transition_bpb
+        assert transition_bpb["observer372"][phase] <= transition_bpb["v371_t03"][phase] + 0.10, (transition_bpb, transition_q)
     # Entry and recovery traces both respond; the latter is independent.
     assert dw["entry_trace"][0] > 0.0 and dw["recovery_trace"][0] > 0.0
     assert dw["mean_weights"][1] > .02
     # Normalized output and finite state.
     assert np.isfinite(sw["q"]).all() and np.isfinite(sw["enter"]).all()
-    print("SYMBIOTIC372_BIDIRECTIONAL_OBSERVER_PASS", dw, {"clean_q": clean_state["q"].tolist(), "corrupt_q": corrupt_state["q"].tolist(), "recovered_q": recovered_state["q"].tolist(), "alternating_q": alt_q, "unseen_integrity_q": unseen_state["q"].tolist(), "transition_bpb": transition_bpb, "v371_t03_weights": baseline_diag["mean_weights"]}, flush=True)
+    print("SYMBIOTIC372_BIDIRECTIONAL_OBSERVER_PASS", dw, {"clean_q": clean_state["q"].tolist(), "corrupt_q": corrupt_state["q"].tolist(), "recovered_q": recovered_state["q"].tolist(), "alternating_q": alt_q, "unseen_integrity_q": unseen_state["q"].tolist(), "transition_bpb": transition_bpb, "transition_q": transition_q, "v371_t03_weights": baseline_diag["mean_weights"]}, flush=True)
     return True
 
 
