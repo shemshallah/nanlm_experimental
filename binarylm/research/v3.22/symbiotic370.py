@@ -349,6 +349,20 @@ def operator_check():
     assert torch.allclose(out.exp().sum(-1), torch.ones(b, t), atol=2e-6)
     assert torch.allclose(weights.sum(-1), torch.ones(b, t), atol=2e-6)
     assert (weights >= model.weight_floor - 1e-7).all()
+    # Zero-init correction must preserve the established pool exactly;
+    # once enabled it must alter log-odds and remain bounded.
+    base_features = fusion_features(laws, features)
+    _, base_alpha = model.weights(base_features, return_alpha=True)
+    uncorrected = model.pool(laws, weights, base_alpha)
+    assert torch.allclose(out, uncorrected, atol=1e-7, rtol=0)
+    with torch.no_grad():
+        model.innovation_corrector[-1].bias.fill_(0.75)
+    corrected = model(laws, features)
+    delta = model.last_correction
+    assert torch.all(delta > 0) and torch.all(delta <= 2.0)
+    assert not torch.allclose(corrected, uncorrected)
+    with torch.no_grad():
+        model.innovation_corrector[-1].bias.zero_()
     # Every expert must have a nonzero contribution and change the output.
     baseline = out.clone()
     for i in range(3):
