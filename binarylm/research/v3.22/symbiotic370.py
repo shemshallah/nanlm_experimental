@@ -200,7 +200,11 @@ def collect_calibration(model, bits: torch.Tensor, chunk: int):
         _, state = model(block, state)
         required = ("native", "contextual3", "transport365")
         laws_rows.append(torch.stack([model.last_laws[k] for k in required], -2).cpu())
-        integrated = getattr(model.base, "base", None)
+        # model is RobustEvidence; its direct base is Integrated, which
+        # owns last_transport_features. Traversing one level further reaches
+        # ExtendedEvidence and silently replaced real retrieval features with
+        # zeros during calibration.
+        integrated = getattr(model, "base", None)
         tf = getattr(integrated, "last_transport_features", None)
         if tf is None:
             tf = torch.zeros((*block.shape, 3, 3), dtype=torch.float32)
@@ -271,6 +275,8 @@ def operator_check():
             self.last_transport_features = None
         def forward(self, x, state=None):
             self.last_transport_features = torch.zeros((*x.shape, 3, 3))
+            self.last_transport_features[..., 0] = 0.4
+            self.last_transport_features[..., 1] = 0.3
     class ProbeRobust(nn.Module):
         def __init__(self):
             super().__init__()
@@ -304,6 +310,9 @@ def operator_check():
     assert np.array_equal(sw[-1], frozen_state[-1]), "generation changed symbiotic innovation memory"
     wrapped.generated = False
     assert "symbiotic370" in wrapped.last_laws
+    calibration_rows = collect_calibration(core, bits[:, :128], chunk=64)
+    assert torch.allclose(calibration_rows[1][..., 0], torch.full_like(calibration_rows[1][..., 0], 0.4))
+    assert torch.allclose(calibration_rows[1][..., 1], torch.full_like(calibration_rows[1][..., 1], 0.3))
     assert torch.allclose(whole.exp().sum(-1), torch.ones_like(bits, dtype=torch.float32), atol=2e-6)
     # Training smoke test: causal rows only, finite gradients, normalized
     # output, and transport remains the largest mean contributor.
