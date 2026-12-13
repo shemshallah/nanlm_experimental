@@ -5,6 +5,7 @@ Every returned binary law is emitted before the corresponding bit is read.
 import math
 import json
 import os
+import tempfile
 from pathlib import Path
 import numpy as np
 import torch
@@ -214,6 +215,12 @@ def self_test():
     assert torch.equal(f,torch.cat((g,h),1));alt=x.clone();alt[:,213:]^=1
     assert torch.equal(f[:,:214],t.read(alt)[0][:,:214]);assert torch.equal(f,t.read(x)[0])
     assert all(not a.flags.writeable for a in (t.raw,t.keys,t.pos,t.dense,t.one,t.zero))
+    with tempfile.TemporaryDirectory() as cache:
+        first=Transport(raw,cache_dir=cache,cache_key="cache-self-test")
+        second=Transport(raw,cache_dir=cache,cache_key="cache-self-test")
+        assert not first.cache_hit and second.cache_hit
+        cached_law,_=second.read(x)
+        assert torch.equal(f,cached_law)
     p=torch.tensor(rng.uniform(.1,.9,(1,x.shape[1],len(BASE))),dtype=torch.float32)
     base=torch.stack((torch.log1p(-p),p.log()),-1);m=fit([(base,f,x)],'cpu')
     lp=m(base,f);assert torch.isfinite(lp).all() and (lp.exp().sum(-1)-1).abs().max()<1e-6
