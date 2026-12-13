@@ -13,6 +13,7 @@ import torch
 from numba import njit
 from extended363 import ExtendedEvidence
 from symbiotic368 import transport_integrity_bias
+from symbiotic370 import integrity_features
 
 
 @njit(cache=True)
