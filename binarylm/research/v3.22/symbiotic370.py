@@ -59,64 +59,77 @@ def temporal_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
 def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
                                     keys: torch.Tensor, state=None,
                                     trusted: bool = True):
-    """Retrieve strict-past expert-regret episodes from similar predictive contexts."""
+    """Chunk-vectorized strict-past retrieval; writes only after target reveal."""
     if laws.ndim != 4 or laws.shape[-2:] != (3, 2):
         raise ValueError("laws must be [batch,time,3,2]")
     b, t = laws.shape[:2]
     if targets.shape != (b, t) or keys.shape != (b, t, 13):
         raise ValueError("associative memory input shape mismatch")
+    device = laws.device
+    dtype = torch.float32
     if state is None:
-        st = {
-            "keys": np.zeros((b, ASSOCIATIVE_SLOTS, 13), dtype=np.float32),
-            "values": np.zeros((b, ASSOCIATIVE_SLOTS, 3), dtype=np.float32),
-            "used": np.zeros((b, ASSOCIATIVE_SLOTS), dtype=np.float32),
-            "cursor": np.zeros(b, dtype=np.int64),
-        }
+        old_keys = torch.zeros((b, ASSOCIATIVE_SLOTS, 13), device=device, dtype=dtype)
+        old_values = torch.zeros((b, ASSOCIATIVE_SLOTS, 3), device=device, dtype=dtype)
+        old_used = torch.zeros((b, ASSOCIATIVE_SLOTS), device=device, dtype=torch.bool)
+        cursor = torch.zeros((b,), device=device, dtype=torch.long)
     else:
-        st = {k: np.asarray(v).copy() for k, v in state.items()}
+        old_keys = torch.as_tensor(state["keys"], device=device, dtype=dtype)
+        old_values = torch.as_tensor(state["values"], device=device, dtype=dtype)
+        old_used = torch.as_tensor(state["used"], device=device).bool()
+        cursor = torch.as_tensor(state["cursor"], device=device, dtype=torch.long)
     expected = {"keys": (b, ASSOCIATIVE_SLOTS, 13),
                 "values": (b, ASSOCIATIVE_SLOTS, 3),
                 "used": (b, ASSOCIATIVE_SLOTS), "cursor": (b,)}
     for name, shape in expected.items():
-        if name not in st or st[name].shape != shape:
+        value = {"keys": old_keys, "values": old_values,
+                 "used": old_used, "cursor": cursor}[name]
+        if tuple(value.shape) != shape:
             raise ValueError("associative memory state mismatch: " + name)
-    lp = laws.detach().float().cpu().numpy()
-    kk = keys.detach().float().cpu().numpy()
-    yy = targets.detach().cpu().numpy().astype(np.int64, copy=False)
-    out = np.zeros((b, t, ASSOCIATIVE_FEATURES), dtype=np.float32)
-    for i in range(t):
-        for j in range(b):
-            occupied = st["used"][j] > 0
-            if occupied.any():
-                q = kk[j, i]
-                qn = q / max(1e-6, float(np.linalg.norm(q)))
-                sim = st["keys"][j] @ qn
-                sim = np.where(occupied, sim, -2.0)
-                take = np.argsort(sim)[-4:]
-                chosen = take[occupied[take]]
-                if len(chosen):
-                    logits = (sim[chosen] - 1.0) / 0.12
-                    logits -= logits.max()
-                    weights = np.exp(logits)
-                    weights /= max(1e-12, weights.sum())
-                    out[j, i, :3] = weights @ st["values"][j, chosen]
-                    confidence = 1.0 / (1.0 + math.exp(-10.0 * (float(sim[chosen].max()) - 0.55)))
-                    out[j, i, 3] = confidence * min(1.0, len(chosen) / 4.0)
-            # Generation reads the memory but never changes it.
-            if trusted:
-                losses = np.asarray([
-                    -lp[j, i, k, int(yy[j, i])] / math.log(2.0)
-                    for k in range(3)
-                ], dtype=np.float32)
-                regret = np.clip(losses - losses.mean(), -4.0, 4.0) / 4.0
-                slot = int(st["cursor"][j] % ASSOCIATIVE_SLOTS)
-                st["keys"][j, slot] = qn if occupied.any() else (
-                    kk[j, i] / max(1e-6, float(np.linalg.norm(kk[j, i]))))
-                st["values"][j, slot] = regret
-                st["used"][j, slot] = 1.0
-                st["cursor"][j] += 1
-    return torch.from_numpy(out).to(laws.device), st
 
+    # All queries are evaluated in one batched similarity operation.  The
+    # lower-triangular mask makes current-chunk episodes strictly past-only.
+    q = torch.nn.functional.normalize(keys.detach().float(), dim=-1, eps=1e-6)
+    prior_k = torch.nn.functional.normalize(old_keys, dim=-1, eps=1e-6)
+    candidate_keys = torch.cat((prior_k, q), dim=1)
+    lp = laws.detach().float()
+    yy = targets.detach().long()
+    losses = -lp.gather(-1, yy[..., None, None].expand(b, t, 3, 1)).squeeze(-1) / math.log(2.0)
+    regret = ((losses - losses.mean(-1, keepdim=True)).clamp(-4.0, 4.0) / 4.0)
+    candidate_values = torch.cat((old_values, regret), dim=1)
+
+    sims = torch.bmm(q, candidate_keys.transpose(1, 2))
+    past_in_chunk = torch.arange(t, device=device)[None, :] < torch.arange(t, device=device)[:, None]
+    valid = torch.cat((old_used[:, None, :].expand(b, t, ASSOCIATIVE_SLOTS),
+                       past_in_chunk[None, :, :].expand(b, t, t)), dim=-1)
+    masked_sims = sims.masked_fill(~valid, -2.0)
+    top_sims, top_idx = torch.topk(masked_sims, k=4, dim=-1)
+    top_valid = top_sims > -1.5
+    logits = ((top_sims - 1.0) / 0.12).masked_fill(~top_valid, -1e4)
+    weights = torch.softmax(logits, dim=-1) * top_valid.to(dtype)
+    weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
+    selected = candidate_values[:, None, :, :].expand(b, t, ASSOCIATIVE_SLOTS + t, 3)
+    retrieved = selected.gather(2, top_idx[..., None].expand(b, t, 4, 3))
+    out = torch.zeros((b, t, ASSOCIATIVE_FEATURES), device=device, dtype=dtype)
+    out[..., :3] = (weights[..., None] * retrieved).sum(2)
+    max_sim = top_sims[..., 0]
+    confidence = torch.sigmoid(10.0 * (max_sim - 0.55))
+    out[..., 3] = confidence * top_valid.any(-1).to(dtype)
+
+    if trusted:
+        # Ring-buffer update is chunk-parallel and occurs only after retrieval.
+        next_keys = old_keys.clone()
+        next_values = old_values.clone()
+        next_used = old_used.clone()
+        slots = (cursor[:, None] + torch.arange(t, device=device)[None, :]) % ASSOCIATIVE_SLOTS
+        next_keys.scatter_(1, slots[..., None].expand(b, t, 13), q)
+        next_values.scatter_(1, slots[..., None].expand(b, t, 3), regret)
+        next_used.scatter_(1, slots, torch.ones((b, t), device=device, dtype=torch.bool))
+        next_cursor = cursor + t
+    else:
+        next_keys, next_values, next_used, next_cursor = old_keys, old_values, old_used, cursor
+    next_state = {"keys": next_keys, "values": next_values,
+                  "used": next_used, "cursor": next_cursor}
+    return out, next_state
 
 def fusion_features(laws: torch.Tensor, transport_features: torch.Tensor) -> torch.Tensor:
     """Build per-position features from [B,T,3,2] laws and [B,T,3,3] retrieval."""
