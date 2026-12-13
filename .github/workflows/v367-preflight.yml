@@ -1,5 +1,9 @@
 name: v3.68 symbiotic T4 preflight
 
+concurrency:
+  group: v368-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [research/robust-evidence-router367-t4, research/nanlm-symbiotic368]
@@ -24,7 +28,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install numpy numba
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - name: Compile every v3.67 entry point
+      - name: Compile every v3.68 entry point
         working-directory: binarylm/research/v3.22
         run: |
           python -m py_compile robust367.py transport365.py gpu367.py symbiotic368.py
