@@ -192,7 +192,7 @@ def main():
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
     report=dict(version="3.67",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
-        calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
+        calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,\n        router_diagnostics=model.last_router,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
         cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated() if a.device=="cuda" else None)
     Path(a.out).parent.mkdir(parents=True,exist_ok=True);Path(a.out).write_text(json.dumps(report,indent=2,allow_nan=False))
