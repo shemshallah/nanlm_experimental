@@ -30,3 +30,39 @@ Use the exact same parent, residual, posterior, train, valid, cache, scale, chun
 ## Transition benchmark
 
 Operator tests cover causal prefix invariance, chunk-split parity, normalized laws, independent entry/recovery traces, explicit corruption-entry and clean-recovery probability movement, a v3.71 temperature-0.3 control invocation, and generation freeze. Full acceptance additionally requires paired clean→corrupt, corrupt→clean, round-trip, alternating-regime, and unseen-corruption evaluations against v3.71 at temperature 0.3, with per-window BPB and state traces. No performance claim is made until those tests run on the real evidence stack.
+
+## v3.73 — in-place symbiotic fusion evolution
+
+v3.73 modifies the existing v3.70 inner fusion used by v3.71/v3.72. It is
+not a new native model, a replacement student, or a separate checkpoint
+lineage. The gated native trunk, contextual3 and transport365 laws, retrieval
+index, and native checkpoint remain the same.
+
+- **Multi-horizon innovation memory:** three exponential timescales (0.80,
+  0.97, 0.995) track each expert's relative predictive loss and common
+  surprise. The feature at position t is formed before revealing target t;
+  the target updates memory only for t+1.
+- **Dual-geometry pooling:** a learned per-position coefficient blends the
+  existing geometric/logarithmic opinion pool with an arithmetic probability
+  mixture. Geometric pooling preserves sharp consensus; arithmetic pooling
+  reduces brittleness when one expert becomes confidently wrong.
+- **Causal state:** the compact innovation memory is appended to the existing
+  evidence-state tuple. It is chunk-continuous and frozen during generation.
+- **Calibration:** the expanded fusion gate is fit on the same reserved
+  training-only causal calibration rows. No validation/test labels enter it.
+- **Diagnostics:** the runner records the learned geometric-pooling
+  coefficient by evaluation chunk and in the final report.
+
+The promoted v3.71 outer-router temperature is 0.025. This remains the
+reference setting; the v3.73 inner-fusion change must be evaluated against it
+with the exact same checkpoint fingerprint, cache, segment, and corruption
+seed.
+
+### v3.73 CPU acceptance
+
+Run the complete workflow preflight. Required checks include syntax,
+normalization, causal prefix invariance, chunk-split state parity, generation
+freeze, finite calibration gradients, and existing v3.67–v3.72 operator tests.
+A passing isolated operator test is not a performance result. Do not promote
+v3.73 until the paired 50M T4 clean/noise/recovery evaluation establishes
+improvement over the 0.025 reference.
