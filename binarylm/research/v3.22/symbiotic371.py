@@ -12,7 +12,7 @@ from robust367 import route
 
 class RobustSymbioticPredictor(torch.nn.Module):
     """Wrap v3.70 without altering its three-way learned fusion or base state."""
-    def __init__(self, base, decay=0.97, temperature=0.7, floor=0.01):
+    def __init__(self, base, decay=0.97, temperature=0.025, floor=0.01):
         super().__init__()
         self.base = base
         self.decay = float(decay)
