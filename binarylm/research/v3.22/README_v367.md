@@ -68,7 +68,7 @@ python -u gpu367.py --device cuda --scale 50 \
   --valid /content/drive/MyDrive/NaNLM_colab/data/wiki.valid.raw \
   --out /content/drive/MyDrive/NaNLM_colab/ckpt/gpu367_s50_report.json \
   --adapted-out /content/drive/MyDrive/NaNLM_colab/ckpt/gpu367_s50_evidence.pt \
-  --device cuda --scale 50 --chunk 256 --eval-bits 65536 --all-panels
+  --chunk 256 --eval-bits 65536 --all-panels
 ```
 
 The runner is read-only with respect to the parent weights. It reacquires
