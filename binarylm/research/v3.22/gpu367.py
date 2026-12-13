@@ -240,8 +240,13 @@ def main():
             total += float(-lp.gather(-1,block[...,None]).sum()/math.log(2))
             right=lp.argmax(-1)==block
             correct += int(right.sum());all8 += int(right.reshape(-1,8).all(-1).sum())
+            rd=model.last_router
             weight_trace.append({"start":i,"end":i+block.shape[1],
-                                 "mean_weights":model.last_router["mean_weights"]})
+                                 "mean_weights":rd["mean_weights"],
+                                 "mean_corruption_probability":rd.get("mean_corruption_probability"),
+                                 "final_corruption_probability":rd.get("final_corruption_probability"),
+                                 "entry_trace":rd.get("entry_trace"),
+                                 "recovery_trace":rd.get("recovery_trace")})
         outer_mean=np.asarray([v["mean_weights"] for v in weight_trace],dtype=np.float64).mean(0).tolist()
         result={"label":label,"offset":off,"bits":a.eval_bits,
                 "bits_per_8bits":8*total/a.eval_bits,
