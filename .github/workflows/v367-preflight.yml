@@ -1,4 +1,4 @@
-name: v3.67 T4 preflight
+name: v3.68 symbiotic T4 preflight
 
 on:
   push:
@@ -31,6 +31,9 @@ jobs:
       - name: Test causal robust router
         working-directory: binarylm/research/v3.22
         run: python -u robust367.py --self-test
+      - name: Test symbiotic transport integrity gate
+        working-directory: binarylm/research/v3.22
+        run: python -u symbiotic368.py
       - name: Test transport365 operator and fusion
         working-directory: binarylm/research/v3.22
         run: python -u transport365.py
