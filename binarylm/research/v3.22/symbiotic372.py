@@ -30,6 +30,13 @@ def _initial(batch):
     }
 
 
+def _wrapped_transport_features(outer):
+    """Reach the ExtendedEvidence feature cache through the v3.71/v3.70 wrappers."""
+    robust = getattr(getattr(getattr(outer, "base", None), "base", None), "base", None)
+    extended = getattr(robust, "base", None)
+    return getattr(extended, "last_transport_features", None)
+
+
 def observer_route(sym, ctx, targets, transport_features=None, state=None,
                    trusted=True, entry_decay=0.82, exit_decay=0.88,
                    entry_gain=1.35, exit_gain=1.10, threshold=1.15,
@@ -142,8 +149,7 @@ class BidirectionalObserverPredictor(torch.nn.Module):
         laws = dict(self.base.last_laws)
         if "symbiotic370" not in laws or "contextual3" not in laws:
             raise RuntimeError("v3.72 requires symbiotic370 and contextual3 laws")
-        integrated = getattr(self.base.base.base, "base", None)
-        tf = getattr(integrated, "last_transport_features", None)
+        tf = _wrapped_transport_features(self.base)
         fused, next_observer, diag = observer_route(
             laws["symbiotic370"], laws["contextual3"], x,
             transport_features=tf, state=observer_state,
@@ -189,6 +195,42 @@ def operator_check():
     changed = y.clone(); changed[:, 500:] = 1
     other, _, _ = observer_route(sym, ctx, changed, tf)
     assert torch.equal(whole[:, :500], other[:, :500])
+    # The production wrapper must reach the actual ExtendedEvidence cache,
+    # not silently fall back to a neutral integrity signal.
+    class Node:
+        pass
+    outer = Node(); outer.base = Node()
+    outer.base.base = Node(); outer.base.base.base = Node()
+    outer.base.base.base.base = Node()
+    marker = torch.ones((b, t, 3, 3))
+    outer.base.base.base.base.last_transport_features = marker
+    assert _wrapped_transport_features(outer) is marker
+
+    # Repeated regime alternation: state must enter corruption and recover
+    # on every clean return without resetting the observer.
+    alternating = [(0, 192), (192, 384), (384, 576), (576, 768),
+                   (768, 960), (960, 1024)]
+    alt_state = None
+    alt_q = []
+    for k, (lo, hi) in enumerate(alternating):
+        use_corrupt = (k % 2 == 1)
+        alt_sym = sym[:, lo:hi].clone()
+        alt_ctx = ctx[:, lo:hi].clone()
+        alt_tf = tf[:, lo:hi].clone()
+        if use_corrupt:
+            alt_sym[..., 0] = math.log(.01); alt_sym[..., 1] = math.log(.99)
+            alt_ctx[..., 0] = math.log(.99); alt_ctx[..., 1] = math.log(.01)
+            alt_tf[..., 1] = 0.0
+        else:
+            alt_sym[..., 0] = math.log(.97); alt_sym[..., 1] = math.log(.03)
+            alt_ctx[..., 0] = math.log(.90); alt_ctx[..., 1] = math.log(.10)
+            alt_tf[..., 1] = .35
+        _, alt_state, _ = observer_route(alt_sym, alt_ctx, y[:, lo:hi],
+                                          alt_tf, alt_state)
+        alt_q.append(float(alt_state["q"][0]))
+    assert alt_q[1] > alt_q[0] and alt_q[2] < alt_q[1]
+    assert alt_q[3] > alt_q[2] and alt_q[4] < alt_q[3], alt_q
+
     # Generation freezes every observer state field.
     _, frozen, _ = observer_route(sym, ctx, y, tf, sw, trusted=False)
     for k in sw:
@@ -213,7 +255,7 @@ def operator_check():
     assert dw["mean_weights"][1] > .02
     # Normalized output and finite state.
     assert np.isfinite(sw["q"]).all() and np.isfinite(sw["enter"]).all()
-    print("SYMBIOTIC372_BIDIRECTIONAL_OBSERVER_PASS", dw, {"clean_q": clean_state["q"].tolist(), "corrupt_q": corrupt_state["q"].tolist(), "recovered_q": recovered_state["q"].tolist(), "v371_t03_weights": baseline_diag["mean_weights"]}, flush=True)
+    print("SYMBIOTIC372_BIDIRECTIONAL_OBSERVER_PASS", dw, {"clean_q": clean_state["q"].tolist(), "corrupt_q": corrupt_state["q"].tolist(), "recovered_q": recovered_state["q"].tolist(), "alternating_q": alt_q, "v371_t03_weights": baseline_diag["mean_weights"]}, flush=True)
     return True
 
 
