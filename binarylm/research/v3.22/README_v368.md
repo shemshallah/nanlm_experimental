@@ -3,7 +3,7 @@
 This branch layers a bounded transport-integrity signal into the existing
 v3.67 prequential router. It preserves the gated native student and all
 v3.63 evidence experts, while making the v3.65 transport index expose its
-prediction-time support and coverage features to arbitration.
+prediction-time support features to arbitration.
 
 ## Promoted configuration
 
@@ -24,8 +24,11 @@ controlled ablations.
 The transport index already emits three retrieval horizons (short, medium,
 long), each with:
 - retrieval log-odds,
-- log support,
-- log count / suffix coverage.
+- normalized log support for the selected suffix matches.
+
+The third feature channel is currently the log of normalized probability
+mass, which is identically zero. The integrity gate deliberately ignores
+it; it is not treated as a count or coverage measurement.
 
 The Integrated transport wrapper now exposes those features to
 RobustEvidence. The new symbiotic368.transport_integrity_bias computes a
@@ -48,7 +51,7 @@ generation checks; do not assume it fixes all suffix-index corruption.
 
 1. Python compile and router causality/split/freeze tests.
 2. Transport365 cache and prediction parity tests.
-3. Symbiotic gate boundedness, support sensitivity, and finite-output test.
+3. Symbiotic gate boundedness, realistic support-range sensitivity, cross-horizon disagreement, and finite-output tests.
 4. T4 evaluation on the gated student with fresh evidence acquisition.
 5. Clean/noisy Wiki and dev panels, additional non-overlapping held-out
    segments, generation quality, host RSS, and GPU memory.
