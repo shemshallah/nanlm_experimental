@@ -1,10 +1,10 @@
 """v3.73 in-place symbiotic fusion: multi-horizon innovation memory + dual-geometry pooling.
 
 The final predictor combines the gated native law, contextual3 law, and
-transport365 law in a context-dependent logarithmic opinion pool. Fusion
-weights are trained only on a reserved training calibration split. Inputs
-are prediction-time laws and retrieval features; targets are used only by
-the offline calibration loss.
+transport365 law. Its gate uses current evidence plus causal predictive
+innovation memory at three timescales. A learned pooling coefficient blends
+geometric consensus with arithmetic probability pooling. The same native
+trunk, expert laws, and checkpoint lineage are retained.
 """
 from __future__ import annotations
 import math
@@ -136,7 +136,7 @@ class SymbioticFusion(nn.Module):
 
 
 class SymbioticPredictor(nn.Module):
-    """Wrap RobustEvidence without changing its causal state contract."""
+    """Wrap RobustEvidence and append compact causal fusion memory."""
     def __init__(self, base, fusion: SymbioticFusion):
         super().__init__()
         self.base = base
