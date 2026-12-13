@@ -193,12 +193,27 @@ def operator_check():
     _, frozen, _ = observer_route(sym, ctx, y, tf, sw, trusted=False)
     for k in sw:
         assert np.array_equal(sw[k], frozen[k]), k
+    # Explicitly verify both directions without resetting observer state.
+    _, clean_state, _ = observer_route(sym[:, :384], ctx[:, :384], y[:, :384], tf[:, :384])
+    _, corrupt_state, _ = observer_route(sym[:, 384:768], ctx[:, 384:768],
+                                         y[:, 384:768], tf[:, 384:768], clean_state)
+    _, recovered_state, _ = observer_route(sym[:, 768:], ctx[:, 768:],
+                                            y[:, 768:], tf[:, 768:], corrupt_state)
+    assert corrupt_state["q"][0] > clean_state["q"][0], (clean_state, corrupt_state)
+    assert recovered_state["q"][0] < corrupt_state["q"][0], (corrupt_state, recovered_state)
+    # Compare against the v3.71 prequential control at its strongest reported setting.
+    from robust367 import route
+    pair = torch.stack((sym, ctx), dim=-2)
+    baseline, baseline_state, baseline_diag = route(pair, y, temperature=0.3, decay=0.97,
+                                                     floor=0.01, prior_logits=(1.0, 0.0))
+    assert torch.allclose(baseline.exp().sum(-1), torch.ones((b, t)), atol=2e-6)
+    assert np.isfinite(baseline_state["global"]).all()
     # Entry and recovery traces both respond; the latter is independent.
     assert dw["entry_trace"][0] > 0.0 and dw["recovery_trace"][0] > 0.0
     assert dw["mean_weights"][1] > .02
     # Normalized output and finite state.
     assert np.isfinite(sw["q"]).all() and np.isfinite(sw["enter"]).all()
-    print("SYMBIOTIC372_BIDIRECTIONAL_OBSERVER_PASS", dw, flush=True)
+    print("SYMBIOTIC372_BIDIRECTIONAL_OBSERVER_PASS", dw, {"clean_q": clean_state["q"].tolist(), "corrupt_q": corrupt_state["q"].tolist(), "recovered_q": recovered_state["q"].tolist(), "v371_t03_weights": baseline_diag["mean_weights"]}, flush=True)
     return True
 
 
