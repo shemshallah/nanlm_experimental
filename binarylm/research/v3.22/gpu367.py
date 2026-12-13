@@ -221,9 +221,30 @@ def main():
             dictionary_hashes=DICTIONARY_HASHES,source_sha256=(TRAIN,TRAIN,LEGACY_TRAIN),offsets=(16000000,32000000,6800000),
             prime_hashes=prime_hashes,primes=pack(primes),small=c.state_dict(),large=d.state_dict(),
             calibration_bpb=calibration),a.adapted_out)
-    panels=[("wiki_valid_clean",wiki,False,True)]
-    if a.all_panels:panels += [("wiki_valid_noise",wiki,True,True),("dev_clean",dev,False,False),("dev_noise",dev,True,False)]
-    results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
+    def evaluate_symbiotic(data, noisy, label):
+        model.mode="symbiotic370";model.generated=False;s=None
+        off=((len(data)-a.eval_bits)//4)//8*8
+        segment=gaps(data,off,a.eval_bits,np.random.default_rng(37071)) if noisy else data[off:off+a.eval_bits]
+        x=torch.tensor(segment,dtype=torch.long)[None]
+        total=correct=all8=0.0
+        for i in range(0,a.eval_bits,a.chunk):
+            block=x[:,i:i+a.chunk];lp,s=model(block,s)
+            total += float(-lp.gather(-1,block[...,None]).sum()/math.log(2))
+            right=lp.argmax(-1)==block
+            correct += int(right.sum());all8 += int(right.reshape(-1,8).all(-1).sum())
+        result={"label":label,"offset":off,"bits":a.eval_bits,
+                "bits_per_8bits":8*total/a.eval_bits,
+                "bit_accuracy":correct/a.eval_bits,
+                "all8_correct":8*all8/a.eval_bits}
+        print("SYMBIOTIC_ONLY_EVAL",json.dumps(result),flush=True)
+        return result
+    if a.symbiotic_only:
+        results={"wiki_valid_clean":evaluate_symbiotic(wiki,False,"wiki_valid_clean"),
+                 "wiki_valid_noise":evaluate_symbiotic(wiki,True,"wiki_valid_noise")}
+    else:
+        panels=[("wiki_valid_clean",wiki,False,True)]
+        if a.all_panels:panels += [("wiki_valid_noise",wiki,True,True),("dev_clean",dev,False,False),("dev_noise",dev,True,False)]
+        results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
     generation={}
     prompts=(("The meaning of ",34501),("There was a time when ",34502),("The history of ",34903),("In the beginning, ",34904),
              ("A man walked ",35605),("The world is ",35606),("One day, ",35607),("I would like ",35608))
