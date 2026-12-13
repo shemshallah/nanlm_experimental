@@ -212,6 +212,8 @@ class SymbioticPredictor(nn.Module):
         self.last_laws = {}
         self.last_weights = None
         self.last_router = None
+        self.last_pooling = None
+        self.last_associative_confidence = None
 
     @torch.no_grad()
     def forward(self, x, state=None):
