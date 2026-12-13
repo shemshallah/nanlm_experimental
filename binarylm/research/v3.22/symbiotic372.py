@@ -246,6 +246,14 @@ def operator_check():
                                             y[:, 768:], tf[:, 768:], corrupt_state)
     assert corrupt_state["q"][0] > clean_state["q"][0], (clean_state, corrupt_state)
     assert recovered_state["q"][0] < corrupt_state["q"][0], (corrupt_state, recovered_state)
+    # Prediction-time integrity should detect an unfamiliar retrieval pattern
+    # even when the predictive-loss channel still favors the symbiotic law.
+    unseen_tf = tf.clone()
+    unseen_tf[..., 0] = torch.tensor([-12.0, 0.0, 12.0]).view(1, 1, 3)
+    _, unseen_state, unseen_diag = observer_route(
+        sym[:, :192], ctx[:, :192], y[:, :192], unseen_tf[:, :192])
+    assert unseen_state["q"][0] > _initial(b)["q"][0], unseen_diag
+
     # Compare against the v3.71 prequential control at its strongest reported setting.
     from robust367 import route
     pair = torch.stack((sym, ctx), dim=-2)
@@ -253,12 +261,23 @@ def operator_check():
                                                      floor=0.01, prior_logits=(1.0, 0.0))
     assert torch.allclose(baseline.exp().sum(-1), torch.ones((b, t)), atol=2e-6)
     assert np.isfinite(baseline_state["global"]).all()
+    def panel_bpb(law, lo, hi):
+        return float(-law[:, lo:hi].gather(-1, y[:, lo:hi, None]).sum()
+                     * (8.0 / ((hi - lo) * b)) / math.log(2.0))
+    transition_bpb = {
+        "observer372": {"clean": panel_bpb(whole, 0, 384),
+                        "corrupt": panel_bpb(whole, 384, 768),
+                        "recovered_clean": panel_bpb(whole, 768, 1024)},
+        "v371_t03": {"clean": panel_bpb(baseline, 0, 384),
+                     "corrupt": panel_bpb(baseline, 384, 768),
+                     "recovered_clean": panel_bpb(baseline, 768, 1024)},
+    }
     # Entry and recovery traces both respond; the latter is independent.
     assert dw["entry_trace"][0] > 0.0 and dw["recovery_trace"][0] > 0.0
     assert dw["mean_weights"][1] > .02
     # Normalized output and finite state.
     assert np.isfinite(sw["q"]).all() and np.isfinite(sw["enter"]).all()
-    print("SYMBIOTIC372_BIDIRECTIONAL_OBSERVER_PASS", dw, {"clean_q": clean_state["q"].tolist(), "corrupt_q": corrupt_state["q"].tolist(), "recovered_q": recovered_state["q"].tolist(), "alternating_q": alt_q, "v371_t03_weights": baseline_diag["mean_weights"]}, flush=True)
+    print("SYMBIOTIC372_BIDIRECTIONAL_OBSERVER_PASS", dw, {"clean_q": clean_state["q"].tolist(), "corrupt_q": corrupt_state["q"].tolist(), "recovered_q": recovered_state["q"].tolist(), "alternating_q": alt_q, "unseen_integrity_q": unseen_state["q"].tolist(), "transition_bpb": transition_bpb, "v371_t03_weights": baseline_diag["mean_weights"]}, flush=True)
     return True
 
 
