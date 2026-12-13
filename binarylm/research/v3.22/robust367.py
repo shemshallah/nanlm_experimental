@@ -222,6 +222,38 @@ def wrapper_check():
     assert torch.allclose(first.exp().sum(-1), torch.ones_like(x, dtype=torch.float32), atol=2e-6)
     assert torch.allclose(second.exp().sum(-1), torch.ones_like(x, dtype=torch.float32), atol=2e-6)
     print("ROUTER367_WRAPPER_STATE_PASS", flush=True)
+
+    # Exercise the exact v3.65 Integrated -> v3.67 wrapper state contract.
+    from transport365 import BASE, Fusion, Integrated, Transport
+    raw = np.tile(np.frombuffer(b"causal transport memory ", dtype=np.uint8), 40)
+    transport = Transport(raw)
+    class TransportProbe(torch.nn.Module):
+        names = BASE
+        def __init__(self):
+            super().__init__()
+            self.generated = False
+            self.mode = "contextual3"
+            self.last_laws = {}
+        def forward(self, bits, state=None):
+            count = 0 if state is None else state[0]
+            base_laws = {}
+            for i, name in enumerate(self.names):
+                logits = torch.zeros((*bits.shape, 2), dtype=torch.float32)
+                logits[..., 0] = 0.3 + 0.03 * i
+                logits[..., 1] = -logits[..., 0]
+                base_laws[name] = logits.log_softmax(-1)
+            self.last_laws = base_laws
+            return base_laws["contextual3"], (count + 1,)
+    integrated = Integrated(TransportProbe(), transport, Fusion())
+    wrapped = RobustEvidence(integrated)
+    bits = torch.randint(0, 2, (1, 96))
+    law, state = wrapped(bits, None)
+    assert len(state) == 3 and state[0] == 1
+    law2, state2 = wrapped(bits, state)
+    assert len(state2) == 3 and state2[0] == 2
+    assert torch.isfinite(law).all() and torch.isfinite(law2).all()
+    assert torch.allclose(law.exp().sum(-1), torch.ones_like(bits, dtype=torch.float32), atol=2e-6)
+    print("ROUTER367_TRANSPORT_INTEGRATION_PASS", flush=True)
     return True
 
 
