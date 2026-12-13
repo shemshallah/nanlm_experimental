@@ -1,0 +1,32 @@
+# v3.72 — Bidirectional predictive observer
+
+v3.72 preserves the v3.70 transport-primary three-way log-opinion pool and wraps it with an explicit environmental-state controller. It is an integrated successor in the v3.71 line, not a new native model or checkpoint lineage.
+
+## Architecture
+
+- Shadow laws: symbiotic370 and contextual3 are both evaluated at every position, regardless of final mixture weights.
+- Prediction-time integrity: retrieval support and agreement across transport horizons, plus symbiotic/contextual predictive disagreement. These features are available before the current target is revealed.
+- Prequential correction: after the prediction is emitted, the revealed target scores both shadow laws.
+- Bidirectional state: independent corruption-entry and affirmative clean-recovery accumulators; asymmetric entry/exit rates; bounded corruption probability.
+- Single output law: normalized log-opinion pool between the existing symbiotic370 law and contextual3. The inner native/contextual/transport fusion is unchanged.
+- Generation freeze: all observer traces stop updating during generation.
+
+The observer uses no future targets and no corruption labels at inference. The current input bit is only used after its predictive distribution has been emitted.
+
+## CPU preflight
+
+```bash
+python -m py_compile symbiotic372.py gpu372.py gpu367.py
+python -u symbiotic372.py
+python -u gpu372.py --help
+```
+
+The integrated runner also executes all v3.67–v3.72 operator checks before loading the checkpoint.
+
+## Paired evaluation
+
+Use the exact same parent, residual, posterior, train, valid, cache, scale, chunk, and expected weights hash as the paired v3.70/v3.71 run. Only change the entry point to `gpu372.py` and report path to `symbiotic372_s50_report.json`. Start with `--device cpu` for end-to-end CPU parity, then use `--device cuda` on T4 only after preflight passes.
+
+## Transition benchmark
+
+Operator tests cover causal prefix invariance, chunk-split parity, normalized laws, independent entry/recovery traces, and generation freeze. Full acceptance additionally requires paired clean→corrupt, corrupt→clean, round-trip, alternating-regime, and unseen-corruption evaluations against v3.71 at temperature 0.3, with per-window BPB and state traces. No performance claim is made until those tests run on the real evidence stack.
