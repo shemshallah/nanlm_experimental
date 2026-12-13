@@ -1,4 +1,4 @@
-"""v3.64 read-only CPU/CUDA hybrid acceptance and transfer runner.
+"""v3.67 read-only CPU/CUDA hybrid acceptance and robust arbitration runner.
 
 GPU: exactly one native trunk execution per block. CPU: protected
 associative states, trajectory/Newton kernels, arbitration, dictionary
@@ -134,7 +134,7 @@ def main():
     if not known:
         if a.adapted_in:
             q=torch.load(a.adapted_in,map_location="cpu",weights_only=True)
-            assert q["version"]=="3.64" and q["scale"]==a.scale and q["weights_hash"]==original
+            assert q["version"]=="3.67" and q["scale"]==a.scale and q["weights_hash"]==original
             assert q["interface_hashes"]==interfaces and q["dictionary_hashes"]==DICTIONARY_HASHES
             assert q["source_sha256"]==(TRAIN,TRAIN,LEGACY_TRAIN) and q["offsets"]==(16000000,32000000,6800000)
             primes=unpack(q["primes"])
