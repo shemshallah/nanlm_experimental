@@ -1,4 +1,4 @@
-"""v3.67 read-only CPU/CUDA hybrid acceptance and robust arbitration runner.
+"""v3.69 read-only CPU/CUDA hybrid acceptance and three-way symbiotic runner.
 
 GPU: exactly one native trunk execution per block. CPU: protected
 associative states, trajectory/Newton kernels, arbitration, dictionary
@@ -235,7 +235,7 @@ def main():
     report=dict(version="3.69",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,three_way_fusion="symbiotic369_log_opinion_pool",symbiotic_calibration_bits=int(symbiotic_bits.numel()),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
         calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
-        router_diagnostics=model.last_router,transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
+        router_diagnostics=model.last_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
         cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated() if a.device=="cuda" else None)
     Path(a.out).parent.mkdir(parents=True,exist_ok=True);Path(a.out).write_text(json.dumps(report,indent=2,allow_nan=False))
