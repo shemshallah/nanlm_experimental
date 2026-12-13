@@ -433,6 +433,25 @@ def operator_check():
     changed_assoc, _ = associative_innovation_features(train_laws, changed_targets_assoc,
                                                         fusion_features(train_laws, train_features))
     assert torch.equal(assoc[:, :150], changed_assoc[:, :150]), "associative memory leaked future targets"
+
+    # Mechanistic retrieval test: two recurring predictive contexts have
+    # opposite expert winners.  The memory must retrieve the matching
+    # context's past relative-regret signature, not the immediately prior one.
+    toy_laws = torch.zeros((1, 4, 3, 2), dtype=torch.float32)
+    toy_losses = torch.tensor([[[0., 2., 2.], [2., 0., 2.],
+                                [0., 2., 2.], [2., 0., 2.]]])
+    toy_laws[..., 0] = -toy_losses * math.log(2.0)
+    toy_laws[..., 1] = -2.0
+    toy_targets = torch.zeros((1, 4), dtype=torch.long)
+    toy_keys = torch.zeros((1, 4, 13), dtype=torch.float32)
+    toy_keys[0, 0, 0] = toy_keys[0, 2, 0] = 1.0
+    toy_keys[0, 1, 1] = toy_keys[0, 3, 1] = 1.0
+    toy_assoc, _ = associative_innovation_features(
+        toy_laws, toy_targets, toy_keys)
+    assert toy_assoc[0, 2, 0] < toy_assoc[0, 2, 1], (
+        "associative retrieval failed to recover context-A expert ranking")
+    assert toy_assoc[0, 3, 1] < toy_assoc[0, 3, 0], (
+        "associative retrieval failed to recover context-B expert ranking")
     changed_targets = train_targets.clone()
     changed_targets[:, 150:] = 1 - changed_targets[:, 150:]
     changed_hist, _ = temporal_innovation_features(train_laws, changed_targets)
