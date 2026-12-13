@@ -31,7 +31,7 @@ jobs:
       - name: Compile every v3.68 entry point
         working-directory: binarylm/research/v3.22
         run: |
-          python -m py_compile robust367.py transport365.py gpu367.py symbiotic368.py
+          python -m py_compile robust367.py transport365.py gpu367.py symbiotic368.py symbiotic369.py
       - name: Test causal robust router
         working-directory: binarylm/research/v3.22
         run: python -u robust367.py --self-test
@@ -41,3 +41,6 @@ jobs:
       - name: Test transport365 operator and fusion
         working-directory: binarylm/research/v3.22
         run: python -u transport365.py
+      - name: Test three-way symbiotic predictive fusion
+        working-directory: binarylm/research/v3.22
+        run: python -u symbiotic369.py
