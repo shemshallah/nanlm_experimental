@@ -1,4 +1,4 @@
-name: v3.68 symbiotic T4 preflight
+name: v3.69 three-way symbiotic preflight
 
 concurrency:
   group: v368-${{ github.workflow }}-${{ github.ref }}
@@ -6,7 +6,7 @@ concurrency:
 
 on:
   push:
-    branches: [research/robust-evidence-router367-t4, research/nanlm-symbiotic368]
+    branches: [research/robust-evidence-router367-t4, research/nanlm-symbiotic368, research/symbiotic369-threeway-fusion]
   pull_request:
     branches: [master, research/robust-evidence-router367-t4]
     paths:
