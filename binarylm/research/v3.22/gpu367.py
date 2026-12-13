@@ -125,7 +125,9 @@ def main():
     else:
         parent,interfaces=adapted_parent(a);ref_parent=None
     trunk=parent.residual.trunk
-    original=fingerprint(trunk.state_dict())\n    if a.expected_weights_hash:\n        assert original.startswith(a.expected_weights_hash),("native checkpoint hash mismatch",original,a.expected_weights_hash)
+    original=fingerprint(trunk.state_dict())
+    if a.expected_weights_hash:
+        assert original.startswith(a.expected_weights_hash),("native checkpoint hash mismatch",original,a.expected_weights_hash)
     cpu_ref,cpu_checks=native_verify(trunk,probe)
     trunk.to(a.device)
     device_ref,device_checks=native_verify(trunk,probe.to(a.device))
