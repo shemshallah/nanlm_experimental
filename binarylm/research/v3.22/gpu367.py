@@ -114,6 +114,8 @@ def main():
     assert len(outputs)==len(set(outputs)) and not protected_paths.intersection(outputs),"refuse to overwrite input"
     if a.device=="cuda":
         assert torch.cuda.is_available(),"CUDA unavailable"
+        gpu_name=torch.cuda.get_device_name(0)
+        assert "T4" in gpu_name,("Expected Tesla T4 for this handoff",gpu_name)
         torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cudnn.allow_tf32=False
         torch.cuda.manual_seed_all(36701);torch.cuda.reset_peak_memory_stats()
     start=time.monotonic();assert operator_check() and router_check() and robust_check();transport_check()
