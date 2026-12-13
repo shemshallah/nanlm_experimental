@@ -12,10 +12,11 @@ import numpy as np
 import torch
 from numba import njit
 from extended363 import ExtendedEvidence
+from symbiotic368 import transport_integrity_bias
 
 
 @njit(cache=True)
-def _kernel(p, y, g, c, n, code, clock, trusted,
+def _kernel(p, y, g, c, n, code, clock, trusted, dynamic_bias,
             decay, context_strength, temperature, floor):
     B, T, E, _ = p.shape
     out = np.empty((B, T, 2), dtype=np.float32)
@@ -31,7 +32,7 @@ def _kernel(p, y, g, c, n, code, clock, trusted,
             mx = -1e30
             logits = np.empty(E, dtype=np.float64)
             for e in range(E):
-                z = (g[b, e] + context_strength * shrink * c[b, idx, e]) / temperature
+                z = (g[b, e] + context_strength * shrink * c[b, idx, e]) / temperature + dynamic_bias[b, t, e]
                 logits[e] = z
                 if z > mx:
                     mx = z
@@ -84,7 +85,7 @@ def initial_state(batch, experts):
 @torch.no_grad()
 def route(laws, targets, state=None, trusted=True, decay=0.97,
           context_strength=0.70, temperature=0.7, floor=0.01,
-          prior_logits=None):
+          prior_logits=None, dynamic_bias=None):
     """Fuse [B,T,E,2] log laws using causal prequential reliability."""
     if laws.ndim != 4 or laws.shape[-1] != 2:
         raise ValueError("laws must have shape [batch,time,experts,2]")
@@ -112,8 +113,14 @@ def route(laws, targets, state=None, trusted=True, decay=0.97,
     clock = np.asarray(state["clock"], dtype=np.int64).copy()
     if g.shape != (bsz, experts) or c.shape != (bsz, 256, experts):
         raise ValueError("router state shape does not match batch/experts")
+    if dynamic_bias is None:
+        bias = np.zeros((bsz, steps, experts), dtype=np.float32)
+    else:
+        bias = np.asarray(dynamic_bias, dtype=np.float32)
+        if bias.shape != (bsz, steps, experts) or not np.isfinite(bias).all():
+            raise ValueError("dynamic_bias must be finite [batch,time,experts]")
     out, weight_sum, context_used = _kernel(
-        p, y, g, c, n, code, clock, trusted,
+        p, y, g, c, n, code, clock, trusted, bias,
         decay, context_strength, temperature, floor)
     new_state = {"global": g, "context": c, "counts": n,
                  "code": code, "clock": clock}
@@ -194,9 +201,15 @@ class RobustEvidence(torch.nn.Module):
                 prior.append(-0.25)
             else:
                 prior.append(0.0)
+        dynamic_bias = None
+        transport_features = getattr(self.base, "last_transport_features", None)
+        if transport_features is not None:
+            dynamic_bias = transport_integrity_bias(
+                transport_features, keys, strength=0.35
+            )
         fused, next_router, diag = route(
             stacked, x, router_state, trusted=not self.generated,
-            prior_logits=prior)
+            prior_logits=prior, dynamic_bias=dynamic_bias)
         self.last_laws = dict(laws)
         self.last_laws["robust367"] = fused
         self.last_router = {"experts": keys, **diag}
