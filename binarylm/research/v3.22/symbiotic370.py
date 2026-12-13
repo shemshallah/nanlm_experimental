@@ -1,4 +1,4 @@
-"""v3.73 in-place symbiotic fusion: multi-horizon innovation memory + dual-geometry pooling.
+"""v3.74 in-place symbiotic fusion: multi-horizon + associative innovation memory and dual-geometry pooling.
 
 The final predictor combines the gated native law, contextual3 law, and
 transport365 law. Its gate uses current evidence plus causal predictive
@@ -241,6 +241,7 @@ class SymbioticPredictor(nn.Module):
         associative, next_associative_state = associative_innovation_features(
             stacked, x, static, associative_state, trusted=not self.generated)
         combined_history = torch.cat((temporal, associative), dim=-1)
+        self.last_associative_confidence = associative[..., 3].detach().mean()
         next_fusion_state = (next_temporal_state, next_associative_state)
         fused, weights = self.fusion(
             stacked, transport_features, temporal_features=combined_history,
@@ -439,7 +440,7 @@ def operator_check():
     changed_hist, _ = temporal_innovation_features(train_laws, changed_targets)
     assert torch.equal(hist[:, :150], changed_hist[:, :150])
     assert torch.allclose(out.exp().sum(-1), torch.ones(b, t), atol=2e-6)
-    print("SYMBIOTIC373_INNOVATION_MEMORY_DUAL_POOL_PASS",
+    print("SYMBIOTIC374_ASSOCIATIVE_INNOVATION_MEMORY_PASS",
           {"temporal_features": TEMPORAL_FEATURES,
            "associative_features": ASSOCIATIVE_FEATURES,
            "associative_slots": ASSOCIATIVE_SLOTS,
