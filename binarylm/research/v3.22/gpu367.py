@@ -20,7 +20,7 @@ from promoted362 import load_calibrator
 from promoted363 import dictionaries,load_extended,DICTIONARY_HASHES
 from extended363 import ExtendedEvidence
 from robust367 import RobustEvidence,operator_check as robust_check
-from symbiotic370 import SymbioticPredictor,collect_calibration,fit_symbiotic,operator_check as symbiotic_check
+from symbiotic370 import SymbioticPredictor,collect_calibration,fit_symbiotic,fusion_features,operator_check as symbiotic_check
 from transport365 import Transport,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
 from large362 import Calibration,operator_check
 from evaluate349 import load_interface
@@ -191,9 +191,8 @@ def main():
     del raw
     transport=Transport(transport_raw,cache_dir=a.transport_cache,cache_key=f"{TRAIN}:{CAL_OFFSET}:{CAL_BITS}")
     del transport_raw
-    # Reserve disjoint halves of the already-excluded training calibration span:
-    # first half fits base calibrators + transport fusion; second half fits only
-    # the final three-way symbiotic gate. Neither span enters the transport index.
+    # Three disjoint training-only calibration regions: base calibrators,
+    # transport Fusion, then final symbiotic gate. All are excluded from index.
     fusion_bits=torch.tensor(span(a.train,CAL_OFFSET+CAL_BITS//4,CAL_BITS//4),dtype=torch.long)[None]
     fusion_rows=collect(base_model,transport,fusion_bits,a.chunk)
     fusion=fit_transport([fusion_rows],"cpu")
@@ -203,7 +202,9 @@ def main():
     symbiotic_rows=collect_calibration(robust_model,symbiotic_bits,a.chunk)
     fusion3=fit_symbiotic(symbiotic_rows,steps=400)
     model=SymbioticPredictor(robust_model,fusion3);model.eval()
-    print("SYMBIOTIC369_TRAIN_ONLY_FIT",json.dumps({"positions":int(symbiotic_bits.numel()),"experts":["native","contextual3","transport365"],"fusion":"log-opinion-pool"}),flush=True)
+    calibration_weights=fusion3.weights(fusion_features(symbiotic_rows[0],symbiotic_rows[1])).mean(0)
+    assert calibration_weights[2] > calibration_weights[0] and calibration_weights[2] > calibration_weights[1], calibration_weights.tolist()
+    print("SYMBIOTIC370_TRAIN_ONLY_FIT",json.dumps({"positions":int(symbiotic_bits.numel()),"experts":["native","contextual3","transport365"],"fusion":"transport-primary-log-opinion-pool","mean_weights":calibration_weights.tolist()}),flush=True)
     # Compare a CPU reference against the hybrid implementation on the
     # exact same weights, dictionary, calibration and incoming primes.
     trunk.to("cpu")
@@ -259,7 +260,7 @@ def main():
     report=dict(version="3.70",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,three_way_fusion="symbiotic370_transport_primary_log_opinion_pool",symbiotic_calibration_bits=int(symbiotic_bits.numel()),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
         calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
-        router_diagnostics=model.last_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
+        router_diagnostics=model.last_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),symbiotic_calibration_mean_weights=calibration_weights.tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
         cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated() if a.device=="cuda" else None)
     Path(a.out).parent.mkdir(parents=True,exist_ok=True);Path(a.out).write_text(json.dumps(report,indent=2,allow_nan=False))
