@@ -18,7 +18,8 @@ from transfer358 import detach_query
 from promoted361 import load as load_known,unpack
 from promoted362 import load_calibrator
 from promoted363 import dictionaries,load_extended,DICTIONARY_HASHES
-from robust367 import RobustExtendedEvidence as ExtendedEvidence
+from robust367 import RobustEvidence
+from transport365 import Transport,Fusion,Integrated,collect,fit as fit_transport,BASE
 from large362 import Calibration,operator_check
 from evaluate349 import load_interface
 from evaluate358 import TRAIN,LENGTH,evidence_hash,load_span
@@ -160,12 +161,25 @@ def main():
         calibration=[float(-p.gather(-1,cal[...,None]).mean()*8/math.log(2)),cb,db]
         print("TRAIN_ONLY_CALIBRATION",calibration,flush=True)
     c.eval();d.eval();c.requires_grad_(False);d.requires_grad_(False)
-    model=ExtendedEvidence(hybrid,small,large,(c,d));model.eval()
+    base_model=ExtendedEvidence(hybrid,small,large,(c,d));base_model.eval()
+    # Exclude fusion-calibration bytes from the transport index.
+    raw=np.memmap(a.train,mode="r",dtype=np.uint8)
+    lo=CAL_OFFSET//8;hi=(CAL_OFFSET+CAL_BITS)//8
+    transport_raw=np.concatenate((raw[:lo],raw[hi:]))
+    del raw
+    transport=Transport(transport_raw)
+    del transport_raw
+    fusion_bits=torch.tensor(span(a.train,CAL_OFFSET,CAL_BITS),dtype=torch.long)[None]
+    fusion_rows=collect(base_model,transport,fusion_bits,a.chunk)
+    fusion=fit_transport([fusion_rows],"cpu")
+    integrated=Integrated(base_model,transport,fusion);integrated.eval()
+    model=RobustEvidence(integrated);model.eval()
     # Compare a CPU reference against the hybrid implementation on the
     # exact same weights, dictionary, calibration and incoming primes.
     trunk.to("cpu")
     cpu_parent=MultiTransfer(parent,primes);cpu_parent.eval()
-    cpu_model=ExtendedEvidence(cpu_parent,small,large,(c,d));cpu_model.eval()
+    cpu_base=ExtendedEvidence(cpu_parent,small,large,(c,d));cpu_base.eval()
+    cpu_model=RobustEvidence(cpu_base);cpu_model.eval()
     cpu_model(probe,None);laws={k:v.clone() for k,v in cpu_model.last_laws.items()}
     trunk.to(a.device);model(probe,None)
     parity={k:float((v-model.last_laws[k]).abs().max()) for k,v in laws.items()}
@@ -184,7 +198,7 @@ def main():
     prompts=(("The meaning of ",34501),("There was a time when ",34502),("The history of ",34903),("In the beginning, ",34904),
              ("A man walked ",35605),("The world is ",35606),("One day, ",35607),("I would like ",35608))
     if a.samples:
-        for mode in ("native","calibrated_small","calibrated_large","contextual3","robust367"):
+        for mode in ("native","calibrated_small","calibrated_large","contextual3","transport365","robust367"):
             model.mode=mode;generation[mode]=[sample(model,prompt,seed) for prompt,seed in prompts[:a.samples]]
             print("GENERATION",mode,json.dumps(generation[mode]),flush=True)
     assert fingerprint(trunk.state_dict())==original
@@ -192,7 +206,7 @@ def main():
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
     report=dict(version="3.67",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
-        calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,\n        router_diagnostics=model.last_router,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
+        calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,\n        router_diagnostics=model.last_router,transport_experts=list(BASE),gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
         cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated() if a.device=="cuda" else None)
     Path(a.out).parent.mkdir(parents=True,exist_ok=True);Path(a.out).write_text(json.dumps(report,indent=2,allow_nan=False))
