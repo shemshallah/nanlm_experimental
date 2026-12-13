@@ -1,4 +1,4 @@
-name: v3.70 transport-primary symbiotic preflight
+name: v3.71 prequential symbiotic robustness preflight
 
 concurrency:
   group: v368-${{ github.workflow }}-${{ github.ref }}
@@ -31,7 +31,7 @@ jobs:
       - name: Compile integrated v3.70 entry points
         working-directory: binarylm/research/v3.22
         run: |
-          python -m py_compile robust367.py transport365.py gpu367.py gpu369.py gpu370.py symbiotic368.py symbiotic369.py symbiotic370.py
+          python -m py_compile robust367.py transport365.py gpu367.py gpu369.py gpu370.py symbiotic368.py symbiotic369.py symbiotic370.py symbiotic371.py gpu371.py
       - name: Test causal robust router
         working-directory: binarylm/research/v3.22
         run: python -u robust367.py --self-test
@@ -47,6 +47,9 @@ jobs:
       - name: Test transport-primary symbiotic fusion
         working-directory: binarylm/research/v3.22
         run: python -u symbiotic370.py
+      - name: Test outer prequential symbiotic reliability
+        working-directory: binarylm/research/v3.22
+        run: python -u symbiotic371.py
       - name: Smoke-test quick T4 runner CLI
         working-directory: binarylm/research/v3.22
-        run: python -u gpu370.py --help
+        run: python -u gpu371.py --help
