@@ -124,11 +124,13 @@ def main():
     p.add_argument("--symbiotic-only",action="store_true")
     p.add_argument("--correction-ablation",action="store_true",help="evaluate matched v3.75 with its residual correction head disabled")
     p.add_argument("--retrieval-ablation",action="store_true",help="evaluate matched v3.76 with direct associative expert arbitration disabled")
+    p.add_argument("--integrity-ablation",action="store_true",help="paired v3.72-integrity ablation; disables only the learned transport trust prior")
     p.add_argument("--observer372",action="store_true")
     p.add_argument("--all-panels",action="store_true")
     a=p.parse_args()
     assert not a.correction_ablation or (a.symbiotic_only and not a.observer372), "--correction-ablation requires --symbiotic-only and the default v3.71 outer router"
     assert not a.retrieval_ablation or (a.symbiotic_only and not a.observer372 and not a.correction_ablation), "--retrieval-ablation requires --symbiotic-only, v3.71 outer router, and no simultaneous correction ablation"
+    assert not a.integrity_ablation or (a.symbiotic_only and not a.observer372 and not a.correction_ablation and not a.retrieval_ablation), "--integrity-ablation requires --symbiotic-only, v3.71 outer router, and no other ablation"
     torch.set_num_threads(a.threads);torch.manual_seed(36701)
     assert a.chunk>=64 and a.chunk%8==0 and LENGTH%a.chunk==0 and CAL_BITS%a.chunk==0 and a.eval_bits%a.chunk==0
     paths=[a.primes,a.delta62,a.delta63]
@@ -257,7 +259,9 @@ def main():
                                  "correction_abs_mean":float(model.base.fusion.last_correction.abs().mean()) if getattr(getattr(model,"base",None),"fusion",None) is not None and getattr(model.base.fusion,"last_correction",None) is not None else None,
                                  "correction_abs_max":float(model.base.fusion.last_correction.abs().max()) if getattr(getattr(model,"base",None),"fusion",None) is not None and getattr(model.base.fusion,"last_correction",None) is not None else None,
                                  "retrieval_bias_abs_mean":float(model.base.fusion.last_retrieval_bias.abs().mean()) if getattr(getattr(model,"base",None),"fusion",None) is not None and getattr(model.base.fusion,"last_retrieval_bias",None) is not None else None,
-                                 "retrieval_bias_abs_max":float(model.base.fusion.last_retrieval_bias.abs().max()) if getattr(getattr(model,"base",None),"fusion",None) is not None and getattr(model.base.fusion,"last_retrieval_bias",None) is not None else None})
+                                 "retrieval_bias_abs_max":float(model.base.fusion.last_retrieval_bias.abs().max()) if getattr(getattr(model,"base",None),"fusion",None) is not None and getattr(model.base.fusion,"last_retrieval_bias",None) is not None else None,
+                                 "integrity_bad_probability_mean":float(model.base.base.last_integrity_bad_probability.mean()) if getattr(getattr(model.base,"base",None),"last_integrity_bad_probability",None) is not None else None,
+                                 "integrity_bad_probability_max":float(model.base.base.last_integrity_bad_probability.max()) if getattr(getattr(model.base,"base",None),"last_integrity_bad_probability",None) is not None else None})
         outer_mean=np.asarray([v["mean_weights"] for v in weight_trace],dtype=np.float64).mean(0).tolist()
         result={"label":label,"offset":off,"bits":a.eval_bits,
                 "bits_per_8bits":8*total/a.eval_bits,
@@ -309,6 +313,24 @@ def main():
                 "enabled":{k:v["bits_per_8bits"] for k,v in results.items() if k.startswith("wiki_valid_")},
                 "disabled":{k:v["bits_per_8bits"] for k,v in ablated.items()},
                 "same_fitted_fusion_memory_and_streams":True}),flush=True)
+        if a.integrity_ablation:
+            # Isolate the learned v3.72-integrity prior. Preserve the fixed
+            # support/agreement baseline, all fusion heads, state, cache,
+            # checkpoint, offsets, and corruption RNG seed.
+            router=model.base.base
+            saved_enabled=router.integrity_enabled
+            try:
+                router.integrity_enabled=False
+                ablated={"wiki_valid_clean":evaluate_symbiotic(wiki,False,"wiki_valid_clean_integrity_disabled"),
+                         "wiki_valid_noise":evaluate_symbiotic(wiki,True,"wiki_valid_noise_integrity_disabled")}
+            finally:
+                router.integrity_enabled=saved_enabled
+            results["learned_integrity_disabled"]=ablated
+            print("V372_PAIRED_INTEGRITY_ABLATION",json.dumps({
+                "enabled":{k:v["bits_per_8bits"] for k,v in results.items() if k.startswith("wiki_valid_")},
+                "disabled":{k:v["bits_per_8bits"] for k,v in ablated.items()},
+                "same_checkpoint_fusion_and_streams":True,
+                "fixed_support_agreement_heuristic_retained":True}),flush=True)
     else:
         panels=[("wiki_valid_clean",wiki,False,True)]
         if a.all_panels:panels += [("wiki_valid_noise",wiki,True,True),("dev_clean",dev,False,False),("dev_noise",dev,True,False)]
@@ -327,7 +349,7 @@ def main():
     report=dict(version=("3.72" if a.observer372 else "3.71"),device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,three_way_fusion=("symbiotic370_transport_primary_log_opinion_pool_with_bidirectional_observer" if a.observer372 else "symbiotic370_transport_primary_log_opinion_pool_with_prequential_outer_router"),symbiotic_calibration_bits=int(symbiotic_bits.numel()),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
         calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
-        inner_fusion_version="3.76",pooling_alpha_mean=float(model.last_pooling.mean()) if getattr(model,"last_pooling",None) is not None else None,
+        inner_fusion_version="3.76",integrity_prior_version="3.72-integrity",pooling_alpha_mean=float(model.last_pooling.mean()) if getattr(model,"last_pooling",None) is not None else None,
         associative_memory_confidence=float(model.base.last_associative_confidence) if getattr(getattr(model,"base",None),"last_associative_confidence",None) is not None else None,
         router_diagnostics=model.last_router,inner_router_diagnostics=model.last_inner_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),symbiotic_calibration_mean_weights=calibration_weights.tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
