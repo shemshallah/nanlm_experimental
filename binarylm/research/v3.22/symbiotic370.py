@@ -459,7 +459,14 @@ def operator_check():
         for p in trained.innovation_corrector.parameters()
     )
     assert correction_head_delta > 0.0, "calibration did not update the innovation correction head"
+    retrieval_head_delta = sum(
+        p.detach().abs().sum().item()
+        for p in trained.retrieval_arbitrator.parameters()
+    )
+    assert retrieval_head_delta > 0.0, "calibration did not update direct retrieval arbitration"
     _, trained_weights = trained(train_laws, train_features, return_weights=True)
+    assert trained.last_retrieval_bias is not None
+    assert float(trained.last_retrieval_bias.abs().max()) <= 1.5 + 1e-6
     assert torch.isfinite(trained_weights).all()
     assert trained.last_pooling is not None
     assert torch.isfinite(trained.last_pooling).all()
