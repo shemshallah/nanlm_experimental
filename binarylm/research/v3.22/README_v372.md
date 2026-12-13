@@ -29,4 +29,4 @@ Use the exact same parent, residual, posterior, train, valid, cache, scale, chun
 
 ## Transition benchmark
 
-Operator tests cover causal prefix invariance, chunk-split parity, normalized laws, independent entry/recovery traces, and generation freeze. Full acceptance additionally requires paired clean→corrupt, corrupt→clean, round-trip, alternating-regime, and unseen-corruption evaluations against v3.71 at temperature 0.3, with per-window BPB and state traces. No performance claim is made until those tests run on the real evidence stack.
+Operator tests cover causal prefix invariance, chunk-split parity, normalized laws, independent entry/recovery traces, explicit corruption-entry and clean-recovery probability movement, a v3.71 temperature-0.3 control invocation, and generation freeze. Full acceptance additionally requires paired clean→corrupt, corrupt→clean, round-trip, alternating-regime, and unseen-corruption evaluations against v3.71 at temperature 0.3, with per-window BPB and state traces. No performance claim is made until those tests run on the real evidence stack.
