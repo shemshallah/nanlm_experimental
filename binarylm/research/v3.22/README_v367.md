@@ -8,7 +8,9 @@ The old contextual/global selectors choose among predictors using
 their existing online evidence. v3.67 adds a second arbitration layer:
 
 - Global expert skill is updated from proper log score, relative to the
-  contemporaneous expert mean.
+  contemporaneous expert mean, with a 0.985 decay for faster shift response.
+- Cold start favors contextual3, then native/calibrated-large; transport
+  experts must earn additional weight from observed prequential performance.
 - Context skill is tracked for the preceding 8-bit context, with
   shrinkage until enough observations exist.
 - Reliability is updated only AFTER the current bit has been predicted.
