@@ -21,6 +21,7 @@ from promoted363 import dictionaries,load_extended,DICTIONARY_HASHES
 from extended363 import ExtendedEvidence
 from robust367 import RobustEvidence,operator_check as robust_check
 from symbiotic371 import RobustSymbioticPredictor,operator_check as symbiotic371_check
+from symbiotic372 import BidirectionalObserverPredictor,operator_check as symbiotic372_check
 from symbiotic370 import SymbioticPredictor,collect_calibration,fit_symbiotic,fusion_features,operator_check as symbiotic_check
 from transport365 import Transport,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
 from large362 import Calibration,operator_check
@@ -121,6 +122,7 @@ def main():
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--samples",type=int,default=1,choices=(0,1,2,4,8))
     p.add_argument("--symbiotic-only",action="store_true")
+    p.add_argument("--observer372",action="store_true")
     p.add_argument("--all-panels",action="store_true")
     a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(36701)
     assert a.chunk>=64 and a.chunk%8==0 and LENGTH%a.chunk==0 and CAL_BITS%a.chunk==0 and a.eval_bits%a.chunk==0
@@ -137,7 +139,7 @@ def main():
         assert "T4" in gpu_name,("Expected Tesla T4 for this handoff",gpu_name)
         torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cudnn.allow_tf32=False
         torch.cuda.manual_seed_all(36701);torch.cuda.reset_peak_memory_stats()
-    start=time.monotonic();assert operator_check() and router_check() and robust_check();transport_check();symbiotic_check();symbiotic371_check()
+    start=time.monotonic();assert operator_check() and router_check() and robust_check();transport_check();symbiotic_check();symbiotic371_check();symbiotic372_check()
     assert sha(a.train)==TRAIN and sha(a.valid)==WIKI_VALID and sha(a.legacy_train)==LEGACY_TRAIN
     dev,dh=rawbits(a.dev);wiki,wh=rawbits(a.valid);assert wh==WIKI_VALID
     probe=torch.tensor(dev[:128],dtype=torch.long)[None]
@@ -204,7 +206,8 @@ def main():
     symbiotic_rows=collect_calibration(robust_model,symbiotic_bits,a.chunk)
     fusion3=fit_symbiotic(symbiotic_rows,steps=400)
     symbiotic_model=SymbioticPredictor(robust_model,fusion3);symbiotic_model.eval()
-    model=RobustSymbioticPredictor(symbiotic_model);model.eval()
+    model=(BidirectionalObserverPredictor(symbiotic_model) if a.observer372 else RobustSymbioticPredictor(symbiotic_model));model.eval()
+    output_mode="symbiotic372" if a.observer372 else "symbiotic371"
     calibration_weights=fusion3.weights(fusion_features(symbiotic_rows[0],symbiotic_rows[1])).mean(dim=(0,1))
     assert calibration_weights[2] > calibration_weights[0] and calibration_weights[2] > calibration_weights[1], calibration_weights.tolist()
     print("SYMBIOTIC370_TRAIN_ONLY_FIT",json.dumps({"positions":int(symbiotic_bits.numel()),"experts":["native","contextual3","transport365"],"fusion":"transport-primary-log-opinion-pool-plus-prequential-outer-router","mean_weights":calibration_weights.tolist()}),flush=True)
@@ -226,7 +229,7 @@ def main():
             prime_hashes=prime_hashes,primes=pack(primes),small=c.state_dict(),large=d.state_dict(),
             calibration_bpb=calibration),a.adapted_out)
     def evaluate_symbiotic(data, noisy, label):
-        model.mode="symbiotic371";model.generated=False;s=None
+        model.mode=output_mode;model.generated=False;s=None
         off=((len(data)-a.eval_bits)//4)//8*8
         segment=gaps(data,off,a.eval_bits,np.random.default_rng(37071)) if noisy else data[off:off+a.eval_bits]
         x=torch.tensor(segment,dtype=torch.long)[None]
@@ -259,14 +262,14 @@ def main():
     prompts=(("The meaning of ",34501),("There was a time when ",34502),("The history of ",34903),("In the beginning, ",34904),
              ("A man walked ",35605),("The world is ",35606),("One day, ",35607),("I would like ",35608))
     if a.samples:
-        modes=("symbiotic371",) if a.symbiotic_only else ("native","calibrated_small","calibrated_large","contextual3","transport365","robust367","symbiotic370","symbiotic371")
+        modes=(output_mode,) if a.symbiotic_only else ("native","calibrated_small","calibrated_large","contextual3","transport365","robust367","symbiotic370",output_mode)
         for mode in modes:
             model.mode=mode;generation[mode]=[sample(model,prompt,seed) for prompt,seed in prompts[:a.samples]]
             print("GENERATION",mode,json.dumps(generation[mode]),flush=True)
     assert fingerprint(trunk.state_dict())==original
     assert tuple(evidence_hash(v) for v in primes)==prime_hashes
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
-    report=dict(version="3.71",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,three_way_fusion="symbiotic370_transport_primary_log_opinion_pool_with_prequential_outer_router",symbiotic_calibration_bits=int(symbiotic_bits.numel()),
+    report=dict(version=("3.72" if a.observer372 else "3.71"),device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,three_way_fusion=("symbiotic370_transport_primary_log_opinion_pool_with_bidirectional_observer" if a.observer372 else "symbiotic370_transport_primary_log_opinion_pool_with_prequential_outer_router"),symbiotic_calibration_bits=int(symbiotic_bits.numel()),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
         calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
         router_diagnostics=model.last_router,inner_router_diagnostics=model.last_inner_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),symbiotic_calibration_mean_weights=calibration_weights.tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
