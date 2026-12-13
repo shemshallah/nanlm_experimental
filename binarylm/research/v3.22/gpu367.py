@@ -231,15 +231,21 @@ def main():
         segment=gaps(data,off,a.eval_bits,np.random.default_rng(37071)) if noisy else data[off:off+a.eval_bits]
         x=torch.tensor(segment,dtype=torch.long)[None]
         total=correct=all8=0.0
+        weight_trace=[]
         for i in range(0,a.eval_bits,a.chunk):
             block=x[:,i:i+a.chunk];lp,s=model(block,s)
             total += float(-lp.gather(-1,block[...,None]).sum()/math.log(2))
             right=lp.argmax(-1)==block
             correct += int(right.sum());all8 += int(right.reshape(-1,8).all(-1).sum())
+            weight_trace.append({"start":i,"end":i+block.shape[1],
+                                 "mean_weights":model.last_router["mean_weights"]})
+        outer_mean=np.asarray([v["mean_weights"] for v in weight_trace],dtype=np.float64).mean(0).tolist()
         result={"label":label,"offset":off,"bits":a.eval_bits,
                 "bits_per_8bits":8*total/a.eval_bits,
                 "bit_accuracy":correct/a.eval_bits,
-                "all8_correct":8*all8/a.eval_bits}
+                "all8_correct":8*all8/a.eval_bits,
+                "outer_router_mean_weights":outer_mean,
+                "outer_router_weights_by_chunk":weight_trace}
         print("SYMBIOTIC_ONLY_EVAL",json.dumps(result),flush=True)
         return result
     if a.symbiotic_only:
