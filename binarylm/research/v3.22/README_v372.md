@@ -67,3 +67,44 @@ freeze, finite calibration gradients, and existing v3.67–v3.72 operator tests.
 A passing isolated operator test is not a performance result. Do not promote
 v3.73 until the paired 50M T4 clean/noise/recovery evaluation establishes
 improvement over the 0.025 reference.
+
+
+## v3.74 — context-addressed associative innovation memory
+
+v3.74 continues the same v3.70 → v3.71 → v3.72 → v3.73 symbiotic
+architecture and checkpoint lineage. It does not introduce a replacement
+native model or an independent student.
+
+The existing inner fusion now has a bounded 32-slot, per-stream associative
+memory. Each slot stores a normalized key made from the current three-expert
+predictive evidence and transport retrieval features, plus the experts'
+relative prequential log-loss after the target is revealed. At the next
+position, the fusion retrieves the four most similar strict-past episodes and
+receives three context-conditioned expert-regret features plus a retrieval
+confidence feature.
+
+Important causal rules:
+
+- Query happens before the current target is read.
+- A slot is written only after the current target is revealed.
+- Memory is stream-local and persists across chunks.
+- During generation, stored episodes remain readable but no memory field is
+  updated.
+- Calibration builds the same associative history sequentially from the
+  reserved training-only causal calibration span.
+- The original three expert laws, geometric/arithmetic dual pool, temporal
+  innovation traces, native trunk, and checkpoint are retained.
+
+The fusion gate receives 4 additional associative features. The runner
+reports associative-memory confidence alongside pooling alpha and router
+weights. The bounded memory is runtime state, not an additional language
+model or independent expert.
+
+### v3.74 CPU acceptance
+
+The existing symbiotic370.py preflight now additionally checks associative
+memory chunk parity, future-target invariance, retrieval while generation is
+frozen, and exact memory-state immutability during generation. The complete
+workflow must pass before any T4 evaluation. Performance is unproven until a
+paired run against the frozen 0.025 reference reports clean, noisy, and
+recovery BPB with identical data, checkpoint, cache, and corruption seed.
