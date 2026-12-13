@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import math
 import torch
+from extended363 import ExtendedEvidence
 
 
 def _logp(laws):
