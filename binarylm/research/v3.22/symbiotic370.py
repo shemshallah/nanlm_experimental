@@ -98,8 +98,17 @@ def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
     candidate_values = torch.cat((old_values, regret), dim=1)
 
     sims = torch.bmm(q, candidate_keys.transpose(1, 2))
-    past_in_chunk = torch.arange(t, device=device)[None, :] < torch.arange(t, device=device)[:, None]
-    valid = torch.cat((old_used[:, None, :].expand(b, t, ASSOCIATIVE_SLOTS),
+    positions = torch.arange(t, device=device)
+    # The memory is a true 32-entry ring, not an unbounded within-chunk cache.
+    # Old slots become invalid at the exact query where an earlier position
+    # in this chunk would have overwritten them.
+    overwrite_at = (torch.arange(ASSOCIATIVE_SLOTS, device=device)[None, :]
+                    - cursor[:, None]) % ASSOCIATIVE_SLOTS
+    old_valid = old_used[:, None, :] & (
+        overwrite_at[:, None, :] >= positions[None, :, None])
+    distance = positions[:, None] - positions[None, :]
+    past_in_chunk = (distance > 0) & (distance <= ASSOCIATIVE_SLOTS)
+    valid = torch.cat((old_valid,
                        past_in_chunk[None, :, :].expand(b, t, t)), dim=-1)
     masked_sims = sims.masked_fill(~valid, -2.0)
     top_sims, top_idx = torch.topk(masked_sims, k=4, dim=-1)
