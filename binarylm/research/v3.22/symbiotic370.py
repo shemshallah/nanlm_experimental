@@ -83,8 +83,8 @@ class SymbioticPredictor(nn.Module):
         super().__init__()
         self.base = base
         self.fusion = fusion.eval()
-        self.names = tuple(base.names) + ("symbiotic369",)
-        self.mode = "symbiotic369"
+        self.names = tuple(base.names) + ("symbiotic370",)
+        self.mode = "symbiotic370"
         self.generated = False
         self.last_laws = {}
         self.last_weights = None
@@ -108,7 +108,7 @@ class SymbioticPredictor(nn.Module):
         transport_features = transport_features.to(stacked.device)
         fused, weights = self.fusion(stacked, transport_features, return_weights=True)
         self.last_laws = dict(laws)
-        self.last_laws["symbiotic369"] = fused
+        self.last_laws["symbiotic370"] = fused
         self.last_weights = weights
         self.last_router = self.base.last_router
         selected = self.last_laws.get(self.mode)
@@ -225,7 +225,7 @@ def operator_check():
     right, sr = wrapped(bits[:, 113:], sl)
     assert torch.allclose(whole, torch.cat((left, right), 1), atol=1e-7, rtol=0)
     assert sw == 1 and sr == 2
-    assert "symbiotic369" in wrapped.last_laws
+    assert "symbiotic370" in wrapped.last_laws
     assert torch.allclose(whole.exp().sum(-1), torch.ones_like(bits, dtype=torch.float32), atol=2e-6)
     # Prediction is independent of target labels; targets enter only fit_symbiotic.
     alt_targets = torch.randint(0, 2, (b, t))
