@@ -198,6 +198,10 @@ class SymbioticFusion(nn.Module):
     def forward(self, laws: torch.Tensor, transport_features: torch.Tensor,
                 temporal_features=None, return_weights: bool = False):
         f = fusion_features(laws, transport_features)
+        if temporal_features is None:
+            temporal_features = torch.zeros(
+                (*f.shape[:-1], TEMPORAL_FEATURES + ASSOCIATIVE_FEATURES),
+                dtype=f.dtype, device=f.device)
         weights, alpha = self.weights(f, temporal_features, return_alpha=True)
         out = self.pool(laws, weights, alpha)
         correction_input = torch.cat((f, temporal_features), dim=-1)
@@ -324,6 +328,11 @@ def fit_symbiotic(rows, steps: int = 400, lr: float = 0.001, seed: int = 37001):
         ids = torch.randint(len(y), (batch,), generator=generator)
         w, alpha = model.weights(x[ids], h[ids], return_alpha=True)
         pooled = model.pool(lp[ids], w, alpha)
+        correction_input = torch.cat((x[ids], h[ids]), dim=-1)
+        delta = 2.0 * torch.tanh(
+            model.innovation_corrector(correction_input).squeeze(-1))
+        correction = torch.stack((-0.5 * delta, 0.5 * delta), dim=-1)
+        pooled = (pooled + correction).log_softmax(-1)
         predictive = F.nll_loss(pooled, y[ids])
         prior = model.prior_weights.unsqueeze(0).expand_as(w)
         trust_regularizer = F.kl_div(w.clamp_min(1e-8).log(), prior, reduction="batchmean")
