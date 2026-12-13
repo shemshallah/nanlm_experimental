@@ -82,8 +82,8 @@ def initial_state(batch, experts):
 
 
 @torch.no_grad()
-def route(laws, targets, state=None, trusted=True, decay=0.985,
-          context_strength=0.70, temperature=1.0, floor=0.01,
+def route(laws, targets, state=None, trusted=True, decay=0.97,
+          context_strength=0.70, temperature=0.7, floor=0.01,
           prior_logits=None):
     """Fuse [B,T,E,2] log laws using causal prequential reliability."""
     if laws.ndim != 4 or laws.shape[-1] != 2:
@@ -93,6 +93,9 @@ def route(laws, targets, state=None, trusted=True, decay=0.985,
         raise ValueError("targets must have shape [batch,time]")
     if not 0.0 < decay < 1.0 or temperature <= 0 or not 0 <= floor < 1:
         raise ValueError("invalid router hyperparameters")
+    # Promoted defaults from the matched four-panel sweep:
+    # temperature=0.7 + decay=0.97 beat temperature=0.7 alone
+    # on all four panels; keep explicit overrides available for ablations.
     p = laws.float().softmax(-1).detach().cpu().numpy().astype(np.float32, copy=False)
     y = targets.detach().cpu().numpy().astype(np.int64, copy=False)
     fresh = state is None
