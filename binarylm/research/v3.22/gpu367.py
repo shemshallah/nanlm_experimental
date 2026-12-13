@@ -97,7 +97,7 @@ def main():
     p.add_argument("--device",choices=("cpu","cuda"),default="cuda")
     p.add_argument("--lineage",choices=("control","recovery"),default="recovery")
     p.add_argument("--primes");p.add_argument("--delta62");p.add_argument("--delta63")
-    p.add_argument("--adapted-in");p.add_argument("--adapted-out");p.add_argument("--expected-weights-hash")
+    p.add_argument("--adapted-in");p.add_argument("--adapted-out");p.add_argument("--expected-weights-hash")\n    p.add_argument("--transport-cache",default="/content/drive/MyDrive/NaNLM_colab/transport365_index")
     p.add_argument("--chunk",type=int,default=256);p.add_argument("--eval-bits",type=int,default=65536)
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
@@ -169,7 +169,7 @@ def main():
     lo=CAL_OFFSET//8;hi=(CAL_OFFSET+CAL_BITS)//8
     transport_raw=np.concatenate((raw[:lo],raw[hi:]))
     del raw
-    transport=Transport(transport_raw)
+    transport=Transport(transport_raw,cache_dir=a.transport_cache,cache_key=f"{TRAIN}:{CAL_OFFSET}:{CAL_BITS}")
     del transport_raw
     fusion_bits=torch.tensor(span(a.train,CAL_OFFSET,CAL_BITS),dtype=torch.long)[None]
     fusion_rows=collect(base_model,transport,fusion_bits,a.chunk)
@@ -209,7 +209,7 @@ def main():
     report=dict(version="3.67",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
         calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
-        router_diagnostics=model.last_router,transport_experts=list(BASE),gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
+        router_diagnostics=model.last_router,transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
         cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated() if a.device=="cuda" else None)
     Path(a.out).parent.mkdir(parents=True,exist_ok=True);Path(a.out).write_text(json.dumps(report,indent=2,allow_nan=False))
