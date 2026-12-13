@@ -436,6 +436,11 @@ def operator_check():
     train_features[..., 1] = 0.3
     train_targets = train_laws[..., 2, :].argmax(-1)
     trained = fit_symbiotic((train_laws, train_features, train_targets), steps=8)
+    correction_head_delta = sum(
+        p.detach().abs().sum().item()
+        for p in trained.innovation_corrector.parameters()
+    )
+    assert correction_head_delta > 0.0, "calibration did not update the innovation correction head"
     _, trained_weights = trained(train_laws, train_features, return_weights=True)
     assert torch.isfinite(trained_weights).all()
     assert trained.last_pooling is not None
