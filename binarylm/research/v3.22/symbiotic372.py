@@ -38,7 +38,7 @@ def _wrapped_transport_features(outer):
 
 def observer_route(sym, ctx, targets, transport_features=None, state=None,
                    trusted=True, entry_decay=0.82, exit_decay=0.88,
-                   entry_gain=1.35, exit_gain=1.10, threshold=1.15,
+                   entry_gain=1.80, exit_gain=1.10, threshold=0.65,
                    floor=0.02):
     """Causal outer fusion. sym/ctx are [B,T,2] log laws."""
     if sym.shape != ctx.shape or sym.ndim != 3 or sym.shape[-1] != 2:
@@ -121,6 +121,7 @@ def observer_route(sym, ctx, targets, transport_features=None, state=None,
     diag = {
         "mean_weights": (weights / max(1, b * t)).tolist(),
         "mean_corruption_probability": float(np.mean(trace)) if trace else 0.0,
+        "corruption_probability_trace": trace,
         "final_corruption_probability": st["q"].tolist(),
         "entry_trace": st["enter"].tolist(),
         "recovery_trace": st["exit"].tolist(),
