@@ -74,8 +74,22 @@ def pack(v):
 def adapted_parent(a):
     parent=ConsolidatedField(a.scale)
     q=torch.load(a.parent,map_location="cpu",weights_only=True)
-    assert q["metadata"]["scale"]==a.scale
-    weights=q.get("weights",q.get("state_dict"));assert weights is not None
+    metadata=q.get("metadata",{}) if isinstance(q,dict) else {}
+    saved_scale=metadata.get("scale",q.get("scale") if isinstance(q,dict) else None)
+    assert saved_scale==a.scale,("checkpoint scale mismatch",saved_scale,a.scale)
+    weights=None
+    for key in ("weights","state_dict","model_state_dict","trunk_state_dict","model","trunk"):
+        value=q.get(key) if isinstance(q,dict) else None
+        if isinstance(value,dict) and value:
+            weights=value
+            break
+    if weights is None and isinstance(q,dict) and q and all(torch.is_tensor(v) for v in q.values()):
+        weights=q
+    assert weights is not None,"checkpoint does not expose a recognizable native state dict"
+    if any(k.startswith("module.") for k in weights):
+        weights={k.removeprefix("module."):v for k,v in weights.items()}
+    if any(k.startswith("residual.trunk.") for k in weights):
+        weights={k.removeprefix("residual.trunk."):v for k,v in weights.items() if k.startswith("residual.trunk.")}
     parent.residual.trunk.load_state_dict(weights,strict=True)
     del q,weights
     hashes={mode:load_interface(getattr(parent,mode),path,a.scale,mode,PARENT[a.scale],LEGACY_TRAIN)
