@@ -17,7 +17,9 @@ EXPERTS = ("native", "contextual3", "transport365")
 TEMPORAL_DECAYS = (0.80, 0.97, 0.995)
 TEMPORAL_CHANNELS = 4
 TEMPORAL_FEATURES = len(TEMPORAL_DECAYS) * TEMPORAL_CHANNELS
-FUSION_INPUTS = 13 + TEMPORAL_FEATURES
+ASSOCIATIVE_SLOTS = 32
+ASSOCIATIVE_FEATURES = 4
+FUSION_INPUTS = 13 + TEMPORAL_FEATURES + ASSOCIATIVE_FEATURES
 
 
 def temporal_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
@@ -52,6 +54,79 @@ def temporal_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
             for k, decay in enumerate(TEMPORAL_DECAYS):
                 st[:, k] = decay * st[:, k] + (1.0 - decay) * innovation
     return torch.from_numpy(history).to(laws.device), st
+
+
+def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
+                                    keys: torch.Tensor, state=None,
+                                    trusted: bool = True):
+    """Retrieve strict-past expert-regret episodes from similar predictive contexts.
+
+    Each slot stores a normalized context key and the three experts' relative
+    log-loss on that context. Query happens before the current target update.
+    The bounded FIFO memory is per stream/batch item and survives chunking.
+    """
+    if laws.ndim != 4 or laws.shape[-2:] != (3, 2):
+        raise ValueError("laws must be [batch,time,3,2]")
+    b, t = laws.shape[:2]
+    if targets.shape != (b, t) or keys.shape != (b, t, 13):
+        raise ValueError("associative memory input shape mismatch")
+    if state is None:
+        st = {
+            "keys": np.zeros((b, ASSOCIATIVE_SLOTS, 13), dtype=np.float32),
+            "values": np.zeros((b, ASSOCIATIVE_SLOTS, 3), dtype=np.float32),
+            "used": np.zeros((b, ASSOCIATIVE_SLOTS), dtype=np.float32),
+            "cursor": np.zeros(b, dtype=np.int64),
+        }
+    else:
+        st = {k: np.asarray(v).copy() for k, v in state.items()}
+    expected = {
+        "keys": (b, ASSOCIATIVE_SLOTS, 13),
+        "values": (b, ASSOCIATIVE_SLOTS, 3),
+        "used": (b, ASSOCIATIVE_SLOTS),
+        "cursor": (b,),
+    }
+    for name, shape in expected.items():
+        if name not in st or st[name].shape != shape:
+            raise ValueError("associative memory state mismatch: " + name)
+    lp = laws.detach().float().cpu().numpy()
+    kk = keys.detach().float().cpu().numpy()
+    yy = targets.detach().cpu().numpy().astype(np.int64, copy=False)
+    out = np.zeros((b, t, ASSOCIATIVE_FEATURES), dtype=np.float32)
+    if trusted:
+        for i in range(t):
+            for j in range(b):
+                occupied = st["used"][j] > 0
+                if occupied.any():
+                    q = kk[j, i]
+                    qn = q / max(1e-6, float(np.linalg.norm(q)))
+                    kn = st["keys"][j]
+                    sim = kn @ qn
+                    sim = np.where(occupied, sim, -2.0)
+                    take = np.argsort(sim)[-4:]
+                    valid = occupied[take]
+                    if valid.any():
+                        chosen = take[valid]
+                        logits = (sim[chosen] - 1.0) / 0.12
+                        logits -= logits.max()
+                        weights = np.exp(logits)
+                        weights /= max(1e-12, weights.sum())
+                        out[j, i, :3] = weights @ st["values"][j, chosen]
+                        confidence = 1.0 / (1.0 + math.exp(-10.0 * (float(sim[chosen].max()) - 0.55)))
+                        out[j, i, 3] = confidence * min(1.0, len(chosen) / 4.0)
+                # Only after emitting this position's retrieval do we reveal
+                # its target and store the experts' relative predictive loss.
+                losses = np.asarray([
+                    -lp[j, i, k, int(yy[j, i])] / math.log(2.0)
+                    for k in range(3)
+                ], dtype=np.float32)
+                regret = np.clip(losses - losses.mean(), -4.0, 4.0) / 4.0
+                slot = int(st["cursor"][j] % ASSOCIATIVE_SLOTS)
+                q = kk[j, i]
+                st["keys"][j, slot] = q / max(1e-6, float(np.linalg.norm(q)))
+                st["values"][j, slot] = regret
+                st["used"][j, slot] = 1.0
+                st["cursor"][j] += 1
+    return torch.from_numpy(out).to(laws.device), st
 
 
 def fusion_features(laws: torch.Tensor, transport_features: torch.Tensor) -> torch.Tensor:
@@ -104,9 +179,9 @@ class SymbioticFusion(nn.Module):
                 return_alpha: bool = False):
         if temporal_features is None:
             temporal_features = torch.zeros(
-                (*features.shape[:-1], TEMPORAL_FEATURES),
+                (*features.shape[:-1], TEMPORAL_FEATURES + ASSOCIATIVE_FEATURES),
                 dtype=features.dtype, device=features.device)
-        if temporal_features.shape != (*features.shape[:-1], TEMPORAL_FEATURES):
+        if temporal_features.shape != (*features.shape[:-1], TEMPORAL_FEATURES + ASSOCIATIVE_FEATURES):
             raise ValueError("temporal feature shape mismatch")
         raw = self.gate(torch.cat((features, temporal_features), dim=-1))
         p = raw[..., :3].softmax(-1)
@@ -169,10 +244,17 @@ class SymbioticPredictor(nn.Module):
         if transport_features is None:
             transport_features = torch.zeros((*x.shape, 3, 3), dtype=torch.float32)
         transport_features = transport_features.to(stacked.device)
-        temporal, next_fusion_state = temporal_innovation_features(
-            stacked, x, fusion_state, trusted=not self.generated)
+        temporal_state = None if fusion_state is None else fusion_state[0]
+        associative_state = None if fusion_state is None else fusion_state[1]
+        temporal, next_temporal_state = temporal_innovation_features(
+            stacked, x, temporal_state, trusted=not self.generated)
+        static = fusion_features(stacked, transport_features)
+        associative, next_associative_state = associative_innovation_features(
+            stacked, x, static, associative_state, trusted=not self.generated)
+        combined_history = torch.cat((temporal, associative), dim=-1)
+        next_fusion_state = (next_temporal_state, next_associative_state)
         fused, weights = self.fusion(
-            stacked, transport_features, temporal_features=temporal,
+            stacked, transport_features, temporal_features=combined_history,
             return_weights=True)
         self.last_laws = dict(laws)
         self.last_laws["symbiotic370"] = fused
@@ -224,8 +306,9 @@ def fit_symbiotic(rows, steps: int = 400, lr: float = 0.001, seed: int = 37001):
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     static = fusion_features(laws, features)
     temporal, _ = temporal_innovation_features(laws, targets)
+    associative, _ = associative_innovation_features(laws, targets, static)
     x = static.reshape(-1, 13)
-    h = temporal.reshape(-1, TEMPORAL_FEATURES)
+    h = torch.cat((temporal, associative), -1).reshape(-1, TEMPORAL_FEATURES + ASSOCIATIVE_FEATURES)
     lp = laws.reshape(-1, 3, 2).float()
     y = targets.reshape(-1).long()
     if len(y) < 32:
@@ -304,10 +387,14 @@ def operator_check():
     right, sr = wrapped(bits[:, 113:], sl)
     assert torch.allclose(whole, torch.cat((left, right), 1), atol=1e-7, rtol=0)
     assert sw[0] == 1 and sr[0] == 2
-    assert np.allclose(sw[-1], sr[-1]), "chunked innovation state differs"
+    assert np.allclose(sw[-1][0], sr[-1][0]), "chunked temporal state differs"
+    for key in sw[-1][1]:
+        assert np.allclose(sw[-1][1][key], sr[-1][1][key]), "chunked associative state differs"
     wrapped.generated = True
     _, frozen_state = wrapped(bits[:, :64], sw)
-    assert np.array_equal(sw[-1], frozen_state[-1]), "generation changed symbiotic innovation memory"
+    assert np.array_equal(sw[-1][0], frozen_state[-1][0]), "generation changed temporal innovation memory"
+    for key in sw[-1][1]:
+        assert np.array_equal(sw[-1][1][key], frozen_state[-1][1][key]), "generation changed associative memory"
     wrapped.generated = False
     assert "symbiotic370" in wrapped.last_laws
     calibration_rows = collect_calibration(core, bits[:, :128], chunk=64)
@@ -336,6 +423,20 @@ def operator_check():
     h1, st1 = temporal_innovation_features(train_laws[:, 113:], train_targets[:, 113:], st0)
     assert torch.equal(hist, torch.cat((h0, h1), 1))
     assert np.allclose(final_state, st1)
+    assoc, assoc_state = associative_innovation_features(train_laws, train_targets,
+                                                           fusion_features(train_laws, train_features))
+    a0, ast0 = associative_innovation_features(train_laws[:, :113], train_targets[:, :113],
+                                                fusion_features(train_laws[:, :113], train_features[:, :113]))
+    a1, ast1 = associative_innovation_features(train_laws[:, 113:], train_targets[:, 113:],
+                                                fusion_features(train_laws[:, 113:], train_features[:, 113:]), ast0)
+    assert torch.equal(assoc, torch.cat((a0, a1), 1)), "associative retrieval is not chunk invariant"
+    for key in assoc_state:
+        assert np.allclose(assoc_state[key], ast1[key]), "associative final state differs across chunks"
+    changed_targets_assoc = train_targets.clone()
+    changed_targets_assoc[:, 150:] = 1 - changed_targets_assoc[:, 150:]
+    changed_assoc, _ = associative_innovation_features(train_laws, changed_targets_assoc,
+                                                        fusion_features(train_laws, train_features))
+    assert torch.equal(assoc[:, :150], changed_assoc[:, :150]), "associative memory leaked future targets"
     changed_targets = train_targets.clone()
     changed_targets[:, 150:] = 1 - changed_targets[:, 150:]
     changed_hist, _ = temporal_innovation_features(train_laws, changed_targets)
@@ -343,6 +444,8 @@ def operator_check():
     assert torch.allclose(out.exp().sum(-1), torch.ones(b, t), atol=2e-6)
     print("SYMBIOTIC373_INNOVATION_MEMORY_DUAL_POOL_PASS",
           {"temporal_features": TEMPORAL_FEATURES,
+           "associative_features": ASSOCIATIVE_FEATURES,
+           "associative_slots": ASSOCIATIVE_SLOTS,
            "pool_alpha_mean": float(trained.last_pooling.mean())}, flush=True)
 
 
