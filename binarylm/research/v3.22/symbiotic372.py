@@ -39,7 +39,7 @@ def _wrapped_transport_features(outer):
 def observer_route(sym, ctx, targets, transport_features=None, state=None,
                    trusted=True, entry_decay=0.82, exit_decay=0.88,
                    entry_gain=1.80, exit_gain=1.10, threshold=0.65,
-                   floor=0.02):
+                   mix_center=0.55, mix_sharpness=14.0, floor=0.02):
     """Causal outer fusion. sym/ctx are [B,T,2] log laws."""
     if sym.shape != ctx.shape or sym.ndim != 3 or sym.shape[-1] != 2:
         raise ValueError("sym and ctx must both be [B,T,2]")
@@ -99,7 +99,12 @@ def observer_route(sym, ctx, targets, transport_features=None, state=None,
             # Emit the current prediction using the state inferred from
             # prediction-time signals. No current target has been read yet.
             q = float(st["q"][j])
-            wctx = floor + (1.0 - 2.0 * floor) * q
+            # Convert environmental probability into a decisive but smooth
+            # routing weight. The state itself remains continuous; this
+            # calibrated transfer curve avoids leaving a large symbiotic
+            # residue when corruption confidence is already high.
+            qmix = _sigmoid(mix_sharpness * (q - mix_center))
+            wctx = floor + (1.0 - 2.0 * floor) * qmix
             wsym = 1.0 - wctx
             lp = wsym * slog[j, i] + wctx * clog[j, i]
             peak = float(np.max(lp))
