@@ -108,3 +108,26 @@ frozen, and exact memory-state immutability during generation. The complete
 workflow must pass before any T4 evaluation. Performance is unproven until a
 paired run against the frozen 0.025 reference reports clean, noisy, and
 recovery BPB with identical data, checkpoint, cache, and corruption seed.
+
+
+## v3.75 — associative innovation log-odds correction
+
+v3.75 adds a bounded residual corrector inside the existing symbiotic
+predictor. Unlike the v3.74 gate, which only changes expert weights and
+pooling geometry, this head can directly repair the fused binary prediction's
+log-odds using current expert evidence plus strictly-past temporal and
+associative innovation features.
+
+- The corrector is a compact MLP on the existing fusion feature vector.
+- Its final layer is zero-initialized, making the uncalibrated architecture an
+  exact no-op relative to the v3.74 fused distribution.
+- Its intervention is bounded to +/-2 nats of binary log-odds.
+- The corrector is part of the same SymbioticFusion module and therefore
+  participates in the existing training-only calibration optimizer.
+- No new expert, trunk, checkpoint lineage, or validation/test calibration
+  is introduced.
+
+CPU acceptance additionally checks exact zero-init equivalence, that a
+nonzero corrector can change the fused law, and that the intervention remains
+bounded. A passing test establishes mechanics only; promotion still requires
+paired held-out BPB improvement with the frozen 0.025 outer-router reference.
