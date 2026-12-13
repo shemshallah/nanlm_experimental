@@ -142,7 +142,7 @@ class BidirectionalObserverPredictor(torch.nn.Module):
         laws = dict(self.base.last_laws)
         if "symbiotic370" not in laws or "contextual3" not in laws:
             raise RuntimeError("v3.72 requires symbiotic370 and contextual3 laws")
-        integrated = getattr(self.base.base, "base", None)
+        integrated = getattr(self.base.base.base, "base", None)
         tf = getattr(integrated, "last_transport_features", None)
         fused, next_observer, diag = observer_route(
             laws["symbiotic370"], laws["contextual3"], x,
