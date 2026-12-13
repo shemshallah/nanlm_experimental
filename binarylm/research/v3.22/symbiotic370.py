@@ -438,10 +438,10 @@ def operator_check():
     # opposite expert winners.  The memory must retrieve the matching
     # context's past relative-regret signature, not the immediately prior one.
     toy_laws = torch.zeros((1, 4, 3, 2), dtype=torch.float32)
-    toy_losses = torch.tensor([[[0., 2., 2.], [2., 0., 2.],
-                                [0., 2., 2.], [2., 0., 2.]]])
+    toy_losses = torch.tensor([[[0.1, 2., 2.], [2., 0.1, 2.],
+                                [0.1, 2., 2.], [2., 0.1, 2.]]])
     toy_laws[..., 0] = -toy_losses * math.log(2.0)
-    toy_laws[..., 1] = -2.0
+    toy_laws[..., 1] = torch.log1p(-torch.exp(toy_laws[..., 0]))
     toy_targets = torch.zeros((1, 4), dtype=torch.long)
     toy_keys = torch.zeros((1, 4, 13), dtype=torch.float32)
     toy_keys[0, 0, 0] = toy_keys[0, 2, 0] = 1.0
