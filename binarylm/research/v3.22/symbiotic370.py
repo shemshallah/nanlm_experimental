@@ -138,6 +138,114 @@ def fusion_features(laws: torch.Tensor, transport_features: torch.Tensor) -> tor
                       retrieval_agreement.unsqueeze(-1)), -1)
 
 
+INTEGRITY_INPUTS = 12
+
+
+def integrity_features(laws: torch.Tensor, transport_features: torch.Tensor) -> torch.Tensor:
+    """Pre-target evidence for transport trust: expert odds, retrieval odds,
+    support, and horizon disagreement. No target or post-target state enters.
+    """
+    if laws.shape[-2:] != (3, 2) or transport_features.shape != (*laws.shape[:-2], 3, 3):
+        raise ValueError("integrity inputs must be [B,T,3,2] and [B,T,3,3]")
+    expert_odds = (laws[..., 1] - laws[..., 0]).clamp(-16, 16) / 8.0
+    retrieval_odds = transport_features[..., 0].clamp(-16, 16) / 8.0
+    support = torch.sigmoid(3.0 * transport_features[..., 1].clamp(-8, 8))
+    center = retrieval_odds.mean(-1, keepdim=True)
+    disagreement = (retrieval_odds - center).abs().clamp(0, 2.0)
+    return torch.cat((expert_odds, retrieval_odds, support, disagreement), -1)
+
+
+class TransportIntegrityPrior(nn.Module):
+    """Small position-wise predictor of transport regret from pre-target evidence."""
+    def __init__(self, hidden: int = 32):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(INTEGRITY_INPUTS, hidden), nn.SiLU(),
+            nn.Linear(hidden, hidden // 2), nn.SiLU(),
+            nn.Linear(hidden // 2, 1),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+        self.last_bad_probability = None
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        bad = torch.sigmoid(self.net(features).squeeze(-1))
+        self.last_bad_probability = bad.detach()
+        # Centered, bounded prior: uncertain predictions are neutral; evidence
+        # of transport regret lowers its outer logit, while strong reliability
+        # can recover at most +0.5 nats.
+        return (0.5 - bad).clamp(-0.5, 0.5)
+
+
+def fit_integrity_prior(rows, steps: int = 300, seed: int = 37201):
+    """Fit with clean outcomes plus synthetic transport failures.
+
+    Synthetic corruption changes only the transport law/retrieval evidence;
+    labels are recomputed from the resulting expert losses. The held-out
+    corruption panels remain untouched and can contain unseen corruption.
+    """
+    laws, retrieval, targets = rows
+    if laws.shape[:2] != targets.shape or retrieval.shape != (*targets.shape, 3, 3):
+        raise ValueError("integrity calibration rows do not agree")
+    lp = laws.reshape(-1, 3, 2).float().cpu()
+    rf = retrieval.reshape(-1, 3, 3).float().cpu()
+    y = targets.reshape(-1).long().cpu()
+    if y.numel() < 256:
+        raise ValueError("integrity calibration requires at least 256 positions")
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    n = y.numel()
+    # Include the unmodified observations and four distinct synthetic failure
+    # families. Corruption parameters are sampled independently per position.
+    law_parts = [lp]
+    feat_parts = [rf]
+    for family in range(4):
+        z = lp.clone()
+        f = rf.clone()
+        odds = z[:, 2, 1] - z[:, 2, 0]
+        if family == 0:  # biased retrieval, often with deceptively high support
+            shift = (torch.rand(n, generator=gen) * 10.0 - 5.0)
+            altered = odds + shift
+            f[:, :, 0] += shift[:, None] * torch.tensor([0.35, 0.65, 1.0])
+        elif family == 1:  # polarity inversion on a random subset
+            mask = torch.rand(n, generator=gen) < 0.65
+            altered = torch.where(mask, -odds, odds)
+            f[:, :, 0] = torch.where(mask[:, None], -f[:, :, 0], f[:, :, 0])
+        elif family == 2:  # low-support noisy retrieval
+            noise = torch.randn(n, generator=gen) * 4.0
+            altered = noise
+            f[:, :, 0] += torch.randn((n, 3), generator=gen) * 3.0
+            f[:, :, 1] -= 2.5
+        else:  # horizon-conflicting retrieval with a misleading aggregate
+            noise = torch.randn(n, generator=gen) * 2.5
+            altered = -odds + noise
+            f[:, :, 0] = torch.stack((odds / 8.0, -odds / 8.0, altered / 8.0), -1) * 8.0
+            f[:, :, 1] += 0.5
+        z[:, 2, 0] = F.logsigmoid(-altered)
+        z[:, 2, 1] = F.logsigmoid(altered)
+        law_parts.append(z)
+        feat_parts.append(f)
+    all_laws = torch.cat(law_parts, 0)
+    all_features = torch.cat(feat_parts, 0)
+    all_targets = y.repeat(5)
+    x = integrity_features(all_laws.unsqueeze(0), all_features.unsqueeze(0)).squeeze(0)
+    losses = -all_laws.gather(-1, all_targets[:, None, None].expand(-1, 3, 1)).squeeze(-1)
+    regret = losses[:, 2] - torch.minimum(losses[:, 0], losses[:, 1])
+    labels = torch.sigmoid((regret - 0.05) / 0.35)
+    model = TransportIntegrityPrior().cpu()
+    opt = torch.optim.AdamW(model.parameters(), lr=0.002, weight_decay=0.01)
+    batch = min(4096, len(labels))
+    for _ in range(steps):
+        ids = torch.randint(len(labels), (batch,), generator=gen)
+        pred = model.net(x[ids]).squeeze(-1)
+        loss = F.binary_cross_entropy_with_logits(pred, labels[ids])
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        opt.step()
+    model.eval().requires_grad_(False)
+    return model
+
+
 class SymbioticFusion(nn.Module):
     """State-aware three-expert fusion with adaptive pooling geometry."""
     def __init__(self, hidden: int = 32, weight_floor: float = 0.02):
@@ -241,6 +349,9 @@ class SymbioticPredictor(nn.Module):
         super().__init__()
         self.base = base
         self.fusion = fusion.eval()
+        # Share the fitted position-wise integrity prior with the existing
+        # outer evidence router; no new expert or model lineage is introduced.
+        self.base.integrity_prior = getattr(fusion, 'integrity_prior', None)
         self.names = tuple(base.names) + ("symbiotic370",)
         self.mode = "symbiotic370"
         self.generated = False
@@ -359,6 +470,7 @@ def fit_symbiotic(rows, steps: int = 400, lr: float = 0.001, seed: int = 37001):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         opt.step()
+    model.integrity_prior = fit_integrity_prior(rows)
     model.eval().requires_grad_(False)
     return model
 
