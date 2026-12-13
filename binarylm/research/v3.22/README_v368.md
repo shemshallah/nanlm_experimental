@@ -30,7 +30,7 @@ long), each with:
 The Integrated transport wrapper now exposes those features to
 RobustEvidence. The new symbiotic368.transport_integrity_bias computes a
 bounded, prediction-time adjustment from:
-- support and coverage for each horizon,
+- support for each horizon,
 - agreement among the three retrieval horizons.
 
 Only transport expert logits receive this adjustment. Native, contextual,
