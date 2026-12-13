@@ -59,93 +59,59 @@ def temporal_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
 def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
                                     keys: torch.Tensor, state=None,
                                     trusted: bool = True):
-    """Chunk-vectorized strict-past retrieval; writes only after target reveal."""
+    """Device-resident strict-past retrieval with exact 32-slot ring semantics."""
     if laws.ndim != 4 or laws.shape[-2:] != (3, 2):
         raise ValueError("laws must be [batch,time,3,2]")
     b, t = laws.shape[:2]
     if targets.shape != (b, t) or keys.shape != (b, t, 13):
         raise ValueError("associative memory input shape mismatch")
     device = laws.device
-    dtype = torch.float32
     if state is None:
-        old_keys = torch.zeros((b, ASSOCIATIVE_SLOTS, 13), device=device, dtype=dtype)
-        old_values = torch.zeros((b, ASSOCIATIVE_SLOTS, 3), device=device, dtype=dtype)
-        old_used = torch.zeros((b, ASSOCIATIVE_SLOTS), device=device, dtype=torch.bool)
+        mem_k = torch.zeros((b, ASSOCIATIVE_SLOTS, 13), device=device, dtype=torch.float32)
+        mem_v = torch.zeros((b, ASSOCIATIVE_SLOTS, 3), device=device, dtype=torch.float32)
+        used = torch.zeros((b, ASSOCIATIVE_SLOTS), device=device, dtype=torch.bool)
         cursor = torch.zeros((b,), device=device, dtype=torch.long)
     else:
-        old_keys = torch.as_tensor(state["keys"], device=device, dtype=dtype)
-        old_values = torch.as_tensor(state["values"], device=device, dtype=dtype)
-        old_used = torch.as_tensor(state["used"], device=device).bool()
-        cursor = torch.as_tensor(state["cursor"], device=device, dtype=torch.long)
-    expected = {"keys": (b, ASSOCIATIVE_SLOTS, 13),
-                "values": (b, ASSOCIATIVE_SLOTS, 3),
-                "used": (b, ASSOCIATIVE_SLOTS), "cursor": (b,)}
-    for name, shape in expected.items():
-        value = {"keys": old_keys, "values": old_values,
-                 "used": old_used, "cursor": cursor}[name]
-        if tuple(value.shape) != shape:
-            raise ValueError("associative memory state mismatch: " + name)
+        mem_k = torch.as_tensor(state["keys"], device=device, dtype=torch.float32).clone()
+        mem_v = torch.as_tensor(state["values"], device=device, dtype=torch.float32).clone()
+        used = torch.as_tensor(state["used"], device=device).bool().clone()
+        cursor = torch.as_tensor(state["cursor"], device=device, dtype=torch.long).clone()
+    if tuple(mem_k.shape) != (b, ASSOCIATIVE_SLOTS, 13) or tuple(mem_v.shape) != (b, ASSOCIATIVE_SLOTS, 3) or tuple(used.shape) != (b, ASSOCIATIVE_SLOTS) or tuple(cursor.shape) != (b,):
+        raise ValueError("associative memory state mismatch")
 
-    # All queries are evaluated in one batched similarity operation.  The
-    # lower-triangular mask makes current-chunk episodes strictly past-only.
     q = torch.nn.functional.normalize(keys.detach().float(), dim=-1, eps=1e-6)
-    prior_k = torch.nn.functional.normalize(old_keys, dim=-1, eps=1e-6)
-    candidate_keys = torch.cat((prior_k, q), dim=1)
     lp = laws.detach().float()
     yy = targets.detach().long()
     losses = -lp.gather(-1, yy[..., None, None].expand(b, t, 3, 1)).squeeze(-1) / math.log(2.0)
-    regret = ((losses - losses.mean(-1, keepdim=True)).clamp(-4.0, 4.0) / 4.0)
-    candidate_values = torch.cat((old_values, regret), dim=1)
-
-    sims = torch.bmm(q, candidate_keys.transpose(1, 2))
-    positions = torch.arange(t, device=device)
-    # The memory is a true 32-entry ring, not an unbounded within-chunk cache.
-    # Old slots become invalid at the exact query where an earlier position
-    # in this chunk would have overwritten them.
-    overwrite_at = (torch.arange(ASSOCIATIVE_SLOTS, device=device)[None, :]
-                    - cursor[:, None]) % ASSOCIATIVE_SLOTS
-    old_valid = old_used[:, None, :] & (
-        overwrite_at[:, None, :] >= positions[None, :, None])
-    distance = positions[:, None] - positions[None, :]
-    past_in_chunk = (distance > 0) & (distance <= ASSOCIATIVE_SLOTS)
-    valid = torch.cat((old_valid,
-                       past_in_chunk[None, :, :].expand(b, t, t)), dim=-1)
-    masked_sims = sims.masked_fill(~valid, -2.0)
-    top_sims, top_idx = torch.topk(masked_sims, k=4, dim=-1)
-    top_valid = top_sims > -1.5
-    logits = ((top_sims - 1.0) / 0.12).masked_fill(~top_valid, -1e4)
-    weights = torch.softmax(logits, dim=-1) * top_valid.to(dtype)
-    weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
-    selected = candidate_values[:, None, :, :].expand(b, t, ASSOCIATIVE_SLOTS + t, 3)
-    retrieved = selected.gather(2, top_idx[..., None].expand(b, t, 4, 3))
-    out = torch.zeros((b, t, ASSOCIATIVE_FEATURES), device=device, dtype=dtype)
-    out[..., :3] = (weights[..., None] * retrieved).sum(2)
-    max_sim = top_sims[..., 0]
-    confidence = torch.sigmoid(10.0 * (max_sim - 0.55))
-    out[..., 3] = confidence * (top_valid.sum(-1).to(dtype) / 4.0).clamp(max=1.0)
-
-    if trusted:
-        # Ring-buffer update is chunk-parallel and occurs only after retrieval.
-        next_keys = old_keys.clone()
-        next_values = old_values.clone()
-        next_used = old_used.clone()
-        slots = torch.arange(ASSOCIATIVE_SLOTS, device=device)[None, :].expand(b, -1)
-        first_write = (slots - cursor[:, None]) % ASSOCIATIVE_SLOTS
-        has_write = first_write < t
-        last_write = first_write + torch.div(
-            (t - 1 - first_write).clamp_min(0), ASSOCIATIVE_SLOTS,
-            rounding_mode="floor") * ASSOCIATIVE_SLOTS
-        safe_write = last_write.clamp(0, max(0, t - 1))
-        gathered_keys = q.gather(1, safe_write[..., None].expand(b, ASSOCIATIVE_SLOTS, 13))
-        gathered_values = regret.gather(1, safe_write[..., None].expand(b, ASSOCIATIVE_SLOTS, 3))
-        next_keys = torch.where(has_write[..., None], gathered_keys, next_keys)
-        next_values = torch.where(has_write[..., None], gathered_values, next_values)
-        next_used = next_used | has_write
-        next_cursor = cursor + t
-    else:
-        next_keys, next_values, next_used, next_cursor = old_keys, old_values, old_used, cursor
-    next_state = {"keys": next_keys, "values": next_values,
-                  "used": next_used, "cursor": next_cursor}
+    regrets = (losses - losses.mean(-1, keepdim=True)).clamp(-4.0, 4.0) / 4.0
+    outputs = []
+    for i in range(t):
+        qi = q[:, i]
+        valid = used
+        if bool(valid.any()):
+            sims = torch.bmm(qi[:, None, :], torch.nn.functional.normalize(mem_k, dim=-1, eps=1e-6).transpose(1, 2)).squeeze(1)
+            sims = sims.masked_fill(~valid, -2.0)
+            top_sims, top_idx = torch.topk(sims, k=4, dim=-1)
+            top_valid = top_sims > -1.5
+            logits = ((top_sims - 1.0) / 0.12).masked_fill(~top_valid, -1e4)
+            weights = torch.softmax(logits, -1) * top_valid.float()
+            weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
+            selected = mem_v.gather(1, top_idx[..., None].expand(b, 4, 3))
+            retrieved = (weights[..., None] * selected).sum(1)
+            confidence = torch.sigmoid(10.0 * (top_sims[:, 0] - 0.55)) * (top_valid.sum(-1).float() / 4.0)
+        else:
+            retrieved = torch.zeros((b, 3), device=device, dtype=torch.float32)
+            confidence = torch.zeros((b,), device=device, dtype=torch.float32)
+        outputs.append(torch.cat((retrieved, confidence[:, None]), -1))
+        if trusted:
+            slots = cursor.remainder(ASSOCIATIVE_SLOTS)
+            rows = torch.arange(b, device=device)
+            mem_k[rows, slots] = qi
+            mem_v[rows, slots] = regrets[:, i]
+            used[rows, slots] = True
+            cursor = cursor + 1
+    out = torch.stack(outputs, dim=1) if outputs else torch.zeros((b, 0, ASSOCIATIVE_FEATURES), device=device)
+    next_state = {"keys": mem_k, "values": mem_v, "used": used, "cursor": cursor}
     return out, next_state
 
 def fusion_features(laws: torch.Tensor, transport_features: torch.Tensor) -> torch.Tensor:
