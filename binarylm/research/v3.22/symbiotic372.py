@@ -32,8 +32,7 @@ def _initial(batch):
 
 def _wrapped_transport_features(outer):
     """Reach the ExtendedEvidence feature cache through the v3.71/v3.70 wrappers."""
-    robust = getattr(getattr(getattr(outer, "base", None), "base", None), "base", None)
-    extended = getattr(robust, "base", None)
+    extended = getattr(getattr(getattr(outer, "base", None), "base", None), "base", None)
     return getattr(extended, "last_transport_features", None)
 
 
@@ -201,9 +200,8 @@ def operator_check():
         pass
     outer = Node(); outer.base = Node()
     outer.base.base = Node(); outer.base.base.base = Node()
-    outer.base.base.base.base = Node()
     marker = torch.ones((b, t, 3, 3))
-    outer.base.base.base.base.last_transport_features = marker
+    outer.base.base.base.last_transport_features = marker
     assert _wrapped_transport_features(outer) is marker
 
     # Repeated regime alternation: state must enter corruption and recover
