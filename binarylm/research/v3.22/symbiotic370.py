@@ -421,6 +421,14 @@ def operator_check():
     assert torch.equal(assoc, torch.cat((a0, a1), 1)), "associative retrieval is not chunk invariant"
     for key in assoc_state:
         assert np.allclose(assoc_state[key], ast1[key]), "associative final state differs across chunks"
+    memory_read, memory_frozen = associative_innovation_features(
+        train_laws[:, :32], train_targets[:, :32],
+        fusion_features(train_laws[:, :32], train_features[:, :32]),
+        assoc_state, trusted=False)
+    assert torch.isfinite(memory_read).all()
+    assert memory_read[..., 3].max() > 0.0, "generation did not retrieve stored episodes"
+    for key in assoc_state:
+        assert np.array_equal(assoc_state[key], memory_frozen[key]), "generation mutated associative memory"
     changed_targets_assoc = train_targets.clone()
     changed_targets_assoc[:, 150:] = 1 - changed_targets_assoc[:, 150:]
     changed_assoc, _ = associative_innovation_features(train_laws, changed_targets_assoc,
