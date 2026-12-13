@@ -1,7 +1,7 @@
-name: v3.71 prequential symbiotic robustness preflight
+name: v3.72 bidirectional observer CPU preflight
 
 concurrency:
-  group: v371-${{ github.workflow }}-${{ github.ref }}
+  group: v372-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 on:
@@ -31,7 +31,7 @@ jobs:
       - name: Compile integrated v3.71 entry points
         working-directory: binarylm/research/v3.22
         run: |
-          python -m py_compile robust367.py transport365.py gpu367.py gpu369.py gpu370.py symbiotic368.py symbiotic369.py symbiotic370.py symbiotic371.py gpu371.py
+          python -m py_compile robust367.py transport365.py gpu367.py gpu369.py gpu370.py symbiotic368.py symbiotic369.py symbiotic370.py symbiotic371.py symbiotic372.py gpu371.py gpu372.py
       - name: Test causal robust router
         working-directory: binarylm/research/v3.22
         run: python -u robust367.py --self-test
@@ -50,6 +50,12 @@ jobs:
       - name: Test outer prequential symbiotic reliability
         working-directory: binarylm/research/v3.22
         run: python -u symbiotic371.py
+      - name: Test bidirectional predictive observer
+        working-directory: binarylm/research/v3.22
+        run: python -u symbiotic372.py
+      - name: Smoke-test v3.72 runner CLI
+        working-directory: binarylm/research/v3.22
+        run: python -u gpu372.py --help
       - name: Smoke-test quick T4 runner CLI
         working-directory: binarylm/research/v3.22
         run: python -u gpu371.py --help
