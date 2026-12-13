@@ -117,7 +117,8 @@ def main():
     p.add_argument("--transport-cache",default="/content/drive/MyDrive/NaNLM_colab/transport365_index")
     p.add_argument("--chunk",type=int,default=256);p.add_argument("--eval-bits",type=int,default=65536)
     p.add_argument("--threads",type=int,default=4)
-    p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
+    p.add_argument("--samples",type=int,default=1,choices=(0,1,2,4,8))
+    p.add_argument("--symbiotic-only",action="store_true")
     p.add_argument("--all-panels",action="store_true")
     a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(36701)
     assert a.chunk>=64 and a.chunk%8==0 and LENGTH%a.chunk==0 and CAL_BITS%a.chunk==0 and a.eval_bits%a.chunk==0
@@ -176,7 +177,7 @@ def main():
         c=load_calibrator(a.delta62,a.scale,a.lineage);d=load_extended(a.delta63,a.scale,a.lineage)
         calibration=None
     elif not a.adapted_in:
-        cal=torch.tensor(span(a.train,CAL_OFFSET,CAL_BITS//2),dtype=torch.long)[None]
+        cal=torch.tensor(span(a.train,CAL_OFFSET,CAL_BITS//4),dtype=torch.long)[None]
         p,f,g=calibration_data(hybrid,small,large,cal,a.chunk)
         c,cb=fit(f,p,cal);d,db=fit(g,p,cal)
         calibration=[float(-p.gather(-1,cal[...,None]).mean()*8/math.log(2)),cb,db]
@@ -193,14 +194,14 @@ def main():
     # Reserve disjoint halves of the already-excluded training calibration span:
     # first half fits base calibrators + transport fusion; second half fits only
     # the final three-way symbiotic gate. Neither span enters the transport index.
-    fusion_bits=torch.tensor(span(a.train,CAL_OFFSET,CAL_BITS//2),dtype=torch.long)[None]
+    fusion_bits=torch.tensor(span(a.train,CAL_OFFSET+CAL_BITS//4,CAL_BITS//4),dtype=torch.long)[None]
     fusion_rows=collect(base_model,transport,fusion_bits,a.chunk)
     fusion=fit_transport([fusion_rows],"cpu")
     integrated=Integrated(base_model,transport,fusion);integrated.eval()
     robust_model=RobustEvidence(integrated);robust_model.eval()
     symbiotic_bits=torch.tensor(span(a.train,CAL_OFFSET+CAL_BITS//2,CAL_BITS//2),dtype=torch.long)[None]
     symbiotic_rows=collect_calibration(robust_model,symbiotic_bits,a.chunk)
-    fusion3=fit_symbiotic(symbiotic_rows,steps=1200)
+    fusion3=fit_symbiotic(symbiotic_rows,steps=400)
     model=SymbioticPredictor(robust_model,fusion3);model.eval()
     print("SYMBIOTIC369_TRAIN_ONLY_FIT",json.dumps({"positions":int(symbiotic_bits.numel()),"experts":["native","contextual3","transport365"],"fusion":"log-opinion-pool"}),flush=True)
     # Compare a CPU reference against the hybrid implementation on the
@@ -233,7 +234,7 @@ def main():
     assert fingerprint(trunk.state_dict())==original
     assert tuple(evidence_hash(v) for v in primes)==prime_hashes
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
-    report=dict(version="3.69",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,three_way_fusion="symbiotic369_log_opinion_pool",symbiotic_calibration_bits=int(symbiotic_bits.numel()),
+    report=dict(version="3.70",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,three_way_fusion="symbiotic370_transport_primary_log_opinion_pool",symbiotic_calibration_bits=int(symbiotic_bits.numel()),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
         calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
         router_diagnostics=model.last_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
