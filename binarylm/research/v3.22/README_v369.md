@@ -60,7 +60,7 @@ preserved.
 
 ```bash
 cd binarylm/research/v3.22
-python -m py_compile robust367.py transport365.py gpu367.py symbiotic368.py symbiotic369.py
+python -m py_compile robust367.py transport365.py gpu367.py gpu369.py symbiotic368.py symbiotic369.py
 python -u robust367.py --self-test
 python -u symbiotic368.py
 python -u transport365.py
@@ -69,7 +69,7 @@ python -u symbiotic369.py
 
 ## GPU acceptance required
 
-Use the integrated v3.69 runner on the verified gated native checkpoint.
+Use `python -u gpu369.py` on the verified gated native checkpoint.
 Compare native, contextual3, transport365, robust367, and symbiotic369 on
 identical clean/noisy Wiki and dev panels, non-overlapping held-out
 segments, and generation. Record BPB, bit accuracy, all-8-byte accuracy,
