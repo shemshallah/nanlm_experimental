@@ -90,7 +90,7 @@ def observer_route(sym, ctx, targets, transport_features=None, state=None,
             ls = math.log(max(1e-8, float(sp[j, i, target])))
             lc = math.log(max(1e-8, float(cp[j, i, target])))
             # Positive favors corruption/contextual; negative favors clean/symbiotic.
-            predictive = math.tanh((ls - lc) / 1.5)
+            predictive = math.tanh((lc - ls) / 1.5)
             integrity = (0.5 - quality) * 2.0
             z = 0.58 * integrity + 0.32 * predictive + 0.10 * disagreement
             z = max(-1.0, min(1.0, z))
