@@ -55,21 +55,26 @@ def observer_route(sym, ctx, targets, transport_features=None, state=None,
     }
     if any(st[k].shape != (b,) for k in ("q", "enter", "exit", "clock")):
         raise ValueError("observer state batch mismatch")
-    out = torch.empty_like(sym, dtype=torch.float32)
     weights = np.zeros(2, dtype=np.float64)
     trace = []
+    slog = sym.float().detach().cpu().numpy()
+    clog = ctx.float().detach().cpu().numpy()
     sp = sym.float().softmax(-1).detach().cpu().numpy()
     cp = ctx.float().softmax(-1).detach().cpu().numpy()
     yy = targets.detach().cpu().numpy()
     tf = None if transport_features is None else transport_features.detach().float().cpu().numpy()
+    # Keep the sequential state update on CPU and transfer one completed law
+    # per block. This avoids thousands of tiny GPU launches for scalar writes.
+    out_np = np.empty_like(slog, dtype=np.float32)
     for i in range(t):
         for j in range(b):
             q = float(st["q"][j])
-            # Predict first. Current target is not read until after out[j,i].
+            # Predict first. Current target is not read until after out_np[j,i].
             wctx = floor + (1.0 - 2.0 * floor) * q
             wsym = 1.0 - wctx
-            lp = wsym * sym[j, i].float() + wctx * ctx[j, i].float()
-            out[j, i] = torch.log_softmax(lp, dim=-1)
+            lp = wsym * slog[j, i] + wctx * clog[j, i]
+            peak = float(np.max(lp))
+            out_np[j, i] = lp - (peak + math.log(float(np.exp(lp - peak).sum())))
             weights[0] += wsym
             weights[1] += wctx
             trace.append(q)
@@ -112,7 +117,7 @@ def observer_route(sym, ctx, targets, transport_features=None, state=None,
             st["q"][j] += rate * (target_q - st["q"][j])
             st["q"][j] = min(0.98, max(0.02, st["q"][j]))
             st["clock"][j] += 1
-    out = out.to(sym.device)
+    out = torch.from_numpy(out_np).to(sym.device)
     diag = {
         "mean_weights": (weights / max(1, b * t)).tolist(),
         "mean_corruption_probability": float(np.mean(trace)) if trace else 0.0,
