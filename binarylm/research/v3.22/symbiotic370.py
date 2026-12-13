@@ -129,10 +129,18 @@ def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
         next_keys = old_keys.clone()
         next_values = old_values.clone()
         next_used = old_used.clone()
-        slots = (cursor[:, None] + torch.arange(t, device=device)[None, :]) % ASSOCIATIVE_SLOTS
-        next_keys.scatter_(1, slots[..., None].expand(b, t, 13), q)
-        next_values.scatter_(1, slots[..., None].expand(b, t, 3), regret)
-        next_used.scatter_(1, slots, torch.ones((b, t), device=device, dtype=torch.bool))
+        slots = torch.arange(ASSOCIATIVE_SLOTS, device=device)[None, :].expand(b, -1)
+        first_write = (slots - cursor[:, None]) % ASSOCIATIVE_SLOTS
+        has_write = first_write < t
+        last_write = first_write + torch.div(
+            (t - 1 - first_write).clamp_min(0), ASSOCIATIVE_SLOTS,
+            rounding_mode="floor") * ASSOCIATIVE_SLOTS
+        safe_write = last_write.clamp(0, max(0, t - 1))
+        gathered_keys = q.gather(1, safe_write[..., None].expand(b, ASSOCIATIVE_SLOTS, 13))
+        gathered_values = regret.gather(1, safe_write[..., None].expand(b, ASSOCIATIVE_SLOTS, 3))
+        next_keys = torch.where(has_write[..., None], gathered_keys, next_keys)
+        next_values = torch.where(has_write[..., None], gathered_values, next_values)
+        next_used = next_used | has_write
         next_cursor = cursor + t
     else:
         next_keys, next_values, next_used, next_cursor = old_keys, old_values, old_used, cursor
