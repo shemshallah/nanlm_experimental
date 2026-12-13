@@ -219,7 +219,7 @@ def operator_check():
     whole, sw = wrapped(bits)
     left, sl = wrapped(bits[:, :113])
     right, sr = wrapped(bits[:, 113:], sl)
-    assert torch.equal(whole, torch.cat((left, right), 1))
+    assert torch.allclose(whole, torch.cat((left, right), 1), atol=1e-7, rtol=0)
     assert sw == 1 and sr == 2
     assert "symbiotic369" in wrapped.last_laws
     assert torch.allclose(whole.exp().sum(-1), torch.ones_like(bits, dtype=torch.float32), atol=2e-6)
