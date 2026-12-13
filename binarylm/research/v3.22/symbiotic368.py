@@ -51,17 +51,18 @@ def operator_check():
              "transport_long", "transport365")
     clean = torch.zeros(2, 64, 3, 3)
     clean[..., 0] = 0.1
-    clean[..., 1] = 0.8
-    clean[..., 2] = 0.8
+    clean[..., 1] = 0.25  # log1p(match_count) / 16, plausible nonzero support
+    clean[..., 2] = 0.0   # normalized distribution mass: log(1) / 16
     noisy = clean.clone()
-    noisy[..., 1] = -2.0
-    # The third channel is intentionally held at zero, matching transport365.
+    noisy[..., 1] = 0.0   # no exact suffix matches
     a = transport_integrity_bias(clean, names)
     b = transport_integrity_bias(noisy, names)
     assert a.shape == b.shape == (2, 64, len(names))
     assert torch.isfinite(a).all() and torch.isfinite(b).all()
     assert a.abs().max() <= 0.175001
     assert (a[..., 1:] > b[..., 1:]).all()
+    # No-support retrieval should receive neutral rather than positive evidence.
+    assert torch.allclose(b[..., 1:], torch.zeros_like(b[..., 1:]), atol=1e-7)
     # Disagreement between retrieval horizons must also reduce transport trust.
     disagree = clean.clone()
     disagree[..., 0, 0] = 8.0
