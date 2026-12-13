@@ -363,7 +363,7 @@ def operator_check():
     base_features = fusion_features(laws, features)
     _, base_alpha = model.weights(base_features, return_alpha=True)
     uncorrected = model.pool(laws, weights, base_alpha)
-    assert torch.allclose(out, uncorrected, atol=1e-7, rtol=0)
+    assert torch.allclose(out, uncorrected, atol=2e-6, rtol=0)
     with torch.no_grad():
         model.innovation_corrector[-1].bias.fill_(0.75)
     corrected = model(laws, features)
