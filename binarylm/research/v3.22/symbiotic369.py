@@ -220,7 +220,7 @@ def operator_check():
     left, sl = wrapped(bits[:, :113])
     right, sr = wrapped(bits[:, 113:], sl)
     assert torch.equal(whole, torch.cat((left, right), 1))
-    assert sw == sr == 1
+    assert sw == 1 and sr == 2
     assert "symbiotic369" in wrapped.last_laws
     assert torch.allclose(whole.exp().sum(-1), torch.ones_like(bits, dtype=torch.float32), atol=2e-6)
     # Prediction is independent of target labels; targets enter only fit_symbiotic.
