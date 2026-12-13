@@ -116,7 +116,7 @@ def observer_route(sym, ctx, targets, transport_features=None, state=None,
                 lc = math.log(max(1e-8, float(cp[j, i, target])))
                 predictive = math.tanh((lc - ls) / 1.5)
                 advance(j, 0.32 * predictive)
-            st["clock"][j] += 1
+                st["clock"][j] += 1
     out = torch.from_numpy(out_np).to(sym.device)
     diag = {
         "mean_weights": (weights / max(1, b * t)).tolist(),
