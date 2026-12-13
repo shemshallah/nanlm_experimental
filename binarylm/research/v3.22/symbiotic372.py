@@ -169,7 +169,7 @@ class BidirectionalObserverPredictor(torch.nn.Module):
         self.last_weights = self.base.last_weights
         self.last_pooling = self.base.last_pooling
         self.last_router = {"experts": ("symbiotic370", "contextual3"), **diag}
-        self.last_inner_router = self.base.last_inner_router
+        self.last_inner_router = self.base.last_router
         if self.mode == "symbiotic372":
             selected = fused
         elif self.mode in laws:
