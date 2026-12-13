@@ -1,7 +1,7 @@
 """Symbiotic v3.68 transport-integrity signals for robust arbitration.
 
 Uses only transport features available at prediction time: retrieval
-support, suffix coverage, and agreement among the three retrieval horizons.
+support and agreement among the three retrieval horizons.
 It emits bounded per-expert logit adjustments. No target labels or
 validation outcomes enter this gate.
 """
@@ -13,18 +13,20 @@ def transport_integrity_bias(features, expert_names, strength=0.35):
     """Return [B,T,E] bounded logit biases for transport experts.
 
     The features tensor is the v3.65 [B,T,3,3] tensor:
-    horizon x (retrieval log-odds, log-support, log-count).
+    horizon x (retrieval log-odds, normalized log-support, reserved feature). The
+    third channel is currently zero because the distribution is normalized;
+    do not treat it as a count or coverage signal.
     """
     if features.ndim != 4 or features.shape[-2:] != (3, 3):
         raise ValueError("transport features must have shape [B,T,3,3]")
     if strength < 0 or strength > 2:
         raise ValueError("strength must be in [0,2]")
     f = features.detach().float()
-    odds, support, log_count = f[..., 0], f[..., 1], f[..., 2]
+    odds, support = f[..., 0], f[..., 1]
     center = odds.mean(dim=-1, keepdim=True)
     dispersion = (odds - center).abs().mean(dim=-1)
     agreement = torch.exp(-dispersion / 4.0).clamp(0.0, 1.0)
-    horizon_support = torch.sigmoid(3.0 * (support + log_count))
+    horizon_support = torch.sigmoid(3.0 * support)
     quality = horizon_support * agreement.unsqueeze(-1)
     aggregate = quality.mean(dim=-1)
     out = torch.zeros((*features.shape[:2], len(expert_names)),
@@ -52,13 +54,20 @@ def operator_check():
     clean[..., 1] = 0.8
     clean[..., 2] = 0.8
     noisy = clean.clone()
-    noisy[..., 1:] = -2.0
+    noisy[..., 1] = -2.0
+    # The third channel is intentionally held at zero, matching transport365.
     a = transport_integrity_bias(clean, names)
     b = transport_integrity_bias(noisy, names)
     assert a.shape == b.shape == (2, 64, len(names))
     assert torch.isfinite(a).all() and torch.isfinite(b).all()
     assert a.abs().max() <= 0.175001
     assert (a[..., 1:] > b[..., 1:]).all()
+    # Disagreement between retrieval horizons must also reduce transport trust.
+    disagree = clean.clone()
+    disagree[..., 0, 0] = 8.0
+    disagree[..., 2, 0] = -8.0
+    d = transport_integrity_bias(disagree, names)
+    assert (a[..., 1:] > d[..., 1:]).all()
     assert torch.equal(a[..., 0], torch.zeros_like(a[..., 0]))
     print("SYMBIOTIC368_INTEGRITY_PREFLIGHT_PASS", flush=True)
 
