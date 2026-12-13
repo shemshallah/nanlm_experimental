@@ -1,0 +1,206 @@
+"""v3.72: bidirectional predictive observer and environmental-state controller.
+
+Keeps the v3.70 three-way symbiotic predictor intact. A causal observer
+maintains separate corruption-entry and clean-recovery traces, estimates
+environment state, and uses shadow scores from both outer laws even when
+one receives little mixture weight. Input integrity uses prediction-time
+transport support and expert disagreement; predictive evidence is applied
+only after the current target has been scored.
+"""
+from __future__ import annotations
+import math
+import numpy as np
+import torch
+
+
+def _sigmoid(x):
+    if x >= 0.0:
+        z = math.exp(-min(60.0, x))
+        return 1.0 / (1.0 + z)
+    z = math.exp(max(-60.0, x))
+    return z / (1.0 + z)
+
+
+def _initial(batch):
+    return {
+        "q": np.full(batch, 0.12, dtype=np.float64),
+        "enter": np.zeros(batch, dtype=np.float64),
+        "exit": np.zeros(batch, dtype=np.float64),
+        "clock": np.zeros(batch, dtype=np.int64),
+    }
+
+
+def observer_route(sym, ctx, targets, transport_features=None, state=None,
+                   trusted=True, entry_decay=0.82, exit_decay=0.88,
+                   entry_gain=1.35, exit_gain=1.10, threshold=1.15,
+                   floor=0.02):
+    """Causal outer fusion. sym/ctx are [B,T,2] log laws."""
+    if sym.shape != ctx.shape or sym.ndim != 3 or sym.shape[-1] != 2:
+        raise ValueError("sym and ctx must both be [B,T,2]")
+    b, t, _ = sym.shape
+    if targets.shape != (b, t):
+        raise ValueError("targets must be [B,T]")
+    if not (0 < entry_decay < 1 and 0 < exit_decay < 1 and 0 <= floor < .5):
+        raise ValueError("invalid observer parameters")
+    if transport_features is not None and transport_features.shape != (b, t, 3, 3):
+        raise ValueError("transport_features must be [B,T,3,3]")
+    st = _initial(b) if state is None else {
+        k: np.asarray(v).copy() for k, v in state.items()
+    }
+    if any(st[k].shape != (b,) for k in ("q", "enter", "exit", "clock")):
+        raise ValueError("observer state batch mismatch")
+    out = torch.empty_like(sym, dtype=torch.float32)
+    weights = np.zeros(2, dtype=np.float64)
+    trace = []
+    sp = sym.float().softmax(-1).detach().cpu().numpy()
+    cp = ctx.float().softmax(-1).detach().cpu().numpy()
+    yy = targets.detach().cpu().numpy()
+    tf = None if transport_features is None else transport_features.detach().float().cpu().numpy()
+    for i in range(t):
+        for j in range(b):
+            q = float(st["q"][j])
+            # Predict first. Current target is not read until after out[j,i].
+            wctx = floor + (1.0 - 2.0 * floor) * q
+            wsym = 1.0 - wctx
+            lp = wsym * sym[j, i].float() + wctx * ctx[j, i].float()
+            out[j, i] = torch.log_softmax(lp, dim=-1)
+            weights[0] += wsym
+            weights[1] += wctx
+            trace.append(q)
+            if not trusted:
+                continue
+
+            # Prediction-time integrity: retrieval support and horizon agreement.
+            # These features are computed without access to the current target.
+            quality = 0.5
+            if tf is not None:
+                odds = tf[j, i, :, 0]
+                support = 1.0 / (1.0 + np.exp(-np.clip(3.0 * tf[j, i, :, 1], -30, 30)))
+                dispersion = float(np.mean(np.abs(odds - odds.mean())))
+                agreement = math.exp(-min(60.0, dispersion / 4.0))
+                quality = float(np.mean(support) * agreement)
+            # Sym/context disagreement is available before target revelation.
+            ps, pc = sp[j, i], cp[j, i]
+            mid = 0.5 * (ps + pc)
+            js = 0.5 * float(np.sum(ps * np.log(np.maximum(ps, 1e-8) / np.maximum(mid, 1e-8))))
+            js += 0.5 * float(np.sum(pc * np.log(np.maximum(pc, 1e-8) / np.maximum(mid, 1e-8))))
+            disagreement = min(1.0, js / math.log(2.0))
+
+            target = int(yy[j, i])
+            ls = math.log(max(1e-8, float(sp[j, i, target])))
+            lc = math.log(max(1e-8, float(cp[j, i, target])))
+            # Positive favors corruption/contextual; negative favors clean/symbiotic.
+            predictive = math.tanh((ls - lc) / 1.5)
+            integrity = (0.5 - quality) * 2.0
+            z = 0.58 * integrity + 0.32 * predictive + 0.10 * disagreement
+            z = max(-1.0, min(1.0, z))
+
+            # Independent directional traces: entry and affirmative recovery.
+            st["enter"][j] = max(0.0, entry_decay * st["enter"][j] + max(0.0, z))
+            st["exit"][j] = max(0.0, exit_decay * st["exit"][j] + max(0.0, -z))
+            # Hysteretic state evidence. Recovery requires its own accumulated proof.
+            drive = entry_gain * st["enter"][j] - exit_gain * st["exit"][j] - threshold
+            target_q = _sigmoid(drive)
+            # Faster entry, separately controlled slower recovery.
+            rate = 0.48 if target_q > st["q"][j] else 0.30
+            st["q"][j] += rate * (target_q - st["q"][j])
+            st["q"][j] = min(0.98, max(0.02, st["q"][j]))
+            st["clock"][j] += 1
+    out = out.to(sym.device)
+    diag = {
+        "mean_weights": (weights / max(1, b * t)).tolist(),
+        "mean_corruption_probability": float(np.mean(trace)) if trace else 0.0,
+        "final_corruption_probability": st["q"].tolist(),
+        "entry_trace": st["enter"].tolist(),
+        "recovery_trace": st["exit"].tolist(),
+        "positions": int(b * t),
+    }
+    return out, st, diag
+
+
+class BidirectionalObserverPredictor(torch.nn.Module):
+    """Wrap the v3.70 symbiotic predictor; preserve its base-state tuple."""
+    def __init__(self, base, **kwargs):
+        super().__init__()
+        self.base = base
+        self.kwargs = dict(kwargs)
+        self.names = tuple(base.names) + ("symbiotic372",)
+        self.mode = "symbiotic372"
+        self.generated = False
+        self.last_laws = {}
+        self.last_weights = None
+        self.last_router = None
+        self.last_inner_router = None
+
+    @torch.no_grad()
+    def forward(self, x, state=None):
+        base_state = None if state is None else tuple(state[:-1])
+        observer_state = None if state is None else state[-1]
+        self.base.generated = self.generated
+        self.base.mode = "symbiotic370"
+        _, next_base = self.base(x, base_state)
+        laws = dict(self.base.last_laws)
+        if "symbiotic370" not in laws or "contextual3" not in laws:
+            raise RuntimeError("v3.72 requires symbiotic370 and contextual3 laws")
+        integrated = getattr(self.base.base, "base", None)
+        tf = getattr(integrated, "last_transport_features", None)
+        fused, next_observer, diag = observer_route(
+            laws["symbiotic370"], laws["contextual3"], x,
+            transport_features=tf, state=observer_state,
+            trusted=not self.generated, **self.kwargs)
+        self.last_laws = laws
+        self.last_laws["symbiotic372"] = fused
+        self.last_weights = self.base.last_weights
+        self.last_router = {"experts": ("symbiotic370", "contextual3"), **diag}
+        self.last_inner_router = self.base.last_router
+        if self.mode == "symbiotic372":
+            selected = fused
+        elif self.mode in laws:
+            selected = laws[self.mode]
+        else:
+            raise KeyError("unknown v3.72 evidence mode: " + str(self.mode))
+        return selected, (*next_base, next_observer)
+
+
+def operator_check():
+    torch.manual_seed(37201)
+    b, t = 1, 1024
+    y = torch.zeros((b, t), dtype=torch.long)
+    sym = torch.empty((b, t, 2))
+    ctx = torch.empty_like(sym)
+    # Clean: symbiotic is reliable. Corruption: symbiotic reverses; contextual remains right.
+    sym[..., 0] = math.log(.97); sym[..., 1] = math.log(.03)
+    ctx[..., 0] = math.log(.90); ctx[..., 1] = math.log(.10)
+    sym[:, 384:768, 0] = math.log(.01); sym[:, 384:768, 1] = math.log(.99)
+    ctx[:, 384:768, 0] = math.log(.99); ctx[:, 384:768, 1] = math.log(.01)
+    # Restore clean regime after the corruption interval.
+    sym[:, 768:, 0] = math.log(.97); sym[:, 768:, 1] = math.log(.03)
+    ctx[:, 768:, 0] = math.log(.90); ctx[:, 768:, 1] = math.log(.10)
+    tf = torch.zeros((b, t, 3, 3))
+    tf[..., 1] = .35
+    tf[:, 384:768, :, 1] = 0.0
+    whole, sw, dw = observer_route(sym, ctx, y, tf)
+    a, sa, _ = observer_route(sym[:, :384], ctx[:, :384], y[:, :384], tf[:, :384])
+    z, sz, _ = observer_route(sym[:, 384:], ctx[:, 384:], y[:, 384:], tf[:, 384:], sa)
+    assert torch.equal(whole, torch.cat((a, z), 1)), "chunk split changed observer predictions"
+    assert np.allclose(sw["q"], sz["q"]) and np.allclose(sw["enter"], sz["enter"])
+    assert torch.allclose(whole.exp().sum(-1), torch.ones((b, t)), atol=2e-6)
+    # Causality: changing future targets cannot alter earlier predictions.
+    changed = y.clone(); changed[:, 500:] = 1
+    other, _, _ = observer_route(sym, ctx, changed, tf)
+    assert torch.equal(whole[:, :500], other[:, :500])
+    # Generation freezes every observer state field.
+    _, frozen, _ = observer_route(sym, ctx, y, tf, sw, trusted=False)
+    for k in sw:
+        assert np.array_equal(sw[k], frozen[k]), k
+    # Entry and recovery traces both respond; the latter is independent.
+    assert dw["entry_trace"][0] > 0.0 and dw["recovery_trace"][0] > 0.0
+    assert dw["mean_weights"][1] > .02
+    # Normalized output and finite state.
+    assert np.isfinite(sw["q"]).all() and np.isfinite(sw["enter"]).all()
+    print("SYMBIOTIC372_BIDIRECTIONAL_OBSERVER_PASS", dw, flush=True)
+    return True
+
+
+if __name__ == "__main__":
+    operator_check()
