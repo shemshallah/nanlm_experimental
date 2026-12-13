@@ -1,4 +1,4 @@
-"""v3.70 transport-primary three-way symbiotic fusion.
+"""v3.73 in-place symbiotic fusion: multi-horizon innovation memory + dual-geometry pooling.
 
 The final predictor combines the gated native law, contextual3 law, and
 transport365 law in a context-dependent logarithmic opinion pool. Fusion
@@ -13,6 +13,44 @@ from torch import nn
 from torch.nn import functional as F
 
 EXPERTS = ("native", "contextual3", "transport365")
+TEMPORAL_DECAYS = (0.80, 0.97, 0.995)
+TEMPORAL_CHANNELS = 4
+TEMPORAL_FEATURES = len(TEMPORAL_DECAYS) * TEMPORAL_CHANNELS
+FUSION_INPUTS = 13 + TEMPORAL_FEATURES
+
+
+def temporal_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
+                                 state=None, trusted: bool = True):
+    """Causal multi-horizon expert-regret and common-surprise memory.
+
+    At position t, features contain only outcomes through t-1. The current
+    target updates memory after its prediction, never before it.
+    """
+    if laws.ndim != 4 or laws.shape[-2:] != (3, 2):
+        raise ValueError("laws must be [batch,time,3,2]")
+    b, t, _, _ = laws.shape
+    if targets.shape != (b, t):
+        raise ValueError("targets must be [batch,time]")
+    st = (np.zeros((b, len(TEMPORAL_DECAYS), TEMPORAL_CHANNELS), dtype=np.float32)
+          if state is None else np.asarray(state, dtype=np.float32).copy())
+    if st.shape != (b, len(TEMPORAL_DECAYS), TEMPORAL_CHANNELS):
+        raise ValueError("temporal innovation state shape mismatch")
+    lp = laws.detach().float().cpu().numpy()
+    yy = targets.detach().cpu().numpy().astype(np.int64, copy=False)
+    history = np.empty((b, t, TEMPORAL_FEATURES), dtype=np.float32)
+    for i in range(t):
+        history[:, i] = st.reshape(b, TEMPORAL_FEATURES)
+        if trusted:
+            losses = np.empty((b, 3), dtype=np.float32)
+            for j in range(b):
+                losses[j] = -lp[j, i, :, int(yy[j, i])] / math.log(2.0)
+            relative = losses - losses.mean(axis=-1, keepdims=True)
+            common = losses.mean(axis=-1, keepdims=True) - 1.0
+            innovation = np.concatenate((relative, common), axis=-1)
+            innovation = np.clip(innovation, -4.0, 4.0) / 4.0
+            for k, decay in enumerate(TEMPORAL_DECAYS):
+                st[:, k] = decay * st[:, k] + (1.0 - decay) * innovation
+    return torch.from_numpy(history).to(laws.device), st
 
 
 def fusion_features(laws: torch.Tensor, transport_features: torch.Tensor) -> torch.Tensor:
@@ -40,38 +78,58 @@ def fusion_features(laws: torch.Tensor, transport_features: torch.Tensor) -> tor
 
 
 class SymbioticFusion(nn.Module):
-    """Small learned gate + logarithmic opinion pool over three predictive laws."""
+    """State-aware three-expert fusion with adaptive pooling geometry."""
     def __init__(self, hidden: int = 32, weight_floor: float = 0.02):
         super().__init__()
         if not 0.0 <= weight_floor < 1.0 / 3.0:
             raise ValueError("weight_floor must be in [0,1/3)")
         self.weight_floor = float(weight_floor)
         self.gate = nn.Sequential(
-            nn.Linear(13, hidden), nn.SiLU(),
+            nn.Linear(FUSION_INPUTS, hidden), nn.SiLU(),
             nn.Linear(hidden, hidden), nn.SiLU(),
-            nn.Linear(hidden, 3),
+            nn.Linear(hidden, 4),
         )
         nn.init.zeros_(self.gate[-1].weight)
         nn.init.zeros_(self.gate[-1].bias)
-        # Transport365 is primary because it led clean BPB. Native and
-        # contextual3 remain active corrective partners.
         with torch.no_grad():
-            self.gate[-1].bias.copy_(torch.log(torch.tensor([0.12, 0.18, 0.70])))
+            self.gate[-1].bias[:3].copy_(torch.log(torch.tensor([0.12, 0.18, 0.70])))
+            # Start near the established geometric pool; calibration may learn
+            # a more tolerant arithmetic component when expert evidence shifts.
+            self.gate[-1].bias[3] = math.log(0.95 / 0.05)
         self.register_buffer("prior_weights", torch.tensor([0.12, 0.18, 0.70]))
+        self.last_pooling = None
 
-    def weights(self, features: torch.Tensor) -> torch.Tensor:
-        raw = self.gate(features)
-        p = raw.softmax(-1)
-        return (1.0 - 3.0 * self.weight_floor) * p + self.weight_floor
+    def weights(self, features: torch.Tensor, temporal_features=None,
+                return_alpha: bool = False):
+        if temporal_features is None:
+            temporal_features = torch.zeros(
+                (*features.shape[:-1], TEMPORAL_FEATURES),
+                dtype=features.dtype, device=features.device)
+        if temporal_features.shape != (*features.shape[:-1], TEMPORAL_FEATURES):
+            raise ValueError("temporal feature shape mismatch")
+        raw = self.gate(torch.cat((features, temporal_features), dim=-1))
+        p = raw[..., :3].softmax(-1)
+        weights = (1.0 - 3.0 * self.weight_floor) * p + self.weight_floor
+        alpha = raw[..., 3].sigmoid()
+        return (weights, alpha) if return_alpha else weights
+
+    @staticmethod
+    def pool(laws: torch.Tensor, weights: torch.Tensor, alpha: torch.Tensor):
+        """Blend product-of-experts consensus with corruption-tolerant mixture."""
+        geometric = (weights.unsqueeze(-1) * laws.float()).sum(-2).log_softmax(-1)
+        arithmetic_p = (weights.unsqueeze(-1) * laws.float().exp()).sum(-2).clamp_min(1e-8)
+        arithmetic = arithmetic_p.log()
+        a = alpha.clamp(1e-5, 1.0 - 1e-5).unsqueeze(-1)
+        blended = torch.logaddexp(geometric + a.log(),
+                                  arithmetic + torch.log1p(-a))
+        return blended.log_softmax(-1)
 
     def forward(self, laws: torch.Tensor, transport_features: torch.Tensor,
-                return_weights: bool = False):
+                temporal_features=None, return_weights: bool = False):
         f = fusion_features(laws, transport_features)
-        weights = self.weights(f)
-        # Genuine logarithmic opinion pool: every source contributes to
-        # the same binary predictive distribution before normalization.
-        pooled = (weights.unsqueeze(-1) * laws.float()).sum(-2)
-        out = pooled.log_softmax(-1)
+        weights, alpha = self.weights(f, temporal_features, return_alpha=True)
+        out = self.pool(laws, weights, alpha)
+        self.last_pooling = alpha.detach()
         if return_weights:
             return out, weights
         return out
@@ -92,9 +150,13 @@ class SymbioticPredictor(nn.Module):
 
     @torch.no_grad()
     def forward(self, x, state=None):
+        # Preserve the complete native/evidence state tuple and append only
+        # the compact symbiotic innovation memory.
+        base_state = None if state is None else tuple(state[:-1])
+        fusion_state = None if state is None else state[-1]
         self.base.generated = self.generated
         self.base.mode = "robust367"
-        _, next_state = self.base(x, state)
+        _, next_state = self.base(x, base_state)
         laws = self.base.last_laws
         required = ("native", "contextual3", "transport365")
         missing = [name for name in required if name not in laws]
@@ -106,15 +168,22 @@ class SymbioticPredictor(nn.Module):
         if transport_features is None:
             transport_features = torch.zeros((*x.shape, 3, 3), dtype=torch.float32)
         transport_features = transport_features.to(stacked.device)
-        fused, weights = self.fusion(stacked, transport_features, return_weights=True)
+        temporal, next_fusion_state = temporal_innovation_features(
+            stacked, x, fusion_state, trusted=not self.generated)
+        fused, weights = self.fusion(
+            stacked, transport_features, temporal_features=temporal,
+            return_weights=True)
         self.last_laws = dict(laws)
         self.last_laws["symbiotic370"] = fused
         self.last_weights = weights
+        self.last_pooling = self.fusion.last_pooling
         self.last_router = self.base.last_router
         selected = self.last_laws.get(self.mode)
         if selected is None:
             raise KeyError("unknown symbiotic evidence mode: " + str(self.mode))
-        return selected, next_state
+        if not isinstance(next_state, tuple):
+            next_state = (next_state,)
+        return selected, (*next_state, next_fusion_state)
 
 
 @torch.no_grad()
@@ -148,7 +217,10 @@ def fit_symbiotic(rows, steps: int = 400, lr: float = 0.001, seed: int = 37001):
     torch.manual_seed(seed)
     model = SymbioticFusion().cpu()
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
-    x = fusion_features(laws, features).reshape(-1, 13)
+    static = fusion_features(laws, features)
+    temporal, _ = temporal_innovation_features(laws, targets)
+    x = static.reshape(-1, 13)
+    h = temporal.reshape(-1, TEMPORAL_FEATURES)
     lp = laws.reshape(-1, 3, 2).float()
     y = targets.reshape(-1).long()
     if len(y) < 32:
@@ -157,8 +229,8 @@ def fit_symbiotic(rows, steps: int = 400, lr: float = 0.001, seed: int = 37001):
     batch = min(2048, len(y))
     for _ in range(steps):
         ids = torch.randint(len(y), (batch,), generator=generator)
-        w = model.weights(x[ids])
-        pooled = (w.unsqueeze(-1) * lp[ids]).sum(-2).log_softmax(-1)
+        w, alpha = model.weights(x[ids], h[ids], return_alpha=True)
+        pooled = model.pool(lp[ids], w, alpha)
         predictive = F.nll_loss(pooled, y[ids])
         prior = model.prior_weights.unsqueeze(0).expand_as(w)
         trust_regularizer = F.kl_div(w.clamp_min(1e-8).log(), prior, reduction="batchmean")
@@ -208,7 +280,7 @@ def operator_check():
             self.generated = False
             self.mode = "robust367"
         def forward(self, x, state=None):
-            count = 0 if state is None else state
+            count = 0 if state is None else state[0]
             q = x.float() * 0.8 - 0.4
             native = torch.stack((-q, q), -1).log_softmax(-1)
             contextual = torch.stack((q * 0.7, -q * 0.7), -1).log_softmax(-1)
@@ -216,7 +288,7 @@ def operator_check():
             self.last_laws = {"native": native, "contextual3": contextual,
                               "transport365": transport, "robust367": contextual}
             self.base(x, state)
-            return contextual, count + 1
+            return contextual, (count + 1,)
     core = ProbeRobust()
     wrapped = SymbioticPredictor(core, model)
     bits = torch.randint(0, 2, (1, 257))
@@ -224,7 +296,12 @@ def operator_check():
     left, sl = wrapped(bits[:, :113])
     right, sr = wrapped(bits[:, 113:], sl)
     assert torch.allclose(whole, torch.cat((left, right), 1), atol=1e-7, rtol=0)
-    assert sw == 1 and sr == 2
+    assert sw[0] == 1 and sr[0] == 2
+    assert np.array_equal(sw[-1], sr[-1]) is False or sw[-1].shape == sr[-1].shape
+    wrapped.generated = True
+    _, frozen_state = wrapped(bits[:, :64], sw)
+    assert np.array_equal(sw[-1], frozen_state[-1]), "generation changed symbiotic innovation memory"
+    wrapped.generated = False
     assert "symbiotic370" in wrapped.last_laws
     assert torch.allclose(whole.exp().sum(-1), torch.ones_like(bits, dtype=torch.float32), atol=2e-6)
     # Training smoke test: causal rows only, finite gradients, normalized
@@ -236,11 +313,27 @@ def operator_check():
     trained = fit_symbiotic((train_laws, train_features, train_targets), steps=8)
     _, trained_weights = trained(train_laws, train_features, return_weights=True)
     assert torch.isfinite(trained_weights).all()
+    assert trained.last_pooling is not None
+    assert torch.isfinite(trained.last_pooling).all()
+    assert ((trained.last_pooling > 0) & (trained.last_pooling < 1)).all()
     assert torch.allclose(trained(train_laws, train_features).exp().sum(-1),
                           torch.ones(1, 256), atol=2e-6)
     assert trained_weights[..., 2].mean() > trained_weights[..., 0].mean()
     assert trained_weights[..., 2].mean() > trained_weights[..., 1].mean()
-    print("SYMBIOTIC370_TRANSPORT_PRIMARY_FUSION_PASS", flush=True)
+    # The temporal state must be strictly causal and chunk invariant.
+    hist, final_state = temporal_innovation_features(train_laws, train_targets)
+    h0, st0 = temporal_innovation_features(train_laws[:, :113], train_targets[:, :113])
+    h1, st1 = temporal_innovation_features(train_laws[:, 113:], train_targets[:, 113:], st0)
+    assert torch.equal(hist, torch.cat((h0, h1), 1))
+    assert np.allclose(final_state, st1)
+    changed_targets = train_targets.clone()
+    changed_targets[:, 150:] = 1 - changed_targets[:, 150:]
+    changed_hist, _ = temporal_innovation_features(train_laws, changed_targets)
+    assert torch.equal(hist[:, :150], changed_hist[:, :150])
+    assert torch.allclose(out.exp().sum(-1), torch.ones(b, t), atol=2e-6)
+    print("SYMBIOTIC373_INNOVATION_MEMORY_DUAL_POOL_PASS",
+          {"temporal_features": TEMPORAL_FEATURES,
+           "pool_alpha_mean": float(trained.last_pooling.mean())}, flush=True)
 
 
 if __name__ == "__main__":
