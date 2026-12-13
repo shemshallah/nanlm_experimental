@@ -251,7 +251,9 @@ def main():
                                  "entry_trace":rd.get("entry_trace"),
                                  "recovery_trace":rd.get("recovery_trace"),
                                  "pooling_alpha_mean":float(model.last_pooling.mean()) if getattr(model,"last_pooling",None) is not None else None,
-                                 "associative_memory_confidence":float(model.base.last_associative_confidence) if getattr(getattr(model,"base",None),"last_associative_confidence",None) is not None else None})
+                                 "associative_memory_confidence":float(model.base.last_associative_confidence) if getattr(getattr(model,"base",None),"last_associative_confidence",None) is not None else None,
+                                 "correction_abs_mean":float(model.base.fusion.last_correction.abs().mean()) if getattr(getattr(model,"base",None),"fusion",None) is not None and getattr(model.base.fusion,"last_correction",None) is not None else None,
+                                 "correction_abs_max":float(model.base.fusion.last_correction.abs().max()) if getattr(getattr(model,"base",None),"fusion",None) is not None and getattr(model.base.fusion,"last_correction",None) is not None else None})
         outer_mean=np.asarray([v["mean_weights"] for v in weight_trace],dtype=np.float64).mean(0).tolist()
         result={"label":label,"offset":off,"bits":a.eval_bits,
                 "bits_per_8bits":8*total/a.eval_bits,
