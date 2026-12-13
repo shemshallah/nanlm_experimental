@@ -23,7 +23,7 @@ def fusion_features(laws: torch.Tensor, transport_features: torch.Tensor) -> tor
         raise ValueError("transport_features must be [batch,time,3,3]")
     p = laws.detach().float().exp().clamp_min(1e-8)
     odds = (laws[..., 1] - laws[..., 0]).clamp(-16, 16) / 8.0
-    entropy = -(p * laws.detach().float()).sum(-1).clamp_min(0.0) / math.log(2.0)
+    entropy = (-(p * laws.detach().float()).sum(-1)).clamp_min(0.0) / math.log(2.0)
     disagreement = torch.stack((
         (odds[..., 0] - odds[..., 1]).abs(),
         (odds[..., 0] - odds[..., 2]).abs(),
