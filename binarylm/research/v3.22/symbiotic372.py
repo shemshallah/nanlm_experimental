@@ -66,10 +66,39 @@ def observer_route(sym, ctx, targets, transport_features=None, state=None,
     # Keep the sequential state update on CPU and transfer one completed law
     # per block. This avoids thousands of tiny GPU launches for scalar writes.
     out_np = np.empty_like(slog, dtype=np.float32)
+    def advance(j, z):
+        z = max(-1.0, min(1.0, float(z)))
+        st["enter"][j] = max(0.0, entry_decay * st["enter"][j] + max(0.0, z))
+        st["exit"][j] = max(0.0, exit_decay * st["exit"][j] + max(0.0, -z))
+        drive = entry_gain * st["enter"][j] - exit_gain * st["exit"][j] - threshold
+        target_q = _sigmoid(drive)
+        rate = 0.48 if target_q > st["q"][j] else 0.30
+        st["q"][j] += rate * (target_q - st["q"][j])
+        st["q"][j] = min(0.98, max(0.02, st["q"][j]))
+
     for i in range(t):
         for j in range(b):
+            # ANTICIPATORY PHASE: current retrieval integrity and expert
+            # disagreement are available before the target is revealed.
+            quality = 0.5
+            if tf is not None:
+                odds = tf[j, i, :, 0]
+                support = 1.0 / (1.0 + np.exp(-np.clip(3.0 * tf[j, i, :, 1], -30, 30)))
+                dispersion = float(np.mean(np.abs(odds - odds.mean())))
+                agreement = math.exp(-min(60.0, dispersion / 4.0))
+                quality = float(np.mean(support) * agreement)
+            ps, pc = sp[j, i], cp[j, i]
+            mid = 0.5 * (ps + pc)
+            js = 0.5 * float(np.sum(ps * np.log(np.maximum(ps, 1e-8) / np.maximum(mid, 1e-8))))
+            js += 0.5 * float(np.sum(pc * np.log(np.maximum(pc, 1e-8) / np.maximum(mid, 1e-8))))
+            disagreement = min(1.0, js / math.log(2.0))
+            integrity = (0.5 - quality) * 2.0
+            if trusted:
+                advance(j, 0.58 * integrity + 0.10 * disagreement)
+
+            # Emit the current prediction using the state inferred from
+            # prediction-time signals. No current target has been read yet.
             q = float(st["q"][j])
-            # Predict first. Current target is not read until after out_np[j,i].
             wctx = floor + (1.0 - 2.0 * floor) * q
             wsym = 1.0 - wctx
             lp = wsym * slog[j, i] + wctx * clog[j, i]
@@ -78,44 +107,15 @@ def observer_route(sym, ctx, targets, transport_features=None, state=None,
             weights[0] += wsym
             weights[1] += wctx
             trace.append(q)
-            if not trusted:
-                continue
 
-            # Prediction-time integrity: retrieval support and horizon agreement.
-            # These features are computed without access to the current target.
-            quality = 0.5
-            if tf is not None:
-                odds = tf[j, i, :, 0]
-                support = 1.0 / (1.0 + np.exp(-np.clip(3.0 * tf[j, i, :, 1], -30, 30)))
-                dispersion = float(np.mean(np.abs(odds - odds.mean())))
-                agreement = math.exp(-min(60.0, dispersion / 4.0))
-                quality = float(np.mean(support) * agreement)
-            # Sym/context disagreement is available before target revelation.
-            ps, pc = sp[j, i], cp[j, i]
-            mid = 0.5 * (ps + pc)
-            js = 0.5 * float(np.sum(ps * np.log(np.maximum(ps, 1e-8) / np.maximum(mid, 1e-8))))
-            js += 0.5 * float(np.sum(pc * np.log(np.maximum(pc, 1e-8) / np.maximum(mid, 1e-8))))
-            disagreement = min(1.0, js / math.log(2.0))
-
-            target = int(yy[j, i])
-            ls = math.log(max(1e-8, float(sp[j, i, target])))
-            lc = math.log(max(1e-8, float(cp[j, i, target])))
-            # Positive favors corruption/contextual; negative favors clean/symbiotic.
-            predictive = math.tanh((lc - ls) / 1.5)
-            integrity = (0.5 - quality) * 2.0
-            z = 0.58 * integrity + 0.32 * predictive + 0.10 * disagreement
-            z = max(-1.0, min(1.0, z))
-
-            # Independent directional traces: entry and affirmative recovery.
-            st["enter"][j] = max(0.0, entry_decay * st["enter"][j] + max(0.0, z))
-            st["exit"][j] = max(0.0, exit_decay * st["exit"][j] + max(0.0, -z))
-            # Hysteretic state evidence. Recovery requires its own accumulated proof.
-            drive = entry_gain * st["enter"][j] - exit_gain * st["exit"][j] - threshold
-            target_q = _sigmoid(drive)
-            # Faster entry, separately controlled slower recovery.
-            rate = 0.48 if target_q > st["q"][j] else 0.30
-            st["q"][j] += rate * (target_q - st["q"][j])
-            st["q"][j] = min(0.98, max(0.02, st["q"][j]))
+            # CORRECTIVE PHASE: only now reveal the target and score both
+            # shadow laws, including whichever law had low output weight.
+            if trusted:
+                target = int(yy[j, i])
+                ls = math.log(max(1e-8, float(sp[j, i, target])))
+                lc = math.log(max(1e-8, float(cp[j, i, target])))
+                predictive = math.tanh((lc - ls) / 1.5)
+                advance(j, 0.32 * predictive)
             st["clock"][j] += 1
     out = torch.from_numpy(out_np).to(sym.device)
     diag = {
