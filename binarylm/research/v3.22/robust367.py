@@ -130,3 +130,36 @@ if __name__ == "__main__":
     args = p.parse_args()
     if args.self_test:
         operator_check()
+
+
+class RobustExtendedEvidence(ExtendedEvidence):
+    """v3.67 prequential router over native and outer evidence laws."""
+    names = ExtendedEvidence.names + ("robust367",)
+    router_experts = ("native", "contextual5", "calibrated_small",
+                      "calibrated_large", "contextual3")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.mode = "robust367"
+        self.last_router = None
+
+    @torch.no_grad()
+    def forward(self, x, s=None):
+        from robust367 import route
+        base_state = None if s is None else s[:5]
+        router_state = None if s is None or len(s) < 6 else s[5]
+        requested = self.mode
+        self.mode = requested if requested in ExtendedEvidence.names else "contextual3"
+        try:
+            selected, new_base = super().forward(x, base_state)
+        finally:
+            self.mode = requested
+        available = [k for k in self.router_experts if k in self.last_laws]
+        available += [k for k in self.last_laws if k.startswith("transport")]
+        laws = torch.stack([self.last_laws[k] for k in available], -2)
+        fused, new_router, diag = route(laws, x, router_state,
+                                        trusted=not self.generated)
+        self.last_laws["robust367"] = fused
+        self.last_router = dict(experts=available, **diag)
+        result = fused if requested == "robust367" else selected
+        return result, (*new_base, new_router)
