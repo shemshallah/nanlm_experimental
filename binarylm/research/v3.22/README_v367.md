@@ -40,13 +40,7 @@ assert "T4" in torch.cuda.get_device_name(0)
 PY
 ```
 
-Use the 50M recovery lineage first. Keep the native recovery checkpoint
-and both interface artifacts immutable. The v3.64 handoff's exact
-source/data hashes and paths still apply. If evaluating the gated
-distillation candidate, supply that candidate as `--parent` only after
-confirming its payload has the strict `weights`/scale schema expected by
-`gpu367.py`; otherwise convert it using the existing verified
-checkpoint-export path, preserving optimizer state separately.
+The example below deliberately uses `resume339_s50_chunk02.pt` as the recovery-anchor baseline. To evaluate the newer gated-distillation candidate instead, set `--parent` to that candidate's actual checkpoint path and add `--expected-weights-hash 80655bdd` (the runner refuses a mismatch). The prior run logs identify the candidate by its weights hash but do not record its Drive filename, so do not guess the path. Keep the recovery checkpoint, both interface artifacts, and optimizer history immutable. The candidate must expose the expected `metadata.scale` plus `weights` or `state_dict` payload; if its saved schema differs, export its trunk weights using the verified checkpoint-export path, retaining optimizer state separately.
 
 Example command (adjust only paths to the files already in Drive):
 
@@ -62,7 +56,7 @@ python -u gpu367.py --device cuda --scale 50 \
   --chunk 256 --eval-bits 65536 --all-panels
 ```
 
-The runner is read-only with respect to the parent weights. It reacquires training-only evidence, fits the transport fusion on a disjoint train-only calibration span, and recalibrates when no matching promoted artifacts are supplied. Transport indexing is RAM-intensive (the earlier full index reached about 7.9 GiB peak RSS); allow adequate host RAM. The router itself adds only compact state. Copy the report and evidence bundle to Drive before ending the Colab session.
+The runner is read-only with respect to the parent weights. It verifies `--expected-weights-hash` when supplied, so the gated candidate cannot be silently confused with the recovery anchor. It reacquires training-only evidence, fits the transport fusion on a disjoint train-only calibration span, and recalibrates when no matching promoted artifacts are supplied. Transport indexing is RAM-intensive (the earlier full index reached about 7.9 GiB peak RSS); allow adequate host RAM. The router itself adds only compact state. Copy the report and evidence bundle to Drive before ending the Colab session.
 
 ## T4 memory and acceptance policy
 
