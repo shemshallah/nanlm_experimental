@@ -1,4 +1,4 @@
-"""v3.69 read-only CPU/CUDA hybrid acceptance and three-way symbiotic runner.
+"""v3.70 transport-primary CPU/CUDA hybrid and symbiotic-only quick runner.
 
 GPU: exactly one native trunk execution per block. CPU: protected
 associative states, trajectory/Newton kernels, arbitration, dictionary
