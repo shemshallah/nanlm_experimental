@@ -50,6 +50,7 @@ index, and native checkpoint remain the same.
   evidence-state tuple. It is chunk-continuous and frozen during generation.
 - **Calibration:** the expanded fusion gate is fit on the same reserved
   training-only causal calibration rows. No validation/test labels enter it.
+- **Calibration wiring repair:** the symbiotic calibrator now reads last_transport_features from the direct Integrated base. The previous lookup descended one wrapper too far into ExtendedEvidence, silently substituting zero retrieval features during calibration while inference used real features. A CPU operator assertion now checks the actual nonzero feature path.
 - **Diagnostics:** the runner records the learned geometric-pooling
   coefficient by evaluation chunk and in the final report.
 
