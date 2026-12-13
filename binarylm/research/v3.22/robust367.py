@@ -82,8 +82,9 @@ def initial_state(batch, experts):
 
 
 @torch.no_grad()
-def route(laws, targets, state=None, trusted=True, decay=0.997,
-          context_strength=0.70, temperature=1.0, floor=0.01):
+def route(laws, targets, state=None, trusted=True, decay=0.985,
+          context_strength=0.70, temperature=1.0, floor=0.01,
+          prior_logits=None):
     """Fuse [B,T,E,2] log laws using causal prequential reliability."""
     if laws.ndim != 4 or laws.shape[-1] != 2:
         raise ValueError("laws must have shape [batch,time,experts,2]")
@@ -94,8 +95,14 @@ def route(laws, targets, state=None, trusted=True, decay=0.997,
         raise ValueError("invalid router hyperparameters")
     p = laws.float().softmax(-1).detach().cpu().numpy().astype(np.float32, copy=False)
     y = targets.detach().cpu().numpy().astype(np.int64, copy=False)
-    state = initial_state(bsz, experts) if state is None else state
+    fresh = state is None
+    state = initial_state(bsz, experts) if fresh else state
     g = np.asarray(state["global"], dtype=np.float32).copy()
+    if fresh and prior_logits is not None:
+        prior = np.asarray(prior_logits, dtype=np.float32)
+        if prior.shape != (experts,) or not np.isfinite(prior).all():
+            raise ValueError("prior_logits must be a finite vector with one value per expert")
+        g[:] = prior[None, :]
     c = np.asarray(state["context"], dtype=np.float32).copy()
     n = np.asarray(state["counts"], dtype=np.float32).copy()
     code = np.asarray(state["code"], dtype=np.int64).copy()
@@ -172,8 +179,21 @@ class RobustEvidence(torch.nn.Module):
         if not keys:
             raise RuntimeError("no expert laws were published by evidence stack")
         stacked = torch.stack([laws[k] for k in keys], dim=-2)
+        prior = []
+        for name in keys:
+            if name == "contextual3":
+                prior.append(1.0)
+            elif name == "native":
+                prior.append(0.30)
+            elif name == "calibrated_large":
+                prior.append(0.20)
+            elif name.startswith("transport_"):
+                prior.append(-0.25)
+            else:
+                prior.append(0.0)
         fused, next_router, diag = route(
-            stacked, x, router_state, trusted=not self.generated)
+            stacked, x, router_state, trusted=not self.generated,
+            prior_logits=prior)
         self.last_laws = dict(laws)
         self.last_laws["robust367"] = fused
         self.last_router = {"experts": keys, **diag}
