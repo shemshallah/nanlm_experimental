@@ -198,7 +198,7 @@ def fit_integrity_prior(rows, steps: int = 300, seed: int = 37201):
     # families. Corruption parameters are sampled independently per position.
     law_parts = [lp]
     feat_parts = [rf]
-    for family in range(4):
+    for family in range(5):
         z = lp.clone()
         f = rf.clone()
         odds = z[:, 2, 1] - z[:, 2, 0]
@@ -215,18 +215,28 @@ def fit_integrity_prior(rows, steps: int = 300, seed: int = 37201):
             altered = noise
             f[:, :, 0] += torch.randn((n, 3), generator=gen) * 3.0
             f[:, :, 1] -= 2.5
-        else:  # horizon-conflicting retrieval with a misleading aggregate
+        elif family == 3:  # horizon-conflicting retrieval with a misleading aggregate
             noise = torch.randn(n, generator=gen) * 2.5
             altered = -odds + noise
             f[:, :, 0] = torch.stack((odds / 8.0, -odds / 8.0, altered / 8.0), -1) * 8.0
             f[:, :, 1] += 0.5
+        else:  # contiguous corrupted spans, including abrupt regime changes
+            mask = torch.zeros(n, dtype=torch.bool)
+            for _ in range(max(8, n // 4096)):
+                start = int(torch.randint(max(1, n - 1), (1,), generator=gen))
+                width = int(torch.randint(8, 257, (1,), generator=gen))
+                mask[start:min(n, start + width)] = True
+            noise = torch.randn(n, generator=gen) * 2.0
+            altered = torch.where(mask, -odds + noise, odds)
+            f[:, :, 0] = torch.where(mask[:, None], -f[:, :, 0] + noise[:, None], f[:, :, 0])
+            f[:, :, 1] = torch.where(mask[:, None], f[:, :, 1] - 1.5, f[:, :, 1])
         z[:, 2, 0] = F.logsigmoid(-altered)
         z[:, 2, 1] = F.logsigmoid(altered)
         law_parts.append(z)
         feat_parts.append(f)
     all_laws = torch.cat(law_parts, 0)
     all_features = torch.cat(feat_parts, 0)
-    all_targets = y.repeat(5)
+    all_targets = y.repeat(6)
     x = integrity_features(all_laws.unsqueeze(0), all_features.unsqueeze(0)).squeeze(0)
     losses = -all_laws.gather(-1, all_targets[:, None, None].expand(-1, 3, 1)).squeeze(-1)
     regret = losses[:, 2] - torch.minimum(losses[:, 0], losses[:, 1])
