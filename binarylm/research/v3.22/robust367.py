@@ -146,13 +146,6 @@ def operator_check():
     print("ROUTER367_PREFLIGHT_PASS", diag, flush=True)
     return True
 
-
-if __name__ == "__main__":
-    p = argparse.ArgumentParser()
-    p.add_argument("--self-test", action="store_true")
-    if p.parse_args().self_test:
-        operator_check()
-
 class RobustEvidence(torch.nn.Module):
     """Wrap any v3.63/v3.65 evidence stack without changing its experts."""
     def __init__(self, base):
@@ -195,3 +188,46 @@ class RobustEvidence(torch.nn.Module):
 
 # Backward-compatible name for callers using the original adapter.
 RobustExtendedEvidence = RobustEvidence
+
+
+def wrapper_check():
+    class ProbeBase(torch.nn.Module):
+        names = ("native", "expert")
+        def __init__(self):
+            super().__init__()
+            self.generated = False
+            self.mode = "native"
+            self.last_laws = {}
+        def forward(self, x, state=None):
+            count = 0 if state is None else state[0]
+            logits = torch.zeros((*x.shape, 2), dtype=torch.float32)
+            logits[..., 0] = 0.8
+            logits[..., 1] = -0.8
+            native = logits.log_softmax(-1)
+            other = logits.flip(-1).log_softmax(-1)
+            self.last_laws = {"native": native, "expert": other}
+            return native, (count + 1,)
+    base = ProbeBase()
+    model = RobustEvidence(base)
+    x = torch.randint(0, 2, (1, 64))
+    first, state = model(x, None)
+    assert len(state) == 2 and state[0] == 1
+    second, state2 = model(x, state)
+    assert len(state2) == 2 and state2[0] == 2
+    frozen = state2[-1]
+    model.generated = True
+    _, state3 = model(x, state2)
+    for key in ("global", "context", "counts", "code", "clock"):
+        assert np.array_equal(frozen[key], state3[-1][key])
+    assert torch.allclose(first.exp().sum(-1), torch.ones_like(x, dtype=torch.float32), atol=2e-6)
+    assert torch.allclose(second.exp().sum(-1), torch.ones_like(x, dtype=torch.float32), atol=2e-6)
+    print("ROUTER367_WRAPPER_STATE_PASS", flush=True)
+    return True
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--self-test", action="store_true")
+    if p.parse_args().self_test:
+        operator_check()
+        wrapper_check()
