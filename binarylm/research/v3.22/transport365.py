@@ -15,13 +15,13 @@ from numba import njit
 BASE=('native','adaptive','contextual5','calibrated_small','calibrated_large','global3','contextual3')
 NEX=3
 
-INDEX_DTYPE = np.dtype([("key", np.uint64), ("next", np.uint8)])
+INDEX_DTYPE = np.dtype([("key", np.uint64), ("pos", np.uint32)])
 
 @njit(cache=True)
 def build_index(raw):
-    # One 9-byte record per 8-byte history: key + following byte.
-    # This avoids the old 64-bit argsort permutation and duplicate sorted-key
-    # allocation, which could push host RSS beyond a Colab T4 runtime.
+    # One 12-byte record per 8-byte history: reversed key + raw position.
+    # Sorting records in place removes the old argsort permutation and the
+    # second full sorted-key copy while retaining exact long-context weights.
     records = np.empty(len(raw)-8, dtype=INDEX_DTYPE)
     dense = np.zeros((65536,256), np.uint32)
     code = np.uint64(0)
@@ -36,7 +36,7 @@ def build_index(raw):
                 w = (w << np.uint64(8)) | (v & np.uint64(255))
                 v >>= np.uint64(8)
             records[i-8]["key"] = w
-            records[i-8]["next"] = y
+            records[i-8]["pos"] = np.uint32(i-8)
         code = (code << np.uint64(8)) | np.uint64(y)
     return records, dense
 
@@ -49,7 +49,7 @@ def interval(keys,key,n):
     return np.searchsorted(keys,lo,'left'),np.searchsorted(keys,hi,'right')
 
 @njit(cache=True)
-def retrieve(keys,nextbyte,dense,one,zero,hist,used):
+def retrieve(raw,keys,pos,dense,one,zero,hist,used):
     p=zero.copy(); laws=np.empty((3,256),np.float64); support=np.zeros(3,np.float64)
     if used>=1:
         c=one[hist[used-1]].astype(np.float64);p=(c+8*p)/(c.sum()+8)
@@ -65,7 +65,13 @@ def retrieve(keys,nextbyte,dense,one,zero,hist,used):
         if count:
             c=np.zeros(256,np.float64); k=min(count,512)
             for j in range(k):
-                c[nextbyte[lo+(j*count)//k]]+=1.
+                at=int(pos[lo+(j*count)//k])+8
+                weight=1.
+                if n==8:
+                    extra=0
+                    while extra<min(56,used-8,at-8) and hist[used-9-extra]==raw[at-9-extra]:extra+=1
+                    weight=1.+min(32.,float(extra)*2.)
+                c[raw[at]]+=weight
             p=(c+6*p)/(c.sum()+6)
         if n<=5:support[1]=count
         else:support[2]=count
@@ -75,12 +81,12 @@ def retrieve(keys,nextbyte,dense,one,zero,hist,used):
     return laws,support
 
 @njit(cache=True)
-def scan(x,keys,nextbyte,dense,one,zero,old):
+def scan(x,raw,keys,pos,dense,one,zero,old):
     hist,used,phase,prefix,dist,support=old
     hist=hist.copy();dist=dist.copy();support=support.copy()
     f=np.empty((len(x),3,3),np.float32)
     for t in range(len(x)):
-        if phase==0:dist,support=retrieve(keys,nextbyte,dense,one,zero,hist,used)
+        if phase==0:dist,support=retrieve(raw,keys,pos,dense,one,zero,hist,used)
         width=1<<(8-phase);lo=prefix*width;mid=lo+width//2;hi=lo+width
         for e in range(3):
             a=dist[e,lo:mid].sum();b=dist[e,mid:hi].sum();q=min(1-1e-7,max(1e-7,b/(a+b)))
@@ -96,18 +102,18 @@ def scan(x,keys,nextbyte,dense,one,zero,old):
     return f,(hist,used,phase,prefix,dist,support)
 
 class Transport:
-    """Compact sorted key/next-byte index with persistent read-only mmap cache."""
+    """Stable-order sorted transport index with persistent read-only mmap cache."""
     ARRAY_NAMES = ("records", "dense", "one", "zero")
-    FORMAT = 2
+    FORMAT = 3
 
     def __init__(self, raw, cache_dir=None, cache_key=None):
-        raw = np.ascontiguousarray(raw, dtype=np.uint8)
-        assert 8 < len(raw) < 2**32
+        self.raw = np.ascontiguousarray(raw, dtype=np.uint8)
+        assert 8 < len(self.raw) < 2**32
         self.cache_hit = False
         cache = Path(cache_dir) if cache_dir else None
         manifest = cache / "manifest.json" if cache else None
         expected = {"format": self.FORMAT, "cache_key": cache_key,
-                    "raw_bytes": int(len(raw))}
+                    "raw_bytes": int(len(self.raw))}
         if cache and manifest.exists():
             try:
                 saved = json.loads(manifest.read_text())
@@ -120,11 +126,11 @@ class Transport:
             except (OSError, ValueError, json.JSONDecodeError):
                 self.cache_hit = False
         if not self.cache_hit:
-            records, dense = build_index(raw)
-            # In-place quicksort avoids the multi-gigabyte argsort index.
-            records.sort(order="key", kind="quicksort")
+            records, dense = build_index(self.raw)
+            # Position is the stable tie-break, preserving original corpus order.
+            records.sort(order=("key", "pos"), kind="quicksort")
             one = dense.reshape(256,256,256).sum(axis=0,dtype=np.uint64)
-            zero = np.bincount(raw,minlength=256).astype(np.float64)+.5
+            zero = np.bincount(self.raw,minlength=256).astype(np.float64)+.5
             zero /= zero.sum()
             if cache:
                 cache.mkdir(parents=True,exist_ok=True)
@@ -140,18 +146,15 @@ class Transport:
             else:
                 self.records,self.dense=records,dense
                 self.one,self.zero=one,zero
-            del raw
-        if self.cache_hit:
-            del raw
         self.keys = self.records["key"]
-        self.nextbyte = self.records["next"]
-        for value in (self.records,self.keys,self.nextbyte,self.dense,self.one,self.zero):
+        self.pos = self.records["pos"]
+        for value in (self.raw,self.records,self.keys,self.pos,self.dense,self.one,self.zero):
             value.flags.writeable=False
 
     def read(self,x,state=None):
         if state is None:
             state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
-        rows=[scan(b,self.keys,self.nextbyte,self.dense,self.one,self.zero,s)
+        rows=[scan(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s)
               for b,s in zip(x.contiguous().numpy(),state)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
 
