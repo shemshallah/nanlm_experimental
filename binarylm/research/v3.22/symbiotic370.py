@@ -59,12 +59,7 @@ def temporal_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
 def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
                                     keys: torch.Tensor, state=None,
                                     trusted: bool = True):
-    """Retrieve strict-past expert-regret episodes from similar predictive contexts.
-
-    Each slot stores a normalized context key and the three experts' relative
-    log-loss on that context. Query happens before the current target update.
-    The bounded FIFO memory is per stream/batch item and survives chunking.
-    """
+    """Retrieve strict-past expert-regret episodes from similar predictive contexts."""
     if laws.ndim != 4 or laws.shape[-2:] != (3, 2):
         raise ValueError("laws must be [batch,time,3,2]")
     b, t = laws.shape[:2]
@@ -79,12 +74,9 @@ def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
         }
     else:
         st = {k: np.asarray(v).copy() for k, v in state.items()}
-    expected = {
-        "keys": (b, ASSOCIATIVE_SLOTS, 13),
-        "values": (b, ASSOCIATIVE_SLOTS, 3),
-        "used": (b, ASSOCIATIVE_SLOTS),
-        "cursor": (b,),
-    }
+    expected = {"keys": (b, ASSOCIATIVE_SLOTS, 13),
+                "values": (b, ASSOCIATIVE_SLOTS, 3),
+                "used": (b, ASSOCIATIVE_SLOTS), "cursor": (b,)}
     for name, shape in expected.items():
         if name not in st or st[name].shape != shape:
             raise ValueError("associative memory state mismatch: " + name)
@@ -94,35 +86,32 @@ def associative_innovation_features(laws: torch.Tensor, targets: torch.Tensor,
     out = np.zeros((b, t, ASSOCIATIVE_FEATURES), dtype=np.float32)
     for i in range(t):
         for j in range(b):
-                occupied = st["used"][j] > 0
-                if occupied.any():
-                    q = kk[j, i]
-                    qn = q / max(1e-6, float(np.linalg.norm(q)))
-                    kn = st["keys"][j]
-                    sim = kn @ qn
-                    sim = np.where(occupied, sim, -2.0)
-                    take = np.argsort(sim)[-4:]
-                    valid = occupied[take]
-                    if valid.any():
-                        chosen = take[valid]
-                        logits = (sim[chosen] - 1.0) / 0.12
-                        logits -= logits.max()
-                        weights = np.exp(logits)
-                        weights /= max(1e-12, weights.sum())
-                        out[j, i, :3] = weights @ st["values"][j, chosen]
-                        confidence = 1.0 / (1.0 + math.exp(-10.0 * (float(sim[chosen].max()) - 0.55)))
-                        out[j, i, 3] = confidence * min(1.0, len(chosen) / 4.0)
-                # Only after emitting this position's retrieval do we reveal
-                # its target and store the experts' relative predictive loss.
-                if trusted:
-                    losses = np.asarray([
+            occupied = st["used"][j] > 0
+            if occupied.any():
+                q = kk[j, i]
+                qn = q / max(1e-6, float(np.linalg.norm(q)))
+                sim = st["keys"][j] @ qn
+                sim = np.where(occupied, sim, -2.0)
+                take = np.argsort(sim)[-4:]
+                chosen = take[occupied[take]]
+                if len(chosen):
+                    logits = (sim[chosen] - 1.0) / 0.12
+                    logits -= logits.max()
+                    weights = np.exp(logits)
+                    weights /= max(1e-12, weights.sum())
+                    out[j, i, :3] = weights @ st["values"][j, chosen]
+                    confidence = 1.0 / (1.0 + math.exp(-10.0 * (float(sim[chosen].max()) - 0.55)))
+                    out[j, i, 3] = confidence * min(1.0, len(chosen) / 4.0)
+            # Generation reads the memory but never changes it.
+            if trusted:
+                losses = np.asarray([
                     -lp[j, i, k, int(yy[j, i])] / math.log(2.0)
                     for k in range(3)
                 ], dtype=np.float32)
                 regret = np.clip(losses - losses.mean(), -4.0, 4.0) / 4.0
                 slot = int(st["cursor"][j] % ASSOCIATIVE_SLOTS)
-                q = kk[j, i]
-                st["keys"][j, slot] = q / max(1e-6, float(np.linalg.norm(q)))
+                st["keys"][j, slot] = qn if occupied.any() else (
+                    kk[j, i] / max(1e-6, float(np.linalg.norm(kk[j, i]))))
                 st["values"][j, slot] = regret
                 st["used"][j, slot] = 1.0
                 st["cursor"][j] += 1
