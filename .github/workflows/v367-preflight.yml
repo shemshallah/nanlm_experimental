@@ -2,9 +2,9 @@ name: v3.68 symbiotic T4 preflight
 
 on:
   push:
-    branches: [research/robust-evidence-router367-t4]
+    branches: [research/robust-evidence-router367-t4, research/nanlm-symbiotic368]
   pull_request:
-    branches: [master]
+    branches: [master, research/robust-evidence-router367-t4]
     paths:
       - "binarylm/research/v3.22/**"
       - ".github/workflows/v367-preflight.yml"
