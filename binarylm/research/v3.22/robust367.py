@@ -1,125 +1,147 @@
 """v3.67: prequential, shift-aware evidence arbitration.
 
-Consumes already-computed expert log-probabilities. It does not own/copy
-retrieval tables and does not change the native trunk. All reliability
-updates occur AFTER the current target is predicted, preserving causality.
-State is O(batch * (experts * 256)) rather than O(dictionary capacity).
+Numba CPU kernel keeps the per-bit causal update out of Python. The
+router consumes expert laws, owns only compact context reliability state,
+and never copies or owns retrieval tables. Intended for T4 trunk + CPU
+outer-evidence execution.
 """
 from __future__ import annotations
 import argparse
 import math
+import numpy as np
 import torch
+from numba import njit
 from extended363 import ExtendedEvidence
 
 
-def _logp(laws):
-    if laws.ndim != 4 or laws.shape[-1] != 2:
-        raise ValueError("laws must have shape [batch,time,experts,2]")
-    if not torch.isfinite(laws).all():
-        raise ValueError("non-finite expert log probabilities")
-    # Normalize each expert defensively; preserve FP32 for T4 parity.
-    p = laws.float().softmax(-1)
-    return p.clamp_min(1e-7).log()
+@njit(cache=True)
+def _kernel(p, y, g, c, n, code, clock, trusted,
+            decay, context_strength, temperature, floor):
+    B, T, E, _ = p.shape
+    out = np.empty((B, T, 2), dtype=np.float32)
+    weight_sum = np.zeros(E, dtype=np.float64)
+    context_used = 0
+    for t in range(T):
+        for b in range(B):
+            idx = code[b] & 255
+            seen = n[b, idx]
+            if seen > 0:
+                context_used += 1
+            shrink = seen / (seen + 16.0)
+            mx = -1e30
+            logits = np.empty(E, dtype=np.float64)
+            for e in range(E):
+                z = (g[b, e] + context_strength * shrink * c[b, idx, e]) / temperature
+                logits[e] = z
+                if z > mx:
+                    mx = z
+            den = 0.0
+            for e in range(E):
+                logits[e] = math.exp(logits[e] - mx)
+                den += logits[e]
+            p0 = 0.0
+            p1 = 0.0
+            for e in range(E):
+                w = (1.0 - floor) * logits[e] / den + floor / E
+                weight_sum[e] += w
+                p0 += w * p[b, t, e, 0]
+                p1 += w * p[b, t, e, 1]
+            p0 = min(1.0 - 1e-7, max(1e-7, p0))
+            p1 = min(1.0 - 1e-7, max(1e-7, p1))
+            norm = p0 + p1
+            out[b, t, 0] = math.log(p0 / norm)
+            out[b, t, 1] = math.log(p1 / norm)
+            if trusted:
+                target = y[b, t]
+                scores = np.empty(E, dtype=np.float64)
+                mean = 0.0
+                for e in range(E):
+                    prob = p[b, t, e, target]
+                    score = math.log(max(1e-7, prob))
+                    scores[e] = score
+                    mean += score
+                mean /= E
+                for e in range(E):
+                    rel = max(-4.0, min(4.0, scores[e] - mean))
+                    g[b, e] = decay * g[b, e] + (1.0 - decay) * rel
+                    c[b, idx, e] = decay * c[b, idx, e] + (1.0 - decay) * rel
+                n[b, idx] += 1.0
+                code[b] = ((code[b] << 1) | target) & 255
+                clock[b] += 1
+    return out, weight_sum, context_used
 
 
-def initial_state(batch, experts, device="cpu"):
+def initial_state(batch, experts):
     return {
-        "global": torch.zeros(batch, experts, dtype=torch.float32, device=device),
-        "context": torch.zeros(batch, 256, experts, dtype=torch.float32, device=device),
-        "counts": torch.zeros(batch, 256, dtype=torch.float32, device=device),
-        "code": torch.zeros(batch, dtype=torch.long, device=device),
-        "clock": torch.zeros(batch, dtype=torch.long, device=device),
+        "global": np.zeros((batch, experts), dtype=np.float32),
+        "context": np.zeros((batch, 256, experts), dtype=np.float32),
+        "counts": np.zeros((batch, 256), dtype=np.float32),
+        "code": np.zeros(batch, dtype=np.int64),
+        "clock": np.zeros(batch, dtype=np.int64),
     }
 
 
 @torch.no_grad()
 def route(laws, targets, state=None, trusted=True, decay=0.997,
           context_strength=0.70, temperature=1.0, floor=0.01):
-    """Return fused log-law, updated state, and diagnostics.
-
-    Expert dimension is arbitrary; include native as expert zero. Context
-    is the preceding 8 observed bits. Per-expert skill is measured by
-    prequential log score relative to the contemporaneous expert mean.
-    """
-    lp = _logp(laws)
-    bsz, steps, experts, _ = lp.shape
+    """Fuse [B,T,E,2] log laws using causal prequential reliability."""
+    if laws.ndim != 4 or laws.shape[-1] != 2:
+        raise ValueError("laws must have shape [batch,time,experts,2]")
+    bsz, steps, experts, _ = laws.shape
     if targets.shape != (bsz, steps):
         raise ValueError("targets must have shape [batch,time]")
     if not 0.0 < decay < 1.0 or temperature <= 0 or not 0 <= floor < 1:
         raise ValueError("invalid router hyperparameters")
-    state = initial_state(bsz, experts, lp.device) if state is None else state
-    g = state["global"].to(lp.device).clone()
-    c = state["context"].to(lp.device).clone()
-    n = state["counts"].to(lp.device).clone()
-    code = state["code"].to(lp.device).clone()
-    clock = state["clock"].to(lp.device).clone()
-    out = torch.empty(bsz, steps, 2, dtype=torch.float32, device=lp.device)
-    weight_sum = torch.zeros(experts, dtype=torch.float64, device=lp.device)
-    context_used = 0
-    for t in range(steps):
-        ids = code & 255
-        seen = n.gather(1, ids[:, None]).squeeze(1)
-        local = c[torch.arange(bsz, device=lp.device), ids]
-        shrink = seen / (seen + 16.0)
-        # Relative log-score is a prequential reliability estimate.
-        logits = (g + context_strength * shrink[:, None] * local) / temperature
-        weights = torch.softmax(logits, dim=-1)
-        weights = (1.0 - floor) * weights + floor / experts
-        probs = (weights[..., None] * lp[:, t].exp()).sum(1).clamp(1e-7, 1-1e-7)
-        out[:, t, 0] = probs[:, 0].log()
-        out[:, t, 1] = probs[:, 1].log()
-        weight_sum += weights.double().sum(0)
-        context_used += int((seen > 0).sum())
-        if trusted:
-            y = targets[:, t].long()
-            scores = lp[:, t].gather(-1, y[:, None, None].expand(-1, experts, 1)).squeeze(-1)
-            relative = scores - scores.mean(-1, keepdim=True)
-            g.mul_(decay).add_(relative.clamp(-4.0, 4.0), alpha=1.0-decay)
-            old = c[torch.arange(bsz, device=lp.device), ids]
-            updated = old * decay + relative.clamp(-4.0, 4.0) * (1.0-decay)
-            c[torch.arange(bsz, device=lp.device), ids] = updated
-            n[torch.arange(bsz, device=lp.device), ids] += 1.0
-            code = ((code << 1) | y) & 255
-            clock += 1
-    new_state = {"global": g, "context": c, "counts": n, "code": code, "clock": clock}
-    diag = {"mean_weights": (weight_sum / max(1, bsz * steps)).cpu().tolist(),
+    p = laws.float().softmax(-1).detach().cpu().numpy().astype(np.float32, copy=False)
+    y = targets.detach().cpu().numpy().astype(np.int64, copy=False)
+    state = initial_state(bsz, experts) if state is None else state
+    g = np.asarray(state["global"], dtype=np.float32).copy()
+    c = np.asarray(state["context"], dtype=np.float32).copy()
+    n = np.asarray(state["counts"], dtype=np.float32).copy()
+    code = np.asarray(state["code"], dtype=np.int64).copy()
+    clock = np.asarray(state["clock"], dtype=np.int64).copy()
+    if g.shape != (bsz, experts) or c.shape != (bsz, 256, experts):
+        raise ValueError("router state shape does not match batch/experts")
+    out, weight_sum, context_used = _kernel(
+        p, y, g, c, n, code, clock, trusted,
+        decay, context_strength, temperature, floor)
+    new_state = {"global": g, "context": c, "counts": n,
+                 "code": code, "clock": clock}
+    diag = {"mean_weights": (weight_sum / max(1, bsz * steps)).tolist(),
             "context_seen_fraction": context_used / max(1, bsz * steps),
             "positions": int(bsz * steps)}
-    return out, new_state, diag
+    return torch.from_numpy(out).to(laws.device), new_state, diag
 
 
 def operator_check():
     torch.manual_seed(36701)
     b, t, e = 2, 517, 4
-    raw = torch.randn(b, t, e, 2)
-    laws = raw.log_softmax(-1)
+    laws = torch.randn(b, t, e, 2).log_softmax(-1)
     x = torch.randint(0, 2, (b, t))
     whole, sw, _ = route(laws, x)
     a, s, _ = route(laws[:, :173], x[:, :173])
     z, sz, _ = route(laws[:, 173:], x[:, 173:], s)
     assert torch.equal(whole, torch.cat((a, z), 1))
-    assert torch.equal(sw["global"], sz["global"])
-    assert torch.equal(sw["context"], sz["context"])
+    assert np.array_equal(sw["global"], sz["global"])
+    assert np.array_equal(sw["context"], sz["context"])
     changed = x.clone(); changed[:, 200:] ^= 1
     other, _, _ = route(laws, changed)
     assert torch.equal(whole[:, :201], other[:, :201])
-    frozen, sf, _ = route(laws, x, sw, trusted=False)
-    assert torch.equal(sf["global"], sw["global"])
-    assert torch.equal(sf["context"], sw["context"])
-    assert torch.equal(sf["counts"], sw["counts"])
+    _, sf, _ = route(laws, x, sw, trusted=False)
+    assert np.array_equal(sf["global"], sw["global"])
+    assert np.array_equal(sf["context"], sw["context"])
+    assert np.array_equal(sf["counts"], sw["counts"])
     assert torch.allclose(whole.exp().sum(-1), torch.ones(b, t), atol=2e-6)
-    # A formerly excellent retrieval expert becomes wrong under a shift.
     clean = torch.zeros(1, 512, 3, 2)
     target = torch.zeros(1, 512, dtype=torch.long)
     clean[..., 0] = math.log(0.97); clean[..., 1] = math.log(0.03)
     clean[:, :, 1, 0] = math.log(0.995); clean[:, :, 1, 1] = math.log(0.005)
     clean[:, :, 2, 0] = math.log(0.60); clean[:, :, 2, 1] = math.log(0.40)
-    # Shift: expert 1 becomes confidently wrong, native remains reliable.
     shifted = clean.clone()
     shifted[:, 256:, 1, 0] = math.log(0.005)
     shifted[:, 256:, 1, 1] = math.log(0.995)
     _, st, _ = route(clean[:, :256], target[:, :256])
-    _, st2, diag = route(shifted[:, 256:], target[:, 256:], st)
+    _, _, diag = route(shifted[:, 256:], target[:, 256:], st)
     assert diag["mean_weights"][1] < 0.40, diag
     print("ROUTER367_PREFLIGHT_PASS", diag, flush=True)
     return True
@@ -128,10 +150,8 @@ def operator_check():
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--self-test", action="store_true")
-    args = p.parse_args()
-    if args.self_test:
+    if p.parse_args().self_test:
         operator_check()
-
 
 class RobustExtendedEvidence(ExtendedEvidence):
     """v3.67 prequential router over native and outer evidence laws."""
