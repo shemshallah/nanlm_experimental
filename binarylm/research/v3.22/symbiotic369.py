@@ -186,6 +186,43 @@ def operator_check():
         changed = laws.clone()
         changed[..., i, :] = changed[..., i, :].flip(-1)
         assert not torch.allclose(model(changed, features), baseline)
+    # Wrapper contract: preserve the underlying causal state and expose the
+    # fused law alongside all original expert laws.
+    class ProbeCore(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.last_transport_features = None
+        def forward(self, x, state=None):
+            self.last_transport_features = torch.zeros((*x.shape, 3, 3))
+    class ProbeRobust(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.base = ProbeCore()
+            self.names = ("native", "contextual3", "transport365", "robust367")
+            self.last_laws = {}
+            self.last_router = {"probe": True}
+            self.generated = False
+            self.mode = "robust367"
+        def forward(self, x, state=None):
+            count = 0 if state is None else state
+            q = x.float() * 0.8 - 0.4
+            native = torch.stack((-q, q), -1).log_softmax(-1)
+            contextual = torch.stack((q * 0.7, -q * 0.7), -1).log_softmax(-1)
+            transport = torch.stack((-q * 0.4, q * 0.4), -1).log_softmax(-1)
+            self.last_laws = {"native": native, "contextual3": contextual,
+                              "transport365": transport, "robust367": contextual}
+            self.base(x, state)
+            return contextual, count + 1
+    core = ProbeRobust()
+    wrapped = SymbioticPredictor(core, model)
+    bits = torch.randint(0, 2, (1, 257))
+    whole, sw = wrapped(bits)
+    left, sl = wrapped(bits[:, :113])
+    right, sr = wrapped(bits[:, 113:], sl)
+    assert torch.equal(whole, torch.cat((left, right), 1))
+    assert sw == sr == 1
+    assert "symbiotic369" in wrapped.last_laws
+    assert torch.allclose(whole.exp().sum(-1), torch.ones_like(bits, dtype=torch.float32), atol=2e-6)
     # Prediction is independent of target labels; targets enter only fit_symbiotic.
     alt_targets = torch.randint(0, 2, (b, t))
     assert alt_targets.shape == (b, t)
