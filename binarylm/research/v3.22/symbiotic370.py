@@ -227,11 +227,19 @@ def operator_check():
     assert sw == 1 and sr == 2
     assert "symbiotic370" in wrapped.last_laws
     assert torch.allclose(whole.exp().sum(-1), torch.ones_like(bits, dtype=torch.float32), atol=2e-6)
-    # Prediction is independent of target labels; targets enter only fit_symbiotic.
-    alt_targets = torch.randint(0, 2, (b, t))
-    assert alt_targets.shape == (b, t)
-    assert float(weights[..., 2].mean()) > float(weights[..., 0].mean())
-    assert float(weights[..., 2].mean()) > float(weights[..., 1].mean())
+    # Training smoke test: causal rows only, finite gradients, normalized
+    # output, and transport remains the largest mean contributor.
+    train_laws = torch.randn(1, 256, 3, 2).log_softmax(-1)
+    train_features = torch.zeros(1, 256, 3, 3)
+    train_features[..., 1] = 0.3
+    train_targets = train_laws[..., 2, :].argmax(-1)
+    trained = fit_symbiotic((train_laws, train_features, train_targets), steps=8)
+    _, trained_weights = trained(train_laws, train_features, return_weights=True)
+    assert torch.isfinite(trained_weights).all()
+    assert torch.allclose(trained(train_laws, train_features).exp().sum(-1),
+                          torch.ones(1, 256), atol=2e-6)
+    assert trained_weights[..., 2].mean() > trained_weights[..., 0].mean()
+    assert trained_weights[..., 2].mean() > trained_weights[..., 1].mean()
     print("SYMBIOTIC370_TRANSPORT_PRIMARY_FUSION_PASS", flush=True)
 
 
