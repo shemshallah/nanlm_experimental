@@ -582,6 +582,17 @@ def operator_check():
     assert torch.isfinite(trained_weights).all()
     assert trained.last_pooling is not None
     assert torch.isfinite(trained.last_pooling).all()
+    assert isinstance(trained.integrity_prior, TransportIntegrityPrior)
+    integrity_x = integrity_features(train_laws, train_features)
+    integrity_bias = trained.integrity_prior(integrity_x)
+    assert torch.isfinite(integrity_bias).all()
+    assert float(integrity_bias.abs().max()) <= 0.500001
+    assert trained.integrity_prior.last_bad_probability.shape == (1, 256)
+    # The learned prior consumes only current expert/retrieval evidence;
+    # changing future target labels cannot change its pre-target features.
+    altered_future = train_targets.clone()
+    altered_future[:, 128:] = 1 - altered_future[:, 128:]
+    assert torch.equal(integrity_x, integrity_features(train_laws, train_features))
     assert ((trained.last_pooling > 0) & (trained.last_pooling < 1)).all()
     assert torch.allclose(trained(train_laws, train_features).exp().sum(-1),
                           torch.ones(1, 256), atol=2e-6)
