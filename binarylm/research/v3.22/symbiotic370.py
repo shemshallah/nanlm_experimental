@@ -150,6 +150,16 @@ class SymbioticFusion(nn.Module):
             nn.Linear(hidden, hidden), nn.SiLU(),
             nn.Linear(hidden, 4),
         )
+        # A separate, zero-initialized residual corrector lets causal
+        # innovation memory repair the fused binary log-odds, not just
+        # reweight the three experts.  It starts as an exact no-op.
+        self.innovation_corrector = nn.Sequential(
+            nn.Linear(FUSION_INPUTS, hidden), nn.SiLU(),
+            nn.Linear(hidden, hidden // 2), nn.SiLU(),
+            nn.Linear(hidden // 2, 1),
+        )
+        nn.init.zeros_(self.innovation_corrector[-1].weight)
+        nn.init.zeros_(self.innovation_corrector[-1].bias)
         nn.init.zeros_(self.gate[-1].weight)
         nn.init.zeros_(self.gate[-1].bias)
         with torch.no_grad():
@@ -190,6 +200,13 @@ class SymbioticFusion(nn.Module):
         f = fusion_features(laws, transport_features)
         weights, alpha = self.weights(f, temporal_features, return_alpha=True)
         out = self.pool(laws, weights, alpha)
+        correction_input = torch.cat((f, temporal_features), dim=-1)
+        # Bound the log-odds intervention to +/-2 nats.  The head is
+        # zero-initialized, so uncalibrated checkpoints preserve old output.
+        delta = 2.0 * torch.tanh(self.innovation_corrector(correction_input).squeeze(-1))
+        correction = torch.stack((-0.5 * delta, 0.5 * delta), dim=-1)
+        out = (out + correction).log_softmax(-1)
+        self.last_correction = delta.detach()
         self.last_pooling = alpha.detach()
         if return_weights:
             return out, weights
