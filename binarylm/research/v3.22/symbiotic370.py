@@ -160,6 +160,15 @@ class SymbioticFusion(nn.Module):
         )
         nn.init.zeros_(self.innovation_corrector[-1].weight)
         nn.init.zeros_(self.innovation_corrector[-1].bias)
+        # v3.76: give associative retrieval a direct, bounded route into
+        # expert arbitration. The existing gate can still use every feature;
+        # this residual path makes retrieved per-expert regret actionable.
+        self.retrieval_arbitrator = nn.Sequential(
+            nn.Linear(ASSOCIATIVE_FEATURES, hidden // 2), nn.SiLU(),
+            nn.Linear(hidden // 2, 3),
+        )
+        nn.init.zeros_(self.retrieval_arbitrator[-1].weight)
+        nn.init.zeros_(self.retrieval_arbitrator[-1].bias)
         nn.init.zeros_(self.gate[-1].weight)
         nn.init.zeros_(self.gate[-1].bias)
         with torch.no_grad():
@@ -179,6 +188,15 @@ class SymbioticFusion(nn.Module):
         if temporal_features.shape != (*features.shape[:-1], TEMPORAL_FEATURES + ASSOCIATIVE_FEATURES):
             raise ValueError("temporal feature shape mismatch")
         raw = self.gate(torch.cat((features, temporal_features), dim=-1))
+        # The associative values are strict-past relative expert regrets:
+        # positive means worse-than-peer; negative means better-than-peer.
+        # A separate residual maps them directly to expert logit corrections.
+        assoc = temporal_features[..., TEMPORAL_FEATURES:]
+        confidence = assoc[..., 3:4].clamp(0.0, 1.0)
+        retrieval_bias = 1.5 * torch.tanh(self.retrieval_arbitrator(assoc))
+        retrieval_bias = retrieval_bias * confidence
+        raw = torch.cat((raw[..., :3] + retrieval_bias, raw[..., 3:]), dim=-1)
+        self.last_retrieval_bias = retrieval_bias.detach()
         p = raw[..., :3].softmax(-1)
         weights = (1.0 - 3.0 * self.weight_floor) * p + self.weight_floor
         alpha = raw[..., 3].sigmoid()
