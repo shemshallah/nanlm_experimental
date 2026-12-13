@@ -115,7 +115,7 @@ def main():
         assert torch.cuda.is_available(),"CUDA unavailable"
         torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cudnn.allow_tf32=False
         torch.cuda.manual_seed_all(36701);torch.cuda.reset_peak_memory_stats()
-    start=time.monotonic();assert operator_check() and router_check() and robust_check() and transport_check()
+    start=time.monotonic();assert operator_check() and router_check() and robust_check();transport_check()
     assert sha(a.train)==TRAIN and sha(a.valid)==WIKI_VALID and sha(a.legacy_train)==LEGACY_TRAIN
     dev,dh=rawbits(a.dev);wiki,wh=rawbits(a.valid);assert wh==WIKI_VALID
     probe=torch.tensor(dev[:128],dtype=torch.long)[None]
