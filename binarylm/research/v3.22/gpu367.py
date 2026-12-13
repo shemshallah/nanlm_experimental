@@ -18,8 +18,8 @@ from transfer358 import detach_query
 from promoted361 import load as load_known,unpack
 from promoted362 import load_calibrator
 from promoted363 import dictionaries,load_extended,DICTIONARY_HASHES
-from robust367 import RobustEvidence
-from transport365 import Transport,Fusion,Integrated,collect,fit as fit_transport,BASE
+from robust367 import RobustEvidence,operator_check as robust_check
+from transport365 import Transport,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
 from large362 import Calibration,operator_check
 from evaluate349 import load_interface
 from evaluate358 import TRAIN,LENGTH,evidence_hash,load_span
@@ -102,7 +102,7 @@ def main():
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
     p.add_argument("--all-panels",action="store_true")
-    a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(36401)
+    a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(36701)
     assert a.chunk>=64 and a.chunk%8==0 and LENGTH%a.chunk==0 and CAL_BITS%a.chunk==0 and a.eval_bits%a.chunk==0
     paths=[a.primes,a.delta62,a.delta63]
     assert not any(paths) or all(paths),"supply all three verified promotion artifacts or none"
@@ -114,8 +114,8 @@ def main():
     if a.device=="cuda":
         assert torch.cuda.is_available(),"CUDA unavailable"
         torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cudnn.allow_tf32=False
-        torch.cuda.manual_seed_all(36401);torch.cuda.reset_peak_memory_stats()
-    start=time.monotonic();assert operator_check() and router_check()
+        torch.cuda.manual_seed_all(36701);torch.cuda.reset_peak_memory_stats()
+    start=time.monotonic();assert operator_check() and router_check() and robust_check() and transport_check()
     assert sha(a.train)==TRAIN and sha(a.valid)==WIKI_VALID and sha(a.legacy_train)==LEGACY_TRAIN
     dev,dh=rawbits(a.dev);wiki,wh=rawbits(a.valid);assert wh==WIKI_VALID
     probe=torch.tensor(dev[:128],dtype=torch.long)[None]
