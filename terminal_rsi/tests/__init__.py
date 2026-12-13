@@ -1,1 +1,0 @@
-"""Independent Terminal-RSI checks."""
