@@ -62,7 +62,8 @@ def effective_sample_size(weights: np.ndarray) -> float:
 @dataclass
 class HorizonEvidence:
     probabilities: np.ndarray       # [5, 256], each row normalized
-    counts: np.ndarray              # raw candidate count per horizon
+    counts: np.ndarray              # full causal match count before sampling
+    sampled_counts: np.ndarray      # candidates actually examined per horizon
     effective: np.ndarray           # independent effective support
     entropy: np.ndarray             # continuation entropy, bits
     distances: np.ndarray           # mean match distance, bytes
@@ -131,13 +132,26 @@ class MultiHorizonIndex:
         p0 = p0 / p0.sum()
         laws = np.empty((len(HORIZONS), 256), dtype=np.float64)
         counts = np.zeros(len(HORIZONS), dtype=np.float64)
+        sampled_counts = np.zeros(len(HORIZONS), dtype=np.float64)
         ess = np.zeros(len(HORIZONS), dtype=np.float64)
         entropy = np.full(len(HORIZONS), 8.0, dtype=np.float64)
         distances = np.full(len(HORIZONS), float(len(self.raw)), dtype=np.float64)
         parent = p0.copy()
         for j, n in enumerate(HORIZONS):
             positions = self._matches(context, n, before)
-            counts[j] = len(positions)
+            # Distinguish corpus coverage from the bounded sample actually
+            # examined. _matches returns only sampled positions.
+            suffix = np.ascontiguousarray(context[-n:], dtype=np.uint8)[::-1]
+            padded = np.zeros(16, dtype=np.uint8)
+            padded[:n] = suffix
+            qhi = int.from_bytes(padded[:8].tobytes(), "big")
+            qlo = int.from_bytes(padded[8:].tobytes(), "big")
+            lower, upper = _prefix_bounds(qhi, qlo, n)
+            left = np.searchsorted(self.records, lower, side="left")
+            causal_upper = (upper[0], upper[1], min(upper[2], max(0, before - 1)))
+            right = np.searchsorted(self.records, causal_upper, side="right")
+            counts[j] = max(0, int(right - left))
+            sampled_counts[j] = len(positions)
             if len(positions):
                 # One observation per temporal neighborhood prevents a copied
                 # passage from masquerading as many independent documents.
@@ -160,27 +174,21 @@ class MultiHorizonIndex:
                     q = c / total
                     nz = q > 0
                     entropy[j] = float(-(q[nz] * np.log2(q[nz])).sum())
-                    # Empirical-Bayes shrinkage: evidence can only move the
-                    # parent law in proportion to independent support.
-                    strength = ess[j] / (ess[j] + self.alpha)
-                    child = (c + self.alpha * parent) / (total + self.alpha)
-                    parent = strength * child + (1.0 - strength) * parent
+                    # One empirical-Bayes update. Convert weighted counts to
+                    # an effective-count likelihood, then shrink exactly once
+                    # toward the previous (shorter-horizon) posterior.
+                    child = (ess[j] * q + self.alpha * parent) / (ess[j] + self.alpha)
+                    child = np.maximum(child, 1e-15)
+                    parent = child / child.sum()
             laws[j] = parent
-        # The horizon rows are nested posteriors, not competing experts.
-        # Last supported horizon is the deepest posterior; use support-weighted
-        # residual mixing only to avoid a sparse long match erasing its parent.
-        raw_mass = ess / (ess + self.alpha)
-        weights = np.zeros_like(raw_mass)
-        remaining = 1.0
-        for j in range(len(HORIZONS)):
-            take = remaining * raw_mass[j] * (0.65 ** j)
-            weights[j] = take
-            remaining -= take
-        weights[-1] += max(0.0, remaining)
-        fused = np.sum(laws * weights[:, None], axis=0)
-        fused = np.maximum(fused, 1e-12)
+        # Horizons are a nested Bayesian update chain, not independent
+        # experts. The final posterior already contains every shorter-tier
+        # prior; averaging the nested posteriors would count the same evidence
+        # repeatedly. weights is diagnostic marginal-support strength only.
+        weights = ess / (ess + self.alpha)
+        fused = np.maximum(laws[-1], 1e-12)
         fused /= fused.sum()
-        return HorizonEvidence(laws, counts, ess, entropy, distances, weights, fused)
+        return HorizonEvidence(laws, counts, sampled_counts, ess, entropy, distances, weights, fused)
 
 
 def retrieval_curriculum(step: int, total_steps: int) -> dict[str, float]:
@@ -225,8 +233,18 @@ def self_test() -> None:
     assert np.allclose(out.probabilities.sum(-1), 1.0, atol=1e-10)
     assert np.isclose(out.fused.sum(), 1.0)
     assert np.isfinite(out.fused).all() and np.all(out.fused >= 0)
-    assert np.all(out.effective <= out.counts + 1e-9)
+    assert np.all(out.effective <= out.sampled_counts + 1e-9)
+    assert np.all(out.sampled_counts <= out.counts + 1e-9)
     assert np.isclose(effective_sample_size(np.ones(4)), 4.0)
+    # A future-only occurrence must not enter a prediction cut off before it.
+    repeated = np.concatenate((motif, np.frombuffer(b"tail", dtype=np.uint8), motif))
+    causal = MultiHorizonIndex(repeated, max_candidates=256, independence_gap=1)
+    ctx = repeated[4:20]
+    full = causal.predict(ctx, before=len(repeated))
+    past = causal.predict(ctx, before=24)
+    assert np.all(past.counts <= full.counts)
+    # The final posterior is exactly the deepest node in the nested update.
+    assert np.allclose(out.fused, out.probabilities[-1], atol=1e-12)
     a = retrieval_curriculum(0, 100)
     b = retrieval_curriculum(99, 100)
     assert np.isclose(sum(a.values()), 1.0) and np.isclose(sum(b.values()), 1.0)
@@ -234,7 +252,8 @@ def self_test() -> None:
     assert np.isclose(w.mean(), 1.0) and np.all(w > 0)
     print("HORIZON_TRANSPORT_SELF_TEST_PASS",
           {"index_records": len(index.records), "index_stride": index.index_stride,
-           "counts": out.counts.tolist(), "ess": out.effective.tolist(),
+           "counts": out.counts.tolist(), "sampled": out.sampled_counts.tolist(),
+           "ess": out.effective.tolist(),
            "entropy": out.entropy.tolist(), "weights": out.weights.tolist()})
 
 
