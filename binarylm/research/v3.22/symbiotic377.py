@@ -16,14 +16,15 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-EXPERTS = ("native", "contextual3", "transport365")
-FEATURES = 13
+EXPERTS = ("native", "contextual3", "transport365", "robust367")
+N_EXPERTS = len(EXPERTS)
+FEATURES = 4 * N_EXPERTS + (N_EXPERTS * (N_EXPERTS - 1)) // 2 + 4
 
 
 def fusion_features(laws: torch.Tensor,
                     transport_features: torch.Tensor) -> torch.Tensor:
-    """Prediction-time features from [B,T,3,2] laws and [B,T,3,3] transport."""
-    if laws.ndim != 4 or laws.shape[-2:] != (3, 2):
+    """Prediction-time features from [B,T,4,2] laws and [B,T,3,3] transport."""
+    if laws.ndim != 4 or laws.shape[-2:] != (N_EXPERTS, 2):
         raise ValueError("laws must be [batch,time,3,2]")
     if transport_features.shape != (*laws.shape[:2], 3, 3):
         raise ValueError("transport_features must be [batch,time,3,3]")
@@ -31,11 +32,10 @@ def fusion_features(laws: torch.Tensor,
     p = lp.exp().clamp_min(1e-8)
     odds = (lp[..., 1] - lp[..., 0]).clamp(-16, 16) / 8.0
     entropy = (-(p * lp).sum(-1)).clamp_min(0.0) / math.log(2.0)
-    disagreement = torch.stack((
-        (odds[..., 0] - odds[..., 1]).abs(),
-        (odds[..., 0] - odds[..., 2]).abs(),
-        (odds[..., 1] - odds[..., 2]).abs(),
-    ), -1).clamp(0, 16) / 8.0
+    pairs = [(i, j) for i in range(N_EXPERTS) for j in range(i + 1, N_EXPERTS)]
+    disagreement = torch.stack(
+        [(odds[..., i] - odds[..., j]).abs() for i, j in pairs], -1
+    ).clamp(0, 16) / 8.0
     tf = transport_features.detach().float()
     support = torch.sigmoid(3.0 * tf[..., 1].clamp(-8, 8))
     retrieval_odds = tf[..., 0].clamp(-16, 16)
@@ -53,8 +53,8 @@ class PredictiveStateFusion(nn.Module):
         super().__init__()
         if hidden < 4:
             raise ValueError("hidden must be at least 4")
-        if not 0.0 <= weight_floor < 1.0 / 3.0:
-            raise ValueError("weight_floor must be in [0,1/3)")
+        if not 0.0 <= weight_floor < 1.0 / N_EXPERTS:
+            raise ValueError("weight_floor must be in [0,1/N_EXPERTS)")
         if not 0.0 <= residual_bound <= 2.0:
             raise ValueError("residual_bound must be in [0,2]")
         self.hidden = int(hidden)
@@ -63,7 +63,7 @@ class PredictiveStateFusion(nn.Module):
         self.state_update = nn.Linear(FEATURES + 3 * hidden, hidden)
         self.gate = nn.Sequential(
             nn.Linear(FEATURES + 3 * hidden, 64), nn.SiLU(),
-            nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, 3),
+            nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, N_EXPERTS),
         )
         self.residual = nn.Sequential(
             nn.Linear(FEATURES + 3 * hidden, 32), nn.SiLU(),
@@ -74,7 +74,7 @@ class PredictiveStateFusion(nn.Module):
         self.decay_logits = nn.Parameter(torch.logit(targets / 0.999))
         nn.init.zeros_(self.gate[-1].weight)
         with torch.no_grad():
-            self.gate[-1].bias.copy_(torch.tensor([-0.15, 0.30, -0.15]))
+            self.gate[-1].bias.copy_(torch.tensor([-0.20, 0.30, -0.20, 0.10]))
         nn.init.zeros_(self.residual[-1].weight)
         nn.init.zeros_(self.residual[-1].bias)
 
@@ -83,7 +83,7 @@ class PredictiveStateFusion(nn.Module):
 
     def forward(self, laws: torch.Tensor, transport_features: torch.Tensor,
                 state: torch.Tensor | None = None, return_weights: bool = False):
-        if laws.ndim != 4 or laws.shape[-2:] != (3, 2):
+        if laws.ndim != 4 or laws.shape[-2:] != (N_EXPERTS, 2):
             raise ValueError("laws must be [batch,time,3,2]")
         f = fusion_features(laws, transport_features)
         bsz, steps, _ = f.shape
@@ -101,7 +101,7 @@ class PredictiveStateFusion(nn.Module):
             state = decay[None, :, None] * state + (1.0 - decay)[None, :, None] * candidate[:, None, :]
             joint = torch.cat((ft, state.flatten(1)), -1)
             weights = self.gate(joint).softmax(-1)
-            weights = (1.0 - 3.0 * self.weight_floor) * weights + self.weight_floor
+            weights = (1.0 - N_EXPERTS * self.weight_floor) * weights + self.weight_floor
             expert_odds = (laws[:, t, :, 1] - laws[:, t, :, 0]).float()
             base_odds = (weights * expert_odds).sum(-1)
             correction = self.residual(joint).tanh()
@@ -110,7 +110,7 @@ class PredictiveStateFusion(nn.Module):
             outputs.append(torch.stack((torch.zeros_like(logit), logit), -1).log_softmax(-1))
             all_weights.append(weights)
         out = torch.stack(outputs, 1) if outputs else laws.new_empty((bsz, 0, 2))
-        weights = torch.stack(all_weights, 1) if all_weights else laws.new_empty((bsz, 0, 3))
+        weights = torch.stack(all_weights, 1) if all_weights else laws.new_empty((bsz, 0, N_EXPERTS))
         if return_weights:
             return out, state, weights
         return out, state
@@ -177,7 +177,7 @@ def collect_calibration(model, bits: torch.Tensor, chunk: int):
 
 
 def fit_stateful(rows, steps: int = 1200, lr: float = 0.0007,
-                 seed: int = 37701, unroll: int = 128, warmup: int = 128):
+                 seed: int = 37701, unroll: int = 128, warmup: int = 512):
     """Train recurrent fusion on causal training-only rows with truncated BPTT.
 
     Each sampled segment is preceded by a no-gradient warmup through the same
@@ -220,7 +220,7 @@ def fit_stateful(rows, steps: int = 1200, lr: float = 0.0007,
 def operator_check():
     torch.manual_seed(37701)
     b, t = 2, 389
-    laws = torch.randn(b, t, 3, 2).log_softmax(-1)
+    laws = torch.randn(b, t, N_EXPERTS, 2).log_softmax(-1)
     tf = torch.zeros(b, t, 3, 3)
     tf[..., 1] = 0.2
     model = PredictiveStateFusion()
