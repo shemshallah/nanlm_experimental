@@ -237,8 +237,8 @@ def operator_check():
     changed[:, 200:] = changed[:, 200:].flip(-1)
     altered, _ = model(changed, tf)
     assert torch.equal(whole[:, :200], altered[:, :200])
-    # All three experts participate; residual path is initially neutral.
-    for i in range(3):
+    # All four experts participate; residual path is initially neutral.
+    for i in range(N_EXPERTS):
         probe = laws.clone()
         probe[..., i, :] = probe[..., i, :].flip(-1)
         assert not torch.allclose(model(probe, tf)[0], whole)
