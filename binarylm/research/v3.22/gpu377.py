@@ -26,7 +26,7 @@ from evaluate349 import load_interface
 from evaluate358 import TRAIN,LENGTH,evidence_hash,load_span
 from evaluate361 import LEGACY_TRAIN,EXPECTED
 from evaluate362 import calibration_data,fit,span,dict_hash,CAL_OFFSET,CAL_BITS
-from evaluate363 import verify,evaluate,sample
+from evaluate363 import evaluate
 from train343 import PARENT,WIKI_VALID
 from train337_wide import rawbits
 from train342_native import verify as native_verify,sha
@@ -107,6 +107,63 @@ def atomic_save(payload,path):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     tmp=path.with_suffix(path.suffix+".tmp")
     torch.save(payload,tmp);os.replace(tmp,path)
+
+def state_equal(a,b):
+    if torch.is_tensor(a) and torch.is_tensor(b):
+        return a.shape==b.shape and torch.equal(a,b)
+    if isinstance(a,np.ndarray) and isinstance(b,np.ndarray):
+        return a.shape==b.shape and np.array_equal(a,b)
+    if isinstance(a,(tuple,list)) and isinstance(b,type(a)):
+        return len(a)==len(b) and all(state_equal(x,y) for x,y in zip(a,b))
+    if isinstance(a,dict) and isinstance(b,dict):
+        return a.keys()==b.keys() and all(state_equal(a[k],b[k]) for k in a)
+    return a==b
+
+@torch.no_grad()
+def verify(model,x):
+    model.generated=False;model.mode="calibrated_large"
+    p,state=model(x,None);laws={k:v.clone() for k,v in model.last_laws.items()}
+    alt=x.clone();alt[:,64:]^=1;model(alt,None);other=dict(model.last_laws)
+    _,left_state=model(x[:,:64],None);first=dict(model.last_laws)
+    model(x[:,64:],left_state);second=dict(model.last_laws)
+    checks={k:dict(causal=float((v[:,:64]-other[k][:,:64]).abs().max()),
+        split=float((v-torch.cat((first[k],second[k]),1)).abs().max()),
+        norm=float((v.exp().sum(-1)-1).abs().max())) for k,v in laws.items()}
+    assert all(v["causal"]<5e-5 and v["split"]<5e-4 and v["norm"]<5e-5 for v in checks.values()),checks
+    protected=clone_state(state[0][-1])
+    model.generated=True
+    try:
+        _,generated_state=model(x,state)
+        assert state_equal(protected,generated_state[0][-1]),"prequential router state changed during generation"
+    finally:
+        model.generated=False
+    return checks
+
+@torch.no_grad()
+def sample(model,prompt,seed,length=32):
+    model.generated=False;state=None
+    x=torch.tensor(np.unpackbits(np.frombuffer(prompt.encode(),np.uint8)),dtype=torch.long)[None]
+    for i in range(0,x.shape[1],256):_,state=model(x[:,i:i+256],state)
+    protected=clone_state(state[0][-1])
+    rng=torch.Generator().manual_seed(seed);bits=[];model.generated=True
+    try:
+        for _ in range(length):
+            block=torch.zeros(1,8,dtype=torch.long);laws=[]
+            for t in range(8):
+                lp=model(block,clone_state(state))[0][0,t]
+                bit=int(torch.multinomial(lp.softmax(-1),1,generator=rng))
+                block[0,t]=bit;bits.append(bit);laws.append(lp)
+            lp,state=model(block,state)
+            assert float((lp[0]-torch.stack(laws)).abs().max())<5e-4
+        assert state_equal(protected,state[0][-1]),"prequential router state changed during generation"
+    finally:
+        model.generated=False
+    raw=np.packbits(np.asarray(bits,np.uint8)).tobytes()
+    try:raw.decode("utf8");valid=True
+    except UnicodeDecodeError:valid=False
+    return dict(prompt=prompt,seed=seed,temperature=1.,generated_hex=raw.hex(),
+        decoded_utf8=raw.decode("utf8",errors="replace"),valid_utf8=valid,
+        printable_ascii_fraction=sum(32<=v<=126 or v in (9,10,13) for v in raw)/len(raw))
 
 def main():
     p=argparse.ArgumentParser()
