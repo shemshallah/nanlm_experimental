@@ -308,6 +308,14 @@ def operator_check():
     loss.backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all()
                for p in trainable.parameters())
+    # Exercise paired corruption augmentation and the actual optimizer path.
+    rows = (base[:1, :64], transport[:1, :64],
+            retrieval[:1, :64], targets[:1, :64])
+    fitted = fit_residual(rows, steps=2, unroll=16, warmup=8)
+    fitted_out, _, fitted_alpha = fitted(
+        rows[0], rows[1], rows[2], rows[3], return_alpha=True)
+    assert torch.isfinite(fitted_out).all() and torch.isfinite(fitted_alpha).all()
+    assert float(fitted_alpha.mean()) >= 0.0
     print("SYMBIOTIC378_RESIDUAL_TRANSPORT_PREFLIGHT_PASS", flush=True)
 
 
