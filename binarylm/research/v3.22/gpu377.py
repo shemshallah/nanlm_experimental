@@ -331,7 +331,7 @@ def main():
     report=dict(version="3.78",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,fusion_stack="v3.74_symbiotic370 + v3.75_symbiotic371 + v3.77 comparator + v3.78 sym371-anchored residual transport",symbiotic370_calibration_bits=int(symbiotic_bits.numel()),stateful_calibration_bits=int(stateful_bits.numel()),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity={"stateful377":parity,"residual378":parity378},checks={"stateful377":checks,"residual378":checks378},
         calibration_bpb=calibration,prime_hashes=prime_hashes,results={"stateful377":results,"residual378":results378},generation={"stateful377":generation,"residual378":generation378},
-        residual_mean_alpha=float(model378.last_alpha.mean()) if model378.last_alpha is not None else None,residual_reliability=model378.last_reliability.tolist() if model378.last_reliability is not None else None,
+        residual_mean_alpha=float(model378.last_alpha.mean()) if model378.last_alpha is not None else None,residual_reliability={k:v.tolist() for k,v in model378.last_reliability.items()} if model378.last_reliability is not None else None,
         router_diagnostics=model.last_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
         cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated() if a.device=="cuda" else None)
