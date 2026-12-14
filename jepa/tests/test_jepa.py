@@ -1,6 +1,6 @@
 import torch
 
-from jepa.model import MultiScaleJEPA, build_jepa, ema_update
+from jepa.model import MultiScaleJEPA, build_jepa, ema_update, _cross_batch_loss
 
 
 def test_multiscale_jepa_gradients_and_finite_losses():
@@ -67,3 +67,34 @@ def test_predictor_is_bottlenecked_and_context_masking_is_configurable():
     assert context.grad is not None
     assert context.grad.abs().sum() > 0
     assert module.context_mask_prob == 0.25
+
+
+
+def test_trunk_gradient_survives_when_predictor_is_frozen():
+    torch.manual_seed(117)
+    module = MultiScaleJEPA(24, predictor_dim=32, horizons=(8, 16, 32),
+                            context_mask_prob=0.0)
+    for parameter in module.predictor.parameters():
+        parameter.requires_grad_(False)
+    context = torch.randn(3, 48, 24, requires_grad=True)
+    future = torch.randn(3, 32, 24)
+    loss, metrics = module(context, future)
+    loss.backward()
+    assert context.grad is not None
+    assert torch.isfinite(context.grad).all()
+    assert context.grad.norm() > 0
+    assert metrics["contrastive"].isfinite()
+    assert metrics["contrastive"] > 0
+    assert all(p.grad is None for p in module.predictor.parameters())
+
+
+def test_cross_batch_objective_requires_sequence_identity():
+    torch.manual_seed(9)
+    target = torch.nn.functional.normalize(torch.randn(4, 3, 32), dim=-1)
+    matched = target.clone()
+    mismatched = target.roll(1, dims=0)
+    matched_loss = _cross_batch_loss(matched, target, 0.07)
+    mismatched_loss = _cross_batch_loss(mismatched, target, 0.07)
+    assert matched_loss < mismatched_loss
+    single = _cross_batch_loss(target[:1], target[:1], 0.07)
+    assert single.item() == 0.0
