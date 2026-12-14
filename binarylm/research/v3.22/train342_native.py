@@ -74,6 +74,27 @@ def evaluate(model,stream,device):
 def sync(device):
     if device.type=="cuda":torch.cuda.synchronize(device)
 
+
+def episodic_curriculum_mode(step,total_steps,draw):
+    if total_steps<=0 or not 0<=step<total_steps or not 0.0<=draw<1.0:
+        raise ValueError("invalid curriculum coordinate")
+    progress=step/max(1,total_steps-1)
+    suppressed=.20+.10*progress
+    semantic=.10+.05*progress
+    if draw<suppressed:return "retrieval_suppressed"
+    if draw<suppressed+semantic:return "semantic_ablation"
+    return "full"
+
+
+def curriculum_self_test():
+    assert episodic_curriculum_mode(0,100,.05)=="retrieval_suppressed"
+    assert episodic_curriculum_mode(0,100,.25)=="semantic_ablation"
+    assert episodic_curriculum_mode(0,100,.90)=="full"
+    assert episodic_curriculum_mode(99,100,.25)=="retrieval_suppressed"
+    assert episodic_curriculum_mode(99,100,.35)=="semantic_ablation"
+    assert episodic_curriculum_mode(99,100,.90)=="full"
+    print("EPISODIC_CURRICULUM_SELF_TEST_PASS")
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--scale",type=int,choices=(50,128),default=50)
@@ -160,22 +181,10 @@ def main():
         os.replace(tmp,path)
     while cursor<a.steps:
         if a.episodic_curriculum:
-            progress=cursor/max(1,a.steps-1)
-            p_suppressed=.20+.10*progress
-            p_ablation=.10+.05*progress
             draw=float(torch.rand(()))
-            if draw < p_suppressed:
-                model.episode_disabled=True
-                model.episode_raw_only=False
-                curriculum_mode="retrieval_suppressed"
-            elif draw < p_suppressed+p_ablation:
-                model.episode_disabled=False
-                model.episode_raw_only=True
-                curriculum_mode="semantic_ablation"
-            else:
-                model.episode_disabled=False
-                model.episode_raw_only=False
-                curriculum_mode="full"
+            curriculum_mode=episodic_curriculum_mode(cursor,a.steps,draw)
+            model.episode_disabled=(curriculum_mode=="retrieval_suppressed")
+            model.episode_raw_only=(curriculum_mode=="semantic_ablation")
             curriculum_counts[curriculum_mode]+=1
         else:
             curriculum_mode="full"
