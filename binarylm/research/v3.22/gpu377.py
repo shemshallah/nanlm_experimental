@@ -264,7 +264,7 @@ def main():
     symbiotic_rows=collect_calibration(robust_model,symbiotic_bits,a.chunk)
     fusion3=fit_stateful(symbiotic_rows,steps=a.stateful_steps)
     model=StatefulSymbioticPredictor(robust_model,fusion3);model.eval()
-    print("SYMBIOTIC377_TRAIN_ONLY_FIT",json.dumps({"positions":int(symbiotic_bits.numel()),"experts":["native","contextual3","transport365"],"fusion":"fast-medium-slow recurrent state + bounded residual specialists","steps":a.stateful_steps}),flush=True)
+    print("SYMBIOTIC377_TRAIN_ONLY_FIT",json.dumps({"positions":int(symbiotic_bits.numel()),"experts":["native","contextual3","transport365","robust367"],"fusion":"fast-medium-slow recurrent state + bounded residual specialists","steps":a.stateful_steps}),flush=True)
     # Compare a CPU reference against the hybrid implementation on the
     # exact same weights, dictionary, calibration and incoming primes.
     trunk.to("cpu")
