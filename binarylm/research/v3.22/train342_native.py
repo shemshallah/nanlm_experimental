@@ -90,7 +90,7 @@ def main():
     p.add_argument("--start-byte",type=int,default=0)
     p.add_argument("--eval-steps",type=int,default=64)
     p.add_argument("--save-every",type=int,default=1024)
-    p.add_argument("--threads",type=int,default=4)
+    p.add_argument("--threads",type=int,default=4);p.add_argument("--episodic-curriculum",action="store_true")
     p.add_argument("--seed",type=int,default=34101)
     a=p.parse_args()
     assert not(a.parent and a.resume)
@@ -108,7 +108,7 @@ def main():
     valid=Stream(a.valid,1,a.chunk,a.eval_steps,0)
     meta=dict(version=VERSION,scale=a.scale,mode="episodic",train_sha256=th,valid_sha256=dh,
               steps=a.steps,batch=a.batch,chunk=a.chunk,offsets=stream.offsets,
-              precision=a.precision,device=a.device,seed=a.seed,backend=a.backend,recompute_ff=a.recompute_ff)
+              precision=a.precision,device=a.device,seed=a.seed,backend=a.backend,recompute_ff=a.recompute_ff,episodic_curriculum=a.episodic_curriculum)
     model=NaNGenesis(a.scale);payload=None
     if a.parent or a.resume:
         payload=torch.load(a.resume or a.parent,map_location="cpu",weights_only=True)
@@ -129,7 +129,7 @@ def main():
     # Test actual requested batch size and chunk length after transfer.
     _,batch_checks=verify(model,stream.block(0,device))
     opt=torch.optim.AdamW(model.parameters(),lr=.0003,foreach=False)
-    state=None;cursor=0;history=[];parent_bits=0
+    state=None;cursor=0;history=[];parent_bits=0;curriculum_counts={"full":0,"retrieval_suppressed":0,"semantic_ablation":0}
     if payload is not None:
         if "optimizer" in payload:opt.load_state_dict(payload["optimizer"])
         pm=payload["metadata"]
@@ -158,6 +158,26 @@ def main():
                         rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state_all() if device.type=="cuda" else []),tmp)
         os.replace(tmp,path)
     while cursor<a.steps:
+        if a.episodic_curriculum:
+            progress=cursor/max(1,a.steps-1)
+            p_suppressed=.20+.10*progress
+            p_ablation=.10+.05*progress
+            draw=float(torch.rand(()))
+            if draw < p_suppressed:
+                model.episode_disabled=True
+                model.episode_raw_only=False
+                curriculum_mode="retrieval_suppressed"
+            elif draw < p_suppressed+p_ablation:
+                model.episode_disabled=False
+                model.episode_raw_only=True
+                curriculum_mode="semantic_ablation"
+            else:
+                model.episode_disabled=False
+                model.episode_raw_only=False
+                curriculum_mode="full"
+            curriculum_counts[curriculum_mode]+=1
+        else:
+            curriculum_mode="full"
         b=stream.block(cursor,device)
         n,state,e,k,_=model(b,state)
         nt=n.gather(-1,b[...,None]).mean()
@@ -171,6 +191,8 @@ def main():
         if cursor%a.save_every==0 or cursor==a.steps:checkpoint()
     sync(device);elapsed=time.monotonic()-start
     peak=torch.cuda.max_memory_allocated(device) if device.type=="cuda" else None
+    model.episode_disabled=False
+    model.episode_raw_only=False
     after=evaluate(model,valid,device)
     _,post=verify(model,probe.to(device))
     report=dict(args=vars(a),metadata=meta,parameters=PARAMETERS[a.scale],parent_bits=parent_bits,
@@ -179,7 +201,8 @@ def main():
         active_checks=active_checks,active_max_logp_delta=delta,batch_checks=batch_checks,
         post_training=post,before=before,after=after,seconds=elapsed,
         bits_per_second=(cursor-start_cursor)*a.batch*a.chunk/max(elapsed,1e-9),
-        cuda_peak_allocated_bytes=peak,torch_version=str(torch.__version__),
+        cuda_peak_allocated_bytes=peak,episodic_curriculum_counts=curriculum_counts,
+        torch_version=str(torch.__version__),
         gpu=torch.cuda.get_device_name(device) if device.type=="cuda" else None,
         checkpoint_bytes=Path(a.checkpoint).stat().st_size,history=history)
     Path(a.out).parent.mkdir(parents=True,exist_ok=True)
