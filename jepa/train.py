@@ -280,6 +280,24 @@ def main():
             raise FloatingPointError("non-finite JEPA objective")
         total_loss = ar_loss + a.jepa_weight * jepa_loss
 
+        # Isolate gradients at the shared latent tap on diagnostic steps.
+        # Predictor fitting is detached from online_k by construction.
+        jepa_k_grad_norm = ar_k_grad_norm = jepa_ar_cosine = 0.0
+        if cursor % 16 == 0:
+            if not online_k.requires_grad:
+                raise AssertionError("JEPA39 latent tap is detached from the trunk")
+            gj = torch.autograd.grad(jepa_loss, online_k, retain_graph=True,
+                                     allow_unused=True)[0]
+            ga = torch.autograd.grad(ar_loss, online_k, retain_graph=True,
+                                     allow_unused=True)[0]
+            if gj is None or float(gj.norm()) == 0.0:
+                raise AssertionError("JEPA objective has no gradient at online k")
+            jepa_k_grad_norm = float(gj.norm())
+            ar_k_grad_norm = 0.0 if ga is None else float(ga.norm())
+            if ga is not None and jepa_k_grad_norm > 0 and ar_k_grad_norm > 0:
+                jepa_ar_cosine = float((gj * ga).sum() /
+                                       (gj.norm() * ga.norm()).clamp_min(1e-12))
+
         native_optimizer.zero_grad(set_to_none=True)
         jepa_optimizer.zero_grad(set_to_none=True)
         total_loss.backward()
@@ -307,9 +325,13 @@ def main():
                         if torch.is_tensor(v) and v.numel() == 1}
         if cursor % 16 == 0 or cursor == 1:
             print("TRAIN", cursor, "AR_BPB", ar_bpb,
-                  "JEPA", jepa_value, "INV", last_metrics.get("invariance"),
-                  "REL", last_metrics.get("relation"),
-                  "GRAD", float(native_norm), float(jepa_norm), flush=True)
+                  "JEPA", jepa_value, "TRUNK_JEPA", last_metrics.get("trunk_loss"),
+                  "PRED_FIT", last_metrics.get("predictor_loss"),
+                  "NCE", last_metrics.get("contrastive"),
+                  "K_GRAD", jepa_k_grad_norm, "AR_K_GRAD", ar_k_grad_norm,
+                  "JEPA_AR_COS", jepa_ar_cosine,
+                  "MODEL_GRAD", float(native_norm), "JEPA_GRAD", float(jepa_norm),
+                  flush=True)
         if cursor % a.save_every == 0 or cursor == a.steps:
             checkpoint()
 
@@ -335,6 +357,9 @@ def main():
         ema_final_decay=_ema_decay(a.ema_decay, cursor, a.steps),
         final_jepa_metrics=last_metrics,
         mean_jepa_loss=sum(jepa_history) / max(1, len(jepa_history)),
+        final_jepa_k_grad_norm=jepa_k_grad_norm,
+        final_ar_k_grad_norm=ar_k_grad_norm,
+        final_jepa_ar_gradient_cosine=jepa_ar_cosine,
         mean_ar_bpb=sum(ar_history) / max(1, len(ar_history)),
         torch_version=str(torch.__version__),
         gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
