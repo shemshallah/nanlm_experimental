@@ -191,6 +191,36 @@ class MultiHorizonIndex:
         return HorizonEvidence(laws, counts, sampled_counts, ess, entropy, distances, weights, fused)
 
 
+
+def byte_distribution_to_bit_log_probs(probabilities: np.ndarray,
+                                       observed_byte: int) -> np.ndarray:
+    """Factor a 256-way byte law into exact sequential bit conditionals.
+
+    Returns [8,2] log probabilities in MSB-first order, conditioning each
+    bit on the already-observed prefix of this byte. The chain product for
+    observed_byte is exactly its original byte probability.
+    """
+    p = np.asarray(probabilities, dtype=np.float64)
+    if p.shape != (256,) or not np.isfinite(p).all() or np.any(p < 0) or p.sum() <= 0:
+        raise ValueError("probabilities must be a finite nonnegative 256-way law")
+    if not 0 <= int(observed_byte) <= 255:
+        raise ValueError("observed_byte must be in [0,255]")
+    p = p / p.sum()
+    values = np.arange(256, dtype=np.uint8)
+    bits = np.unpackbits(values[:, None], axis=1)
+    observed = np.unpackbits(np.array([observed_byte], dtype=np.uint8))
+    out = np.empty((8, 2), dtype=np.float64)
+    prefix = np.ones(256, dtype=bool)
+    for i in range(8):
+        denom = float(p[prefix].sum())
+        if denom <= 0:
+            raise ValueError("observed prefix has zero probability")
+        for bit in (0, 1):
+            mass = float(p[prefix & (bits[:, i] == bit)].sum())
+            out[i, bit] = math.log(max(mass / denom, 1e-300))
+        prefix &= bits[:, i] == observed[i]
+    return out
+
 def retrieval_curriculum(step: int, total_steps: int) -> dict[str, float]:
     """Smoothly reduce retrieval dependence without starving it of training."""
     if total_steps <= 0 or not 0 <= step < total_steps:
@@ -251,6 +281,14 @@ def self_test() -> None:
     assert np.allclose(past.fused, past_changed.fused, atol=1e-12), "future corpus bytes changed a past-cutoff prediction"
     # The final posterior is exactly the deepest node in the nested update.
     assert np.allclose(out.fused, out.probabilities[-1], atol=1e-12)
+    # Byte-to-bit factorization must preserve the exact observed-byte mass.
+    probe = np.random.default_rng(37901).uniform(0.01, 1.0, 256)
+    probe /= probe.sum()
+    observed = 173
+    bit_lp = byte_distribution_to_bit_log_probs(probe, observed)
+    observed_bits = np.unpackbits(np.array([observed], dtype=np.uint8))
+    chain_nll = sum(bit_lp[i, int(observed_bits[i])] for i in range(8))
+    assert np.isclose(np.exp(chain_nll), probe[observed], rtol=1e-10, atol=1e-14)
     a = retrieval_curriculum(0, 100)
     b = retrieval_curriculum(99, 100)
     assert np.isclose(sum(a.values()), 1.0) and np.isclose(sum(b.values()), 1.0)
