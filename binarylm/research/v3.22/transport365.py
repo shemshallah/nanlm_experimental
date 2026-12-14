@@ -70,7 +70,7 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
                 at=int(pos[lo+(j*count)//k])+8
                 weight=1.
                 if n==8:
-                    # The 8-byte bucket is re-ranked by exact continuation
+                    # The 8-byte bucket is reweighted by exact continuation
                     # agreement over the preceding context. Four extra bytes
                     # constitute a 12-byte match; longer agreement earns a
                     # bounded bonus rather than allowing one match to dominate.
