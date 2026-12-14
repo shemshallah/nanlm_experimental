@@ -102,28 +102,29 @@ class MultiHorizonIndex:
     def _matches(self, context: np.ndarray, n: int, before: int) -> np.ndarray:
         suffix = np.ascontiguousarray(context[-n:], dtype=np.uint8)
         padded = np.zeros(16, dtype=np.uint8)
-        padded[-n:] = suffix
-        # Index stores the complete preceding 16 bytes. Prefix range in its
-        # big-endian representation corresponds to the requested suffix.
-        hi, lo = _key16(padded, 16)
+        padded[:n] = suffix[::-1]  # newest-first prefix key
+        hi = int.from_bytes(padded[:8].tobytes(), "big")
+        lo = int.from_bytes(padded[8:].tobytes(), "big")
         lower, upper = _prefix_bounds(hi, lo, n)
         left = np.searchsorted(self.records, lower, side="left")
-        right = np.searchsorted(self.records, upper, side="right")
+        causal_upper = (upper[0], upper[1], min(upper[2], max(0, before - 1)))
+        right = np.searchsorted(self.records, causal_upper, side="right")
         count = right - left
         if count <= 0:
             return np.empty(0, dtype=np.int64)
         k = min(count, self.max_candidates)
-        # Deterministic stratified sampling across the whole occurrence range.
+        # Deterministic stratified sampling across the causal occurrence range.
         ix = left + ((np.arange(k, dtype=np.int64) * count) // k)
-        positions = self.pos[ix].astype(np.int64)
-        # The target byte is at the indexed position; enforce causal exclusion.
-        return positions[positions < len(self.raw)]
+        return self.pos[ix].astype(np.int64)
 
     def predict(self, context: np.ndarray, prior: np.ndarray | None = None,
                 before: int | None = None) -> HorizonEvidence:
         context = np.asarray(context, dtype=np.uint8)
         if len(context) < 16:
             raise ValueError("at least 16 context bytes required")
+        before = len(self.raw) if before is None else int(before)
+        if before < 0 or before > len(self.raw):
+            raise ValueError("before must be a corpus byte offset")
         p0 = np.full(256, 1.0 / 256.0) if prior is None else np.asarray(prior, dtype=np.float64)
         if p0.shape != (256,) or np.any(p0 < 0) or not np.isfinite(p0).all() or p0.sum() <= 0:
             raise ValueError("prior must be a finite nonnegative 256-way distribution")
@@ -135,7 +136,7 @@ class MultiHorizonIndex:
         distances = np.full(len(HORIZONS), float(len(self.raw)), dtype=np.float64)
         parent = p0.copy()
         for j, n in enumerate(HORIZONS):
-            positions = self._matches(context, n)
+            positions = self._matches(context, n, before)
             counts[j] = len(positions)
             if len(positions):
                 # One observation per temporal neighborhood prevents a copied
