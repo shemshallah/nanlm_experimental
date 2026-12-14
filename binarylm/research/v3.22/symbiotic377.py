@@ -18,14 +18,14 @@ from torch.nn import functional as F
 
 EXPERTS = ("native", "contextual3", "transport365", "robust367")
 N_EXPERTS = len(EXPERTS)
-FEATURES = 4 * N_EXPERTS + (N_EXPERTS * (N_EXPERTS - 1)) // 2 + 4
+FEATURES = 2 * N_EXPERTS + (N_EXPERTS * (N_EXPERTS - 1)) // 2 + 4
 
 
 def fusion_features(laws: torch.Tensor,
                     transport_features: torch.Tensor) -> torch.Tensor:
     """Prediction-time features from [B,T,4,2] laws and [B,T,3,3] transport."""
     if laws.ndim != 4 or laws.shape[-2:] != (N_EXPERTS, 2):
-        raise ValueError("laws must be [batch,time,3,2]")
+        raise ValueError("laws must be [batch,time,N_EXPERTS,2]")
     if transport_features.shape != (*laws.shape[:2], 3, 3):
         raise ValueError("transport_features must be [batch,time,3,3]")
     lp = laws.detach().float()
@@ -67,7 +67,7 @@ class PredictiveStateFusion(nn.Module):
         )
         self.residual = nn.Sequential(
             nn.Linear(FEATURES + 3 * hidden, 32), nn.SiLU(),
-            nn.Linear(32, 3),
+            nn.Linear(32, N_EXPERTS),
         )
         # Fast, medium and slow state half-lives. These are learned.
         targets = torch.tensor([0.50, 0.95, 0.995]).clamp(1e-4, 0.998)
