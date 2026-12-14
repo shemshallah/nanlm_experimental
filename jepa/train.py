@@ -201,6 +201,10 @@ def main():
         {"params": projector_parameters},
         {"params": predictor_parameters},
     ], lr=0.0003, weight_decay=0.01, foreach=False)
+    bank_parameter = next((p for name, p in model.named_parameters()
+                           if "banks.0.qkv.weight" in name), None)
+    if bank_parameter is None:
+        raise RuntimeError("cannot locate native first-bank QKV parameter for JEPA gradient gate")
     state = target_state = None
     cursor = 0
     history = []
@@ -285,17 +289,22 @@ def main():
 
         # Isolate gradients at the shared latent tap on diagnostic steps.
         # Predictor fitting is detached from online_k by construction.
-        jepa_k_grad_norm = ar_k_grad_norm = jepa_ar_cosine = 0.0
+        jepa_k_grad_norm = ar_k_grad_norm = jepa_ar_cosine = bank_grad_norm = 0.0
         if cursor % 16 == 0:
             if not online_k.requires_grad:
-                raise AssertionError("JEPA39 latent tap is detached from the trunk")
+                raise AssertionError("AR-forecast latent tap is detached from the trunk")
             gj = torch.autograd.grad(jepa_loss, online_k, retain_graph=True,
                                      allow_unused=True)[0]
             ga = torch.autograd.grad(ar_loss, online_k, retain_graph=True,
                                      allow_unused=True)[0]
+            gb = torch.autograd.grad(jepa_loss, bank_parameter, retain_graph=True,
+                                     allow_unused=True)[0]
             if gj is None or float(gj.norm()) == 0.0:
-                raise AssertionError("JEPA objective has no gradient at online k")
+                raise AssertionError("future-bit objective has no gradient at online k")
+            if gb is None or not torch.isfinite(gb).all() or float(gb.norm()) == 0.0:
+                raise AssertionError("future-bit objective does not reach native bank QKV weights")
             jepa_k_grad_norm = float(gj.norm())
+            bank_grad_norm = float(gb.norm())
             ar_k_grad_norm = 0.0 if ga is None else float(ga.norm())
             if ga is not None and jepa_k_grad_norm > 0 and ar_k_grad_norm > 0:
                 jepa_ar_cosine = float((gj * ga).sum() /
@@ -335,7 +344,8 @@ def main():
                   "PRED_FIT", last_metrics.get("predictor_loss"),
                   "FORECAST_ACC", last_metrics.get("forecast_accuracy"),
                   "FORECAST_BRIER", last_metrics.get("forecast_brier"),
-                  "K_GRAD", jepa_k_grad_norm, "AR_K_GRAD", ar_k_grad_norm,
+                  "K_GRAD", jepa_k_grad_norm, "BANK_QKV_GRAD", bank_grad_norm,
+                  "AR_K_GRAD", ar_k_grad_norm,
                   "JEPA_AR_COS", jepa_ar_cosine,
                   "MODEL_GRAD", float(native_norm),
                   "PROJECTOR_GRAD", float(projector_norm),
@@ -369,6 +379,7 @@ def main():
         final_jepa_projector_grad_norm=float(projector_norm),
         final_jepa_predictor_grad_norm=float(predictor_norm),
         final_jepa_k_grad_norm=jepa_k_grad_norm,
+        final_jepa_bank_qkv_grad_norm=bank_grad_norm,
         final_ar_k_grad_norm=ar_k_grad_norm,
         final_jepa_ar_gradient_cosine=jepa_ar_cosine,
         mean_ar_bpb=sum(ar_history) / max(1, len(ar_history)),
