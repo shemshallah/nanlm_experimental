@@ -19,7 +19,7 @@ from promoted361 import load as load_known,unpack
 from promoted362 import load_calibrator
 from promoted363 import dictionaries,load_extended,DICTIONARY_HASHES
 from robust367 import RobustEvidence,operator_check as robust_check
-from symbiotic370 import SymbioticPredictor,collect_calibration as collect_symbiotic370,fit_symbiotic,fusion_features,operator_check as symbiotic370_check
+from symbiotic370 import SymbioticPredictor,collect_calibration as collect_symbiotic370,fit_symbiotic,operator_check as symbiotic370_check
 from symbiotic371 import RobustSymbioticPredictor,operator_check as symbiotic371_check
 from symbiotic377 import StatefulSymbioticPredictor,collect_calibration as collect_stateful,fit_stateful,operator_check as symbiotic_check
 from transport365 import Transport,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
@@ -254,9 +254,9 @@ def main():
     del raw
     transport=Transport(transport_raw,cache_dir=a.transport_cache,cache_key=f"{TRAIN}:{CAL_OFFSET}:{CAL_BITS}")
     del transport_raw
-    # Reserve disjoint halves of the already-excluded training calibration span:
-    # first half fits base calibrators + transport fusion; second half fits only
-    # the final three-way symbiotic gate. Neither span enters the transport index.
+    # Reserve four disjoint quarters of the excluded training calibration span:
+    # base calibrators, transport fusion, preserved v3.74 fusion, and new v3.77
+    # controller. None of these bytes enter the transport retrieval index.
     fusion_bits=torch.tensor(span(a.train,CAL_OFFSET+CAL_BITS//4,CAL_BITS//4),dtype=torch.long)[None]
     fusion_rows=collect(base_model,transport,fusion_bits,a.chunk)
     fusion=fit_transport([fusion_rows],"cpu")
@@ -284,7 +284,7 @@ def main():
     cpu_symbiotic371=RobustSymbioticPredictor(cpu_symbiotic370);cpu_symbiotic371.eval()
     cpu_model=StatefulSymbioticPredictor(cpu_symbiotic371,fusion3);cpu_model.eval()
     cpu_model(probe,None)
-    laws={k:v.clone() for k,v in cpu_model.last_laws.items() if k in ("native","contextual3","transport365","robust367","symbiotic370","symbiotic371")}
+    laws={k:v.clone() for k,v in cpu_model.last_laws.items() if k in ("native","contextual3","transport365","robust367","symbiotic370","symbiotic371","symbiotic377")}
     trunk.to(a.device);model(probe,None)
     parity={k:float((v-model.last_laws[k]).abs().max()) for k,v in laws.items()}
     assert max(parity.values())<(.02 if a.device=="cuda" else 5e-5),parity
