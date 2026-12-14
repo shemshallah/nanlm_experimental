@@ -242,6 +242,43 @@ def operator_check():
         probe = laws.clone()
         probe[..., i, :] = probe[..., i, :].flip(-1)
         assert not torch.allclose(model(probe, tf)[0], whole)
+    # Exercise the actual wrapper contract with a deterministic four-law core.
+    class ProbeIntegrated(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.last_transport_features = None
+    class ProbeRobust(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.base = ProbeIntegrated()
+            self.names = EXPERTS
+            self.last_laws = {}
+            self.last_router = {"probe": True}
+            self.generated = False
+            self.mode = "robust367"
+        def forward(self, x, state=None):
+            q = x.float() * 0.8 - 0.4
+            laws = []
+            for scale in (1.0, -0.7, 0.4, 0.2):
+                odds = q * scale
+                laws.append(torch.stack((-odds, odds), -1).log_softmax(-1))
+            self.last_laws = dict(zip(EXPERTS, laws))
+            self.base.last_transport_features = torch.zeros(
+                (*x.shape, 3, 3), dtype=torch.float32, device=x.device)
+            return self.last_laws["robust367"], 0 if state is None else state + 1
+    core = ProbeRobust()
+    wrapped = StatefulSymbioticPredictor(core, PredictiveStateFusion())
+    probe_bits = torch.randint(0, 2, (1, 257))
+    whole, whole_state = wrapped(probe_bits)
+    left, left_state = wrapped(probe_bits[:, :113])
+    right, right_state = wrapped(probe_bits[:, 113:], left_state)
+    assert torch.allclose(whole, torch.cat((left, right), 1), atol=0, rtol=0)
+    assert torch.equal(whole_state[1], right_state[1])
+    assert set(EXPERTS).issubset(wrapped.last_laws)
+    assert wrapped.last_laws["symbiotic377"].shape == (1, 144, 2)
+    wrapped.mode = "robust367"
+    raw_law, _ = wrapped(probe_bits, None)
+    assert torch.equal(raw_law, core.last_laws["robust367"])
     trainable = PredictiveStateFusion().train()
     pred, _, _ = trainable(laws[:, :64], tf[:, :64], return_weights=True)
     loss = F.nll_loss(pred.reshape(-1, 2), torch.randint(0, 2, (b * 64,)))
