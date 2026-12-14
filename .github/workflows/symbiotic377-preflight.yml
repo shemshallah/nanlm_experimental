@@ -7,7 +7,7 @@ on:
       - "binarylm/research/v3.22/symbiotic371.py"
       - "binarylm/research/v3.22/symbiotic377.py"
       - "binarylm/research/v3.22/symbiotic378.py"
-      - "binarylm/research/v3.22/transport365.py"
+      - "binarylm/research/v3.22/transport365.py"\n      - "binarylm/research/v3.22/transport_horizons379.py"
       - "binarylm/research/v3.22/gpu377.py"
       - ".github/workflows/symbiotic377-preflight.yml"
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
       - name: Install numerical CPU dependencies
         run: python -m pip install --no-cache-dir numpy numba
       - name: Compile all research modules
-        run: python -m py_compile binarylm/research/v3.22/symbiotic370.py binarylm/research/v3.22/symbiotic371.py binarylm/research/v3.22/symbiotic377.py binarylm/research/v3.22/symbiotic378.py binarylm/research/v3.22/transport365.py binarylm/research/v3.22/gpu377.py
+        run: python -m py_compile binarylm/research/v3.22/symbiotic370.py binarylm/research/v3.22/symbiotic371.py binarylm/research/v3.22/symbiotic377.py binarylm/research/v3.22/symbiotic378.py binarylm/research/v3.22/transport365.py binarylm/research/v3.22/transport_horizons379.py binarylm/research/v3.22/gpu377.py
       - name: Verify preserved v3.74 and v3.75 symbiotic layers
         env:
           PYTHONPATH: binarylm/research/v3.22
@@ -45,3 +45,4 @@ jobs:
         env:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/transport365.py
+\n      - name: Run genuine multi-horizon transport and curriculum self-test\n        env:\n          PYTHONPATH: binarylm/research/v3.22\n        run: python binarylm/research/v3.22/transport_horizons379.py\n
