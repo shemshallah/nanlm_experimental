@@ -164,7 +164,7 @@ class MultiHorizonIndex:
                         last = int(pos)
                 selected = np.asarray(selected, dtype=np.int64)
                 # Recency is useful but bounded; weights remain interpretable.
-                age = (len(self.raw) - selected).astype(np.float64)
+                age = (before - selected).astype(np.float64)
                 w = 1.0 / np.sqrt(1.0 + age / max(1, len(self.raw) * 0.05))
                 c = np.bincount(self.raw[selected], weights=w, minlength=256)
                 ess[j] = effective_sample_size(w)
@@ -243,6 +243,12 @@ def self_test() -> None:
     full = causal.predict(ctx, before=len(repeated))
     past = causal.predict(ctx, before=24)
     assert np.all(past.counts <= full.counts)
+    changed_future = repeated.copy()
+    changed_future[24:] ^= np.uint8(0xA5)
+    causal_changed = MultiHorizonIndex(changed_future, max_candidates=256, independence_gap=1)
+    past_changed = causal_changed.predict(ctx, before=24)
+    assert np.array_equal(past.counts, past_changed.counts)
+    assert np.allclose(past.fused, past_changed.fused, atol=1e-12), "future corpus bytes changed a past-cutoff prediction"
     # The final posterior is exactly the deepest node in the nested update.
     assert np.allclose(out.fused, out.probabilities[-1], atol=1e-12)
     a = retrieval_curriculum(0, 100)
