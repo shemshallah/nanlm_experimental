@@ -20,8 +20,12 @@ jobs:
       - name: Install CPU PyTorch
         run: python -m pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
       - name: Compile both modules
-        run: python -m py_compile binarylm/research/v3.22/symbiotic377.py binarylm/research/v3.22/gpu377.py
-      - name: Run causal, chunk-parity, four-expert wrapper, normalization, expert-participation, and gradient checks
+        run: python -m py_compile binarylm/research/v3.22/symbiotic370.py binarylm/research/v3.22/symbiotic371.py binarylm/research/v3.22/symbiotic377.py binarylm/research/v3.22/gpu377.py
+      - name: Verify preserved v3.74 and v3.75 symbiotic layers
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python -c "from symbiotic370 import operator_check as v74; from symbiotic371 import operator_check as v75; v74(); v75()"
+      - name: Run six-specialist v3.77 causal, chunk-parity, wrapper, normalization, participation, and gradient checks
         env:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/symbiotic377.py
