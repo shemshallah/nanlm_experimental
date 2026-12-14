@@ -1,8 +1,8 @@
 """v3.77: multi-timescale predictive-state symbiosis.
 
 This is a continuation adapter for the existing v3.67/v3.69 lineage:
-native, contextual3, and transport365 remain intact. A causal recurrent
-state receives their prediction-time laws and transport evidence, then
+native, contextual3, transport365, and robust367 remain intact. A causal
+recurrent state receives all four prediction-time laws and transport evidence, then
 coordinates specialist weights and bounded residual log-odds corrections.
 
 No target is consumed by inference. Targets are used only by the offline,
