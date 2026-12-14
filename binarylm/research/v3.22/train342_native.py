@@ -108,7 +108,8 @@ def main():
     valid=Stream(a.valid,1,a.chunk,a.eval_steps,0)
     meta=dict(version=VERSION,scale=a.scale,mode="episodic",train_sha256=th,valid_sha256=dh,
               steps=a.steps,batch=a.batch,chunk=a.chunk,offsets=stream.offsets,
-              precision=a.precision,device=a.device,seed=a.seed,backend=a.backend,recompute_ff=a.recompute_ff,episodic_curriculum=a.episodic_curriculum)
+              precision=a.precision,device=a.device,seed=a.seed,backend=a.backend,recompute_ff=a.recompute_ff)
+    if a.episodic_curriculum:meta["episodic_curriculum"]=True
     model=NaNGenesis(a.scale);payload=None
     if a.parent or a.resume:
         payload=torch.load(a.resume or a.parent,map_location="cpu",weights_only=True)
