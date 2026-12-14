@@ -13,7 +13,7 @@ that native BPB stayed flat.
 
 The new objective is grounded in the actual task. Given only the live trunk
 representation of the context prefix, a small multi-horizon predictor must
-forecast observed future bits at near and far anchor positions. Labels are
+forecast the full observed future-bit trajectory, with nested prefix losses at each configured horizon. Labels are
 the actual binary stream, not an embedding or teacher-generated target.
 
 ## Gradient routing
