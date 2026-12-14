@@ -22,6 +22,7 @@ from robust367 import RobustEvidence,operator_check as robust_check
 from symbiotic370 import SymbioticPredictor,collect_calibration as collect_symbiotic370,fit_symbiotic,operator_check as symbiotic370_check
 from symbiotic371 import RobustSymbioticPredictor,operator_check as symbiotic371_check
 from symbiotic377 import StatefulSymbioticPredictor,collect_calibration as collect_stateful,fit_stateful,operator_check as symbiotic_check
+from symbiotic378 import ResidualTransportPredictor,collect_residual_calibration,fit_residual,operator_check as residual_check
 from transport365 import Transport,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
 from large362 import Calibration,operator_check
 from evaluate349 import load_interface
@@ -181,6 +182,7 @@ def main():
     p.add_argument("--chunk",type=int,default=256);p.add_argument("--eval-bits",type=int,default=65536)
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--stateful-steps",type=int,default=1200)
+    p.add_argument("--residual-steps",type=int,default=900)
     p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
     p.add_argument("--all-panels",action="store_true")
     a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(37701)
@@ -198,7 +200,7 @@ def main():
         assert "T4" in gpu_name,("Expected Tesla T4 for this handoff",gpu_name)
         torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cudnn.allow_tf32=False
         torch.cuda.manual_seed_all(36701);torch.cuda.reset_peak_memory_stats()
-    start=time.monotonic();assert operator_check() and router_check() and robust_check();transport_check();symbiotic370_check();symbiotic371_check();symbiotic_check()
+    start=time.monotonic();assert operator_check() and router_check() and robust_check();transport_check();symbiotic370_check();symbiotic371_check();symbiotic_check();residual_check()
     assert sha(a.train)==TRAIN and sha(a.valid)==WIKI_VALID and sha(a.legacy_train)==LEGACY_TRAIN
     dev,dh=rawbits(a.dev);wiki,wh=rawbits(a.valid);assert wh==WIKI_VALID
     probe=torch.tensor(dev[:128],dtype=torch.long)[None]
@@ -273,6 +275,13 @@ def main():
     stateful_rows=collect_stateful(symbiotic371_model,stateful_bits,a.chunk)
     fusion3=fit_stateful(stateful_rows,steps=a.stateful_steps)
     model=StatefulSymbioticPredictor(symbiotic371_model,fusion3);model.eval()
+    # v3.78 is trained in parallel on the same disjoint training-only quarter:
+    # paired clean/corruption-augmented residual calibration, anchored exactly
+    # to symbiotic371 rather than another six-way full-law arbitration.
+    residual_rows=collect_residual_calibration(symbiotic371_model,stateful_bits,a.chunk)
+    fusion378=fit_residual(residual_rows,steps=a.residual_steps)
+    model378=ResidualTransportPredictor(symbiotic371_model,fusion378);model378.eval()
+    print("SYMBIOTIC378_TRAIN_ONLY_FIT",json.dumps({"positions":int(stateful_bits.numel()),"anchor":"symbiotic371","corruption_augmentation":["stale-match","conflicting-continuation","long-horizon-support-loss"],"transport":"bounded residual correction with fast/slow prequential recovery","steps":a.residual_steps}),flush=True)
     print("SYMBIOTIC377_TRAIN_ONLY_FIT",json.dumps({"positions":int(stateful_bits.numel()),"experts":["native","contextual3","transport365","robust367","symbiotic370","symbiotic371"],"preserved_layers":["v3.74 associative-memory/dual-geometry fusion","v3.75 prequential outer reliability router"],"fusion":"fast-medium-slow recurrent state + bounded residual specialists","steps":a.stateful_steps}),flush=True)
     # Compare a CPU reference against the hybrid implementation on the
     # exact same weights, dictionary, calibration and incoming primes.
@@ -289,7 +298,13 @@ def main():
     parity={k:float((v-model.last_laws[k]).abs().max()) for k,v in laws.items()}
     assert max(parity.values())<(.02 if a.device=="cuda" else 5e-5),parity
     checks=verify(model,probe)
-    print("HYBRID_ACCEPTANCE_PASS",json.dumps(dict(parity=parity,checks=checks)),flush=True)
+    cpu_model378=ResidualTransportPredictor(cpu_symbiotic371,fusion378);cpu_model378.eval()
+    cpu_model378.mode="symbiotic378";cpu_model378(probe,None)
+    model378.mode="symbiotic378";model378(probe,None)
+    parity378={k:float((cpu_model378.last_laws[k]-model378.last_laws[k]).abs().max()) for k in ("symbiotic371","symbiotic378","transport365")}
+    assert max(parity378.values())<(.02 if a.device=="cuda" else 5e-5),parity378
+    checks378=verify(model378,probe)
+    print("HYBRID_ACCEPTANCE_PASS",json.dumps(dict(stateful377=dict(parity=parity,checks=checks),residual378=dict(parity=parity378,checks=checks378))),flush=True)
     if a.adapted_out:
         atomic_save(dict(version="3.67",scale=a.scale,weights_hash=original,interface_hashes=interfaces,
             dictionary_hashes=DICTIONARY_HASHES,source_sha256=(TRAIN,TRAIN,LEGACY_TRAIN),offsets=(16000000,32000000,6800000),
@@ -298,19 +313,25 @@ def main():
     panels=[("wiki_valid_clean",wiki,False,True)]
     if a.all_panels:panels += [("wiki_valid_noise",wiki,True,True),("dev_clean",dev,False,False),("dev_noise",dev,True,False)]
     results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
+    results378={k:evaluate(model378,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
     generation={}
     prompts=(("The meaning of ",34501),("There was a time when ",34502),("The history of ",34903),("In the beginning, ",34904),
              ("A man walked ",35605),("The world is ",35606),("One day, ",35607),("I would like ",35608))
+    generation378={}
     if a.samples:
-        for mode in ("native","calibrated_small","calibrated_large","contextual3","transport365","robust367","symbiotic370","symbiotic371","symbiotic377"): 
+        for mode in ("native","calibrated_small","calibrated_large","contextual3","transport365","robust367","symbiotic370","symbiotic371","symbiotic377"):
             model.mode=mode;generation[mode]=[sample(model,prompt,seed) for prompt,seed in prompts[:a.samples]]
             print("GENERATION",mode,json.dumps(generation[mode]),flush=True)
+        model378.mode="symbiotic378"
+        generation378["symbiotic378"]=[sample(model378,prompt,seed) for prompt,seed in prompts[:a.samples]]
+        print("GENERATION","symbiotic378",json.dumps(generation378["symbiotic378"]),flush=True)
     assert fingerprint(trunk.state_dict())==original
     assert tuple(evidence_hash(v) for v in primes)==prime_hashes
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
-    report=dict(version="3.77",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,fusion_stack="v3.74_symbiotic370 + v3.75_symbiotic371 + v3.77_stateful_six_specialist",symbiotic370_calibration_bits=int(symbiotic_bits.numel()),stateful_calibration_bits=int(stateful_bits.numel()),
-        native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity=parity,checks=checks,
-        calibration_bpb=calibration,prime_hashes=prime_hashes,results=results,generation=generation,
+    report=dict(version="3.78",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,fusion_stack="v3.74_symbiotic370 + v3.75_symbiotic371 + v3.77 comparator + v3.78 sym371-anchored residual transport",symbiotic370_calibration_bits=int(symbiotic_bits.numel()),stateful_calibration_bits=int(stateful_bits.numel()),
+        native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity={"stateful377":parity,"residual378":parity378},checks={"stateful377":checks,"residual378":checks378},
+        calibration_bpb=calibration,prime_hashes=prime_hashes,results={"stateful377":results,"residual378":results378},generation={"stateful377":generation,"residual378":generation378},
+        residual_mean_alpha=float(model378.last_alpha.mean()) if model378.last_alpha is not None else None,residual_reliability=model378.last_reliability.tolist() if model378.last_reliability is not None else None,
         router_diagnostics=model.last_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
         cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated() if a.device=="cuda" else None)
