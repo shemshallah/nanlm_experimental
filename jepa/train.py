@@ -1,4 +1,4 @@
-"""Train the existing NaNGenesis trunk with an auxiliary causal JEPA loss.
+"""Train NaNGenesis with an AR-grounded multi-horizon future-bit objective.
 
 Run from the repository root, e.g.:
   python -u jepa/train.py --scale 50 --device cuda --parent parent.pt \
@@ -31,7 +31,7 @@ from train342_native import (  # noqa: E402
 from nangenesis341 import NaNGenesis, PARAMETERS, VERSION  # noqa: E402
 from model import detach  # noqa: E402
 from backend342 import configure  # noqa: E402
-from jepa.ar_forecast import build_jepa, ema_update  # noqa: E402
+from jepa.ar_forecast import build_jepa  # noqa: E402
 
 
 def _move(value, device):
@@ -178,10 +178,8 @@ def main():
     )
     target_model.to(device).eval().requires_grad_(False)
     jepa.to(device).train()
-    # Install recompute closures independently so the EMA target's wrappers
-    # capture target modules, never the online trunk's FF modules.
+    # Install recompute closures only on the live native trunk.
     configure(model, a.backend, a.recompute_ff)
-    configure(target_model, a.backend, a.recompute_ff)
 
     if a.precision == "bf16-linear":
         dense_bf16(model)
@@ -265,7 +263,6 @@ def main():
         os.replace(tmp, path)
 
     model.train()
-    target_model.eval()
     jepa.train()
     last_metrics = {}
     while cursor < a.steps:
@@ -325,8 +322,6 @@ def main():
         jepa_norm = max(float(projector_norm), float(predictor_norm))
         native_optimizer.step()
         jepa_optimizer.step()
-        decay = _ema_decay(a.ema_decay, cursor + 1, a.steps)
-        ema_update(target_model, model, decay)
         state = detach(state)
         target_state = detach(target_state)
         cursor += 1
