@@ -73,3 +73,23 @@ jobs:
         env:
           PYTHONPATH: .
         run: python -m pytest jepa/tests -q
+
+      - name: Verify JEPA39 reaches live shared-bank parameters
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: |
+          python - <<'PY'
+          import torch
+          from shared_phase299 import SharedPhaseLattice
+          torch.manual_seed(37901)
+          model = SharedPhaseLattice(width=48, mode="phase8", rank=4)
+          bits = torch.randint(0, 2, (2, 64))
+          _, state, _, latent = model(bits)
+          probe = torch.randn_like(latent)
+          loss = (latent * probe).sum()
+          grad = torch.autograd.grad(loss, model.core.banks[0].qkv.weight,
+                                     allow_unused=True)[0]
+          assert grad is not None and torch.isfinite(grad).all() and grad.norm() > 0
+          assert all(not item.requires_grad for item in state[-1])
+          print("JEPA39_BANK_GRAD", float(grad.norm()))
+          PY
