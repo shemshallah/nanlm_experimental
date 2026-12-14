@@ -74,6 +74,30 @@ jobs:
           PYTHONPATH: .
         run: python -m pytest jepa/tests -q
 
+      - name: Verify AR forecast reaches the actual 50M NaNGenesis bank
+        env:
+          PYTHONPATH: .:binarylm/research/v3.22
+        run: |
+          python - <<'PY'
+          import torch
+          from nangenesis341 import NaNGenesis
+          from jepa.ar_forecast import ARForecastJEPA
+          torch.set_num_threads(2)
+          torch.manual_seed(37941)
+          model = NaNGenesis(50)
+          bits = torch.randint(0, 2, (2, 64))
+          _, _, _, latent, _ = model(bits, None)
+          assert latent.requires_grad and latent.ndim == 3
+          objective = ARForecastJEPA(latent.shape[-1], 32, (4, 8, 16, 32))
+          loss, metrics = objective(latent[:, :32], bits[:, 32:], 32)
+          bank = next(p for name, p in model.named_parameters()
+                      if "banks.0.qkv.weight" in name)
+          grad = torch.autograd.grad(loss, bank, allow_unused=True)[0]
+          assert grad is not None and torch.isfinite(grad).all() and grad.norm() > 0
+          print("NANGENESIS_AR_FORECAST_BANK_GRAD", float(grad.norm()),
+                "FORECAST_LOSS", float(loss), "TASKS", metrics["tasks"])
+          PY
+
       - name: Verify JEPA39 reaches live shared-bank parameters
         env:
           PYTHONPATH: binarylm/research/v3.22
