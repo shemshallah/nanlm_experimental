@@ -1,13 +1,12 @@
 """v3.77: multi-timescale predictive-state symbiosis.
 
-This is a continuation adapter for the existing v3.67/v3.69 lineage:
-native, contextual3, transport365, and robust367 remain intact. A causal
-recurrent state receives all four prediction-time laws and transport evidence, then
-coordinates specialist weights and bounded residual log-odds corrections.
+This outer continuation preserves the complete v3.74/v3.75 symbiotic stack:
+native, contextual3, transport365, robust367, symbiotic370, and symbiotic371.
+A causal recurrent state coordinates all six laws with bounded residual
+corrections. The complete nested state is preserved.
 
 No target is consumed by inference. Targets are used only by the offline,
-training-only calibration routine. The wrapper preserves the underlying
-RobustEvidence state and adds a compact [B,3,H] predictive state.
+training-only calibration routine.
 """
 from __future__ import annotations
 
@@ -16,14 +15,14 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-EXPERTS = ("native", "contextual3", "transport365", "robust367")
+EXPERTS = ("native", "contextual3", "transport365", "robust367", "symbiotic370", "symbiotic371")
 N_EXPERTS = len(EXPERTS)
 FEATURES = 2 * N_EXPERTS + (N_EXPERTS * (N_EXPERTS - 1)) // 2 + 4
 
 
 def fusion_features(laws: torch.Tensor,
                     transport_features: torch.Tensor) -> torch.Tensor:
-    """Prediction-time features from [B,T,4,2] laws and [B,T,3,3] transport."""
+    """Prediction-time features from [B,T,N_EXPERTS,2] laws and transport."""
     if laws.ndim != 4 or laws.shape[-2:] != (N_EXPERTS, 2):
         raise ValueError("laws must be [batch,time,N_EXPERTS,2]")
     if transport_features.shape != (*laws.shape[:2], 3, 3):
@@ -116,6 +115,24 @@ class PredictiveStateFusion(nn.Module):
         return out, state
 
 
+def find_transport_features(root):
+    """Find the live transport feature tensor through nested preserved wrappers."""
+    seen = set()
+    stack = [root]
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        value = getattr(obj, "last_transport_features", None)
+        if value is not None:
+            return value
+        child = getattr(obj, "base", None)
+        if child is not None:
+            stack.append(child)
+    return None
+
+
 class StatefulSymbioticPredictor(nn.Module):
     """Wrap the existing RobustEvidence stack; do not replace its experts."""
     def __init__(self, robust, fusion: PredictiveStateFusion):
@@ -133,15 +150,15 @@ class StatefulSymbioticPredictor(nn.Module):
     def forward(self, x, state=None):
         base_state, fusion_state = (None, None) if state is None else state
         self.base.generated = self.generated
-        self.base.mode = "robust367"
+        # Preserve and execute the complete existing v3.74/v3.75 stack.
+        self.base.mode = "symbiotic371"
         _, next_base = self.base(x, base_state)
         laws = self.base.last_laws
         missing = [name for name in EXPERTS if name not in laws]
         if missing:
             raise RuntimeError("missing symbiotic experts: " + ",".join(missing))
         stacked = torch.stack([laws[name] for name in EXPERTS], -2)
-        integrated = getattr(self.base, "base", None)
-        tf = getattr(integrated, "last_transport_features", None)
+        tf = find_transport_features(self.base)
         if tf is None:
             tf = torch.zeros((*x.shape, 3, 3), dtype=torch.float32, device=x.device)
         fused, next_fusion, weights = self.fusion(
@@ -167,8 +184,7 @@ def collect_calibration(model, bits: torch.Tensor, chunk: int):
     for block in bits.split(chunk, dim=1):
         _, state = model(block, state)
         law_rows.append(torch.stack([model.last_laws[k] for k in EXPERTS], -2).cpu())
-        integrated = getattr(model.base, "base", None)
-        tf = getattr(integrated, "last_transport_features", None)
+        tf = find_transport_features(model)
         if tf is None:
             tf = torch.zeros((*block.shape, 3, 3), dtype=torch.float32)
         feature_rows.append(tf.cpu())
@@ -259,7 +275,7 @@ def operator_check():
         def forward(self, x, state=None):
             q = x.float() * 0.8 - 0.4
             laws = []
-            for scale in (1.0, -0.7, 0.4, 0.2):
+            for scale in (1.0, -0.7, 0.4, 0.2, -0.3, 0.6):
                 odds = q * scale
                 laws.append(torch.stack((-odds, odds), -1).log_softmax(-1))
             self.last_laws = dict(zip(EXPERTS, laws))
@@ -276,9 +292,9 @@ def operator_check():
     assert torch.equal(whole_state[1], right_state[1])
     assert set(EXPERTS).issubset(wrapped.last_laws)
     assert wrapped.last_laws["symbiotic377"].shape == (1, 144, 2)
-    wrapped.mode = "robust367"
+    wrapped.mode = "symbiotic371"
     raw_law, _ = wrapped(probe_bits, None)
-    assert torch.equal(raw_law, core.last_laws["robust367"])
+    assert torch.equal(raw_law, core.last_laws["symbiotic371"])
     trainable = PredictiveStateFusion().train()
     pred, _, _ = trainable(laws[:, :64], tf[:, :64], return_weights=True)
     loss = F.nll_loss(pred.reshape(-1, 2), torch.randint(0, 2, (b * 64,)))
