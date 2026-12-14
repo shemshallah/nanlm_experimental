@@ -79,7 +79,7 @@ class ResidualTransportFusion(nn.Module):
         return torch.zeros(batch, 2, device=device, dtype=dtype)
 
     def forward(self, base, transport, retrieval, targets=None, state=None,
-                trusted=True, return_alpha=False):
+                trusted=True, return_alpha=False, outer_cap=None):
         if base.shape != transport.shape or base.ndim != 3 or base.shape[-1] != 2:
             raise ValueError("base and transport must both be [B,T,2]")
         bsz, steps = base.shape[:2]
@@ -106,6 +106,10 @@ class ResidualTransportFusion(nn.Module):
             # Reliability is computed only from already-scored positions.
             trust = torch.sigmoid((0.65 * state[:, 0] + 0.35 * state[:, 1]) / 0.25)
             alpha = alpha * trust
+            if outer_cap is not None:
+                if outer_cap.shape != (bsz,):
+                    raise ValueError("outer_cap must have shape [B]")
+                alpha = alpha * outer_cap.to(device=base.device, dtype=alpha.dtype)
             logit = base_odds[:, i] + alpha * delta[:, i]
             lp = torch.stack((torch.zeros_like(logit), logit), -1).log_softmax(-1)
             outputs.append(lp)
@@ -141,6 +145,19 @@ class ResidualTransportPredictor(nn.Module):
     @torch.no_grad()
     def forward(self, x, state=None):
         base_state, reliability_state = (None, None) if state is None else state
+        # Causal hard safety boundary: cap the residual by the previous
+        # chunk's symbiotic371 outer-router trust in transport-led symbiotic370.
+        # Never use the current chunk's aggregate router diagnostics here.
+        if base_state is None:
+            outer_cap = torch.ones(x.shape[0], device=x.device, dtype=torch.float32)
+        else:
+            router_state = base_state[-1] if isinstance(base_state, (tuple, list)) and base_state else None
+            global_scores = router_state.get("global") if isinstance(router_state, dict) else None
+            if global_scores is None:
+                outer_cap = torch.ones(x.shape[0], device=x.device, dtype=torch.float32)
+            else:
+                scores = torch.as_tensor(global_scores, device=x.device, dtype=torch.float32)
+                outer_cap = torch.softmax(scores / max(float(self.base.temperature), 1e-6), -1)[:, 0].clamp(0.0, 1.0)
         self.base.generated = self.generated
         self.base.mode = "symbiotic371"
         _, next_base = self.base(x, base_state)
@@ -153,7 +170,7 @@ class ResidualTransportPredictor(nn.Module):
         fused, next_reliability, alpha = self.fusion(
             laws["symbiotic371"], laws["transport365"], retrieval,
             targets=x, state=reliability_state, trusted=not self.generated,
-            return_alpha=True,
+            return_alpha=True, outer_cap=outer_cap,
         )
         self.last_laws = dict(laws)
         self.last_laws["symbiotic378"] = fused
@@ -300,6 +317,12 @@ def operator_check():
     _, frozen = model(base, transport, retrieval, targets, state,
                       trusted=False)
     assert torch.equal(state, frozen)
+    # The preserved outer router is a hard cap, never overridden by the gate.
+    capped, _, capped_alpha = model(
+        base, transport, retrieval, targets,
+        outer_cap=torch.zeros(b), return_alpha=True)
+    assert torch.equal(capped_alpha, torch.zeros_like(capped_alpha))
+    assert torch.allclose(capped, base, atol=2e-6, rtol=0)
     # Gradients reach the controller.
     trainable = ResidualTransportFusion().train()
     pred, _, _ = trainable(base[:, :64], transport[:, :64],
