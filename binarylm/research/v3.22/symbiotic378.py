@@ -318,7 +318,13 @@ def operator_check():
                       trusted=False)
     assert torch.equal(state, frozen)
     # The preserved outer router is a hard cap, never overridden by the gate.
-    capped, _, capped_alpha = model(
+    cap_probe = ResidualTransportFusion()
+    with torch.no_grad():
+        cap_probe.gate[-1].bias.fill_(2.0)
+    uncapped, _, uncapped_alpha = cap_probe(
+        base, transport, retrieval, targets, return_alpha=True)
+    assert float(uncapped_alpha.mean()) > 0.0
+    capped, _, capped_alpha = cap_probe(
         base, transport, retrieval, targets,
         outer_cap=torch.zeros(b), return_alpha=True)
     assert torch.equal(capped_alpha, torch.zeros_like(capped_alpha))
