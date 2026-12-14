@@ -26,10 +26,15 @@ class SharedPhaseLattice(nn.Module):
         if tail is None:tail=x.new_zeros(B,8)
         w=torch.cat((tail,z),1).unfold(1,8,1);past=codes(w[:,:T]);cur=codes(w[:,1:]);tail=z[:,-8:].clone()
         groups=cur.reshape(B,T//g,g).transpose(1,2).reshape(B*g,T//g)
-        levels=[];hooks=[b.register_forward_hook(lambda m,i,o:levels.append(o[0])  # JEPA39: retain live bank activations for the auxiliary latent tap) for b in self.core.banks]
-        try:logits,bs=self.core(groups,bs)
+        levels=[]
+        def _capture_bank_output(module, inputs, output):
+            levels.append(output[0])
+        hooks=[bank.register_forward_hook(_capture_bank_output) for bank in self.core.banks]
+        try:
+            logits,bs=self.core(groups,bs)
         finally:
-            for h in hooks:h.remove()
+            for hook in hooks:
+                hook.remove()
         logits=logits.reshape(B,g,T//g,256).float()
         if last is None:last=logits.new_zeros(B,g,J,256)
         all_logits=torch.cat((last,logits),2);table=tree(all_logits)
@@ -43,8 +48,18 @@ class SharedPhaseLattice(nn.Module):
         n=torch.logsumexp(phase+post[...,None],1)
         # JEPA39: k is differentiable for JEPA; recurrent prevkeys remain detached.
         features=[];new=[];r=self.rank
-            for i,h in enumerate(levels):
-                ix=torch.arange(r,device=dev)*h.shape[-1]//r
+        for i,h in enumerate(levels):
+            ix=torch.arange(r,device=dev)*h.shape[-1]//r
+            h=F.layer_norm(h.float(),(h.shape[-1],))[...,ix].reshape(B,g,T//g,r)
+            old=h.new_zeros(B,g,J,r) if prevkeys is None else prevkeys[i]
+            cat=torch.cat((old,h),2)
+            v=cat[torch.arange(B,device=dev)[:,None,None],lane[None],gi[None]]
+            features.append((v*post.exp()[...,None]).sum(1))
+            new.append(cat[:,:,-J:].detach().clone())
+        a=torch.cat(features,-1);b=a*a.roll(r,-1)
+        k=F.normalize(torch.cat((F.normalize(a,dim=-1),F.normalize(b,dim=-1),
+                                  torch.ones_like(a[...,:1])*.5),-1),dim=-1)
+        ix=torch.arange(r,device=dev)*h.shape[-1]//r
                 h=F.layer_norm(h.float(),(h.shape[-1],))[...,ix].reshape(B,g,T//g,r)
                 old=h.new_zeros(B,g,J,r) if prevkeys is None else prevkeys[i];cat=torch.cat((old,h),2)
                 v=cat[torch.arange(B,device=dev)[:,None,None],lane[None],gi[None]]
