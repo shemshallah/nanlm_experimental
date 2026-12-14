@@ -10,7 +10,7 @@ def test_future_bit_forecast_has_predictor_and_trunk_gradient_routes():
     future = torch.randint(0, 2, (3, 128))
     model = ARForecastJEPA(12, predictor_dim=32, horizons=(8, 16, 32, 64, 128))
     loss, metrics = model(context, future)
-    assert metrics["tasks"] == 10
+    assert metrics["tasks"] == 128
     assert torch.isfinite(loss)
     loss.backward()
     assert context.grad is not None and context.grad.norm() > 0
