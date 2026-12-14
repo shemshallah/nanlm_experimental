@@ -19,7 +19,7 @@ INDEX_DTYPE = np.dtype([("hi", "<u8"), ("lo", "<u8"), ("pos", "<u4")])
 
 def _key16(raw: np.ndarray, end: int) -> tuple[int, int]:
     b = raw[end - 16:end]
-    return int.from_bytes(b[:8].tobytes(), "big"), int.from_bytes(b[8:].tobytes(), "big")
+    b = b[::-1].copy()  # newest byte is the most significant key byte\n    return int.from_bytes(b[:8].tobytes(), "big"), int.from_bytes(b[8:].tobytes(), "big")
 
 
 def _prefix_bounds(hi: int, lo: int, n: int) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
@@ -95,7 +95,7 @@ class MultiHorizonIndex:
         # The target byte is at the indexed position; enforce causal exclusion.
         return positions[positions < len(self.raw)]
 
-    def predict(self, context: np.ndarray, prior: np.ndarray | None = None) -> HorizonEvidence:
+    def predict(self, context: np.ndarray, prior: np.ndarray | None = None,\n                before: int | None = None) -> HorizonEvidence:
         context = np.asarray(context, dtype=np.uint8)
         if len(context) < 16:
             raise ValueError("at least 16 context bytes required")
