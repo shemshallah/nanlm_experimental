@@ -134,20 +134,19 @@ class MultiScaleJEPA(nn.Module):
         targets, task_ids = [], []
         for hi, horizon in enumerate(self.horizons):
             starts = (0,) if horizon == future_len else (0, future_len - horizon)
-            for start in starts:
+            for oi, start in enumerate(starts):
                 with torch.no_grad():
                     target = self.target_projector(
                         _summary(target_latents[:, start:start + horizon].float()))
                 targets.append(target)
-                task_ids.append((hi, start))
+                task_ids.append((hi, start, oi))
         target_raw = torch.stack(targets, 1)
         target = F.normalize(target_raw.float(), dim=-1, eps=1e-6)
 
         # Predictor update: detached trunk representation, trainable predictor.
         fit_conditioned = torch.stack([
             context.detach() + self.horizon_embed[hi] + self.offset_embed[oi]
-            for (hi, _), oi in zip(task_ids, [0 if j % 2 == 0 else 1
-                                               for j in range(len(task_ids))])
+            for hi, _, oi in task_ids
         ], dim=1)
         fit_raw = fit_conditioned + self.predictor(fit_conditioned)
 
@@ -155,8 +154,7 @@ class MultiScaleJEPA(nn.Module):
         # must pass through its input and online projector into the live trunk.
         fixed_conditioned = torch.stack([
             context + self.horizon_embed[hi].detach() + self.offset_embed[oi].detach()
-            for (hi, _), oi in zip(task_ids, [0 if j % 2 == 0 else 1
-                                               for j in range(len(task_ids))])
+            for hi, _, oi in task_ids
         ], dim=1)
         trunk_raw = fixed_conditioned + self._predict_fixed(fixed_conditioned)
 
