@@ -1,6 +1,12 @@
 name: symbiotic377-preflight
 
 on:
+  push:
+    branches:
+      - "research/nanlm-symbiotic377-stateful"
+    paths:
+      - "binarylm/research/v3.22/**"
+      - ".github/workflows/symbiotic377-preflight.yml"
   pull_request:
     paths:
       - "binarylm/research/v3.22/symbiotic370.py"
