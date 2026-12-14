@@ -34,7 +34,7 @@ forecasting head never receives future bits as inputs.
 
 ## Run
 
-Use the same promoted 50M parent, corpus hashes, training exposure, held-out
+Use the exact same original 50M parent used in the failed JEPA sweep, corpus hashes, training exposure, held-out
 panels, backend, precision, and seed as the native control. Batch size >=2 is
 recommended, although this supervised objective does not depend on negatives.
 
