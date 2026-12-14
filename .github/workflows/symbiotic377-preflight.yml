@@ -21,7 +21,7 @@ jobs:
         run: python -m pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
       - name: Compile both modules
         run: python -m py_compile binarylm/research/v3.22/symbiotic377.py binarylm/research/v3.22/gpu377.py
-      - name: Run causal, chunk-parity, normalization, expert-participation, and gradient checks
+      - name: Run causal, chunk-parity, four-expert wrapper, normalization, expert-participation, and gradient checks
         env:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/symbiotic377.py
