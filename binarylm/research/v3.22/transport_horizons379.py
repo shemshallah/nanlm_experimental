@@ -75,7 +75,7 @@ class MultiHorizonIndex:
         for a in (self.raw, self.records, self.hi, self.lo, self.pos):
             a.flags.writeable = False
 
-    def _matches(self, context: np.ndarray, n: int) -> np.ndarray:
+    def _matches(self, context: np.ndarray, n: int, before: int) -> np.ndarray:
         suffix = np.ascontiguousarray(context[-n:], dtype=np.uint8)
         padded = np.zeros(16, dtype=np.uint8)
         padded[-n:] = suffix
