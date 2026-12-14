@@ -26,7 +26,7 @@ class SharedPhaseLattice(nn.Module):
         if tail is None:tail=x.new_zeros(B,8)
         w=torch.cat((tail,z),1).unfold(1,8,1);past=codes(w[:,:T]);cur=codes(w[:,1:]);tail=z[:,-8:].clone()
         groups=cur.reshape(B,T//g,g).transpose(1,2).reshape(B*g,T//g)
-        levels=[];hooks=[b.register_forward_hook(lambda m,i,o:levels.append(o[0].detach())) for b in self.core.banks]
+        levels=[];hooks=[b.register_forward_hook(lambda m,i,o:levels.append(o[0])  # JEPA39: retain live bank activations for the auxiliary latent tap) for b in self.core.banks]
         try:logits,bs=self.core(groups,bs)
         finally:
             for h in hooks:h.remove()
@@ -41,14 +41,14 @@ class SharedPhaseLattice(nn.Module):
         joined=torch.cat((hist,obs),-1);cs=F.pad(joined.cumsum(-1),(1,0));score=cs[...,self.window:self.window+T]-cs[...,:T]
         base=phase.new_full((1,H,1),-math.log(H));post=F.log_softmax(score+base,1);post=torch.logaddexp(post+math.log(.99),base+math.log(.01))
         n=torch.logsumexp(phase+post[...,None],1)
-        with torch.no_grad():
-            features=[];new=[];r=self.rank
+        # JEPA39: k is differentiable for JEPA; recurrent prevkeys remain detached.
+        features=[];new=[];r=self.rank
             for i,h in enumerate(levels):
                 ix=torch.arange(r,device=dev)*h.shape[-1]//r
                 h=F.layer_norm(h.float(),(h.shape[-1],))[...,ix].reshape(B,g,T//g,r)
                 old=h.new_zeros(B,g,J,r) if prevkeys is None else prevkeys[i];cat=torch.cat((old,h),2)
                 v=cat[torch.arange(B,device=dev)[:,None,None],lane[None],gi[None]]
-                features.append((v*post.exp()[...,None]).sum(1));new.append(cat[:,:,-J:].clone())
+                features.append((v*post.exp()[...,None]).sum(1));new.append(cat[:,:,-J:].detach().clone())
             a=torch.cat(features,-1);b=a*a.roll(r,-1);k=F.normalize(torch.cat((F.normalize(a,dim=-1),F.normalize(b,dim=-1),torch.ones_like(a[...,:1])*.5),-1),dim=-1)
         ix=torch.arange(2,device=dev)[None,None,:]^sign[...,None]
         return n.gather(-1,ix),(raw,tail,bs,all_logits[:,:,-J:].clone(),joined[:,:,-self.window:].clone(),new),(post,phase.gather(-1,ix[:,None].expand(-1,H,-1,-1))),k
