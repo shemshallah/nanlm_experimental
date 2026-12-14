@@ -43,3 +43,27 @@ def test_rejects_future_shorter_than_longest_horizon():
         assert "shorter" in str(exc)
     else:
         raise AssertionError("short target region was accepted")
+
+
+
+def test_predictor_is_bottlenecked_and_context_masking_is_configurable():
+    torch.manual_seed(41)
+    module = MultiScaleJEPA(
+        48, predictor_dim=64, horizons=(8, 16, 32), context_mask_prob=0.25
+    )
+    # The predictor receives one D-wide conditioned vector, not a 3D-wide
+    # concatenation, and its hidden layer is deliberately low rank.
+    linear = [m for m in module.predictor.modules() if isinstance(m, torch.nn.Linear)]
+    assert len(linear) == 2
+    assert linear[0].in_features == 64
+    assert linear[0].out_features == 16
+    assert linear[1].in_features == 16
+    assert sum(p.numel() for p in module.predictor.parameters()) < 3 * 64 * 64
+
+    context = torch.randn(2, 64, 48, requires_grad=True)
+    future = torch.randn(2, 32, 48)
+    loss, _ = module(context, future)
+    loss.backward()
+    assert context.grad is not None
+    assert context.grad.abs().sum() > 0
+    assert module.context_mask_prob == 0.25
