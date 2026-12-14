@@ -27,10 +27,11 @@ def _mask_context(x: torch.Tensor, probability: float) -> torch.Tensor:
     if probability <= 0:
         return x
     keep = torch.rand(x.shape[0], x.shape[1], 1, device=x.device) >= probability
-    empty = ~keep.any(dim=1, keepdim=True)
-    if empty.any():
-        keep.scatter_(1, torch.randint(x.shape[1], (x.shape[0], 1, 1),
-                                      device=x.device), True)
+    empty_rows = ~keep.any(dim=1).squeeze(-1)
+    if empty_rows.any():
+        rows = empty_rows.nonzero(as_tuple=False).squeeze(-1)
+        cols = torch.randint(x.shape[1], (rows.numel(),), device=x.device)
+        keep[rows, cols, 0] = True
     return x * keep.to(x.dtype) / (1.0 - probability)
 
 
