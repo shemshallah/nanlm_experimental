@@ -3,6 +3,8 @@ name: symbiotic377-preflight
 on:
   pull_request:
     paths:
+      - "binarylm/research/v3.22/symbiotic370.py"
+      - "binarylm/research/v3.22/symbiotic371.py"
       - "binarylm/research/v3.22/symbiotic377.py"
       - "binarylm/research/v3.22/gpu377.py"
       - ".github/workflows/symbiotic377-preflight.yml"
