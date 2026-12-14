@@ -34,7 +34,7 @@ def _odds(law):
     return (law[..., 1] - law[..., 0]).float().clamp(-20.0, 20.0)
 
 
-def residual_features(base, transport, retrieval, reliability):
+def residual_features(base, transport, retrieval, reliability, context_count):
     """Pre-target features; retrieval has shape [B,T,3,3]."""
     b = _odds(base)
     t = _odds(transport)
@@ -46,6 +46,7 @@ def residual_features(base, transport, retrieval, reliability):
     horizon_mass = r[..., 2].clamp(-12, 12) / 8.0
     disagreement = (horizon_odds - horizon_odds.mean(-1, keepdim=True)).abs().mean(-1, keepdim=True) / 8.0
     rel = reliability[:, None, :].expand(-1, b.shape[1], -1)
+    count_feature = (torch.log1p(context_count.clamp_min(0.0)) / 8.0)[:, None, None].expand(-1, b.shape[1], -1)
     return torch.cat((
         (b / 8.0).unsqueeze(-1),
         (t / 8.0).unsqueeze(-1),
@@ -56,6 +57,7 @@ def residual_features(base, transport, retrieval, reliability):
         horizon_mass,
         disagreement,
         rel,
+        count_feature,
     ), -1)
 
 
@@ -68,7 +70,7 @@ class ResidualTransportFusion(nn.Module):
         self.fast_decay = float(fast_decay)
         self.slow_decay = float(slow_decay)
         self.gate = nn.Sequential(
-            nn.Linear(16, hidden), nn.SiLU(),
+            nn.Linear(19, hidden), nn.SiLU(),
             nn.Linear(hidden, hidden), nn.SiLU(),
             nn.Linear(hidden, 1),
         )
@@ -76,7 +78,12 @@ class ResidualTransportFusion(nn.Module):
         nn.init.zeros_(self.gate[-1].bias)
 
     def initial_state(self, batch, device, dtype=torch.float32):
-        return torch.zeros(batch, 2, device=device, dtype=dtype)
+        return {
+            "global": torch.zeros(batch, 2, device=device, dtype=dtype),
+            "context": torch.zeros(batch, 256, 2, device=device, dtype=dtype),
+            "counts": torch.zeros(batch, 256, device=device, dtype=dtype),
+            "code": torch.zeros(batch, device=device, dtype=torch.long),
+        }
 
     def forward(self, base, transport, retrieval, targets=None, state=None,
                 trusted=True, return_alpha=False, outer_cap=None):
@@ -87,24 +94,36 @@ class ResidualTransportFusion(nn.Module):
             raise ValueError("targets must be [B,T]")
         if state is None:
             state = self.initial_state(bsz, base.device, torch.float32)
-        if state.shape != (bsz, 2):
-            raise ValueError("reliability state must be [B,2]")
-        state = state.to(device=base.device, dtype=torch.float32)
+        if not isinstance(state, dict) or set(state) != {"global", "context", "counts", "code"}:
+            raise ValueError("residual memory state schema mismatch")
+        global_state = state["global"].to(device=base.device, dtype=torch.float32).clone()
+        context_state = state["context"].to(device=base.device, dtype=torch.float32).clone()
+        counts = state["counts"].to(device=base.device, dtype=torch.float32).clone()
+        code = state["code"].to(device=base.device, dtype=torch.long).clone()
+        if global_state.shape != (bsz, 2) or context_state.shape != (bsz, 256, 2) or counts.shape != (bsz, 256) or code.shape != (bsz,):
+            raise ValueError("residual associative memory shape mismatch")
+        batch_ids = torch.arange(bsz, device=base.device)
         base_odds = _odds(base)
         transport_odds = _odds(transport)
         delta = transport_odds - base_odds
         outputs, alphas = [], []
         for i in range(steps):
-            rel = state
+            slot = code
+            local = context_state[batch_ids, slot]
+            local_count = counts[batch_ids, slot]
+            reliability = torch.cat((global_state, local), -1)
             features = residual_features(
                 base[:, i:i+1], transport[:, i:i+1],
-                retrieval[:, i:i+1], rel
+                retrieval[:, i:i+1], reliability, local_count
             )[:, 0]
             raw = self.gate(features).squeeze(-1)
             # Exactly zero at initialization; nonnegative, bounded influence.
             alpha = (2.0 * (torch.sigmoid(raw) - 0.5)).clamp(0.0, 1.0)
-            # Reliability is computed only from already-scored positions.
-            trust = torch.sigmoid((0.65 * state[:, 0] + 0.35 * state[:, 1]) / 0.25)
+            # Global fast/slow trust plus context-keyed residual usefulness.
+            global_trust = torch.sigmoid((0.65 * global_state[:, 0] + 0.35 * global_state[:, 1]) / 0.25)
+            local_trust = torch.sigmoid((0.65 * local[:, 0] + 0.35 * local[:, 1]) / 0.25)
+            local_confidence = local_count / (local_count + 4.0)
+            trust = global_trust * (0.5 + 0.5 * local_confidence * local_trust)
             alpha = alpha * trust
             if outer_cap is not None:
                 if outer_cap.shape != (bsz,):
@@ -119,14 +138,22 @@ class ResidualTransportFusion(nn.Module):
                 base_score = base[:, i].float().gather(-1, y[:, None]).squeeze(-1)
                 transport_score = transport[:, i].float().gather(-1, y[:, None]).squeeze(-1)
                 improvement = (transport_score - base_score).clamp(-4.0, 4.0)
-                fast = self.fast_decay * state[:, 0] + (1.0-self.fast_decay) * improvement
-                slow = self.slow_decay * state[:, 1] + (1.0-self.slow_decay) * improvement
-                state = torch.stack((fast, slow), -1)
+                fast = self.fast_decay * global_state[:, 0] + (1.0-self.fast_decay) * improvement
+                slow = self.slow_decay * global_state[:, 1] + (1.0-self.slow_decay) * improvement
+                global_state = torch.stack((fast, slow), -1)
+                local_fast = self.fast_decay * local[:, 0] + (1.0-self.fast_decay) * improvement
+                local_slow = self.slow_decay * local[:, 1] + (1.0-self.slow_decay) * improvement
+                context_state[batch_ids, slot, 0] = local_fast
+                context_state[batch_ids, slot, 1] = local_slow
+                counts[batch_ids, slot] += 1.0
+                code = ((code << 1) | y) & 255
+        next_state = {"global": global_state, "context": context_state,
+                      "counts": counts, "code": code}
         out = torch.stack(outputs, 1) if outputs else base.new_empty((bsz, 0, 2))
         alpha_out = torch.stack(alphas, 1) if alphas else base.new_empty((bsz, 0))
         if return_alpha:
-            return out, state, alpha_out
-        return out, state
+            return out, next_state, alpha_out
+        return out, next_state
 
 
 class ResidualTransportPredictor(nn.Module):
@@ -307,7 +334,9 @@ def operator_check():
     right, sr = model(base[:, 113:], transport[:, 113:], retrieval[:, 113:],
                       targets[:, 113:], sl)
     assert torch.equal(out, torch.cat((left, right), 1))
-    assert torch.equal(state, sr)
+    assert all(torch.equal(state[k], sr[k]) for k in state)
+    # The associative residual memory updates only after the current target.
+    assert int(state["counts"].sum()) == b * t
     # Future target changes cannot alter earlier predictions.
     altered = targets.clone()
     altered[:, 150:] ^= 1
@@ -316,7 +345,7 @@ def operator_check():
     # Generation freezes reliability state.
     _, frozen = model(base, transport, retrieval, targets, state,
                       trusted=False)
-    assert torch.equal(state, frozen)
+    assert all(torch.equal(state[k], frozen[k]) for k in state)
     # The preserved outer router is a hard cap, never overridden by the gate.
     cap_probe = ResidualTransportFusion()
     with torch.no_grad():
