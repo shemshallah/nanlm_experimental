@@ -192,7 +192,7 @@ def main():
     native_optimizer = torch.optim.AdamW(model.parameters(), lr=0.0003, foreach=False)
     projector_parameters = list(jepa.online_projector.parameters())
     predictor_parameters = (list(jepa.predictor.parameters())
-                            + [jepa.horizon_embed, jepa.offset_embed])
+                            + [jepa.position_embed])
     # Separate clipping prevents predictor-fit gradients from shrinking the
     # representation projector's trunk-shaping update.
     jepa_optimizer = torch.optim.AdamW([
