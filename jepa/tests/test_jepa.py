@@ -1,0 +1,45 @@
+import torch
+
+from jepa.model import MultiScaleJEPA, build_jepa, ema_update
+
+
+def test_multiscale_jepa_gradients_and_finite_losses():
+    torch.manual_seed(37901)
+    module = MultiScaleJEPA(37, predictor_dim=64, horizons=(8, 16, 32, 64))
+    context = torch.randn(2, 128, 37, requires_grad=True)
+    future = torch.randn(2, 64, 37, requires_grad=True)
+    loss, metrics = module(context, future)
+    assert torch.isfinite(loss)
+    assert metrics["tasks"] == 7  # two offsets for 8/16/32, one for 64
+    loss.backward()
+    assert context.grad is not None and torch.isfinite(context.grad).all()
+    assert future.grad is None, "JEPA target branch must be stop-gradient"
+    assert all(p.grad is not None and torch.isfinite(p.grad).all()
+               for p in module.trainable_parameters())
+    assert all(p.grad is None for p in module.target_projector.parameters())
+
+
+def test_ema_encoder_and_projector_are_frozen_and_move_toward_online():
+    online = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.LayerNorm(4))
+    target, jepa = build_jepa(online, 4, 32, (4, 8))
+    assert not any(p.requires_grad for p in target.parameters())
+    assert not any(p.requires_grad for p in jepa.target_projector.parameters())
+    with torch.no_grad():
+        for p in online.parameters():
+            p.add_(1.0)
+    before = next(target.parameters()).clone()
+    ema_update(target, online, 0.5)
+    after = next(target.parameters())
+    assert torch.allclose(after, before + 0.5, atol=1e-6)
+    ema_update(jepa.target_projector, jepa.online_projector, 0.5)
+    assert not any(p.requires_grad for p in jepa.target_projector.parameters())
+
+
+def test_rejects_future_shorter_than_longest_horizon():
+    module = MultiScaleJEPA(12, predictor_dim=32, horizons=(8, 16))
+    try:
+        module(torch.randn(1, 32, 12), torch.randn(1, 8, 12))
+    except ValueError as exc:
+        assert "shorter" in str(exc)
+    else:
+        raise AssertionError("short target region was accepted")
