@@ -7,7 +7,8 @@ on:
       - "binarylm/research/v3.22/symbiotic371.py"
       - "binarylm/research/v3.22/symbiotic377.py"
       - "binarylm/research/v3.22/symbiotic378.py"
-      - "binarylm/research/v3.22/transport365.py"\n      - "binarylm/research/v3.22/transport_horizons379.py"
+      - "binarylm/research/v3.22/transport365.py"
+      - "binarylm/research/v3.22/transport_horizons379.py"
       - "binarylm/research/v3.22/gpu377.py"
       - ".github/workflows/symbiotic377-preflight.yml"
   workflow_dispatch:
@@ -45,4 +46,8 @@ jobs:
         env:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/transport365.py
-\n      - name: Run genuine multi-horizon transport and curriculum self-test\n        env:\n          PYTHONPATH: binarylm/research/v3.22\n        run: python binarylm/research/v3.22/transport_horizons379.py\n
+
+      - name: Run genuine multi-horizon transport and curriculum self-test
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python binarylm/research/v3.22/transport_horizons379.py
