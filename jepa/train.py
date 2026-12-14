@@ -31,7 +31,7 @@ from train342_native import (  # noqa: E402
 from nangenesis341 import NaNGenesis, PARAMETERS, VERSION  # noqa: E402
 from model import detach  # noqa: E402
 from backend342 import configure  # noqa: E402
-from jepa.model import build_jepa, ema_update  # noqa: E402
+from jepa.ar_forecast import build_jepa, ema_update  # noqa: E402
 
 
 def _move(value, device):
@@ -132,7 +132,7 @@ def main():
     stream = Stream(a.train, a.batch, a.chunk, a.steps, a.start_byte)
     valid = Stream(a.valid, 1, a.chunk, a.eval_steps, 0)
     meta = dict(
-        version="NaNLM-SP-JEPA-2", trunk_version=VERSION, scale=a.scale,
+        version="NaNLM-SP-ARF-JEPA-1", trunk_version=VERSION, scale=a.scale,
         train_sha256=train_sha, valid_sha256=valid_sha, steps=a.steps,
         batch=a.batch, chunk=a.chunk, offsets=stream.offsets,
         precision=a.precision, device=a.device, seed=a.seed,
@@ -274,15 +274,11 @@ def main():
         ).mean()
         ar_loss = 2.0 * bit_nll - 0.25 * aux
 
-        # EMA target trunk observes the real sequence, but its future latents
-        # are stop-gradient targets only. It never contributes a bit law.
-        with torch.no_grad():
-            _, target_state, _, target_k, _ = target_model(bits, target_state)
-        if online_k.shape != target_k.shape:
-            raise RuntimeError(f"online/EMA latent shape mismatch: {online_k.shape} vs {target_k.shape}")
+        # Auxiliary targets are the actual future bits, never a learned
+        # representation. The context ends strictly before these labels.
         context_k = online_k[:, :context_len]
-        future_k = target_k[:, context_len:]
-        jepa_loss, jepa_metrics = jepa(context_k, future_k, context_len)
+        future_bits = bits[:, context_len:]
+        jepa_loss, jepa_metrics = jepa(context_k, future_bits, context_len)
         if not torch.isfinite(jepa_loss):
             raise FloatingPointError("non-finite JEPA objective")
         total_loss = ar_loss + a.jepa_weight * jepa_loss
@@ -322,7 +318,6 @@ def main():
         jepa_optimizer.step()
         decay = _ema_decay(a.ema_decay, cursor + 1, a.steps)
         ema_update(target_model, model, decay)
-        ema_update(jepa.target_projector, jepa.online_projector, decay)
         state = detach(state)
         target_state = detach(target_state)
         cursor += 1
@@ -338,7 +333,8 @@ def main():
             print("TRAIN", cursor, "AR_BPB", ar_bpb,
                   "JEPA", jepa_value, "TRUNK_JEPA", last_metrics.get("trunk_loss"),
                   "PRED_FIT", last_metrics.get("predictor_loss"),
-                  "NCE", last_metrics.get("contrastive"),
+                  "FORECAST_ACC", last_metrics.get("forecast_accuracy"),
+                  "FORECAST_BRIER", last_metrics.get("forecast_brier"),
                   "K_GRAD", jepa_k_grad_norm, "AR_K_GRAD", ar_k_grad_norm,
                   "JEPA_AR_COS", jepa_ar_cosine,
                   "MODEL_GRAD", float(native_norm),
