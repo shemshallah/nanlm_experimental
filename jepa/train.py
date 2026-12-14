@@ -154,7 +154,9 @@ def main():
     probe = stream.block(0, torch.device("cpu"))[:1]
     native_ref, native_checks = verify(model, probe)
     model.to(device)
-    configure(model, a.backend, a.recompute_ff)
+    # Configure the selected solve backend before probing/copying, but delay
+    # FF recompute wrappers until after the target trunk has been deep-copied.
+    configure(model, a.backend, False)
     fp, fp_checks = verify(model, probe.to(device))
     fp_delta = float((fp - native_ref).abs().max())
     if fp_delta >= 0.005:
@@ -172,6 +174,10 @@ def main():
     )
     target_model.to(device).eval().requires_grad_(False)
     jepa.to(device).train()
+    # Install recompute closures independently so the EMA target's wrappers
+    # capture target modules, never the online trunk's FF modules.
+    configure(model, a.backend, a.recompute_ff)
+    configure(target_model, a.backend, a.recompute_ff)
 
     if a.precision == "bf16-linear":
         dense_bf16(model)
@@ -261,9 +267,13 @@ def main():
         # are stop-gradient targets only. It never contributes a bit law.
         with torch.no_grad():
             _, target_state, _, target_k, _ = target_model(bits, target_state)
+        if online_k.shape != target_k.shape:
+            raise RuntimeError(f"online/EMA latent shape mismatch: {online_k.shape} vs {target_k.shape}")
         context_k = online_k[:, :context_len]
         future_k = target_k[:, context_len:]
         jepa_loss, jepa_metrics = jepa(context_k, future_k, context_len)
+        if not torch.isfinite(jepa_loss):
+            raise FloatingPointError("non-finite JEPA objective")
         total_loss = ar_loss + a.jepa_weight * jepa_loss
 
         native_optimizer.zero_grad(set_to_none=True)
