@@ -15,7 +15,7 @@ on:
       - "binarylm/research/v3.22/symbiotic378.py"
       - "binarylm/research/v3.22/transport365.py"
       - "binarylm/research/v3.22/transport_horizons379.py"
-      - "binarylm/research/v3.22/gpu377.py binarylm/research/v3.22/checkpoint_handoff379.py"
+      - "binarylm/research/v3.22/gpu377.py binarylm/research/v3.22/checkpoint_handoff379.py binarylm/research/v3.22/train342_native.py"
       - ".github/workflows/symbiotic377-preflight.yml"
   workflow_dispatch:
 
