@@ -113,15 +113,20 @@ class MultiHorizonIndex:
         lo = int.from_bytes(padded[8:].tobytes(), "big")
         lower, upper = _prefix_bounds(hi, lo, n)
         left = np.searchsorted(self.records, _record_key(lower), side="left")
-        causal_upper = (upper[0], upper[1], min(upper[2], max(0, before - 1)))
-        right = np.searchsorted(self.records, _record_key(causal_upper), side="right")
-        count = right - left
+        right = np.searchsorted(self.records, _record_key(upper), side="right")
+        # Records are sorted by (suffix, position), so a global position
+        # cutoff cannot be encoded in the final tuple component: doing so
+        # admits future positions for every suffix key below the upper key.
+        # Apply causality after isolating the complete suffix-key interval.
+        matching = self.pos[left:right]
+        causal = matching[matching < before]
+        count = len(causal)
         if count <= 0:
-            return np.empty(0, dtype=np.int64)
+            return np.empty(0, dtype=np.int64), 0
         k = min(count, self.max_candidates)
-        # Deterministic stratified sampling across the causal occurrence range.
-        ix = left + ((np.arange(k, dtype=np.int64) * count) // k)
-        return self.pos[ix].astype(np.int64)
+        # Deterministic stratified sampling across causal occurrences only.
+        ix = (np.arange(k, dtype=np.int64) * count) // k
+        return causal[ix].astype(np.int64), count
 
     def predict(self, context: np.ndarray, prior: np.ndarray | None = None,
                 before: int | None = None) -> HorizonEvidence:
@@ -143,19 +148,10 @@ class MultiHorizonIndex:
         distances = np.full(len(HORIZONS), float(len(self.raw)), dtype=np.float64)
         parent = p0.copy()
         for j, n in enumerate(HORIZONS):
-            positions = self._matches(context, n, before)
-            # Distinguish corpus coverage from the bounded sample actually
-            # examined. _matches returns only sampled positions.
-            suffix = np.ascontiguousarray(context[-n:], dtype=np.uint8)[::-1]
-            padded = np.zeros(16, dtype=np.uint8)
-            padded[:n] = suffix
-            qhi = int.from_bytes(padded[:8].tobytes(), "big")
-            qlo = int.from_bytes(padded[8:].tobytes(), "big")
-            lower, upper = _prefix_bounds(qhi, qlo, n)
-            left = np.searchsorted(self.records, _record_key(lower), side="left")
-            causal_upper = (upper[0], upper[1], min(upper[2], max(0, before - 1)))
-            right = np.searchsorted(self.records, _record_key(causal_upper), side="right")
-            counts[j] = max(0, int(right - left))
+            positions, causal_count = self._matches(context, n, before)
+            # Exact count in the stride-sampled index, distinct from the
+            # bounded candidate sample actually examined.
+            counts[j] = causal_count
             sampled_counts[j] = len(positions)
             if len(positions):
                 # One observation per temporal neighborhood prevents a copied
