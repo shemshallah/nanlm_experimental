@@ -134,7 +134,7 @@ def find_transport_features(root):
 
 
 class StatefulSymbioticPredictor(nn.Module):
-    """Wrap the existing RobustEvidence stack; do not replace its experts."""
+    """Wrap the complete preserved v3.74/v3.75 stack without replacing experts."""
     def __init__(self, robust, fusion: PredictiveStateFusion):
         super().__init__()
         self.base = robust
@@ -253,12 +253,12 @@ def operator_check():
     changed[:, 200:] = changed[:, 200:].flip(-1)
     altered, _ = model(changed, tf)
     assert torch.equal(whole[:, :200], altered[:, :200])
-    # All four experts participate; residual path is initially neutral.
+    # All six specialists participate; residual path is initially neutral.
     for i in range(N_EXPERTS):
         probe = laws.clone()
         probe[..., i, :] = probe[..., i, :].flip(-1)
         assert not torch.allclose(model(probe, tf)[0], whole)
-    # Exercise the actual wrapper contract with a deterministic four-law core.
+    # Exercise the actual wrapper contract with a deterministic six-law core.
     class ProbeIntegrated(nn.Module):
         def __init__(self):
             super().__init__()
