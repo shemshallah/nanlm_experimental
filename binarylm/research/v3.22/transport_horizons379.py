@@ -12,9 +12,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import numpy as np
+from numba import njit
 
 HORIZONS = (2, 4, 8, 12, 16)
 INDEX_DTYPE = np.dtype([("hi", "<u8"), ("lo", "<u8"), ("pos", "<u4")])
+
+
+@njit(cache=True)
+def _build_records(raw: np.ndarray, stride: int) -> np.ndarray:
+    count = (len(raw) - 16 + stride - 1) // stride
+    rows = np.empty(count, dtype=INDEX_DTYPE)
+    k = 0
+    for end in range(16, len(raw), stride):
+        hi = np.uint64(0)
+        lo = np.uint64(0)
+        for j in range(8):
+            hi = (hi << np.uint64(8)) | np.uint64(raw[end - 1 - j])
+            lo = (lo << np.uint64(8)) | np.uint64(raw[end - 9 - j])
+        rows[k]["hi"] = hi
+        rows[k]["lo"] = lo
+        rows[k]["pos"] = end
+        k += 1
+    return rows
 
 
 def _key16(raw: np.ndarray, end: int) -> tuple[int, int]:
@@ -54,20 +73,24 @@ class MultiHorizonIndex:
     """Exact nested suffix index over raw bytes; no tokenizer or word table."""
 
     def __init__(self, raw: np.ndarray, max_candidates: int = 1024,
-                 independence_gap: int = 4096, alpha: float = 8.0):
+                 independence_gap: int = 4096, alpha: float = 8.0,
+                 max_index_records: int = 5_000_000):
         self.raw = np.ascontiguousarray(raw, dtype=np.uint8)
         if len(self.raw) <= 16 or len(self.raw) >= 2**32:
             raise ValueError("corpus must contain 17..2^32-1 bytes")
         self.max_candidates = int(max_candidates)
+        self.max_index_records = int(max_index_records)
         self.independence_gap = int(independence_gap)
         self.alpha = float(alpha)
-        if self.max_candidates < 1 or self.independence_gap < 1 or self.alpha <= 0:
+        if self.max_candidates < 1 or self.independence_gap < 1 or self.alpha <= 0 or self.max_index_records < 1:
             raise ValueError("invalid retrieval controls")
-        rows = np.empty(len(self.raw) - 16, dtype=INDEX_DTYPE)
-        for end in range(16, len(self.raw)):
-            hi, lo = _key16(self.raw, end)
-            rows[end - 16] = (hi, lo, end)
-        rows.sort(order=("hi", "lo", "pos"), kind="stable")
+        # Bound index memory independently of corpus size: 5M records x
+        # 20 bytes is about 100 MB, not a multi-gigabyte full-byte index.
+        stride = max(1, (len(self.raw) - 16 + self.max_index_records - 1)
+                     // self.max_index_records)
+        rows = _build_records(self.raw, stride)
+        rows.sort(order=("hi", "lo", "pos"), kind="quicksort")
+        self.index_stride = stride
         self.records = rows
         self.hi = rows["hi"]
         self.lo = rows["lo"]
@@ -207,7 +230,8 @@ def self_test() -> None:
     w = hard_case_weights(np.array([1., 4., 2.]), np.array([4., 1., 3.]))
     assert np.isclose(w.mean(), 1.0) and np.all(w > 0)
     print("HORIZON_TRANSPORT_SELF_TEST_PASS",
-          {"counts": out.counts.tolist(), "ess": out.effective.tolist(),
+          {"index_records": len(index.records), "index_stride": index.index_stride,
+           "counts": out.counts.tolist(), "ess": out.effective.tolist(),
            "entropy": out.entropy.tolist(), "weights": out.weights.tolist()})
 
 
