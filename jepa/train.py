@@ -132,7 +132,7 @@ def main():
     stream = Stream(a.train, a.batch, a.chunk, a.steps, a.start_byte)
     valid = Stream(a.valid, 1, a.chunk, a.eval_steps, 0)
     meta = dict(
-        version="NaNLM-SP-JEPA-1", trunk_version=VERSION, scale=a.scale,
+        version="NaNLM-SP-JEPA-2", trunk_version=VERSION, scale=a.scale,
         train_sha256=train_sha, valid_sha256=valid_sha, steps=a.steps,
         batch=a.batch, chunk=a.chunk, offsets=stream.offsets,
         precision=a.precision, device=a.device, seed=a.seed,
@@ -192,8 +192,15 @@ def main():
     causal_delta = _context_prefix_check(model, probe.to(device), context_len)
 
     native_optimizer = torch.optim.AdamW(model.parameters(), lr=0.0003, foreach=False)
-    jepa_optimizer = torch.optim.AdamW(jepa.trainable_parameters(), lr=0.0003,
-                                       weight_decay=0.01, foreach=False)
+    projector_parameters = list(jepa.online_projector.parameters())
+    predictor_parameters = (list(jepa.predictor.parameters())
+                            + [jepa.horizon_embed, jepa.offset_embed])
+    # Separate clipping prevents predictor-fit gradients from shrinking the
+    # representation projector's trunk-shaping update.
+    jepa_optimizer = torch.optim.AdamW([
+        {"params": projector_parameters},
+        {"params": predictor_parameters},
+    ], lr=0.0003, weight_decay=0.01, foreach=False)
     state = target_state = None
     cursor = 0
     history = []
@@ -304,9 +311,13 @@ def main():
         native_norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(), 1.0, error_if_nonfinite=True
         )
-        jepa_norm = torch.nn.utils.clip_grad_norm_(
-            jepa.trainable_parameters(), 1.0, error_if_nonfinite=True
+        projector_norm = torch.nn.utils.clip_grad_norm_(
+            projector_parameters, 1.0, error_if_nonfinite=True
         )
+        predictor_norm = torch.nn.utils.clip_grad_norm_(
+            predictor_parameters, 1.0, error_if_nonfinite=True
+        )
+        jepa_norm = max(float(projector_norm), float(predictor_norm))
         native_optimizer.step()
         jepa_optimizer.step()
         decay = _ema_decay(a.ema_decay, cursor + 1, a.steps)
@@ -330,7 +341,9 @@ def main():
                   "NCE", last_metrics.get("contrastive"),
                   "K_GRAD", jepa_k_grad_norm, "AR_K_GRAD", ar_k_grad_norm,
                   "JEPA_AR_COS", jepa_ar_cosine,
-                  "MODEL_GRAD", float(native_norm), "JEPA_GRAD", float(jepa_norm),
+                  "MODEL_GRAD", float(native_norm),
+                  "PROJECTOR_GRAD", float(projector_norm),
+                  "PREDICTOR_GRAD", float(predictor_norm),
                   flush=True)
         if cursor % a.save_every == 0 or cursor == a.steps:
             checkpoint()
@@ -357,6 +370,8 @@ def main():
         ema_final_decay=_ema_decay(a.ema_decay, cursor, a.steps),
         final_jepa_metrics=last_metrics,
         mean_jepa_loss=sum(jepa_history) / max(1, len(jepa_history)),
+        final_jepa_projector_grad_norm=float(projector_norm),
+        final_jepa_predictor_grad_norm=float(predictor_norm),
         final_jepa_k_grad_norm=jepa_k_grad_norm,
         final_ar_k_grad_norm=ar_k_grad_norm,
         final_jepa_ar_gradient_cosine=jepa_ar_cosine,
