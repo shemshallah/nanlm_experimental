@@ -59,12 +59,6 @@ def _context_prefix_check(model, bits, context_len):
     return delta
 
 
-def _ema_decay(base, step, total_steps):
-    # Smoothly increase target stability over the run without a discontinuity.
-    progress = min(1.0, max(0.0, step / max(1, total_steps)))
-    return min(0.9995, base + (0.9995 - base) * progress)
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--scale", type=int, choices=(50, 128), default=50)
@@ -87,9 +81,8 @@ def main():
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--seed", type=int, default=37901)
     p.add_argument("--jepa-weight", type=float, default=0.05)
-    p.add_argument("--ema-decay", type=float, default=0.996)
     p.add_argument("--predictor-dim", type=int, default=64)
-    p.add_argument("--context-mask-prob", type=float, default=0.15)
+    p.add_argument("--context-mask-prob", type=float, default=0.0)
     p.add_argument("--context-fraction", type=float, default=0.5)
     p.add_argument("--horizons", default="8,16,32,64,128")
     a = p.parse_args()
@@ -100,12 +93,12 @@ def main():
         raise ValueError("invalid training dimensions")
     if a.save_every <= 0 or a.eval_steps <= 0 or a.start_byte < 0:
         raise ValueError("invalid save/evaluation coordinates")
-    if a.jepa_weight < 0 or not 0.0 <= a.ema_decay < 1.0:
-        raise ValueError("invalid JEPA weight or EMA decay")
+    if a.jepa_weight < 0:
+        raise ValueError("invalid auxiliary weight")
     if not 0.25 <= a.context_fraction <= 0.75:
         raise ValueError("context fraction must be between .25 and .75")
-    if not 0.0 <= a.context_mask_prob < 1.0:
-        raise ValueError("context mask probability must be in [0,1)")
+    if a.context_mask_prob != 0.0:
+        raise ValueError("context masking is not used by AR-forecast JEPA; set it to 0")
     horizons = tuple(sorted(set(int(v) for v in a.horizons.split(",") if v.strip())))
     context_len = int(a.chunk * a.context_fraction)
     context_len = max(4, min(a.chunk - 4, context_len))
@@ -137,8 +130,8 @@ def main():
         batch=a.batch, chunk=a.chunk, offsets=stream.offsets,
         precision=a.precision, device=a.device, seed=a.seed,
         backend=a.backend, recompute_ff=a.recompute_ff,
-        jepa_weight=a.jepa_weight, ema_decay=a.ema_decay,
-        predictor_dim=a.predictor_dim, context_mask_prob=a.context_mask_prob,
+        jepa_weight=a.jepa_weight,
+        predictor_dim=a.predictor_dim, context_mask_prob=0.0,
         context_fraction=a.context_fraction,
         context_len=context_len, horizons=horizons,
     )
@@ -368,7 +361,6 @@ def main():
         before=before, after=after, seconds=elapsed,
         bits_per_second=cursor * a.batch * a.chunk / max(elapsed, 1e-9),
         cuda_peak_allocated_bytes=peak,
-        ema_final_decay=_ema_decay(a.ema_decay, cursor, a.steps),
         final_jepa_metrics=last_metrics,
         mean_jepa_loss=sum(jepa_history) / max(1, len(jepa_history)),
         final_jepa_projector_grad_norm=float(projector_norm),
