@@ -88,7 +88,8 @@ def main():
     p.add_argument("--seed", type=int, default=37901)
     p.add_argument("--jepa-weight", type=float, default=0.05)
     p.add_argument("--ema-decay", type=float, default=0.996)
-    p.add_argument("--predictor-dim", type=int, default=256)
+    p.add_argument("--predictor-dim", type=int, default=64)
+    p.add_argument("--context-mask-prob", type=float, default=0.15)
     p.add_argument("--context-fraction", type=float, default=0.5)
     p.add_argument("--horizons", default="8,16,32,64,128")
     a = p.parse_args()
@@ -103,6 +104,8 @@ def main():
         raise ValueError("invalid JEPA weight or EMA decay")
     if not 0.25 <= a.context_fraction <= 0.75:
         raise ValueError("context fraction must be between .25 and .75")
+    if not 0.0 <= a.context_mask_prob < 1.0:
+        raise ValueError("context mask probability must be in [0,1)")
     horizons = tuple(sorted(set(int(v) for v in a.horizons.split(",") if v.strip())))
     context_len = int(a.chunk * a.context_fraction)
     context_len = max(4, min(a.chunk - 4, context_len))
@@ -135,7 +138,8 @@ def main():
         precision=a.precision, device=a.device, seed=a.seed,
         backend=a.backend, recompute_ff=a.recompute_ff,
         jepa_weight=a.jepa_weight, ema_decay=a.ema_decay,
-        predictor_dim=a.predictor_dim, context_fraction=a.context_fraction,
+        predictor_dim=a.predictor_dim, context_mask_prob=a.context_mask_prob,
+        context_fraction=a.context_fraction,
         context_len=context_len, horizons=horizons,
     )
 
@@ -170,7 +174,7 @@ def main():
         _, _, _, latent_probe, _ = model(probe.to(device), None)
     latent_dim = int(latent_probe.shape[-1])
     target_model, jepa = build_jepa(
-        model, latent_dim, a.predictor_dim, horizons
+        model, latent_dim, a.predictor_dim, horizons, a.context_mask_prob
     )
     target_model.to(device).eval().requires_grad_(False)
     jepa.to(device).train()
