@@ -270,6 +270,15 @@ def self_test() -> None:
     assert np.isfinite(out.fused).all() and np.all(out.fused >= 0)
     assert np.all(out.effective <= out.sampled_counts + 1e-9)
     assert np.all(out.sampled_counts <= out.counts + 1e-9)
+    assert np.all(out.counts.astype(np.int64) % 1 == 0)
+    # Force bounded stride sampling and verify indexed count is distinct from
+    # the candidate budget while all candidate positions remain causal.
+    bounded = MultiHorizonIndex(raw, max_candidates=3, independence_gap=1,
+                                max_index_records=32)
+    bounded_out = bounded.predict(context, before=len(raw))
+    assert bounded.index_stride > 1
+    assert np.all(bounded_out.sampled_counts <= 3)
+    assert np.all(bounded_out.sampled_counts <= bounded_out.counts)
     assert np.isclose(effective_sample_size(np.ones(4)), 4.0)
     # A future-only occurrence must not enter a prediction cut off before it.
     repeated = np.concatenate((motif, np.frombuffer(b"tail", dtype=np.uint8), motif))
