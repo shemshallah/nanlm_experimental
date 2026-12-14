@@ -73,7 +73,7 @@ class PredictiveStateFusion(nn.Module):
         self.decay_logits = nn.Parameter(torch.logit(targets / 0.999))
         nn.init.zeros_(self.gate[-1].weight)
         with torch.no_grad():
-            self.gate[-1].bias.copy_(torch.tensor([-0.20, 0.30, -0.20, 0.10]))
+            self.gate[-1].bias.copy_(torch.tensor([-0.20, 0.30, -0.20, 0.10, 0.10, 0.20]))
         nn.init.zeros_(self.residual[-1].weight)
         nn.init.zeros_(self.residual[-1].bias)
 
