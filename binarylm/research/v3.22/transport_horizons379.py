@@ -67,7 +67,7 @@ def effective_sample_size(weights: np.ndarray) -> float:
 @dataclass
 class HorizonEvidence:
     probabilities: np.ndarray       # [5, 256], each row normalized
-    counts: np.ndarray              # full causal match count before sampling
+    counts: np.ndarray              # causal match count in the stride-sampled index
     sampled_counts: np.ndarray      # candidates actually examined per horizon
     effective: np.ndarray           # independent effective support
     entropy: np.ndarray             # continuation entropy, bits
@@ -152,9 +152,9 @@ class MultiHorizonIndex:
             qhi = int.from_bytes(padded[:8].tobytes(), "big")
             qlo = int.from_bytes(padded[8:].tobytes(), "big")
             lower, upper = _prefix_bounds(qhi, qlo, n)
-            left = np.searchsorted(self.records, lower, side="left")
+            left = np.searchsorted(self.records, _record_key(lower), side="left")
             causal_upper = (upper[0], upper[1], min(upper[2], max(0, before - 1)))
-            right = np.searchsorted(self.records, causal_upper, side="right")
+            right = np.searchsorted(self.records, _record_key(causal_upper), side="right")
             counts[j] = max(0, int(right - left))
             sampled_counts[j] = len(positions)
             if len(positions):
