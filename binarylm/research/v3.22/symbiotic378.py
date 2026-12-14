@@ -303,7 +303,8 @@ def operator_check():
     # Gradients reach the controller.
     trainable = ResidualTransportFusion().train()
     pred, _, _ = trainable(base[:, :64], transport[:, :64],
-                           retrieval[:, :64], targets[:, :64])
+                           retrieval[:, :64], targets[:, :64],
+                           return_alpha=True)
     loss = F.nll_loss(pred.reshape(-1, 2), targets[:, :64].reshape(-1))
     loss.backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all()
