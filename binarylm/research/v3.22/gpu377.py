@@ -184,7 +184,7 @@ def main():
     p.add_argument("--stateful-steps",type=int,default=1200)
     p.add_argument("--residual-steps",type=int,default=900)
     p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
-    p.add_argument("--all-panels",action="store_true")
+    p.add_argument("--all-panels",action=argparse.BooleanOptionalAction,default=True)
     a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(37701)
     assert a.chunk>=64 and a.chunk%8==0 and LENGTH%a.chunk==0 and CAL_BITS%a.chunk==0 and a.eval_bits%a.chunk==0
     paths=[a.primes,a.delta62,a.delta63]
