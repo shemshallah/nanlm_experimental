@@ -52,6 +52,11 @@ def _prefix_bounds(hi: int, lo: int, n: int) -> tuple[tuple[int, int, int], tupl
             (high >> 64, high & ((1 << 64) - 1), 2**32 - 1))
 
 
+
+def _record_key(value: tuple[int, int, int]):
+    """NumPy 2.x requires a structured scalar, not a Python tuple."""
+    return np.asarray(value, dtype=INDEX_DTYPE)[()]
+
 def effective_sample_size(weights: np.ndarray) -> float:
     w = np.asarray(weights, dtype=np.float64)
     s = float(w.sum())
@@ -107,9 +112,9 @@ class MultiHorizonIndex:
         hi = int.from_bytes(padded[:8].tobytes(), "big")
         lo = int.from_bytes(padded[8:].tobytes(), "big")
         lower, upper = _prefix_bounds(hi, lo, n)
-        left = np.searchsorted(self.records, lower, side="left")
+        left = np.searchsorted(self.records, _record_key(lower), side="left")
         causal_upper = (upper[0], upper[1], min(upper[2], max(0, before - 1)))
-        right = np.searchsorted(self.records, causal_upper, side="right")
+        right = np.searchsorted(self.records, _record_key(causal_upper), side="right")
         count = right - left
         if count <= 0:
             return np.empty(0, dtype=np.int64)
