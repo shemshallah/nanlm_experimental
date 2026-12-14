@@ -24,7 +24,7 @@ from transport365 import Transport,Integrated,collect,fit as fit_transport,BASE,
 from large362 import Calibration,operator_check
 from evaluate349 import load_interface
 from evaluate358 import TRAIN,LENGTH,evidence_hash,load_span
-from evaluate361 import LEGACY_TRAIN
+from evaluate361 import LEGACY_TRAIN,EXPECTED
 from evaluate362 import calibration_data,fit,span,dict_hash,CAL_OFFSET,CAL_BITS
 from evaluate363 import verify,evaluate,sample
 from train343 import PARENT,WIKI_VALID
@@ -78,6 +78,8 @@ def adapted_parent(a):
     metadata=q.get("metadata",{}) if isinstance(q,dict) else {}
     saved_scale=metadata.get("scale",q.get("scale") if isinstance(q,dict) else None)
     assert saved_scale==a.scale,("checkpoint scale mismatch",saved_scale,a.scale)
+    assert metadata.get("version")=="3.56" and metadata.get("mode")==a.lineage,("checkpoint lineage mismatch",metadata.get("version"),metadata.get("mode"),a.lineage)
+    assert metadata.get("train_sha256")==TRAIN,("checkpoint training corpus mismatch",metadata.get("train_sha256"))
     weights=None
     for key in ("weights","state_dict","model_state_dict","trunk_state_dict","model","trunk"):
         value=q.get(key) if isinstance(q,dict) else None
@@ -92,6 +94,9 @@ def adapted_parent(a):
     if any(k.startswith("residual.trunk.") for k in weights):
         weights={k.removeprefix("residual.trunk."):v for k,v in weights.items() if k.startswith("residual.trunk.")}
     parent.residual.trunk.load_state_dict(weights,strict=True)
+    from continue339 import fingerprint
+    native_hash=fingerprint(parent.residual.trunk.state_dict())
+    assert native_hash==EXPECTED[a.scale][a.lineage],("native checkpoint fingerprint mismatch",native_hash,EXPECTED[a.scale][a.lineage])
     del q,weights
     hashes={mode:load_interface(getattr(parent,mode),path,a.scale,mode,PARENT[a.scale],LEGACY_TRAIN)
             for mode,path in (("residual",a.residual),("posterior",a.posterior))}
@@ -110,7 +115,7 @@ def main():
     p.add_argument("--dev",default="../../legacy/v0.27/data/dev.txt")
     p.add_argument("--scale",type=int,choices=(50,128),default=50)
     p.add_argument("--device",choices=("cpu","cuda"),default="cuda")
-    p.add_argument("--lineage",choices=("control","recovery"),default="recovery")
+    p.add_argument("--lineage",choices=("control","recovery"),default="control")
     p.add_argument("--primes");p.add_argument("--delta62");p.add_argument("--delta63")
     p.add_argument("--adapted-in");p.add_argument("--adapted-out");p.add_argument("--expected-weights-hash")
     p.add_argument("--transport-cache",default="/content/drive/MyDrive/NaNLM_colab/transport365_index")
