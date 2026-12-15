@@ -422,6 +422,19 @@ def operator_check() -> None:
         future_offsets=DEFAULT_FUTURE_OFFSETS,
     ).retrieve(context, latent[before], before=before)
     assert np.allclose(evidence.transitions, other.transitions, atol=1e-7)
+    unit_latent = latent / np.maximum(
+        np.linalg.norm(latent, axis=1, keepdims=True), 1e-8
+    )
+    quantized = np.rint(np.clip(unit_latent, -1.0, 1.0) * 127.0).astype(np.int8)
+    compact_memory = TransportJEPAIndex(
+        transport, quantized, latent_scale=1.0 / 127.0,
+        max_candidates=128, independence_gap=16,
+    )
+    compact_evidence = compact_memory.retrieve(
+        context, unit_latent[before], before=before
+    )
+    assert compact_evidence.support > 0
+    assert np.isfinite(compact_evidence.transitions).all()
 
     adapter = TransportJEPAAdapter(8)
     bank = torch.randn(2, 5, 8, requires_grad=True)
