@@ -59,7 +59,7 @@ class TransportJEPAIndex:
         transport,
         latent_by_byte: np.ndarray,
         *,
-        max_candidates: int = 1024,
+        max_candidates: int = 262144,
         independence_gap: int = 4096,
         temperature: float = 0.12,
         future_offsets: Sequence[int] = DEFAULT_FUTURE_OFFSETS,
