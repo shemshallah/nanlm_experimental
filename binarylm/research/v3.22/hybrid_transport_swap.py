@@ -7,14 +7,14 @@ The returned handle restores the original Transport object exactly.
 """
 from dataclasses import dataclass
 
-from transport365 import DisjointTransportView, Integrated
+from transport365 import HybridHybridDisjointTransportView, Integrated
 
 
 @dataclass
 class TransportSwap:
     integrated: Integrated
     legacy_transport: object
-    repaired_view: DisjointTransportView
+    repaired_view: HybridDisjointTransportView
 
     def restore_legacy(self):
         self.integrated.transport = self.legacy_transport
@@ -33,11 +33,11 @@ def install_disjoint_transport(integrated: Integrated) -> TransportSwap:
     if not isinstance(integrated, Integrated):
         raise TypeError("expected the incumbent transport365.Integrated instance")
     legacy = integrated.transport
-    if isinstance(legacy, DisjointTransportView):
+    if isinstance(legacy, HybridDisjointTransportView):
         raise ValueError("integrated model is already using repaired transport")
     if not callable(getattr(legacy, "read", None)):
         raise TypeError("incumbent transport does not expose read(x, state)")
-    view = DisjointTransportView(legacy)
+    view = HybridDisjointTransportView(legacy)
     integrated.transport = view
     return TransportSwap(integrated, legacy, view)
 
