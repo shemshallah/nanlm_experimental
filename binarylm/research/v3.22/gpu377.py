@@ -23,7 +23,8 @@ from symbiotic370 import SymbioticPredictor,collect_calibration as collect_symbi
 from symbiotic371 import RobustSymbioticPredictor,operator_check as symbiotic371_check
 from symbiotic377 import StatefulSymbioticPredictor,collect_calibration as collect_stateful,fit_stateful,operator_check as symbiotic_check
 from symbiotic378 import ResidualTransportPredictor,collect_residual_calibration,fit_residual,operator_check as residual_check
-from transport365 import Transport,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
+from transport365 import Transport,DisjointTransportView,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
+from transport_champion import ChampionAnchoredPredictor,ChampionAnchoredResidual,collect_calibration as collect_champion_calibration,fit_residual as fit_champion_residual
 from large362 import Calibration,operator_check
 from evaluate349 import load_interface
 from evaluate358 import TRAIN,LENGTH,evidence_hash,load_span
@@ -168,6 +169,33 @@ def sample(model,prompt,seed,length=32):
         decoded_utf8=raw.decode("utf8",errors="replace"),valid_utf8=valid,
         printable_ascii_fraction=sum(32<=v<=126 or v in (9,10,13) for v in raw)/len(raw))
 
+@torch.no_grad()
+def sample_champion_residual(model,prompt,seed,length=32):
+    model.generated=False;state=None
+    x=torch.tensor(np.unpackbits(np.frombuffer(prompt.encode(),np.uint8)),dtype=torch.long)[None]
+    for i in range(0,x.shape[1],256):_,state=model(x[:,i:i+256],state)
+    rng=torch.Generator().manual_seed(seed);bits=[];model.generated=True
+    try:
+        for _ in range(length):
+            block=torch.zeros(1,8,dtype=torch.long);laws=[]
+            for t in range(8):
+                protected=clone_state(state)
+                lp,_=model(block,clone_state(state))
+                assert state_equal(protected,state),"candidate probe mutated committed stream state"
+                bit=int(torch.multinomial(lp.softmax(-1),1,generator=rng))
+                block[0,t]=bit;bits.append(bit);laws.append(lp[0,t])
+            lp,state=model(block,state)
+            assert float((lp[0]-torch.stack(laws)).abs().max())<5e-4
+    finally:
+        model.generated=False
+    raw=np.packbits(np.asarray(bits,np.uint8)).tobytes()
+    try:raw.decode("utf8");valid=True
+    except UnicodeDecodeError:valid=False
+    return dict(prompt=prompt,seed=seed,temperature=1.,generated_hex=raw.hex(),
+        decoded_utf8=raw.decode("utf8",errors="replace"),valid_utf8=valid,
+        printable_ascii_fraction=sum(32<=v<=126 or v in (9,10,13) for v in raw)/len(raw))
+
+
 def main():
     p=argparse.ArgumentParser()
     for k in ("parent","residual","posterior","train","valid","out"):p.add_argument("--"+k,required=True)
@@ -183,6 +211,9 @@ def main():
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--stateful-steps",type=int,default=1200)
     p.add_argument("--residual-steps",type=int,default=900)
+    p.add_argument("--champion-residual-steps",type=int,default=0,
+                   help="Fit a new bounded residual around the immutable Transport365 champion; zero disables it")
+    p.add_argument("--champion-residual-max-delta",type=float,default=2.5)
     p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
     p.add_argument("--all-panels",action=argparse.BooleanOptionalAction,default=True)
     a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(37701)
