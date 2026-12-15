@@ -113,7 +113,7 @@ inputs. The adapter's frozen signature codec maps the 1052-wide bank state to
 a normalized compact signature (default 16 dimensions). It stores the final
 bit-level bank input at each byte boundary, not a mean over the byte: this is
 the state available before the next byte and prevents within-byte lookahead.
-The script writes an int8 memory-mapped `[raw_bytes+1, signature_dim]` table
+The script first interleaves the native phase lanes back into chronological bit order, then selects the final bit-level bank input of each raw byte. This matches the live provider's byte-boundary signature exactly; it does not average the eight within-byte states. The script writes an int8 memory-mapped `[raw_bytes+1, signature_dim]` table
 plus a metadata file and the exact codec weights. The int8 dequantization
 scale is `1/127`.
 
