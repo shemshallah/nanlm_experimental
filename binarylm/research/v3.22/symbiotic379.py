@@ -217,13 +217,16 @@ class ShellSymbioticPredictor(nn.Module):
         # Prefer the raw, unmodified legacy tensor. A diagnostic pooled
         # compatibility adapter may also expose last_transport_features, but
         # that is not a valid independent legacy candidate or incumbent input.
+        parallel_safe = _find_attr(self.base, "last_transport_parallel_safe")
+        if parallel_safe is not True:
+            raise RuntimeError(
+                "v3.79 requires HybridParallelDisjointTransportView; "
+                "pooled compatibility transport changes the incumbent law"
+            )
         legacy = _find_attr(self.base, "last_legacy_transport_features")
         repaired = _find_attr(self.base, "last_repaired_transport_features")
         if legacy is None or repaired is None:
-            raise RuntimeError(
-                "v3.79 requires raw legacy features and parallel repaired shells; "
-                "pooled HybridDisjointTransportView features are not accepted"
-            )
+            raise RuntimeError("v3.79 requires raw legacy features and parallel repaired shells")
         # Source-specific prequential trust is maintained by this controller.
         # Do not reinterpret a nested wrapper's final state as another router.
         fused, next_fusion, alpha, weights = self.fusion(
@@ -357,12 +360,13 @@ def collect_shell_calibration(model, bits, chunk):
     for block in bits.split(chunk, dim=1):
         _, state = model(block, state)
         laws = model.last_laws
+        parallel_safe = _find_attr(model.base, "last_transport_parallel_safe")
+        if parallel_safe is not True:
+            raise RuntimeError("calibration requires incumbent-preserving parallel transport")
         legacy = _find_attr(model.base, "last_legacy_transport_features")
         repaired = _find_attr(model.base, "last_repaired_transport_features")
         if legacy is None or repaired is None:
-            raise RuntimeError(
-                "calibration requires raw legacy features and parallel repaired shells"
-            )
+            raise RuntimeError("calibration requires raw legacy features and parallel repaired shells")
         values = (laws[model.anchor_mode], laws["transport365"],
                   legacy, repaired, block)
         for bucket, value in zip(rows, values):
