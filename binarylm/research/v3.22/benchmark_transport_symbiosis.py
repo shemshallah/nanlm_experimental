@@ -37,8 +37,8 @@ def main():
     p.add_argument("--chunk-bytes", type=int, default=4096)
     p.add_argument("--warmup-chunks", type=int, default=1)
     p.add_argument("--repeats", type=int, default=1)
-    p.add_argument("--max-candidates", type=int, default=2048)
-    p.add_argument("--max-verify-candidates", type=int, default=8192)
+    p.add_argument("--max-candidates", type=int, default=256)
+    p.add_argument("--max-verify-candidates", type=int, default=512)
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     a = p.parse_args()
 
