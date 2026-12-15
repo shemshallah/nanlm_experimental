@@ -367,21 +367,31 @@ class HybridParallelDisjointTransportView:
     shells are exposed separately for an outer symbiotic sidecar; they never
     replace or pool into any legacy lane.
     """
-    def __init__(self, transport):
+    def __init__(self, transport, before_start=None, seed_history=None):
         self.base = transport
+        self.before_start = None if before_start is None else int(before_start)
+        self.seed_history = (
+            self.before_start is not None if seed_history is None else bool(seed_history)
+        )
+        if self.before_start is not None and self.before_start < 0:
+            raise ValueError("before_start must be a nonnegative raw-byte offset")
         self.last_legacy_features = None
         self.last_repaired_features = None
 
     def __getattr__(self, name):
         return getattr(self.base, name)
 
-    def read(self, x, state=None, before=None, seed_history=False):
+    def read(self, x, state=None, before=None, seed_history=None):
         if state is None:
             legacy_state = repaired_state = None
         else:
             if not isinstance(state, (tuple, list)) or len(state) != 2:
                 raise ValueError("parallel transport state must contain legacy and repaired states")
             legacy_state, repaired_state = state
+        if before is None and self.before_start is not None:
+            before = np.full(len(x), self.before_start, dtype=np.int64)
+        if seed_history is None:
+            seed_history = self.seed_history
         legacy, next_legacy = self.base.read(x, legacy_state)
         repaired, next_repaired = self.base.read_disjoint(
             x, repaired_state, before=before, seed_history=seed_history
