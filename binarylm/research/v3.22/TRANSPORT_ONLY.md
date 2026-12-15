@@ -67,6 +67,8 @@ compatibility, and do not promote the frozen-Fusion swap.
 The additive v3.79 controller instead receives the original legacy features
 and the three repaired shell features separately. It can arbitrate the
 incumbent fused law, all three legacy lanes, and all three repaired shells.
+Its wrapper anchors to `symbiotic378` when that law is available, otherwise
+to `symbiotic371`, so it extends the highest available incumbent layer.
 Its new parameters require training-only calibration. The incumbent weights
 remain frozen; the controller has not yet demonstrated a hybrid BPB gain.
 
