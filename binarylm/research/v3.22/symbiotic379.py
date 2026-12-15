@@ -280,10 +280,11 @@ def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
                      unroll=128, warmup=256, device="cpu"):
     """Fit only the new arbitration controller on causal training-only rows.
 
-    rows = (symbiotic371, transport365, legacy_features,
+    rows = (anchor_law, transport365, legacy_features,
             repaired_shell_features, targets). Validation/test rows must never
     be supplied. Warmup reconstructs the recurrent reliability state without
-    gradients before each truncated-BPTT update.
+    gradients before each truncated-BPTT update. Set device="cuda" to fit on
+    an available accelerator; the frozen sidecar is returned on CPU.
     """
     device = torch.device(device)
     base, transport, legacy, repaired, targets = (value.to(device) for value in rows)
