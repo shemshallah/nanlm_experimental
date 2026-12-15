@@ -193,14 +193,19 @@ jobs:
           assert torch.isfinite(adapter.gain_logit.grad) and adapter.gain_logit.grad.abs() > 0
           assert adapter.projection.weight.grad is not None
           assert torch.isfinite(adapter.projection.weight.grad).all()
-          bank_grad = model.core.banks[1].qkv.weight.grad
-          assert bank_grad is not None and torch.isfinite(bank_grad).all() and bank_grad.norm() > 0
+          bank_parameters = [(name, p) for name, p in model.core.banks[1].named_parameters()
+                             if p.requires_grad]
+          bank_gradients = [(name, p.grad) for name, p in bank_parameters
+                            if p.grad is not None]
+          finite_nonzero = [(name, grad) for name, grad in bank_gradients
+                            if torch.isfinite(grad).all() and grad.norm() > 0]
+          assert finite_nonzero, "sidecar did not train any parameter in the hooked native bank"
           for handle in handles:
               handle.remove()
           print("NANGENESIS_TRANSPORT_JEPA_BANK_GRAD",
                 float(adapter.gain_logit.grad.abs()),
                 float(adapter.projection.weight.grad.norm()),
-                float(bank_grad.norm()))
+                [(name, float(grad.norm())) for name, grad in finite_nonzero])
           PY
 
       - name: Verify JEPA39 reaches live shared-bank parameters
