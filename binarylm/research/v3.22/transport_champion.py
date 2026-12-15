@@ -367,9 +367,8 @@ class TransportJEPAFeatureTap:
             transitions.shape[0], transitions.shape[1], -1
         )).repeat_interleave(8, dim=1).to(device=x.device, dtype=torch.float32)
         confidence = torch.from_numpy(confidence).repeat_interleave(
-            8, axis=1
-        )
-        confidence = torch.from_numpy(confidence).to(device=x.device, dtype=torch.float32)
+            8, dim=1
+        ).to(device=x.device, dtype=torch.float32)
         return features, confidence, self.provider.state_dict()
 
 
