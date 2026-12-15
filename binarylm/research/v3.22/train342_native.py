@@ -257,10 +257,15 @@ def main():
         aux=e[1].gather(-1,b[:,None,:,None].expand(-1,e[1].shape[1],-1,-1)).mean()
         opt.zero_grad(set_to_none=True)
         (-2*nt-.25*aux).backward()
-        gn=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+        gn=torch.nn.utils.clip_grad_norm_(trainable,1.,error_if_nonfinite=True)
         opt.step();state=detach(state);cursor+=1
         history.append(float(-nt.detach()/math.log(2)))
-        if cursor%16==0:print("TRAIN",cursor,history[-1],float(gn),flush=True)
+        if cursor%16==0:
+            line=dict(step=cursor,bpb=history[-1],grad_norm=float(gn))
+            if tj_adapter is not None:
+                line["transport_jepa_gain"]=float((tj_adapter.max_gain*tj_adapter.gain_logit.tanh()).detach())
+                line["transport_jepa_horizon_weights"]=tj_adapter.horizon_logits.softmax(-1).detach().cpu().tolist()
+            print("TRAIN",json.dumps(line),flush=True)
         if cursor%a.save_every==0 or cursor==a.steps:checkpoint()
     sync(device);elapsed=time.monotonic()-start
     peak=torch.cuda.max_memory_allocated(device) if device.type=="cuda" else None
@@ -271,6 +276,7 @@ def main():
     _,post=verify(model,probe.to(device))
     for handle in tj_handles:handle.remove()
     report=dict(args=vars(a),metadata=meta,parameters=PARAMETERS[a.scale],parent_bits=parent_bits,
+        transport_jepa_adapter=(cpu(tj_adapter.state_dict()) if tj_adapter is not None else None),
         lifetime_bits=parent_bits+cursor*a.batch*a.chunk,steps=cursor,
         cpu_reference=reference,fp32_device_checks=fp_checks,fp32_max_logp_delta=fp_delta,
         active_checks=active_checks,active_max_logp_delta=delta,batch_checks=batch_checks,
