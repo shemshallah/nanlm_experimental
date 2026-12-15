@@ -663,9 +663,12 @@ class TransportJEPAEvidenceProvider:
             boundary_signatures[b] = query_signature
         self.last_signatures = boundary_signatures
         if self.training:
-            self.next_offsets = (
-                self.offsets + byte_steps if self.advance_offsets else self.offsets.copy()
-            )
+            if self.advance_offsets:
+                # Advance the persistent absolute origin as well as the
+                # within-chunk cursor. Without this, every new chunk restarts
+                # its JEPA retrieval cutoff at the first chunk's origin.
+                self.offsets = self.offsets + byte_steps
+            self.next_offsets = self.offsets.copy()
         # Preserve a chronological byte-level view for the outer
         # champion-arbitration sidecar. The native bank adapter below still
         # receives the original phase-lane layout.
