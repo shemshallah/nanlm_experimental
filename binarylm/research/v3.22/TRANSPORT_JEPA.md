@@ -83,3 +83,29 @@ exposure for:
 Report native held-out BPB, clean/noise panels, generation validity, verified
 8/12/16-byte counts, retrieval ESS, adapter gain/update RMS, and native-bank
 gradient norms. Promote only on reproducible native AR improvement.
+
+## Memory construction
+
+`build_transport_jepa_memory.py` runs the frozen 50M/128M parent over the
+training-only raw corpus and captures one selected native bank's input per
+byte. The adapter's frozen signature codec maps the 1052-wide bank state to a
+normalized compact signature (default 16 dimensions). The script writes an
+int8 memory-mapped `[raw_bytes+1, signature_dim]` table plus a metadata file
+and the exact codec weights. The int8 dequantization scale is `1/127`.
+
+Example (paths are supplied by the runtime):
+
+```bash
+python -u binarylm/research/v3.22/build_transport_jepa_memory.py \
+  --scale 50 --device cuda --backend reference \
+  --raw /path/to/wiki.train.raw \
+  --checkpoint /path/to/native_parent.pt \
+  --out /path/to/transport_jepa_latents.i8.npy \
+  --chunk-bytes 32 --bank-index 1 --signature-dim 16
+```
+
+The builder fails closed if the selected bank does not produce exactly one
+state per raw byte. The corpus hash, checkpoint hash, bank index, codec seed,
+dimensions, and quantization scale are recorded. Build from the same parent
+checkpoint used for all matched arms; never build memory from validation/test
+data or from a model updated on the evaluation stream.
