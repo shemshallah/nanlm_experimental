@@ -273,8 +273,10 @@ def main():
     model.episode_raw_only=False
     if tj_provider is not None:tj_provider.begin_external(1)
     after=evaluate(model,valid,device)
-    _,post=verify(model,probe.to(device))
+    # The generic parity verifier assumes a pure model call. Remove the
+    # stateful sidecar hooks before checking the native checkpoint itself.
     for handle in tj_handles:handle.remove()
+    _,post=verify(model,probe.to(device))
     report=dict(args=vars(a),metadata=meta,parameters=PARAMETERS[a.scale],parent_bits=parent_bits,
         transport_jepa=(dict(gain=float((tj_adapter.max_gain*tj_adapter.gain_logit.tanh()).detach()),
             horizon_weights=tj_adapter.horizon_logits.softmax(-1).detach().cpu().tolist())
