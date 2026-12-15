@@ -85,6 +85,7 @@ def test_shell_symbiotic_wrapper_consumes_both_feature_families_and_freezes_gene
             self.generated = False
             self.last_laws = {}
             self.last_transport_features = None
+            self.last_legacy_transport_features = None
             self.last_repaired_transport_features = None
 
         def forward(self, x, state=None):
@@ -92,6 +93,7 @@ def test_shell_symbiotic_wrapper_consumes_both_feature_families_and_freezes_gene
             law = torch.stack((F.logsigmoid(-odds), F.logsigmoid(odds)), -1)
             self.last_laws = {"symbiotic371": law, "transport365": law * 1.0}
             self.last_transport_features = torch.zeros(*x.shape, 3, 3)
+            self.last_legacy_transport_features = self.last_transport_features
             self.last_repaired_transport_features = torch.ones(*x.shape, 3, 3)
             return law, ()
 
