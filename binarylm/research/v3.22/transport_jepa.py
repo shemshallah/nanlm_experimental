@@ -384,6 +384,93 @@ def install_bank_transition_hooks(
     return handles
 
 
+
+
+class TransportJEPAEvidenceProvider:
+    """Stateful causal evidence callback for existing native bank hooks.
+
+    Training mode receives the exact byte offsets of each Stream chunk.
+    External/evaluation mode queries a training-only memory, so every stored
+    training occurrence is eligible and validation groups supply the context.
+    The current group is appended to the context before retrieval; the
+    position cutoff is its byte boundary (offset + t + 1).
+    """
+
+    def __init__(self, memory: TransportJEPAIndex, adapter: TransportJEPAAdapter):
+        self.memory = memory
+        self.adapter = adapter
+        self.history = None
+        self.next_offsets = None
+        self.offsets = None
+        self.training = False
+
+    def begin_training_chunk(self, offsets: Sequence[int]) -> None:
+        offsets = np.asarray(offsets, dtype=np.int64)
+        if offsets.ndim != 1 or np.any(offsets < 0) or np.any(offsets > len(self.memory.raw)):
+            raise ValueError("training offsets must be valid corpus byte coordinates")
+        if self.next_offsets is None or not np.array_equal(offsets, self.next_offsets):
+            self.history = [
+                np.asarray(self.memory.raw[max(0, int(offset) - 16):int(offset)],
+                           dtype=np.uint8).tolist()
+                for offset in offsets
+            ]
+        if self.history is None or len(self.history) != len(offsets):
+            raise RuntimeError("provider history batch mismatch")
+        self.offsets = offsets
+        self.training = True
+
+    def begin_external(self, batch_size: int) -> None:
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        self.history = [[] for _ in range(batch_size)]
+        self.offsets = None
+        self.next_offsets = None
+        self.training = False
+
+    @torch.no_grad()
+    def __call__(self, bank_index: int, bank_input: torch.Tensor,
+                 raw_groups: torch.Tensor):
+        if bank_input.ndim != 3 or raw_groups.shape != bank_input.shape[:2]:
+            raise ValueError("bank input/raw groups must be [B,T,D] and [B,T]")
+        groups = raw_groups.detach().to("cpu").numpy()
+        if groups.size and (groups.min() < 0 or groups.max() > 255):
+            raise ValueError("raw group IDs must be bytes in [0,255]")
+        groups = groups.astype(np.uint8, copy=False)
+        batch, steps = groups.shape
+        if self.history is None:
+            if self.training:
+                raise RuntimeError("call begin_training_chunk before training forward")
+            self.begin_external(batch)
+        if len(self.history) != batch:
+            raise ValueError("provider history batch size changed; reset the provider")
+        signatures = self.adapter.query_signature(bank_input).detach().float().cpu().numpy()
+        transitions = np.zeros(
+            (batch, steps, len(DEFAULT_FUTURE_OFFSETS), self.memory.latent_dim),
+            dtype=np.float32,
+        )
+        confidence = np.zeros((batch, steps), dtype=np.float32)
+        for b in range(batch):
+            history = list(self.history[b])
+            for t in range(steps):
+                history.append(int(groups[b, t]))
+                context = np.asarray(history[-16:], dtype=np.uint8)
+                if len(context) >= 8:
+                    before = (int(self.offsets[b]) + t + 1
+                              if self.training else len(self.memory.raw))
+                    evidence = self.memory.retrieve(
+                        context, signatures[b, t], before=before
+                    )
+                    transitions[b, t] = evidence.transitions
+                    confidence[b, t] = evidence.confidence
+            self.history[b] = history[-16:]
+        if self.training:
+            self.next_offsets = self.offsets + steps
+        return (
+            torch.from_numpy(transitions).to(device=bank_input.device, dtype=bank_input.dtype),
+            torch.from_numpy(confidence).to(device=bank_input.device, dtype=bank_input.dtype),
+        )
+
+
 def operator_check() -> None:
     # Repeated 17-byte records produce exact 8/12/16-byte matches.
     from transport365 import Transport
@@ -455,6 +542,37 @@ def operator_check() -> None:
     signature = codec.query_signature(torch.randn(2, 5, 8))
     assert signature.shape == (2, 5, 4)
     assert torch.allclose(signature.norm(dim=-1), torch.ones(2, 5), atol=2e-6)
+
+    # Stateful provider must be invariant to chunk boundaries and future bytes.
+    provider_adapter = TransportJEPAAdapter(8)
+    provider_memory = TransportJEPAIndex(
+        transport, unit_latent, max_candidates=128, independence_gap=16,
+    )
+    full_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
+    full_provider.begin_training_chunk([16])
+    group_block = torch.from_numpy(raw[16:32].astype(np.int64))[None, :]
+    latent_block = torch.from_numpy(unit_latent[17:33])[None, :, :]
+    full_trans, full_conf = full_provider(1, latent_block, group_block)
+    split_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
+    split_provider.begin_training_chunk([16])
+    left_trans, left_conf = split_provider(
+        1, latent_block[:, :8], group_block[:, :8]
+    )
+    split_provider.begin_training_chunk([24])
+    right_trans, right_conf = split_provider(
+        1, latent_block[:, 8:], group_block[:, 8:]
+    )
+    assert torch.equal(full_trans, torch.cat((left_trans, right_trans), 1))
+    assert torch.equal(full_conf, torch.cat((left_conf, right_conf), 1))
+    altered_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
+    altered_provider.begin_training_chunk([16])
+    altered_groups = group_block.clone()
+    altered_groups[:, 10:] ^= 1
+    altered_trans, altered_conf = altered_provider(
+        1, latent_block, altered_groups
+    )
+    assert torch.equal(full_trans[:, :10], altered_trans[:, :10])
+    assert torch.equal(full_conf[:, :10], altered_conf[:, :10])
 
     class TinyCore(nn.Module):
         def __init__(self):
