@@ -1,75 +1,78 @@
 # Transport-JEPA shared associative sidecar
 
-This implementation extends the existing v3.79 multi-horizon byte index. It
-does not create a second independently sampled occurrence index.
+Transport-JEPA reuses the existing `transport365.Transport` 8-byte occurrence
+index. It does not build a second sparse 16-byte index or independently sample
+a second corpus.
 
-## Shared record semantics
+## Shared occurrence semantics
 
-For each historical occurrence at byte boundary `p`, the existing suffix
-index discovers the occurrence from raw bytes. The sidecar associates that same
-position with:
+The transport index stores every 8-byte key and its original corpus position.
+For a query, the sidecar:
 
-- the native latent signature at boundary `p`;
-- future latent states at byte offsets `p + {1,2,4,8}`;
-- transition vectors `k[p+h] - k[p]`.
+1. Looks up the exact 8-byte suffix in the existing sorted occurrence table.
+2. Verifies the preceding 1..8 bytes directly against the original raw corpus.
+3. Reports exact nested 8/12/16-byte coverage from that complete 8-byte bucket.
+4. Attaches native latent state and future transition values to those same
+   occurrence positions.
 
-The query uses exact suffix discovery at 8/12/16 bytes, deduplicates positions
-across nested tiers, then scores the surviving occurrences by latent cosine
-similarity and bounded recency. It retrieves transitions and future states
-jointly from one occurrence set.
+For each occurrence at byte boundary `p`, the latent table contains
+`k[p]`, `k[p+1]`, `k[p+2]`, `k[p+4]`, and `k[p+8]`. The JEPA values are
+`k[p+h] - k[p]`. A position contributes once, tagged with its longest exact
+suffix match, so nested horizons do not double-count the same occurrence.
 
 ## Causality contract
 
-A candidate at `p` is usable only if:
+A candidate is usable only if:
 
 `p + max(future_offsets) < before`
 
-The strict inequality means the complete stored latent trajectory is in the
-past of the query boundary. The index also uses the v3.79 exact suffix matcher,
-which applies the position cutoff after isolating the complete suffix interval.
+The candidate's entire stored latent trajectory must precede the query boundary.
+For online training, `before` is the current corpus byte coordinate. For
+validation/test against a training-only memory, `before` is the training
+corpus length: all indexed occurrences are training-only. The caller must not
+use validation/test latents to build the memory.
 
-For validation/test queries against a training-only memory, set `before` to
-the training corpus length: every stored record belongs to the training set.
-For online training queries, `before` must be the current training byte
-boundary, not the end of the corpus.
+## Why this also repairs transport coverage
 
-## Bank adapter
+A separate stride-sampled 16-byte index can report zero 12/16-byte coverage
+even when the complete 8-byte bucket contains such matches. The new verifier
+discovers from the full transport365 8-byte index and checks longer suffixes
+against raw bytes. Its 8/12/16 counts therefore describe actual verified
+occurrences, not the coverage of a second sparse index.
+
+The sidecar exposes those verified counts to the caller. The native byte
+transport law itself is not silently changed; the next step is to feed the
+verified deeper-tier evidence into its hierarchical posterior with disjoint
+evidence accounting, so a 12-byte subset is not counted again after its
+8-byte parent has already consumed it.
+
+## Native bank adapter
 
 `TransportJEPAAdapter` consumes retrieved transition tensors at a native bank
 pre-hook. Its scalar gain is exactly zero at initialization, so the model is
-bit-identical to its parent before training. The native AR loss is the only
-required training objective for this adapter. The adapter's gain and projection
-receive gradients through the ordinary bank computation; no forecast head or
-EMA target network exists.
+bit-identical to its parent before training. `install_bank_transition_hooks`
+attaches it to selected existing `core.banks` pre-hooks, captures the raw
+group tensor through the same core input-hook contract as `DelayedField`, and
+delegates causal retrieval to an explicit evidence-provider callback.
 
-The adapter is intentionally separate from the transport index. The index is
-immutable/read-only; the adapter is trainable. Retrieval confidence scales the
-bounded update, and an ablation sets confidence to zero.
-
-## Native integration seam
-
-`install_bank_transition_hooks` attaches the adapter to selected existing
-`core.banks` pre-hooks. It captures the raw group tensor using the same core
-input-hook contract as `DelayedField`, and delegates causal occurrence lookup
-to an explicit evidence-provider callback. The provider must return one
-transition trajectory and confidence per bank input position. This makes the
-injection point real and testable without silently assuming corpus offsets or
-stream state. The remaining production task is a stateful provider that maps
-byte histories and stream coordinates to `TransportJEPAIndex.retrieve` calls.
-Do not inject into the outer probability router: that would repeat the failed
-auxiliary/output-level approach.
+The provider returns one transition trajectory and confidence per bank input
+position. It must preserve the stream coordinate and causal cutoff. This is a
+real native-bank injection seam, not an outer probability router. The adapter
+is trained with native AR loss; there is no EMA target network or separate
+forecast head.
 
 ## Required experiment
 
-Use identical parent checkpoint, corpus hashes, offsets, seed, and exposure for:
+Use identical parent checkpoint, corpus hashes, offsets, seed, backend, and
+exposure for:
 
 1. native control;
-2. repaired transport only;
-3. transport-JEPA with adapter disabled;
-4. transport-JEPA with adapter enabled;
+2. exact-verified transport only;
+3. Transport-JEPA with adapter disabled;
+4. Transport-JEPA with adapter enabled;
 5. shuffled latent occurrence controls;
 6. transition sign/position corruption controls.
 
-Report native held-out BPB, clean/noise panels, generation validity, retrieval
-support/ESS, adapter gain/update RMS, and native-bank gradient norms. Promote
-only on a reproducible native AR improvement.
+Report native held-out BPB, clean/noise panels, generation validity, verified
+8/12/16-byte counts, retrieval ESS, adapter gain/update RMS, and native-bank
+gradient norms. Promote only on reproducible native AR improvement.
