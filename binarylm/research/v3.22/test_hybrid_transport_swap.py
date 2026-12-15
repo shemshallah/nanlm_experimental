@@ -4,7 +4,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from transport365 import BASE, Fusion, Integrated, Transport, DisjointTransportView
-from hybrid_transport_swap import install_disjoint_transport
+from hybrid_transport_swap import install_disjoint_transport, compare_transport_views
 
 
 class StubBase(nn.Module):
@@ -58,3 +58,40 @@ def test_repaired_swap_preserves_incumbent_fusion_contract_and_restore():
     assert integrated.transport is original_transport
     restored_lp, _ = integrated(x, None)
     assert torch.equal(legacy_lp, restored_lp)
+
+
+
+def test_paired_evaluator_runs_both_views_and_restores_legacy():
+    torch.set_num_threads(1)
+    raw = np.tile(np.frombuffer(b"paired transport views ", dtype=np.uint8), 128)
+    integrated = Integrated(StubBase(), Transport(raw), Fusion().eval()).eval()
+    legacy = integrated.transport
+    calls = []
+
+    def evaluate():
+        calls.append(type(integrated.transport).__name__)
+        return len(calls)
+
+    result = compare_transport_views(integrated, evaluate)
+    assert result == {"legacy": 1, "repaired": 2}
+    assert calls == ["Transport", "DisjointTransportView"]
+    assert integrated.transport is legacy
+
+
+def test_paired_evaluator_restores_legacy_after_failure():
+    raw = np.tile(np.frombuffer(b"paired transport views ", dtype=np.uint8), 128)
+    integrated = Integrated(StubBase(), Transport(raw), Fusion().eval()).eval()
+    legacy = integrated.transport
+
+    def fail():
+        if isinstance(integrated.transport, DisjointTransportView):
+            raise RuntimeError("candidate evaluation failed")
+        return "legacy"
+
+    try:
+        compare_transport_views(integrated, fail)
+    except RuntimeError as exc:
+        assert str(exc) == "candidate evaluation failed"
+    else:
+        raise AssertionError("expected candidate evaluation failure")
+    assert integrated.transport is legacy
