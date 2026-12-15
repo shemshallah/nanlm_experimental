@@ -471,6 +471,8 @@ class TransportJEPAEvidenceProvider:
         self.next_offsets = None
         self.offsets = None
         self.previous_raw_bits = None
+        self.last_transition_sequence = None
+        self.last_confidence_sequence = None
         self.training = False
 
     def begin_training_chunk(self, offsets: Sequence[int]) -> None:
@@ -630,6 +632,11 @@ class TransportJEPAEvidenceProvider:
         self.last_signatures = boundary_signatures
         if self.training:
             self.next_offsets = self.offsets + byte_steps
+        # Preserve a chronological byte-level view for the outer
+        # champion-arbitration sidecar. The native bank adapter below still
+        # receives the original phase-lane layout.
+        self.last_transition_sequence = transitions.copy()
+        self.last_confidence_sequence = confidence.copy()
         bit_transitions = np.repeat(transitions, 8, axis=1)
         bit_confidence = np.repeat(confidence, 8, axis=1)
         # Return to the native phase-lane layout expected by the bank hook.
