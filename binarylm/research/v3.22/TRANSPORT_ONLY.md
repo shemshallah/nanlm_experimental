@@ -78,6 +78,11 @@ Failing to supply the offset would allow future index occurrences into
 repaired retrieval. The `seed_history=True` option initializes the repaired
 causal context from the 64 bytes preceding the configured start offset.
 
+The controller also has a bounded second-order interaction path: 21 learned
+pair coefficients model which retrieval sources reinforce or cancel one
+another beyond a simple weighted mixture. Its interaction signal is exactly
+zero at initialization, preserving the incumbent prediction.
+
 The original `Transport365` law and learned Fusion remain untouched. The
 exact incumbent reproduction is **1.445703244768083 BPB**. The older pooled
 adapter with frozen Fusion scored **1.6940 BPB** (+0.2483 worse); that result
