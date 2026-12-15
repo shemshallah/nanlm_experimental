@@ -135,14 +135,19 @@ def main():
     p.add_argument("--eval-steps",type=int,default=64)
     p.add_argument("--save-every",type=int,default=1024)
     p.add_argument("--threads",type=int,default=4);p.add_argument("--episodic-curriculum",action="store_true")
+    p.add_argument("--transport-original",action="store_true",
+                   help="Use the legacy Transport.read retrieval law (noncausal full-index reference)")
     p.add_argument("--transport-repair",action="store_true")
     p.add_argument("--transport-jepa-memory")
+    p.add_argument("--transport-jepa-disable-adapter",action="store_true",
+                   help="Load/audit JEPA memory but do not install or train its native-bank adapter")
     p.add_argument("--transport-jepa-source-checkpoint")
     p.add_argument("--transport-jepa-cache")
     p.add_argument("--transport-jepa-bank-index",type=int,default=1)
     p.add_argument("--transport-jepa-max-candidates",type=int,default=1024)
     p.add_argument("--seed",type=int,default=34101)
     a=p.parse_args()
+    assert not(a.transport_original and a.transport_repair), "choose exactly one transport law"
     assert not(a.parent and a.resume)
     assert a.steps>0 and a.batch>0 and a.chunk>=64 and a.chunk%8==0 and a.save_every>0 and a.eval_steps>0 and a.start_byte>=0
     torch.set_num_threads(a.threads);torch.manual_seed(a.seed)
@@ -169,19 +174,26 @@ def main():
     # built from the exact parent checkpoint; only its bounded adapter trains.
     tj_adapter=None;tj_provider=None;tj_handles=[];tj_meta=None
     transport=None;transport_view=None;transport_fusion=None;transport_state=None
-    if a.transport_repair or a.transport_jepa_memory:
+    if a.transport_original or a.transport_repair or a.transport_jepa_memory:
         from transport365 import Transport,DisjointTransportView
         transport=Transport(stream.data,cache_dir=a.transport_jepa_cache,cache_key=th)
-    if a.transport_repair:
+    if a.transport_original or a.transport_repair:
         from transport_jepa import TransportByteFusion
-        transport_view=DisjointTransportView(transport)
+        transport_view=transport if a.transport_original else DisjointTransportView(transport)
         transport_fusion=TransportByteFusion().to(device)
         if payload is not None and "transport_byte_fusion" in payload:
             transport_fusion.load_state_dict(payload["transport_byte_fusion"],strict=True)
         elif a.resume:
-            raise ValueError("resume checkpoint lacks repaired transport fusion state")
-        meta["transport_repair"]=dict(index="transport365-8byte",law="disjoint-8-12-16",causal_state="past-only-independent-v2",raw_sha256=th)
+            raise ValueError("resume checkpoint lacks transport fusion state")
+        meta["transport_law"]="legacy-full-index-v1" if a.transport_original else "disjoint-8-12-16-past-only-v2"
+        meta["transport_original"]=bool(a.transport_original)
+        meta["transport_repair"]=bool(a.transport_repair)
+        meta["transport_raw_sha256"]=th
+    if a.transport_jepa_disable_adapter and not a.transport_jepa_memory:
+        raise ValueError("--transport-jepa-disable-adapter requires --transport-jepa-memory")
     if a.transport_jepa_memory:
+        if not a.transport_repair:
+            raise ValueError("Transport-JEPA memory requires --transport-repair")
         if not a.transport_jepa_source_checkpoint:
             raise ValueError("--transport-jepa-source-checkpoint is required with --transport-jepa-memory")
         from transport_jepa import (TransportJEPAAdapter,TransportJEPAIndex,
@@ -227,6 +239,7 @@ def main():
             bank_index=a.transport_jepa_bank_index,latent_dim=int(latent_table.shape[1]),
             bank_dim=bank_dim,max_candidates=a.transport_jepa_max_candidates,
             provider_state="phase-lane-relative1-causal-v2")
+        tj_meta["adapter_enabled"]=not a.transport_jepa_disable_adapter
         meta["transport_jepa"]=tj_meta
     elif a.transport_jepa_source_checkpoint:
         raise ValueError("source checkpoint supplied without a Transport-JEPA memory")
@@ -244,14 +257,15 @@ def main():
     assert delta<(.25 if a.precision=="bf16-linear" else .005),("precision parity",delta)
     # Test actual requested batch size and chunk length after transfer.
     _,batch_checks=verify(model,stream.block(0,device))
-    if tj_provider is not None:
+    if tj_provider is not None and not a.transport_jepa_disable_adapter:
         tj_handles=install_bank_transition_hooks(
             model.core,tj_adapter,tj_provider,bank_indices=(a.transport_jepa_bank_index,)
         )
     base_parameters=list(model.parameters())
     sidecar_parameters=[]
     if transport_fusion is not None:sidecar_parameters+=list(transport_fusion.parameters())
-    if tj_adapter is not None:sidecar_parameters+=list(tj_adapter.parameters())
+    if tj_adapter is not None and not a.transport_jepa_disable_adapter:
+        sidecar_parameters+=list(tj_adapter.parameters())
     trainable=base_parameters+sidecar_parameters
     opt=torch.optim.AdamW(base_parameters,lr=.0003,foreach=False)
     if payload is not None and a.parent and sidecar_parameters and "optimizer" in payload:
@@ -287,7 +301,8 @@ def main():
             state=move(state);torch.set_rng_state(payload["rng"])
             if device.type=="cuda":torch.cuda.set_rng_state_all(payload["cuda_rng"])
         del payload
-    if tj_provider is not None:tj_provider.begin_external(1)
+    if tj_provider is not None and not a.transport_jepa_disable_adapter:
+        tj_provider.begin_external(1)
     before=evaluate(model,valid,device,transport_view,transport_fusion)
     model.train();sync(device);start=time.monotonic();start_cursor=cursor
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
@@ -317,12 +332,15 @@ def main():
             tj_provider.begin_training_chunk(byte_offsets)
         n,state,e,k,_=model(b,state)
         if transport_view is not None and transport_fusion is not None:
-            # The transport state carries a byte clock across chunks; the
-            # fixed stream origin plus that clock is the strict past cutoff.
-            features,transport_state=transport_view.read(
-                b,transport_state,before=np.asarray(stream.offsets,dtype=np.int64),
-                seed_history=True
-            )
+            if a.transport_original:
+                # Preserve the legacy full-index law as a diagnostic reference;
+                # it can see later positions in the training corpus.
+                features,transport_state=transport_view.read(b,transport_state)
+            else:
+                features,transport_state=transport_view.read(
+                    b,transport_state,before=np.asarray(stream.offsets,dtype=np.int64),
+                    seed_history=True
+                )
             n,_=transport_fusion(n,features.to(device))
         nt=n.gather(-1,b[...,None]).mean()
         aux=e[1].gather(-1,b[:,None,:,None].expand(-1,e[1].shape[1],-1,-1)).mean()
