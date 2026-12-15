@@ -22,6 +22,7 @@ class MockChampion(nn.Module):
         super().__init__()
         self.fusion = nn.Linear(1, 1)
         self.transport = object()
+        self.names = tuple(BASE) + ("transport365",)
         self.base = MockBase()
         self.last_transport_features = None
         self.last_laws = {}
