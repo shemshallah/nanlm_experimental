@@ -298,6 +298,26 @@ def main():
     # Preserve the existing v3.74 learned fusion and v3.75 prequential
     # controller. Their calibration span is disjoint from both earlier fits.
     symbiotic_bits=torch.tensor(span(a.train,CAL_OFFSET+CAL_BITS//2,CAL_BITS//4),dtype=torch.long)[None]
+    champion_candidate=None;champion_calibration=None;champion_fusion_hash=fingerprint(fusion.state_dict())
+    if a.champion_residual_steps:
+        champion_residual=ChampionAnchoredResidual(
+            base_experts=len(BASE),jepa_dim=0,max_delta=a.champion_residual_max_delta
+        )
+        champion_candidate=ChampionAnchoredPredictor(
+            integrated,DisjointTransportView(transport),champion_residual
+        )
+        champion_rows=collect_champion_calibration(
+            champion_candidate,symbiotic_bits,a.chunk,lo
+        )
+        champion_calibration=fit_champion_residual(
+            champion_residual,
+            champion_rows["champion_logp"],champion_rows["base_logp"],
+            champion_rows["legacy_features"],champion_rows["repaired_features"],
+            champion_rows["targets"],steps=a.champion_residual_steps,
+            batch_size=2048,seed=37891,
+        )
+        assert fingerprint(fusion.state_dict())==champion_fusion_hash, "incumbent Transport365 Fusion changed"
+        print("CHAMPION_ANCHORED_RESIDUAL_FIT",json.dumps(champion_calibration),flush=True)
     symbiotic_rows=collect_symbiotic370(robust_model,symbiotic_bits,a.chunk)
     fusion370=fit_symbiotic(symbiotic_rows,steps=400)
     symbiotic370_model=SymbioticPredictor(robust_model,fusion370);symbiotic370_model.eval()
