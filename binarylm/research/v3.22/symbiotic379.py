@@ -186,10 +186,16 @@ class ShellSymbioticFusion(nn.Module):
 
 
 class ShellSymbioticPredictor(nn.Module):
-    """Add shell-resolved correction around the preserved symbiotic371 law."""
-    def __init__(self, base, fusion=None):
+    """Add shell arbitration above the highest available incumbent law."""
+    def __init__(self, base, fusion=None, anchor_mode=None):
         super().__init__()
+        available = set(getattr(base, "names", ()))
+        if anchor_mode is None:
+            anchor_mode = "symbiotic378" if "symbiotic378" in available else "symbiotic371"
+        if anchor_mode not in available or "transport365" not in available:
+            raise ValueError("v3.79 requires its anchor law and transport365")
         self.base = base
+        self.anchor_mode = str(anchor_mode)
         self.fusion = (fusion or ShellSymbioticFusion()).eval()
         self.names = tuple(base.names) + ("symbiotic379",)
         self.mode, self.generated = "symbiotic379", False
@@ -199,23 +205,23 @@ class ShellSymbioticPredictor(nn.Module):
     def forward(self, x, state=None):
         base_state, fusion_state = (None, None) if state is None else state
         self.base.generated = self.generated
-        self.base.mode = "symbiotic371"
+        # If v3.78 is present, anchor to its complete residual law rather than
+        # silently bypassing it for its v3.71 parent.
+        self.base.mode = self.anchor_mode
         _, next_base = self.base(x, base_state)
         laws = self.base.last_laws
+        if self.anchor_mode not in laws or "transport365" not in laws:
+            raise RuntimeError("v3.79 anchor/transport law missing from incumbent stack")
         legacy = _find_attr(self.base, "last_transport_features")
         repaired = _find_attr(self.base, "last_repaired_transport_features")
         if legacy is None or repaired is None:
             raise RuntimeError("v3.79 requires both legacy and repaired transport features")
-        outer_cap = torch.ones(x.shape[0], device=x.device)
-        router_state = base_state[-1] if isinstance(base_state, (tuple, list)) and base_state else None
-        scores = router_state.get("global") if isinstance(router_state, dict) else None
-        if scores is not None:
-            outer_cap = torch.softmax(torch.as_tensor(scores, device=x.device) /
-                                      max(float(self.base.temperature), 1e-6), -1)[:, 0]
+        # Source-specific prequential trust is maintained by this controller.
+        # Do not reinterpret a nested wrapper's final state as another router.
         fused, next_fusion, alpha, weights = self.fusion(
-            laws["symbiotic371"], laws["transport365"], legacy.to(x.device),
+            laws[self.anchor_mode], laws["transport365"], legacy.to(x.device),
             repaired.to(x.device), targets=x, state=fusion_state,
-            trusted=not self.generated, outer_cap=outer_cap, return_diagnostics=True)
+            trusted=not self.generated, outer_cap=None, return_diagnostics=True)
         self.last_laws = dict(laws)
         self.last_laws["symbiotic379"] = fused
         self.last_alpha, self.last_weights = alpha, weights
@@ -343,7 +349,7 @@ def collect_shell_calibration(model, bits, chunk):
         repaired = _find_attr(model.base, "last_repaired_transport_features")
         if legacy is None or repaired is None:
             raise RuntimeError("both transport feature families are required")
-        values = (laws["symbiotic371"], laws["transport365"],
+        values = (laws[model.anchor_mode], laws["transport365"],
                   legacy, repaired, block)
         for bucket, value in zip(rows, values):
             bucket.append(value.detach().cpu())
