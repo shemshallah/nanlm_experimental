@@ -197,6 +197,11 @@ def main():
             max_candidates=a.transport_jepa_max_candidates
         )
         tj_provider=TransportJEPAEvidenceProvider(tj_index,tj_adapter)
+        if a.resume:
+            provider_state=payload.get("transport_jepa_provider")
+            if provider_state is None:
+                raise ValueError("resume checkpoint lacks causal Transport-JEPA provider state")
+            tj_provider.load_state_dict(provider_state)
         tj_meta=dict(memory_sha256=sha(a.transport_jepa_memory),
             source_checkpoint_sha256=source_sha,raw_sha256=th,
             bank_index=a.transport_jepa_bank_index,latent_dim=int(latent_table.shape[1]),
@@ -271,6 +276,7 @@ def main():
                         transport_state=transport_state,
                         transport_byte_fusion=cpu(transport_fusion.state_dict()) if transport_fusion is not None else None,
                         transport_jepa_adapter=cpu(tj_adapter.state_dict()) if tj_adapter is not None else None,
+                        transport_jepa_provider=(tj_provider.state_dict() if tj_provider is not None else None),
                         metadata=meta,step=cursor,history=history,parent_bits=parent_bits,
                         rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state_all() if device.type=="cuda" else []),tmp)
         os.replace(tmp,path)
