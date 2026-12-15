@@ -7,6 +7,7 @@ No parallel sparse long-key index is built.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
@@ -115,6 +116,13 @@ class TransportJEPAIndex:
         self.temperature = float(temperature)
         self.latent_dim = int(self.latents.shape[1])
         self.max_future = max(self.future_offsets)
+        # Repeated contexts can share the exact suffix-verification work.
+        # Keep this LRU strictly bounded; large occurrence buckets use the
+        # ordinary rank-stratified path instead of being materialized.
+        self._verification_cache = OrderedDict()
+        self._verification_cache_bytes = 0
+        self._verification_cache_limit_bytes = 32 * 1024 * 1024
+        self._verification_cache_max_bucket = 8192
         self.latents.flags.writeable = False
 
     def _decode_latents(self, positions: np.ndarray) -> np.ndarray:
@@ -126,10 +134,10 @@ class TransportJEPAIndex:
     ) -> SuffixVerification:
         """Bounded rank-stratified discovery followed by exact 9..16-byte checks.
 
-        For common keys, only max_verify_candidates positions are checked.
-        The deterministic sample spans the complete chronological bucket;
-        every selected candidate is still verified byte-for-byte. This bounds
-        worst-case JEPA latency independently of corpus repetition frequency.
+        Small repeated-key buckets use a bounded LRU of exact suffix lengths.
+        The cache stores *all* per-key suffix labels, then applies the strict
+        causal cutoff and rank sample in the original order. Thus cache hits
+        return exactly the same candidates/counts as uncached retrieval.
         """
         context = np.asarray(context, dtype=np.uint8)
         if len(context) < 8:
@@ -142,41 +150,95 @@ class TransportJEPAIndex:
             key |= np.uint64(context[-1 - j]) << np.uint64(56 - 8 * j)
         left = int(np.searchsorted(self.transport.keys, key, side="left"))
         right = int(np.searchsorted(self.transport.keys, key, side="right"))
-        # The shared index stores each key bucket in chronological order.
-        # Binary-search the strict-past boundary before materializing candidates:
-        # scanning and boolean-filtering a large repetitive bucket for every
-        # byte query made the JEPA lane scale with *all* occurrences, including
-        # future ones. This is exactly equivalent to (position + 8) < before.
         bucket_positions = self.transport.pos[left:right]
-        eligible_count = int(np.searchsorted(
-            bucket_positions, before - 8, side="left"
-        ))
-        starts = np.asarray(bucket_positions[:eligible_count], dtype=np.int64)
-        ends = starts + 8
-        # Hard-bound work BEFORE touching corpus bytes. Rank-stratified sampling
-        # preserves the complete chronological span of the eligible bucket;
-        # exact suffix verification is then applied to every sampled occurrence.
-        # This is an explicitly approximate retrieval lane, never the immutable
-        # legacy champion lane.
+        bucket_size = right - left
+        max_extra = min(8, len(context) - 8)
+        cache_key = (min(len(context), 16), bytes(context[-16:]))
+        cached = self._verification_cache.get(cache_key)
+
+        if cached is not None:
+            self._verification_cache.move_to_end(cache_key)
+            all_starts, all_extra = cached
+            eligible_count = int(np.searchsorted(
+                all_starts, before - 8, side="left"
+            ))
+            starts = all_starts[:eligible_count]
+            extra = all_extra[:eligible_count]
+        elif (self._verification_cache_limit_bytes > 0
+              and bucket_size <= self._verification_cache_max_bucket):
+            # Compute exact suffix labels once for this context, before
+            # applying causality. The cache is only a memo of byte comparisons:
+            # every query still filters to strict-past candidates BEFORE
+            # rank-stratified sampling, so future matches cannot crowd out
+            # historical evidence.
+            all_starts = np.asarray(bucket_positions, dtype=np.int64).copy()
+            if len(all_starts) and max_extra:
+                steps = np.arange(max_extra, dtype=np.int64)
+                raw_at = np.maximum(all_starts[:, None] - 1 - steps[None, :], 0)
+                valid = all_starts[:, None] > steps[None, :]
+                matched = valid & (self.raw[raw_at] == context[-9 - steps][None, :])
+                mismatch = ~matched
+                has_mismatch = mismatch.any(axis=1)
+                first_mismatch = mismatch.argmax(axis=1)
+                all_extra = np.where(
+                    has_mismatch, first_mismatch, max_extra
+                ).astype(np.int16)
+            else:
+                all_extra = np.zeros(len(all_starts), dtype=np.int16)
+            cache_bytes = int(all_starts.nbytes + all_extra.nbytes)
+            if cache_bytes <= self._verification_cache_limit_bytes:
+                while (self._verification_cache
+                       and self._verification_cache_bytes + cache_bytes
+                       > self._verification_cache_limit_bytes):
+                    _, (old_starts, old_extra) = self._verification_cache.popitem(last=False)
+                    self._verification_cache_bytes -= int(
+                        old_starts.nbytes + old_extra.nbytes
+                    )
+                self._verification_cache[cache_key] = (all_starts, all_extra)
+                self._verification_cache_bytes += cache_bytes
+            eligible_count = int(np.searchsorted(
+                all_starts, before - 8, side="left"
+            ))
+            starts = all_starts[:eligible_count]
+            extra = all_extra[:eligible_count]
+        else:
+            # Large buckets retain a hard work bound: causal filtering first,
+            # rank-stratified sampling second, exact verification last.
+            eligible_count = int(np.searchsorted(
+                bucket_positions, before - 8, side="left"
+            ))
+            starts = np.asarray(bucket_positions[:eligible_count], dtype=np.int64)
+            if len(starts) > self.max_verify_candidates:
+                n = len(starts)
+                ranks = (
+                    np.arange(self.max_verify_candidates, dtype=np.int64) * n
+                ) // self.max_verify_candidates
+                starts = starts[ranks]
+            if len(starts) and max_extra:
+                steps = np.arange(max_extra, dtype=np.int64)
+                raw_at = np.maximum(starts[:, None] - 1 - steps[None, :], 0)
+                valid = starts[:, None] > steps[None, :]
+                matched = valid & (self.raw[raw_at] == context[-9 - steps][None, :])
+                mismatch = ~matched
+                has_mismatch = mismatch.any(axis=1)
+                first_mismatch = mismatch.argmax(axis=1)
+                extra = np.where(
+                    has_mismatch, first_mismatch, max_extra
+                ).astype(np.int16)
+            else:
+                extra = np.zeros(len(starts), dtype=np.int16)
+
+        # Preserve the original cap after causal filtering. On cache hits the
+        # exact suffix labels are already available; selecting the same ranks
+        # here makes the result bit-for-bit equivalent to uncached retrieval.
         if len(starts) > self.max_verify_candidates:
             n = len(starts)
-            ranks = (np.arange(self.max_verify_candidates, dtype=np.int64) * n) // self.max_verify_candidates
+            ranks = (
+                np.arange(self.max_verify_candidates, dtype=np.int64) * n
+            ) // self.max_verify_candidates
             starts = starts[ranks]
-            ends = ends[ranks]
-
-        max_extra = min(8, len(context) - 8)
-        if len(starts) and max_extra:
-            steps = np.arange(max_extra, dtype=np.int64)
-            raw_at = np.maximum(starts[:, None] - 1 - steps[None, :], 0)
-            valid = starts[:, None] > steps[None, :]
-            matched = valid & (self.raw[raw_at] == context[-9 - steps][None, :])
-            mismatch = ~matched
-            has_mismatch = mismatch.any(axis=1)
-            first_mismatch = mismatch.argmax(axis=1)
-            extra = np.where(has_mismatch, first_mismatch, max_extra).astype(np.int16)
-        else:
-            extra = np.zeros(len(starts), dtype=np.int16)
-
+            extra = extra[ranks]
+        ends = starts + 8
         counts = np.asarray([
             len(ends),
             int(np.count_nonzero(extra >= 4)),
