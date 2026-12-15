@@ -73,6 +73,25 @@ historical 1.446 result, then add:
 --champion-residual-max-delta 2.5
 ```
 
+To include full-corpus JEPA evidence, add a persistent memory path and build
+it from the exact incumbent trunk:
+
+```bash
+--champion-jepa-memory /path/to/transport365_jepa.npy \
+--build-champion-jepa-memory \
+--champion-jepa-chunk-bytes 4096
+```
+
+The runner writes the filtered training stream, an extracted native-trunk
+checkpoint, the int8 boundary-signature table, its metadata, and its frozen
+signature codec. On subsequent runs, omit the build flag and supply
+--champion-jepa-source-checkpoint pointing to the same extracted checkpoint.
+The runner verifies the raw-corpus hash, source-checkpoint hash, scale,
+bank index, latent shape, and codec dimensions before use. The 4096-byte
+default is a GPU throughput setting, not a demonstrated full-corpus runtime;
+measure actual throughput and peak memory before treating the build as
+operationally affordable.
+
 The default step count is zero, so existing runs are unchanged unless the
 candidate is explicitly enabled.
 
@@ -94,11 +113,12 @@ substitute for these panels.
 
 ## Next JEPA and native-bank stages
 
-The feature tap and hook installation seam are implemented in
-transport_champion.py; the end-to-end GPU runner still needs to accept the
-full-corpus JEPA memory artifact, validate its source checkpoint/corpus/codec
-hashes, install the zero-gain observation hook for residual calibration, and
-add a separate nonzero-gain native-bank specialist arm.
+The feature tap, hook installation, full-corpus memory build/load path,
+source/corpus/codec validation, fixed-cutoff JEPA calibration, and
+zero-gain observation hook are implemented. The native-bank adapter remains
+exactly disabled in the champion-preserving arm. A nonzero-gain native-bank
+specialist still needs its own separate comparison arm and must not be
+confused with the immutable Transport365 champion.
 
 Full-corpus memory construction must be accelerated and benchmarked with
 large sequential GPU batches and compact memory-mapped signatures. The
