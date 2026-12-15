@@ -86,6 +86,9 @@ class ChampionAnchoredResidual(nn.Module):
                 jepa_features=None, jepa_confidence=None, *, return_diagnostics=False):
         features = self.make_features(champion_logp, base_logp, legacy_features,
                                       repaired_features, jepa_features, jepa_confidence)
+        return self.forward_from_features(champion_logp, features, return_diagnostics=return_diagnostics)
+
+    def forward_from_features(self, champion_logp, features, *, return_diagnostics=False):
         anchor = _odds(champion_logp).detach()
         raw = self.controller(features).squeeze(-1)
         delta = self.max_delta * torch.tanh(raw)
@@ -208,3 +211,57 @@ def operator_check():
 
 if __name__ == "__main__":
     operator_check()
+
+
+
+def fit_residual(residual, champion_logp, base_logp, legacy_features,
+                 repaired_features, targets, jepa_features=None,
+                 jepa_confidence=None, *, steps=500, batch_size=2048,
+                 learning_rate=1e-3, seed=36592):
+    """Fit only the residual controller on a caller-reserved training split.
+
+    The caller is responsible for ensuring this split is disjoint from every
+    incumbent fusion/calibrator fit and from evaluation panels. The champion
+    and all evidence tensors are detached before optimization.
+    """
+    if targets.shape != champion_logp.shape[:2]:
+        raise ValueError("targets must match [B,T] calibration positions")
+    if steps < 1 or batch_size < 1 or learning_rate <= 0:
+        raise ValueError("invalid residual calibration controls")
+    with torch.no_grad():
+        features = residual.make_features(
+            champion_logp, base_logp, legacy_features, repaired_features,
+            jepa_features, jepa_confidence,
+        ).reshape(-1, residual.feature_dim).detach()
+        anchor = _odds(champion_logp).reshape(-1).detach()
+        labels = targets.reshape(-1).float().detach()
+    device = next(residual.parameters()).device
+    features, anchor, labels = features.to(device), anchor.to(device), labels.to(device)
+    optimizer = torch.optim.AdamW(residual.parameters(), lr=learning_rate, weight_decay=1e-3)
+    generator = torch.Generator(device="cpu").manual_seed(int(seed))
+    def loss_for(ids):
+        logits = anchor[ids] + residual.max_delta * torch.tanh(
+            residual.controller(features[ids]).squeeze(-1)
+        )
+        return F.binary_cross_entropy_with_logits(logits, labels[ids])
+    with torch.no_grad():
+        before = float(F.binary_cross_entropy_with_logits(anchor, labels) * (8.0 / torch.log(torch.tensor(2.0))))
+    n = labels.numel()
+    residual.train()
+    for _ in range(steps):
+        order = torch.randperm(n, generator=generator)
+        for ids_cpu in order.split(batch_size):
+            ids = ids_cpu.to(device)
+            loss = loss_for(ids)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(residual.parameters(), 1.0, error_if_nonfinite=True)
+            optimizer.step()
+    residual.eval()
+    with torch.no_grad():
+        corrected = anchor + residual.max_delta * torch.tanh(
+            residual.controller(features).squeeze(-1)
+        )
+        after = float(F.binary_cross_entropy_with_logits(corrected, labels) * (8.0 / torch.log(torch.tensor(2.0))))
+    return {"calibration_before_bpb": before, "calibration_after_bpb": after,
+            "positions": int(n), "steps": int(steps), "seed": int(seed)}
