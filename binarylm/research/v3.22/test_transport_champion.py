@@ -1,0 +1,89 @@
+import numpy as np
+import torch
+from torch import nn
+
+from transport365 import BASE, Transport, DisjointTransportView
+from transport_champion import (
+    ChampionAnchoredPredictor,
+    ChampionAnchoredResidual,
+    fit_residual,
+    operator_check,
+)
+
+
+class MockBase:
+    def __init__(self):
+        self.last_laws = {}
+
+
+class MockChampion(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fusion = nn.Linear(1, 1)
+        self.transport = object()
+        self.base = MockBase()
+        self.last_transport_features = None
+        self.last_laws = {}
+
+    def forward(self, x, state=None):
+        b, t = x.shape
+        p = torch.full((b, t), 0.61, dtype=torch.float32, device=x.device)
+        champion = torch.stack((torch.log1p(-p), torch.log(p)), -1)
+        laws = {}
+        for i, name in enumerate(BASE):
+            q = torch.full_like(p, 0.35 + 0.04 * i)
+            laws[name] = torch.stack((torch.log1p(-q), torch.log(q)), -1)
+        self.base.last_laws = laws
+        self.last_laws = dict(laws)
+        self.last_transport_features = torch.zeros(b, t, 3, 3)
+        self.last_transport_features[..., 0] = 0.2
+        self.last_transport_features[..., 1] = 0.1
+        self.last_transport_features[..., 2] = 0.3
+        return champion, state
+
+
+def test_zero_init_is_exact_and_gradients_are_isolated():
+    assert operator_check()
+
+
+def test_wrapper_preserves_champion_and_routes_residual_gradients():
+    torch.set_num_threads(1)
+    raw = np.tile(np.frombuffer(b"causal transport memory ", dtype=np.uint8), 32)
+    transport = Transport(raw)
+    repaired = DisjointTransportView(transport)
+    champion = MockChampion()
+    residual = ChampionAnchoredResidual(base_experts=len(BASE), jepa_dim=16)
+    model = ChampionAnchoredPredictor(champion, repaired, residual)
+    bits = torch.from_numpy(np.unpackbits(raw[:16])[None, :].copy()).long()
+
+    expected, _ = champion(bits, None)
+    actual, state = model(bits, None)
+    assert torch.equal(expected, actual), "initial sidecar must be an exact champion no-op"
+    assert state[1] is not None
+
+    loss = -actual[..., 1].mean()
+    loss.backward()
+    grads = [p.grad for p in residual.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(g).all() for g in grads)
+    assert any(g.norm() > 0 for g in grads)
+    assert all(p.grad is None for p in champion.parameters())
+
+
+def test_residual_fitting_changes_only_controller():
+    torch.manual_seed(36593)
+    b, t, e = 1, 128, len(BASE)
+    p = torch.rand(b, t, e, 2).clamp_min(0.1)
+    p = p / p.sum(-1, keepdim=True)
+    base = p.log()
+    champion = torch.logsumexp(base - torch.log(torch.tensor(float(e))), -2)
+    legacy = torch.randn(b, t, 3, 3)
+    repaired = torch.randn(b, t, 3, 3)
+    target = torch.randint(0, 2, (b, t))
+    residual = ChampionAnchoredResidual(base_experts=e, jepa_dim=0)
+    report = fit_residual(
+        residual, champion, base, legacy, repaired, target,
+        steps=2, batch_size=64, learning_rate=1e-2,
+    )
+    assert report["positions"] == b * t
+    assert torch.isfinite(torch.tensor(report["calibration_after_bpb"]))
+    assert any(p.grad is not None for p in residual.parameters())
