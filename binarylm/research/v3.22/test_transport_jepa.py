@@ -85,6 +85,9 @@ def test_provider_keeps_fixed_cutoff_across_calibration_chunks():
     assert np.array_equal(provider.next_offsets, np.asarray([cutoff]))
     assert provider.last_transition_sequence.shape == (1, 1, 4, 8)
     assert provider.last_confidence_sequence.shape == (1, 1)
+    assert provider.last_support_sequence.shape == (1, 1)
+    assert provider.last_ess_sequence.shape == (1, 1)
+    assert provider.last_horizon_counts_sequence.shape == (1, 1, 3)
     provider(1, bank_input, groups)
     assert np.array_equal(provider.next_offsets, np.asarray([cutoff]))
     assert provider.advance_offsets is False
