@@ -107,3 +107,43 @@ def test_shell_symbiotic_wrapper_consumes_both_feature_families_and_freezes_gene
     _, frozen = model(bits, state)
     assert torch.equal(state[1]["counts"], frozen[1]["counts"])
     assert torch.equal(state[1]["global"], frozen[1]["global"])
+
+
+def test_shell_symbiosis_preserves_v378_incumbent_anchor():
+    from torch import nn
+    from symbiotic379 import ShellSymbioticPredictor
+
+    class Incumbent378Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.names = ("symbiotic371", "transport365", "symbiotic378")
+            self.temperature = 0.025
+            self.mode = "symbiotic378"
+            self.generated = False
+            self.last_laws = {}
+            self.last_transport_features = None
+            self.last_repaired_transport_features = None
+
+        def forward(self, x, state=None):
+            odds = x.float() * 0.2 - 0.1
+            parent = torch.stack((F.logsigmoid(-odds), F.logsigmoid(odds)), -1)
+            anchor_odds = odds + 0.7
+            anchor = torch.stack((F.logsigmoid(-anchor_odds),
+                                  F.logsigmoid(anchor_odds)), -1)
+            self.last_laws = {
+                "symbiotic371": parent,
+                "transport365": parent,
+                "symbiotic378": anchor,
+            }
+            self.last_transport_features = torch.zeros(*x.shape, 3, 3)
+            self.last_repaired_transport_features = torch.ones(*x.shape, 3, 3)
+            return self.last_laws[self.mode], ()
+
+    torch.set_num_threads(1)
+    base = Incumbent378Stub()
+    model = ShellSymbioticPredictor(base)
+    assert model.anchor_mode == "symbiotic378"
+    bits = torch.randint(0, 2, (1, 64))
+    pred, _ = model(bits)
+    assert base.mode == "symbiotic378"
+    assert torch.allclose(pred, base.last_laws["symbiotic378"], atol=2e-6, rtol=0)
