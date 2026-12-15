@@ -391,7 +391,9 @@ class TransportJEPAAdapter(nn.Module):
         view = (1,) * (retrieved_transitions.ndim - 2) + (-1, 1)
         delta = (retrieved_transitions * weights.view(*view)).sum(-2)
         projected = torch.tanh(self.projection(delta))
-        rms = projected.square().mean(-1, keepdim=True).sqrt().clamp_min(1e-6)
+        # Add epsilon before sqrt: clamp-after-sqrt has an infinite derivative at exactly zero,
+        # which can produce 0*inf=NaN in the projection gradient for a null forecast.
+        rms = (projected.square().mean(-1, keepdim=True) + 1e-8).sqrt()
         bounded = projected / rms
         gain = self.max_gain * self.gain_logit.tanh()
         scale = gain * confidence.to(bank_input.dtype).clamp(0.0, 1.0).unsqueeze(-1)
