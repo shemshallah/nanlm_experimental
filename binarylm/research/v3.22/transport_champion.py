@@ -284,3 +284,40 @@ def fit_residual(residual, champion_logp, base_logp, legacy_features,
         after = float(F.binary_cross_entropy_with_logits(corrected, labels) * (8.0 / torch.log(torch.tensor(2.0))))
     return {"calibration_before_bpb": before, "calibration_after_bpb": after,
             "positions": int(n), "steps": int(steps), "seed": int(seed)}
+
+
+@torch.no_grad()
+def collect_calibration(predictor, bits, chunk, compressed_cutoff):
+    """Collect champion/repaired evidence from a reserved, excluded train span.
+
+    compressed_cutoff is the coordinate in the filtered Transport.raw index
+    immediately before the omitted calibration span. It remains fixed while
+    the calibration stream advances because the span itself is not indexed.
+    """
+    if bits.ndim != 2 or bits.shape[0] != 1 or chunk < 8 or chunk % 8:
+        raise ValueError("bits must be [1,T] and chunk must be byte-aligned")
+    predictor.eval()
+    predictor.begin_training_chunk([compressed_cutoff], advance_cutoff=False)
+    state = None
+    champions, bases, legacies, repaired, jepas, confidences = [], [], [], [], [], []
+    for block in bits.split(chunk, dim=1):
+        _, state = predictor(block, state)
+        champions.append(predictor.last_laws["transport365_champion"].detach())
+        base_laws = predictor.champion.base.last_laws
+        bases.append(torch.stack([base_laws[name] for name in BASE], dim=-2).detach())
+        legacies.append(predictor.champion.last_transport_features.detach())
+        repaired.append(predictor.last_repaired_features.detach())
+        if predictor.last_jepa_features is not None:
+            jepas.append(predictor.last_jepa_features.detach())
+            confidences.append(predictor.last_jepa_confidence.detach())
+    result = {
+        "champion_logp": torch.cat(champions, dim=1),
+        "base_logp": torch.cat(bases, dim=1),
+        "legacy_features": torch.cat(legacies, dim=1),
+        "repaired_features": torch.cat(repaired, dim=1),
+        "targets": bits.detach(),
+    }
+    if jepas:
+        result["jepa_features"] = torch.cat(jepas, dim=1)
+        result["jepa_confidence"] = torch.cat(confidences, dim=1)
+    return result
