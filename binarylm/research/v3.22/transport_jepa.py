@@ -281,19 +281,41 @@ class TransportJEPAIndex:
 class TransportJEPAAdapter(nn.Module):
     """Bounded transition-to-bank adapter; exact pass-through at initialization."""
 
-    def __init__(self, latent_dim: int, max_gain: float = 0.20):
+    def __init__(
+        self, latent_dim: int, bank_dim: int | None = None,
+        max_gain: float = 0.20, signature_seed: int = 38101,
+    ):
         super().__init__()
-        if latent_dim < 1 or not 0.0 < max_gain <= 1.0:
+        bank_dim = int(latent_dim if bank_dim is None else bank_dim)
+        if latent_dim < 1 or bank_dim < 1 or not 0.0 < max_gain <= 1.0:
             raise ValueError("invalid adapter dimensions or gain")
         self.latent_dim = int(latent_dim)
+        self.bank_dim = bank_dim
         self.max_gain = float(max_gain)
+        # Fixed low-rank query codec: the memory builder and live query use
+        # this exact frozen matrix. It avoids storing 1052-D bank states for
+        # every corpus byte; int8 signatures can be memory-mapped.
+        if bank_dim == latent_dim:
+            signature = torch.eye(latent_dim)
+        else:
+            generator = torch.Generator().manual_seed(int(signature_seed))
+            random = torch.randn(bank_dim, latent_dim, generator=generator)
+            signature = torch.linalg.qr(random, mode="reduced").Q.T.contiguous()
+        self.register_buffer("signature_weight", signature)
         self.horizon_logits = nn.Parameter(torch.zeros(len(DEFAULT_FUTURE_OFFSETS)))
-        self.projection = nn.Linear(latent_dim, latent_dim, bias=False)
+        self.projection = nn.Linear(latent_dim, bank_dim, bias=False)
         nn.init.orthogonal_(self.projection.weight)
         self.gain_logit = nn.Parameter(torch.zeros(()))
 
+    def query_signature(self, bank_input: torch.Tensor) -> torch.Tensor:
+        if bank_input.shape[-1] != self.bank_dim:
+            raise ValueError("bank input dimension does not match the frozen signature codec")
+        return torch.nn.functional.linear(
+            bank_input.float(), self.signature_weight.float()
+        )
+
     def forward(self, bank_input, retrieved_transitions, confidence):
-        if bank_input.shape != retrieved_transitions.shape[:-2] + (self.latent_dim,):
+        if bank_input.shape != retrieved_transitions.shape[:-2] + (self.bank_dim,):
             raise ValueError("bank input must match retrieved transition batch/time dimensions")
         if retrieved_transitions.shape[-2:] != (len(DEFAULT_FUTURE_OFFSETS), self.latent_dim):
             raise ValueError("retrieved transition shape mismatch")
