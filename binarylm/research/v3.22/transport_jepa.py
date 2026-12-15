@@ -559,8 +559,8 @@ def operator_check() -> None:
     )
     full_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
     full_provider.begin_training_chunk([100])
-    group_block = torch.from_numpy(raw[100:116].astype(np.int64))[None, :]
-    latent_block = torch.from_numpy(unit_latent[101:117].copy())[None, :, :]
+    group_block = torch.from_numpy(np.unpackbits(raw[100:116])[None, :].astype(np.int64))
+    latent_block = torch.from_numpy(unit_latent[101:117].copy())[None, :, :].repeat_interleave(8, dim=1)
     full_trans, full_conf = full_provider(1, latent_block, group_block)
     split_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
     split_provider.begin_training_chunk([100])
@@ -576,12 +576,12 @@ def operator_check() -> None:
     altered_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
     altered_provider.begin_training_chunk([100])
     altered_groups = group_block.clone()
-    altered_groups[:, 10:] ^= 1
+    altered_groups[:, 80:] ^= 1
     altered_trans, altered_conf = altered_provider(
         1, latent_block, altered_groups
     )
-    assert torch.equal(full_trans[:, :10], altered_trans[:, :10])
-    assert torch.equal(full_conf[:, :10], altered_conf[:, :10])
+    assert torch.equal(full_trans[:, :80], altered_trans[:, :80])
+    assert torch.equal(full_conf[:, :80], altered_conf[:, :80])
     assert float(full_conf.max()) > 0.0
 
     class TinyCore(nn.Module):
