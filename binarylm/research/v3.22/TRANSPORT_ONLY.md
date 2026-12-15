@@ -46,48 +46,48 @@ bash binarylm/research/v3.22/run_transport_only_arms.sh
 - Do not promote a transport checkpoint solely from a retrieval microbenchmark.
 
 
-## Incumbent hybrid integration (shape-compatible, not drop-in compatible)
+## Incumbent hybrid integration
 
-`HybridDisjointTransportView` preserves the legacy `[batch,time,3,3]`
-tensor shape and retains the legacy short/mid lanes. It replaces the long
-lane with a support-weighted pool of the three repaired shells. This is only
-a structural adapter: it does **not** preserve the learned feature
-distribution expected by the incumbent v3.65 `Fusion`.
+There are now two deliberately different adapters:
 
-The measured frozen-Fusion comparison confirms the mismatch:
+- `HybridDisjointTransportView` is a **diagnostic pooled adapter**. It replaces the long legacy lane with a weighted repaired-shell pool. Its tensor shape matches the old Fusion, but its feature distribution does not. It is not a drop-in replacement.
+- `HybridParallelDisjointTransportView` is the **production experiment path for v3.79**. It returns the original `Transport.read` tensor byte-for-byte and computes repaired shells alongside it. The original `Integrated.fusion` receives exactly its original input, so the incumbent `transport365` law remains unchanged.
 
-- Exact incumbent reproduction: **1.445703244768083 BPB**.
-- Repaired transport with frozen incumbent Fusion: **1.6940 BPB**.
-- Difference: **+0.2483 BPB**, worse.
+The parallel view exposes `last_legacy_features` and `last_repaired_features`; `Integrated` publishes both as `last_legacy_transport_features` and `last_repaired_transport_features`. It also publishes `last_transport_parallel_safe`. v3.79 refuses to run unless this safety flag is true and both feature families are present. It cannot silently consume the pooled diagnostic tensor.
 
-Therefore this adapter is useful for controlled diagnostics, not as a
-production drop-in. Do not describe equal tensor shape as semantic
-compatibility, and do not promote the frozen-Fusion swap.
-
-The additive v3.79 controller instead receives the original legacy features
-and the three repaired shell features separately. It can arbitrate the
-incumbent fused law, all three legacy lanes, and all three repaired shells.
-Its wrapper anchors to `symbiotic378` when that law is available, otherwise
-to `symbiotic371`, so it extends the highest available incumbent layer.
-Its new parameters require training-only calibration. The incumbent weights
-remain frozen; the controller has not yet demonstrated a hybrid BPB gain.
-
-The helper below performs a structural paired swap only after the actual
-incumbent `Integrated` object has been loaded. The caller must supply a
-verified panel evaluator and reset recurrent state for each invocation:
+Install the parallel sidecar only after the actual incumbent `Integrated` object has been constructed:
 
 ```python
-from hybrid_transport_swap import compare_transport_views
+from hybrid_transport_swap import install_parallel_disjoint_transport
+from symbiotic379 import ShellSymbioticPredictor
 
-def evaluate_incumbent_panels():
-    return run_verified_panels(offsets=(286324, 858848))
-
-paired = compare_transport_views(integrated, evaluate_incumbent_panels)
+# If calibration bytes overlap the indexed training corpus, set the exact
+# absolute raw-byte offset. The sidecar advances this byte clock across chunks.
+parallel = install_parallel_disjoint_transport(
+    integrated, before_start=calibration_start_byte, seed_history=True
+)
+incumbent_plus_sidecar = ShellSymbioticPredictor(symbiotic378)
 ```
 
-This helper restores the legacy transport even if evaluation fails. It does
-not load `consol366c.pt`, construct the incumbent runtime, or prove parity.
-The repository's current `gpu377.py` is tied to the v3.56 lineage and must
-not be used as a `consol366c.pt` loader; it also has no
-`--transport-parity` option. The actual consol366c runtime wiring and
-four-panel paired evaluation remain outstanding.
+If calibration bytes are completely disjoint from the transport index, leave
+`before_start=None`; all indexed bytes are then historical. If the stream
+overlaps the index, failing to supply its absolute byte offset would allow
+future index occurrences into repaired retrieval. The `seed_history=True`
+option initializes the repaired causal context from the 64 bytes preceding
+the configured start offset.
+
+The original `Transport365` law and learned Fusion remain untouched. The
+exact incumbent reproduction is **1.445703244768083 BPB**. The older pooled
+adapter with frozen Fusion scored **1.6940 BPB** (+0.2483 worse); that result
+is not a measure of the new parallel path.
+
+The paired helper for the pooled diagnostic remains available, but it is not
+the v3.79 integration path. Neither helper loads `consol366c.pt` or constructs
+the checkpoint runtime. The repository's `gpu377.py` is tied to the v3.56
+lineage and must not be used as a `consol366c.pt` loader. The verified
+consol366c runtime wiring and four-panel paired evaluation are still
+outstanding.
+
+v3.79 requires training-only calibration and must be compared with the
+incumbent on all four clean/noisy WikiText/dev panels and generation. No
+hybrid BPB gain has yet been demonstrated.
