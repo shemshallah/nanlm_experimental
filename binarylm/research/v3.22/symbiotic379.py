@@ -1,0 +1,242 @@
+"""v3.79: shell-resolved symbiotic transport arbitration.
+
+Extends the incumbent symbiotic371 law with four separately scored residual
+sources: legacy transport and repaired 8-11 / 12-15 / 16-byte shells.
+The controller is identity-preserving at initialization, causal, and bounded.
+"""
+from __future__ import annotations
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+SOURCES = 4
+SHELLS = 6  # three legacy lanes followed by three repaired disjoint shells
+FEATURES = 40
+
+
+def _odds(law):
+    return (law[..., 1] - law[..., 0]).float().clamp(-20.0, 20.0)
+
+
+def _find_attr(root, name):
+    seen, stack = set(), [root]
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
+        child = getattr(obj, "base", None)
+        if child is not None:
+            stack.append(child)
+    return None
+
+
+def make_features(base, transport, legacy, repaired, global_rel, local_rel, count):
+    b, t = _odds(base), _odds(transport)
+    if legacy.shape != (*b.shape, 3, 3) or repaired.shape != (*b.shape, 3, 3):
+        raise ValueError("legacy and repaired features must both be [B,T,3,3]")
+    retrieval = torch.cat((legacy.detach().float(), repaired.detach().float()), -2)
+    odds = retrieval[..., 0].clamp(-16, 16) / 8.0
+    support = torch.sigmoid(retrieval[..., 1].clamp(-12, 12))
+    mass = retrieval[..., 2].clamp(-12, 12) / 8.0
+    disagreement = odds.std(-1, unbiased=False, keepdim=True)
+    gr = global_rel[:, None].expand(-1, b.shape[1], -1, -1).flatten(-2)
+    lr = local_rel[:, None].expand(-1, b.shape[1], -1, -1).flatten(-2)
+    cf = (torch.log1p(count.clamp_min(0.0)) / 8.0)[:, None, None].expand(-1, b.shape[1], 1)
+    core = torch.stack((b / 8.0, t / 8.0, (t-b) / 8.0, (t-b).abs() / 8.0), -1)
+    return torch.cat((core, odds, support, mass, disagreement, gr, lr, cf), -1), retrieval
+
+
+class ResidualBlock(nn.Module):
+    def __init__(self, width):
+        super().__init__()
+        self.norm = nn.LayerNorm(width)
+        self.up = nn.Linear(width, width)
+        self.down = nn.Linear(width, width)
+        self.scale = nn.Parameter(torch.tensor(0.10))
+
+    def forward(self, x):
+        h = self.down(F.silu(self.up(self.norm(x))))
+        return x + self.scale * h
+
+
+class ShellSymbioticFusion(nn.Module):
+    """192-wide, three-block controller with per-source prequential trust."""
+    def __init__(self, width=192, fast_decay=0.80, slow_decay=0.98):
+        super().__init__()
+        if width < 64 or not 0 < fast_decay < slow_decay < 1:
+            raise ValueError("invalid controller configuration")
+        self.fast_decay, self.slow_decay = float(fast_decay), float(slow_decay)
+        self.input = nn.Sequential(nn.Linear(FEATURES, width), nn.SiLU())
+        self.blocks = nn.Sequential(ResidualBlock(width), ResidualBlock(width), ResidualBlock(width))
+        self.output = nn.Linear(width, SOURCES + 1)
+        nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    def initial_state(self, batch, device):
+        return {
+            "global": torch.zeros(batch, SOURCES, 2, device=device),
+            "context": torch.zeros(batch, 256, SOURCES, 2, device=device),
+            "counts": torch.zeros(batch, 256, device=device),
+            "code": torch.zeros(batch, device=device, dtype=torch.long),
+        }
+
+    def forward(self, base, transport, legacy, repaired, targets=None, state=None,
+                trusted=True, outer_cap=None, return_diagnostics=False):
+        if base.shape != transport.shape or base.ndim != 3 or base.shape[-1] != 2:
+            raise ValueError("base and transport must both be [B,T,2]")
+        bsz, steps = base.shape[:2]
+        if targets is not None and targets.shape != (bsz, steps):
+            raise ValueError("target shape mismatch")
+        if state is None:
+            state = self.initial_state(bsz, base.device)
+        gs = state["global"].to(base.device).clone()
+        cs = state["context"].to(base.device).clone()
+        counts = state["counts"].to(base.device).clone()
+        code = state["code"].to(base.device).clone()
+        if gs.shape != (bsz, SOURCES, 2) or cs.shape != (bsz, 256, SOURCES, 2):
+            raise ValueError("reliability state schema mismatch")
+        if outer_cap is None:
+            outer_cap = torch.ones(bsz, device=base.device)
+        batch_ids = torch.arange(bsz, device=base.device)
+        bo, to = _odds(base), _odds(transport)
+        # Candidate 0 is incumbent transport; candidates 1-3 are repaired shells.
+        repaired_odds = repaired[..., 0].float().clamp(-16, 16)
+        candidates = torch.cat((to.unsqueeze(-1), repaired_odds), -1)
+        outputs, all_alpha, all_weights = [], [], []
+        for i in range(steps):
+            slot = code
+            local = cs[batch_ids, slot]
+            local_count = counts[batch_ids, slot]
+            feat, _ = make_features(base[:, i:i+1], transport[:, i:i+1],
+                                    legacy[:, i:i+1], repaired[:, i:i+1],
+                                    gs, local, local_count)
+            h = self.blocks(self.input(feat[:, 0]))
+            raw = self.output(h)
+            trust_g = torch.sigmoid((0.65 * gs[..., 0] + 0.35 * gs[..., 1]) / 0.25)
+            trust_l = torch.sigmoid((0.65 * local[..., 0] + 0.35 * local[..., 1]) / 0.25)
+            confidence = local_count[:, None] / (local_count[:, None] + 4.0)
+            trust = trust_g * (0.5 + 0.5 * confidence * trust_l)
+            weights = torch.softmax(raw[:, :SOURCES], -1) * trust
+            weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-8)
+            alpha = (2.0 * (torch.sigmoid(raw[:, SOURCES]) - 0.5)).clamp(0.0, 1.0)
+            alpha = alpha * (weights * trust).sum(-1) * outer_cap.to(base.device)
+            delta = candidates[:, i] - bo[:, i, None]
+            logit = bo[:, i] + alpha * (weights * delta).sum(-1)
+            outputs.append(torch.stack((torch.zeros_like(logit), logit), -1).log_softmax(-1))
+            all_alpha.append(alpha)
+            all_weights.append(weights)
+            # Strictly prequential: current target updates reliability only
+            # after this position's prediction has been emitted.
+            if trusted and targets is not None:
+                y = targets[:, i].long()
+                base_lp = base[:, i].float().gather(-1, y[:, None]).squeeze(-1)
+                candidate_lp = torch.stack((
+                    transport[:, i].float().gather(-1, y[:, None]).squeeze(-1),
+                    *[torch.stack((F.logsigmoid(-candidates[:, i, j]),
+                                  F.logsigmoid(candidates[:, i, j])), -1)
+                      .gather(-1, y[:, None]).squeeze(-1) for j in range(1, SOURCES)]
+                ), -1)
+                improvement = (candidate_lp - base_lp[:, None]).clamp(-4.0, 4.0)
+                fast = self.fast_decay * gs[..., 0] + (1-self.fast_decay) * improvement
+                slow = self.slow_decay * gs[..., 1] + (1-self.slow_decay) * improvement
+                gs = torch.stack((fast, slow), -1)
+                local_fast = self.fast_decay * local[..., 0] + (1-self.fast_decay) * improvement
+                local_slow = self.slow_decay * local[..., 1] + (1-self.slow_decay) * improvement
+                cs[batch_ids, slot] = torch.stack((local_fast, local_slow), -1)
+                counts[batch_ids, slot] += 1.0
+                code = ((code << 1) | y) & 255
+        out = torch.stack(outputs, 1) if outputs else base.new_empty((bsz, 0, 2))
+        next_state = {"global": gs, "context": cs, "counts": counts, "code": code}
+        if return_diagnostics:
+            return out, next_state, torch.stack(all_alpha, 1), torch.stack(all_weights, 1)
+        return out, next_state
+
+
+class ShellSymbioticPredictor(nn.Module):
+    """Add shell-resolved correction around the preserved symbiotic371 law."""
+    def __init__(self, base, fusion=None):
+        super().__init__()
+        self.base = base
+        self.fusion = (fusion or ShellSymbioticFusion()).eval()
+        self.names = tuple(base.names) + ("symbiotic379",)
+        self.mode, self.generated = "symbiotic379", False
+        self.last_laws, self.last_alpha, self.last_weights = {}, None, None
+
+    @torch.no_grad()
+    def forward(self, x, state=None):
+        base_state, fusion_state = (None, None) if state is None else state
+        self.base.generated = self.generated
+        self.base.mode = "symbiotic371"
+        _, next_base = self.base(x, base_state)
+        laws = self.base.last_laws
+        legacy = _find_attr(self.base, "last_transport_features")
+        repaired = _find_attr(self.base, "last_repaired_transport_features")
+        if legacy is None or repaired is None:
+            raise RuntimeError("v3.79 requires both legacy and repaired transport features")
+        outer_cap = torch.ones(x.shape[0], device=x.device)
+        router_state = base_state[-1] if isinstance(base_state, (tuple, list)) and base_state else None
+        scores = router_state.get("global") if isinstance(router_state, dict) else None
+        if scores is not None:
+            outer_cap = torch.softmax(torch.as_tensor(scores, device=x.device) /
+                                      max(float(self.base.temperature), 1e-6), -1)[:, 0]
+        fused, next_fusion, alpha, weights = self.fusion(
+            laws["symbiotic371"], laws["transport365"], legacy.to(x.device),
+            repaired.to(x.device), targets=x, state=fusion_state,
+            trusted=not self.generated, outer_cap=outer_cap, return_diagnostics=True)
+        self.last_laws = dict(laws)
+        self.last_laws["symbiotic379"] = fused
+        self.last_alpha, self.last_weights = alpha, weights
+        return self.last_laws[self.mode], (next_base, next_fusion)
+
+
+def operator_check():
+    torch.manual_seed(37901)
+    b, t = 2, 97
+    base = torch.randn(b, t, 2).log_softmax(-1)
+    transport = torch.randn(b, t, 2).log_softmax(-1)
+    legacy = torch.randn(b, t, 3, 3)
+    repaired = torch.randn(b, t, 3, 3)
+    targets = torch.randint(0, 2, (b, t))
+    model = ShellSymbioticFusion()
+    out, state, alpha, weights = model(base, transport, legacy, repaired,
+                                       targets, return_diagnostics=True)
+    assert torch.equal(alpha, torch.zeros_like(alpha))
+    assert torch.allclose(out, base, atol=2e-6, rtol=0)
+    assert torch.isfinite(weights).all()
+    left, sl = model(base[:, :31], transport[:, :31], legacy[:, :31],
+                     repaired[:, :31], targets[:, :31])
+    right, sr = model(base[:, 31:], transport[:, 31:], legacy[:, 31:],
+                      repaired[:, 31:], targets[:, 31:], sl)
+    assert torch.equal(out, torch.cat((left, right), 1))
+    assert all(torch.equal(state[k], sr[k]) for k in state)
+    changed = targets.clone()
+    changed[:, 50:] ^= 1
+    other, _ = model(base, transport, legacy, repaired, changed)
+    assert torch.equal(out[:, :50], other[:, :50])
+    # Repaired shell features must influence the learned gate after it is opened.
+    with torch.no_grad():
+        model.output.bias[-1] = 1.0
+    a, _, _, wa = model(base, transport, legacy, repaired,
+                        targets, return_diagnostics=True)
+    altered = repaired.clone()
+    altered[..., 0] *= -1
+    z, _, _, wz = model(base, transport, legacy, altered,
+                        targets, return_diagnostics=True)
+    assert not torch.allclose(a, z) or not torch.allclose(wa, wz)
+    train = ShellSymbioticFusion().train()
+    pred, _, _, _ = train(base, transport, legacy, repaired, targets,
+                          return_diagnostics=True)
+    loss = F.nll_loss(pred.reshape(-1, 2), targets.reshape(-1))
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all()
+               for p in train.parameters())
+    print("SYMBIOTIC379_SHELL_FUSION_PREFLIGHT_PASS", flush=True)
+
+
+if __name__ == "__main__":
+    operator_check()
