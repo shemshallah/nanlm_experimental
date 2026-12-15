@@ -165,7 +165,12 @@ class ShellSymbioticFusion(nn.Module):
             # so the entire controller remains an exact identity at init.
             pair_delta = (delta[:, list(PAIR_I)] / 8.0) * (delta[:, list(PAIR_J)] / 8.0)
             pair_coeff = torch.tanh(raw[:, SOURCES + 1:SOURCES + 1 + len(PAIR_I)])
-            pair_signal = torch.tanh((pair_coeff * pair_delta).sum(-1) / len(PAIR_I))
+            pair_trust = (
+                trust[:, list(PAIR_I)] * trust[:, list(PAIR_J)]
+            ).clamp_min(0.0).sqrt()
+            pair_signal = torch.tanh(
+                (pair_coeff * pair_delta * pair_trust).sum(-1) / len(PAIR_I)
+            )
             interaction_gate = 0.5 * torch.sigmoid(raw[:, -1])
             interaction = interaction_gate * pair_signal
             logit = bo[:, i] + alpha * (weights * delta).sum(-1) + interaction
