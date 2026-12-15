@@ -166,8 +166,25 @@ class TransportJEPAIndex:
             selected.append(int(order[candidates[len(candidates) // 2]]))
         selected = np.asarray(selected, dtype=np.int64)
         if len(selected) > self.max_candidates:
-            keep = np.linspace(0, len(selected) - 1, self.max_candidates, dtype=np.int64)
-            selected = selected[keep]
+            # Allocate the finite budget deep-first so rare 16-byte matches
+            # cannot disappear behind a large population of shallow matches.
+            chosen = []
+            remaining = self.max_candidates
+            for mask in (
+                extra[selected] >= 8,
+                (extra[selected] >= 4) & (extra[selected] < 8),
+                extra[selected] < 4,
+            ):
+                ids = np.flatnonzero(mask)
+                if not len(ids) or remaining <= 0:
+                    continue
+                take = min(len(ids), remaining)
+                keep = ids if take == len(ids) else ids[
+                    np.linspace(0, len(ids) - 1, take, dtype=np.int64)
+                ]
+                chosen.extend(keep.tolist())
+                remaining -= len(keep)
+            selected = selected[np.asarray(chosen, dtype=np.int64)]
         return positions[selected], extra[selected]
 
     def byte_evidence(
