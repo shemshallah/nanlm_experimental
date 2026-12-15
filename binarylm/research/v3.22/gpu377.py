@@ -23,7 +23,7 @@ from symbiotic370 import SymbioticPredictor,collect_calibration as collect_symbi
 from symbiotic371 import RobustSymbioticPredictor,operator_check as symbiotic371_check
 from symbiotic377 import StatefulSymbioticPredictor,collect_calibration as collect_stateful,fit_stateful,operator_check as symbiotic_check
 from symbiotic378 import ResidualTransportPredictor,collect_residual_calibration,fit_residual,operator_check as residual_check
-from transport365 import Transport,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
+from transport365 import Transport,DisjointTransportView,Integrated,collect,fit as fit_transport,BASE,self_test as transport_check
 from large362 import Calibration,operator_check
 from evaluate349 import load_interface
 from evaluate358 import TRAIN,LENGTH,evidence_hash,load_span
@@ -185,6 +185,8 @@ def main():
     p.add_argument("--residual-steps",type=int,default=900)
     p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
     p.add_argument("--all-panels",action=argparse.BooleanOptionalAction,default=True)
+    p.add_argument("--transport-swap-parity",action="store_true",
+                   help="Evaluate legacy and repaired transport in the same frozen hybrid; no refit between arms")
     a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(37701)
     assert a.chunk>=64 and a.chunk%8==0 and LENGTH%a.chunk==0 and CAL_BITS%a.chunk==0 and a.eval_bits%a.chunk==0
     paths=[a.primes,a.delta62,a.delta63]
@@ -312,8 +314,46 @@ def main():
             calibration_bpb=calibration),a.adapted_out)
     panels=[("wiki_valid_clean",wiki,False,True)]
     if a.all_panels:panels += [("wiki_valid_noise",wiki,True,True),("dev_clean",dev,False,False),("dev_noise",dev,True,False)]
-    results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
-    results378={k:evaluate(model378,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
+    transport_swap_parity=None
+    if a.transport_swap_parity:
+        # Freeze every learned component first: trunk, dictionaries, both
+        # calibrators, original Transport365 Fusion, robust/contextual
+        # controllers, and both outer symbiotic fusions. Measure the incumbent
+        # with the original read path, then replace ONLY the retrieval view.
+        # No calibration, optimizer step, checkpoint mutation, or refit occurs
+        # between the two panel evaluations.
+        legacy_results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external)
+                        for k,data,noisy,external in panels}
+        legacy_results378={k:evaluate(model378,data,a.chunk,a.eval_bits,noisy,external)
+                           for k,data,noisy,external in panels}
+        integrated.transport=DisjointTransportView(transport)
+        repaired_results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external)
+                          for k,data,noisy,external in panels}
+        repaired_results378={k:evaluate(model378,data,a.chunk,a.eval_bits,noisy,external)
+                             for k,data,noisy,external in panels}
+        integrated.transport=transport
+        def panel_delta(before,after):
+            out={}
+            for panel in before:
+                names=before[panel]["metrics"]
+                out[panel]={name:float(after[panel]["metrics"][name]["bits_per_8bits"]-
+                                       names[name]["bits_per_8bits"])
+                            for name in names}
+            return out
+        transport_swap_parity=dict(
+            invariant="same hybrid weights/calibrators/dictionaries; only Integrated.transport.read changes",
+            refit_between_arms=False,
+            legacy_stateful377=legacy_results,
+            repaired_stateful377=repaired_results,
+            delta_bpb_stateful377=panel_delta(legacy_results,repaired_results),
+            legacy_residual378=legacy_results378,
+            repaired_residual378=repaired_results378,
+            delta_bpb_residual378=panel_delta(legacy_results378,repaired_results378))
+        results,results378=legacy_results,legacy_results378
+        print("TRANSPORT_SWAP_PARITY",json.dumps(transport_swap_parity),flush=True)
+    else:
+        results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
+        results378={k:evaluate(model378,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
     generation={}
     prompts=(("The meaning of ",34501),("There was a time when ",34502),("The history of ",34903),("In the beginning, ",34904),
              ("A man walked ",35605),("The world is ",35606),("One day, ",35607),("I would like ",35608))
@@ -330,7 +370,7 @@ def main():
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
     report=dict(version="3.78",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,fusion_stack="v3.74_symbiotic370 + v3.75_symbiotic371 + v3.77 comparator + v3.78 sym371-anchored residual transport",symbiotic370_calibration_bits=int(symbiotic_bits.numel()),stateful_calibration_bits=int(stateful_bits.numel()),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity={"stateful377":parity,"residual378":parity378},checks={"stateful377":checks,"residual378":checks378},
-        calibration_bpb=calibration,prime_hashes=prime_hashes,results={"stateful377":results,"residual378":results378},generation={"stateful377":generation,"residual378":generation378},
+        calibration_bpb=calibration,prime_hashes=prime_hashes,transport_swap_parity=transport_swap_parity,results={"stateful377":results,"residual378":results378},generation={"stateful377":generation,"residual378":generation378},
         residual_mean_alpha=float(model378.last_alpha.mean()) if model378.last_alpha is not None else None,residual_reliability={k:v.tolist() for k,v in model378.last_reliability.items()} if model378.last_reliability is not None else None,
         router_diagnostics=model.last_router,symbiotic_mean_weights=model.last_weights.mean(dim=(0,1)).tolist(),transport_experts=list(BASE),transport_cache_hit=transport.cache_hit,transport_cache=a.transport_cache,gpu=torch.cuda.get_device_name(0) if a.device=="cuda" else None,
         checkpoint_unchanged=True,seconds=time.monotonic()-start,peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
