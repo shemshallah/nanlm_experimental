@@ -77,21 +77,33 @@ int8/float16 storage with recorded dequantization scales; never expand the
 entire corpus into float32 RAM. The adapter is trained with native AR loss;
 there is no EMA target network or separate forecast head.
 
-## Required experiment
+## Required four-arm experiment
 
-Use identical parent checkpoint, corpus hashes, offsets, seed, backend, and
-exposure for:
+Use the exact same consol366c parent checkpoint, corpus hashes, stream
+offsets, seed, backend, and optimizer exposure for these four arms:
 
-1. native control;
-2. exact-verified transport only;
-3. Transport-JEPA with adapter disabled;
-4. Transport-JEPA with adapter enabled;
-5. shuffled latent occurrence controls;
-6. transition sign/position corruption controls.
+1. **Original transport** — legacy Transport.read law, retained as a
+   historical reference. It uses full-corpus transport statistics during
+   training and is therefore noncausal; report it, but never treat it as a
+   promotion-eligible result.
+2. **Repaired transport** — exact-verified disjoint 8/12/16-byte evidence,
+   past-only cutoff, no JEPA memory or bank adapter.
+3. **Repaired + JEPA, adapter disabled** — build and validate the same frozen
+   JEPA memory and index, but do not install the bank hook or train adapter
+   parameters. This is the zero-effect control for the JEPA branch.
+4. **Full repaired Transport-JEPA** — repaired transport fusion plus the
+   trainable bounded JEPA transition adapter at the native bank.
+
+The third arm should match repaired transport bit-for-bit; any difference is
+a bug in the disabled-path wiring. The full arm must first pass the native
+bank gradient and finite-gradient gates, then demonstrate lower native
+held-out BPB than repaired transport to justify the JEPA contribution.
 
 Report native held-out BPB, clean/noise panels, generation validity, verified
 8/12/16-byte counts, retrieval ESS, adapter gain/update RMS, and native-bank
-gradient norms. Promote only on reproducible native AR improvement.
+gradient norms. Keep shuffled-occurrence and transition-corruption tests as
+separate anti-shortcut diagnostics, not as substitutes for the four primary
+arms. Promote only on reproducible causal native AR improvement.
 
 ## Memory construction
 
@@ -221,22 +233,26 @@ CPU/device parity probes, so the reference check remains an unmodified native
 baseline. Training offsets are converted from the stream's byte offsets;
 validation uses only the frozen training memory and its own causal byte stream.
 
-Run four matched arms from the same parent and data:
-1. Native control: omit both `--transport-repair` and `--transport-jepa-memory`.
-2. Repaired transport: add only `--transport-repair`.
-3. Latent JEPA sidecar: add only `--transport-jepa-memory` and its source
-   checkpoint/hash arguments.
-4. Full symbiotic system: add both `--transport-repair` and
-   `--transport-jepa-memory`.
+Run the four required matched arms:
+1. Original transport: add --transport-original.
+2. Repaired transport: add --transport-repair.
+3. Repaired plus JEPA with adapter disabled: add --transport-repair,
+   --transport-jepa-memory, its source-checkpoint argument, and
+   --transport-jepa-disable-adapter.
+4. Full repaired Transport-JEPA: add --transport-repair and
+   --transport-jepa-memory with its source-checkpoint argument.
 
-The trainer applies the disjoint-shell byte posterior to native AR
-log-probabilities through a zero-initialized trainable fusion gate, while the
-JEPA sidecar modifies the selected native bank input. These two paths share
-one transport index when both are enabled. All arms must use identical
-parent, data, offsets, seed, batch, chunk and optimizer exposure. Reuse the
-same transport cache/index for every arm that needs it. No promotion is
-justified by auxiliary loss or adapter activity alone; native held-out BPB,
-clean/noise robustness and generation remain the acceptance gates.
+The original transport arm intentionally preserves the legacy full-index law
+and is noncausal during training; it is a historical diagnostic, not a
+promotion candidate. The disabled JEPA arm loads and validates the same memory
+but installs no bank hook and adds no adapter optimizer parameters. It should
+therefore be bit-identical to repaired transport. In the full arm, the
+disjoint-shell byte posterior fuses into native AR logits while the JEPA
+transition adapter modifies the selected native bank input. Both use one
+shared transport index. All arms must use identical parent, data, offsets,
+seed, batch, chunk and optimizer exposure. No promotion is justified by
+auxiliary loss or adapter activity alone; native held-out BPB, clean/noise
+robustness and generation remain the acceptance gates.
 
 ## One-command four-arm runner
 
