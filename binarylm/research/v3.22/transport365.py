@@ -309,6 +309,54 @@ class DisjointTransportView:
         return self.base.read_disjoint(x,state,before=before,seed_history=seed_history)
 
 
+class HybridDisjointTransportView:
+    """Compatibility view for the incumbent Transport365 Fusion contract.
+
+    Keep legacy short/mid evidence lanes byte-for-byte unchanged. Replace only
+    the legacy long lane with a support-weighted pool of repaired disjoint
+    8-11, 12-15, and 16-byte shells. The returned [B,T,3,3] feature tensor
+    retains the original Fusion input shape and lane roles.
+    """
+    def __init__(self, transport):
+        self.base = transport
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def read(self, x, state=None, before=None, seed_history=False):
+        if state is None:
+            legacy_state = repaired_state = None
+        else:
+            if not isinstance(state, (tuple, list)) or len(state) != 2:
+                raise ValueError("hybrid transport state must contain legacy and repaired states")
+            legacy_state, repaired_state = state
+
+        legacy, next_legacy = self.base.read(x, legacy_state)
+        repaired, next_repaired = self.base.read_disjoint(
+            x, repaired_state, before=before, seed_history=seed_history
+        )
+        # The repaired feature's support channel is log1p(count)/16.
+        support = torch.expm1((repaired[..., 1] * 16.0).clamp(0.0, 20.0))
+        total = support.sum(-1)
+        weights = support / total.unsqueeze(-1).clamp_min(1e-12)
+        pooled_odds = (weights * repaired[..., 0]).sum(-1)
+        has_repaired_evidence = total > 0.0
+
+        # Preserve the old short and mid lanes exactly. Only the long lane is
+        # replaced; when repaired evidence is absent, fall back to the exact
+        # legacy long lane so the incumbent remains a safe cold-start path.
+        features = legacy.clone()
+        features[..., 2, 0] = torch.where(
+            has_repaired_evidence, pooled_odds, legacy[..., 2, 0]
+        )
+        features[..., 2, 1] = torch.where(
+            has_repaired_evidence, torch.log1p(total) / 16.0, legacy[..., 2, 1]
+        )
+        # Lane 2 feature 2 is the normalized law mass and remains the legacy
+        # value (normally zero), preserving its original calibration meaning.
+        return features, (next_legacy, next_repaired)
+
+
 class Fusion(nn.Module):
     def __init__(self):
         super().__init__();self.net=nn.Sequential(nn.Linear(len(BASE)+9,64),nn.SiLU(),nn.Linear(64,64),nn.SiLU(),nn.Linear(64,len(BASE)+NEX+1))
