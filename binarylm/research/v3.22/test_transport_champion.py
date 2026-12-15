@@ -46,6 +46,10 @@ class MockChampion(nn.Module):
 
 def test_zero_init_is_exact_and_gradients_are_isolated():
     assert operator_check()
+    widened = ChampionAnchoredResidual(base_experts=len(BASE), jepa_dim=8)
+    assert widened.native_head[0].out_features == 128
+    assert widened.native_head[2].out_features == 128
+    assert widened.gate_net[0].out_features == 128
 
 
 def test_wrapper_preserves_champion_and_routes_residual_gradients():
