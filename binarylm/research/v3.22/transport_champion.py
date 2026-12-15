@@ -125,6 +125,7 @@ class ChampionAnchoredPredictor(nn.Module):
         self.residual = residual
         self.jepa_provider = jepa_provider
         self.mode = "transport_champion_symbiotic"
+        self.names = tuple(champion.names) + ("transport365_champion", self.mode)
         self.generated = False
         self.last_laws = {}
         self.last_diagnostics = None
@@ -133,14 +134,16 @@ class ChampionAnchoredPredictor(nn.Module):
         self.last_jepa_confidence = None
         self._stream_offsets = None
         self._freeze_cutoff = False
+        self._seed_history = False
 
-    def begin_training_chunk(self, byte_offsets, *, advance_cutoff=True):
+    def begin_training_chunk(self, byte_offsets, *, advance_cutoff=True, seed_history=False):
         import numpy as np
         offsets = np.asarray(byte_offsets, dtype=np.int64)
         if offsets.ndim != 1 or np.any(offsets < 0):
             raise ValueError("byte_offsets must be a nonnegative vector")
         self._stream_offsets = offsets.copy()
         self._freeze_cutoff = not bool(advance_cutoff)
+        self._seed_history = bool(seed_history)
 
     def forward(self, x, state=None):
         if state is None:
@@ -158,6 +161,8 @@ class ChampionAnchoredPredictor(nn.Module):
                 loader(jepa_state)
 
         # Preserve the original champion path exactly and keep it inference-only.
+        self.champion.mode = "transport365"
+        self.champion.generated = self.generated
         with torch.no_grad():
             champion_logp, next_champion_state = self.champion(x, champion_state)
             base_laws = self.champion.base.last_laws
@@ -174,7 +179,7 @@ class ChampionAnchoredPredictor(nn.Module):
             clocks = np.asarray([int(row[-1]) for row in repaired_state], dtype=np.int64)
             before = before - clocks
         repaired_features, next_repaired_state = self.repaired_transport.read(
-            x, repaired_state, before=before
+            x, repaired_state, before=before, seed_history=self._seed_history
         )
         repaired_features = repaired_features.to(device=champion_logp.device)
         self.last_repaired_features = repaired_features.detach()
@@ -304,7 +309,9 @@ def collect_calibration(predictor, bits, chunk, compressed_cutoff):
     if bits.ndim != 2 or bits.shape[0] != 1 or chunk < 8 or chunk % 8:
         raise ValueError("bits must be [1,T] and chunk must be byte-aligned")
     predictor.eval()
-    predictor.begin_training_chunk([compressed_cutoff], advance_cutoff=False)
+    predictor.begin_training_chunk(
+        [compressed_cutoff], advance_cutoff=False, seed_history=True
+    )
     state = None
     champions, bases, legacies, repaired, jepas, confidences = [], [], [], [], [], []
     for block in bits.split(chunk, dim=1):
