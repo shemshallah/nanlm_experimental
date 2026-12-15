@@ -237,3 +237,27 @@ parent, data, offsets, seed, batch, chunk and optimizer exposure. Reuse the
 same transport cache/index for every arm that needs it. No promotion is
 justified by auxiliary loss or adapter activity alone; native held-out BPB,
 clean/noise robustness and generation remain the acceptance gates.
+
+## One-command four-arm runner
+
+`run_transport_jepa_arms.sh` builds the frozen-parent memory once, reuses one
+transport cache, and runs the four matched arms sequentially on the same GPU.
+It intentionally requires the exact parent, seed and start-byte offset from
+the previous matched JEPA experiment rather than guessing them.
+
+```bash
+export TRAIN_RAW=/path/to/wiki.train.raw
+export VALID_RAW=/path/to/wiki.valid.raw
+export PARENT_CKPT=/path/to/consol366c_parent.pt
+export RUN_DIR=/path/to/transport_jepa_4arm
+export SEED=<exact_matched_seed>
+export START_BYTE=<exact_matched_start_byte>
+bash binarylm/research/v3.22/run_transport_jepa_arms.sh
+```
+
+Optional environment overrides include `STEPS`, `BATCH`, `CHUNK`,
+`EVAL_STEPS`, `DEVICE`, `PRECISION`, `BACKEND`, `BANK_INDEX`,
+`SIGNATURE_DIM`, and `MEMORY_CHUNK_BYTES`. Defaults are 4096 steps,
+batch 2, 256-bit chunks, FP32, reference backend and a 16-dimensional
+signature. The four arms are sequential because they share one GPU; the
+GitHub CPU preflight runs independently.
