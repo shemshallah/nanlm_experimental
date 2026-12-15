@@ -258,20 +258,30 @@ class Transport:
               for b,s in zip(x.detach().to("cpu").contiguous().numpy(),state)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
 
-    def read_disjoint(self,x,state=None,before=None):
+    def read_disjoint(self,x,state=None,before=None,seed_history=False):
         """Read repaired byte laws with a strict per-stream-position past cutoff.
 
         before gives the byte boundary at the start of each stream. A
         checkpointed byte clock advances it across calls/chunks. If omitted,
         all indexed corpus bytes are treated as historical (validation mode).
+        seed_history optionally initializes a new training stream from its
+        preceding 64 raw bytes; validation streams should leave it false.
         """
-        if state is None:
-            state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3),0) for _ in range(len(x)))
         if before is None:
             before=np.full(len(x),len(self.raw),dtype=np.int64)
         before=np.asarray(before,dtype=np.int64)
         if before.shape!=(len(x),) or np.any(before<0):
             raise ValueError("before must provide one nonnegative byte boundary per batch item")
+        if state is None:
+            initial=[]
+            for offset in before:
+                hist=np.zeros(64,np.uint8);used=0
+                if seed_history:
+                    end=min(int(offset),len(self.raw))
+                    seed=np.asarray(self.raw[max(0,end-64):end],dtype=np.uint8)
+                    used=len(seed);hist[:used]=seed
+                initial.append((hist,used,0,0,np.full((3,256),1/256.),np.zeros(3),0))
+            state=tuple(initial)
         rows=[scan_disjoint(b,self.raw,self.keys,self.pos,s,int(o))
               for b,s,o in zip(x.detach().to("cpu").contiguous().numpy(),state,before)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
@@ -282,8 +292,8 @@ class DisjointTransportView:
         self.base=transport
     def __getattr__(self,name):
         return getattr(self.base,name)
-    def read(self,x,state=None,before=None):
-        return self.base.read_disjoint(x,state,before=before)
+    def read(self,x,state=None,before=None,seed_history=False):
+        return self.base.read_disjoint(x,state,before=before,seed_history=seed_history)
 
 
 class Fusion(nn.Module):
