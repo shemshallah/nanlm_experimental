@@ -197,14 +197,19 @@ CPU/device parity probes, so the reference check remains an unmodified native
 baseline. Training offsets are converted from the stream's byte offsets;
 validation uses only the frozen training memory and its own causal byte stream.
 
-For matched ablations, run the same command without `--transport-repair` and
-the `--transport-jepa-*` memory arguments for the native control. Use only
-`--transport-repair` for the repaired transport-only arm; add both
-`--transport-repair` and `--transport-jepa-memory` for the full symbiotic
-arm. The trainer applies the disjoint-shell byte posterior to native AR
+Run four matched arms from the same parent and data:
+1. Native control: omit both `--transport-repair` and `--transport-jepa-memory`.
+2. Repaired transport: add only `--transport-repair`.
+3. Latent JEPA sidecar: add only `--transport-jepa-memory` and its source
+   checkpoint/hash arguments.
+4. Full symbiotic system: add both `--transport-repair` and
+   `--transport-jepa-memory`.
+
+The trainer applies the disjoint-shell byte posterior to native AR
 log-probabilities through a zero-initialized trainable fusion gate, while the
 JEPA sidecar modifies the selected native bank input. These two paths share
-one transport index. All arms must use identical cache/index,
-parent, data, offsets, seed, batch, chunk and optimizer exposure. No promotion
-is justified by auxiliary loss or adapter activity alone; native held-out BPB,
+one transport index when both are enabled. All arms must use identical
+parent, data, offsets, seed, batch, chunk and optimizer exposure. Reuse the
+same transport cache/index for every arm that needs it. No promotion is
+justified by auxiliary loss or adapter activity alone; native held-out BPB,
 clean/noise robustness and generation remain the acceptance gates.
