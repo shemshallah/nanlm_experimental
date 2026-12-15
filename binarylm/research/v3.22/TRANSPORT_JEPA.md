@@ -126,3 +126,28 @@ model = Integrated(existing_base, repaired, Fusion())
 This emits three progressive posteriors from mutually exclusive evidence
 shells. Compare it against the original `Transport` on identical clean/noise
 panels before allowing the sidecar to consume the repaired transport law.
+
+## Stateful evidence provider
+
+`TransportJEPAEvidenceProvider` implements the hook callback while keeping
+stream coordinates explicit. Before each training forward, call
+`begin_training_chunk(stream_offsets)`; it seeds the initial 16-byte context
+from the training corpus and advances the strict cutoff per byte. For
+validation/test, call `begin_external(batch_size)` once before the stream;
+all retrieved occurrences then come only from the frozen training memory.
+
+```python
+provider = TransportJEPAEvidenceProvider(memory, adapter)
+handles = install_bank_transition_hooks(
+    model.core, adapter, provider, bank_indices=(1,)
+)
+# before each training block:
+provider.begin_training_chunk(current_stream_offsets)
+logp, state, extra, latent, _ = model(bits, state)
+```
+
+The provider includes the current input byte in the context and uses its
+post-byte boundary as the query coordinate. It preserves its 16-byte history
+across contiguous chunks and reseeds only when a stream offset jumps. The
+operator test verifies chunk parity, nonzero historical retrieval, and
+future-byte prefix invariance.
