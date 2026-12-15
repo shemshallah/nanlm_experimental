@@ -122,3 +122,39 @@ def test_frozen_zero_gain_observer_is_exact_bank_identity():
     assert calls == [0]
     for handle in handles:
         handle.remove()
+
+def test_provider_advancing_absolute_origin_survives_chunks_and_resume():
+    import numpy as np
+    import torch
+    from transport365 import Transport
+    from transport_jepa import (
+        TransportJEPAAdapter, TransportJEPAEvidenceProvider,
+        TransportJEPAIndex,
+    )
+
+    torch.set_num_threads(1)
+    raw = np.tile(np.frombuffer(b"0123456789abcdef", dtype=np.uint8), 256)
+    latent = np.random.default_rng(36596).normal(
+        size=(len(raw) + 1, 8)
+    ).astype(np.float32)
+    latent /= np.maximum(np.linalg.norm(latent, axis=1, keepdims=True), 1e-8)
+    memory = TransportJEPAIndex(Transport(raw), latent, max_candidates=64,
+                                independence_gap=32)
+    adapter = TransportJEPAAdapter(8, bank_dim=8, signature_seed=36596)
+    provider = TransportJEPAEvidenceProvider(memory, adapter)
+    origin = 1024
+    provider.begin_training_chunk([origin], advance_offsets=True)
+    bank_input = torch.randn(8, 1, 8)
+    groups = torch.zeros(8, 1, dtype=torch.long)
+
+    provider(1, bank_input, groups)
+    assert np.array_equal(provider.offsets, np.asarray([origin + 1]))
+    assert np.array_equal(provider.next_offsets, np.asarray([origin + 1]))
+
+    state = provider.state_dict()
+    resumed = TransportJEPAEvidenceProvider(memory, adapter)
+    resumed.load_state_dict(state)
+    resumed(1, bank_input, groups)
+    assert np.array_equal(resumed.offsets, np.asarray([origin + 2]))
+    assert np.array_equal(resumed.next_offsets, np.asarray([origin + 2]))
+    assert resumed.last_transition_sequence.shape == (1, 1, 4, 8)
