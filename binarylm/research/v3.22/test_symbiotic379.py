@@ -252,3 +252,26 @@ def test_shell_calibration_requires_explicit_index_separation_or_offset():
         assert "before_start" in str(exc) and "disjoint" in str(exc)
     else:
         raise AssertionError("calibration accepted an unspecified index-overlap policy")
+
+
+def test_shell_symbiosis_learns_second_order_source_interactions():
+    torch.set_num_threads(1)
+    base_odds = torch.zeros((1, 12))
+    base = torch.stack((F.logsigmoid(-base_odds), F.logsigmoid(base_odds)), -1)
+    transport = base.clone()
+    legacy = torch.zeros((1, 12, 3, 3))
+    repaired = torch.zeros((1, 12, 3, 3))
+    legacy[..., 0] = torch.tensor([2.0, 3.0, 4.0])
+    repaired[..., 0] = torch.tensor([5.0, 6.0, 7.0])
+    legacy[..., 1] = repaired[..., 1] = 0.5
+    model = ShellSymbioticFusion()
+    with torch.no_grad():
+        model.output.bias[SOURCES] = -20.0  # disable first-order residual gate
+        model.output.bias[SOURCES + 1:SOURCES + 1 + len(PAIR_I)] = 0.75
+        model.output.bias[-1] = 0.0
+    first, _ = model(base, transport, legacy, repaired)
+    changed = repaired.clone()
+    changed[..., 0, 0] *= -1.0
+    second, _ = model(base, transport, legacy, changed)
+    assert model.last_interaction.abs().max() > 0
+    assert not torch.allclose(first, second)
