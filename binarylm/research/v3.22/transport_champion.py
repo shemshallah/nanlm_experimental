@@ -368,9 +368,10 @@ def fit_residual(residual, champion_logp, base_logp, legacy_features,
     if jepa_features is not None:
         report["jepa_feature_rms"] = float(jepa_features.detach().float().square().mean().sqrt())
         report["jepa_confidence_mean"] = float(jepa_confidence.detach().float().mean())
-    report["residual_delta_rms"] = float(
-        residual.delta_from_features(features).detach().square().mean().sqrt()
-    )
+    with torch.no_grad():
+        report["residual_delta_rms"] = float(
+            residual.delta_from_features(features).square().mean().sqrt()
+        )
     return report
 
 
