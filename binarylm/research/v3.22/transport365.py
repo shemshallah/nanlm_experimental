@@ -335,6 +335,9 @@ class HybridDisjointTransportView:
         repaired, next_repaired = self.base.read_disjoint(
             x, repaired_state, before=before, seed_history=seed_history
         )
+        # Expose all three repaired shells to the next symbiotic controller;
+        # never force them through the legacy single-lane pooling adapter.
+        self.last_repaired_features = repaired
         # The repaired feature's support channel is log1p(count)/16.
         support = torch.expm1((repaired[..., 1] * 16.0).clamp(0.0, 20.0))
         total = support.sum(-1)
