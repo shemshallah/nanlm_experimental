@@ -94,12 +94,11 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
 
 @njit(cache=True)
 def retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used):
-    """Exact 8-byte discovery followed by mutually exclusive 8/12/16 shells.
+    """Exact 8-byte discovery, disjoint suffix shells, independent neighborhoods.
 
-    Every exact 8-byte occurrence is inspected and assigned to exactly one
-    shell: 8..11 bytes, 12..15 bytes, or >=16 bytes of suffix agreement.
-    This prevents the nested 12/16 subsets from being counted again after
-    their 8-byte parent evidence has already been consumed.
+    Each 4096-byte temporal bucket contributes at most one occurrence, chosen
+    by its longest verified suffix. This keeps repeated/overlapping windows
+    from masquerading as independent evidence.
     """
     parent=zero.copy()
     if used>=1:
@@ -119,6 +118,9 @@ def retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used):
         key|=np.uint64(hist[used-1-j])<<np.uint64(56-8*j)
     lo,hi=interval(keys,key,8)
     counts=np.zeros((3,256),np.float64)
+    current_bucket=-1
+    best_tier=-1
+    best_byte=0
     for j in range(hi-lo):
         at=int(pos[lo+j])+8
         extra=0
@@ -130,7 +132,18 @@ def retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used):
             tier=2
         elif extra>=4:
             tier=1
-        counts[tier,raw[at]]+=1.0
+        bucket=at//4096
+        if bucket!=current_bucket:
+            if best_tier>=0:
+                counts[best_tier,best_byte]+=1.0
+            current_bucket=bucket
+            best_tier=tier
+            best_byte=raw[at]
+        elif tier>best_tier:
+            best_tier=tier
+            best_byte=raw[at]
+    if best_tier>=0:
+        counts[best_tier,best_byte]+=1.0
     for tier in range(3):
         total=counts[tier].sum()
         support[tier]=total
