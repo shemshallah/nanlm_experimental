@@ -60,8 +60,13 @@ delegates causal retrieval to an explicit evidence-provider callback.
 The provider returns one transition trajectory and confidence per bank input
 position. It must preserve the stream coordinate and causal cutoff. This is a
 real native-bank injection seam, not an outer probability router. The adapter
-is trained with native AR loss; there is no EMA target network or separate
-forecast head.
+uses a frozen low-rank signature codec (e.g. 16 dimensions) to keep the
+per-byte memory bounded, then projects retrieved transitions back to the
+native bank width. Build and query memory with the exact same
+`adapter.signature_weight`. Keep the signature table memory-mapped and use
+int8/float16 storage with recorded dequantization scales; never expand the
+entire corpus into float32 RAM. The adapter is trained with native AR loss;
+there is no EMA target network or separate forecast head.
 
 ## Required experiment
 
