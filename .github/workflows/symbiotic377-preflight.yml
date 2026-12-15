@@ -45,7 +45,11 @@ jobs:
       - name: Verify native trainer curriculum schedule
         env:
           PYTHONPATH: binarylm/research/v3.22
-        run: python -c "from train342_native import curriculum_self_test; curriculum_self_test()"
+        run: python -c "from train342_native import curriculum_self_test; curriculum_self_test(); import train342_native"
+      - name: Verify native trainer exposes optional Transport-JEPA CLI
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python binarylm/research/v3.22/train342_native.py --help
       - name: Verify preserved v3.74 and v3.75 symbiotic layers
         env:
           PYTHONPATH: binarylm/research/v3.22
