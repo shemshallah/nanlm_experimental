@@ -278,6 +278,43 @@ class TransportJEPAIndex:
         )
 
 
+class TransportByteFusion(nn.Module):
+    """Bounded native-logit fusion over the repaired disjoint transport laws.
+
+    The three transport shells are the 8..11, 12..15 and 16+ byte evidence
+    tiers. Exact zero gain is the native model. Native AR loss learns whether
+    and how strongly to trust the retrieved byte law.
+    """
+
+    def __init__(self, max_gain: float = 0.25):
+        super().__init__()
+        if not 0.0 < max_gain <= 1.0:
+            raise ValueError("max_gain must be in (0,1]")
+        self.max_gain = float(max_gain)
+        self.shell_logits = nn.Parameter(torch.zeros(3))
+        self.gain_logit = nn.Parameter(torch.zeros(()))
+
+    def forward(self, native_logp: torch.Tensor, transport_features: torch.Tensor):
+        if native_logp.shape[-1] != 2 or transport_features.shape != native_logp.shape[:-1] + (3, 3):
+            raise ValueError("expected native [B,T,2] and transport [B,T,3,3]")
+        native_logit = native_logp[..., 1] - native_logp[..., 0]
+        retrieved_logits = transport_features[..., 0]
+        support = torch.expm1((transport_features[..., 1] * 16.0).clamp(0.0, 20.0))
+        weights = torch.softmax(
+            self.shell_logits.view(*([1] * (support.ndim - 1)), 3)
+            + torch.log1p(support), dim=-1
+        )
+        retrieved = (weights * retrieved_logits).sum(-1)
+        confidence = 1.0 - torch.exp(-support.sum(-1) / 4.0)
+        gain = self.max_gain * self.gain_logit.tanh()
+        corrected = native_logit + gain * confidence * torch.tanh(retrieved - native_logit)
+        return torch.stack((F.logsigmoid(-corrected), F.logsigmoid(corrected)), -1), {
+            "gain": gain.detach(),
+            "mean_confidence": confidence.detach().mean(),
+            "shell_weights": weights.detach().mean(tuple(range(weights.ndim - 1))),
+        }
+
+
 class TransportJEPAAdapter(nn.Module):
     """Bounded transition-to-bank adapter; exact pass-through at initialization."""
 
@@ -531,6 +568,20 @@ def operator_check() -> None:
     )
     assert compact_evidence.support > 0
     assert np.isfinite(compact_evidence.transitions).all()
+
+    byte_fusion = TransportByteFusion()
+    native_logp = torch.log_softmax(torch.randn(2, 5, 2), -1)
+    transport_features = torch.randn(2, 5, 3, 3)
+    transport_features[..., 1] = 0.2
+    identity_logp, _ = byte_fusion(native_logp, transport_features)
+    assert torch.equal(identity_logp, native_logp)
+    with torch.no_grad():
+        byte_fusion.gain_logit.fill_(0.2)
+    fused_logp, fusion_diag = byte_fusion(native_logp, transport_features)
+    (-fused_logp[..., 1].mean()).backward()
+    assert byte_fusion.gain_logit.grad is not None
+    assert torch.isfinite(byte_fusion.gain_logit.grad)
+    assert float(fusion_diag["mean_confidence"]) > 0.0
 
     adapter = TransportJEPAAdapter(8)
     bank = torch.randn(2, 5, 8, requires_grad=True)
