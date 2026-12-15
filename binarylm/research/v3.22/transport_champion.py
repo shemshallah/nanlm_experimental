@@ -41,7 +41,7 @@ class ChampionAnchoredResidual(nn.Module):
     Every specialist starts at exact zero, so the entire system is an exact
     identity at initialization.
     """
-    def __init__(self, *, base_experts=len(BASE), jepa_dim=64, hidden=64, max_delta=2.5):
+    def __init__(self, *, base_experts=len(BASE), jepa_dim=64, hidden=128, max_delta=2.5):
         super().__init__()
         if base_experts < 1 or jepa_dim < 0 or hidden < 8 or max_delta <= 0:
             raise ValueError("invalid champion residual dimensions")
@@ -52,7 +52,11 @@ class ChampionAnchoredResidual(nn.Module):
         self.num_experts = 4 if self.jepa_dim else 3
 
         def head(width):
-            module = nn.Sequential(nn.Linear(width, hidden), nn.SiLU(), nn.Linear(hidden, 1))
+            module = nn.Sequential(
+                nn.Linear(width, hidden), nn.SiLU(),
+                nn.Linear(hidden, hidden), nn.SiLU(),
+                nn.Linear(hidden, 1),
+            )
             nn.init.zeros_(module[-1].weight)
             nn.init.zeros_(module[-1].bias)
             return module
@@ -63,6 +67,7 @@ class ChampionAnchoredResidual(nn.Module):
         self.cross_head = head(self.feature_dim)
         self.gate_net = nn.Sequential(
             nn.Linear(self.feature_dim, hidden), nn.SiLU(),
+            nn.Linear(hidden, hidden), nn.SiLU(),
             nn.Linear(hidden, self.num_experts),
         )
         nn.init.zeros_(self.gate_net[-1].weight)
