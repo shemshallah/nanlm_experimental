@@ -240,3 +240,60 @@ def operator_check():
 
 if __name__ == "__main__":
     operator_check()
+
+
+def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
+                     unroll=128, warmup=256):
+    """Fit only the new arbitration controller on causal training-only rows.
+
+    rows = (symbiotic371, transport365, legacy_features,
+            repaired_shell_features, targets). Validation/test rows must never
+    be supplied. Warmup reconstructs the recurrent reliability state without
+    gradients before each truncated-BPTT update.
+    """
+    base, transport, legacy, repaired, targets = rows
+    if base.shape != transport.shape or base.shape[:2] != targets.shape:
+        raise ValueError("calibration law/target shapes disagree")
+    expected = (*targets.shape, 3, 3)
+    if legacy.shape != expected or repaired.shape != expected:
+        raise ValueError("calibration retrieval shape mismatch")
+    if base.shape[0] != 1 or base.shape[1] <= unroll:
+        raise ValueError("need one contiguous training-only calibration sequence")
+    if steps <= 0 or unroll <= 0 or warmup < 0:
+        raise ValueError("invalid optimization schedule")
+    torch.manual_seed(seed)
+    model = ShellSymbioticFusion().train()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    generator = torch.Generator().manual_seed(seed + 1)
+    total = base.shape[1]
+    for _ in range(steps):
+        start = int(torch.randint(0, total-unroll, (1,), generator=generator))
+        warm_start = max(0, start-warmup)
+        state = None
+        if start > warm_start:
+            with torch.no_grad():
+                _, state = model(base[:, warm_start:start],
+                                 transport[:, warm_start:start],
+                                 legacy[:, warm_start:start],
+                                 repaired[:, warm_start:start],
+                                 targets[:, warm_start:start], state)
+        pred, _, alpha, weights = model(
+            base[:, start:start+unroll],
+            transport[:, start:start+unroll],
+            legacy[:, start:start+unroll],
+            repaired[:, start:start+unroll],
+            targets[:, start:start+unroll], state,
+            return_diagnostics=True)
+        y = targets[:, start:start+unroll].long()
+        nll = F.nll_loss(pred.reshape(-1, 2), y.reshape(-1))
+        sparse = alpha.square().mean()
+        smooth = (alpha[:, 1:] - alpha[:, :-1]).abs().mean() if unroll > 1 else alpha.new_zeros(())
+        balance = (weights.mean((0, 1)) - 0.25).square().mean()
+        loss = nll + 0.001 * sparse + 0.001 * smooth + 0.0001 * balance
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0,
+                                       error_if_nonfinite=True)
+        optimizer.step()
+    model.eval().requires_grad_(False)
+    return model
