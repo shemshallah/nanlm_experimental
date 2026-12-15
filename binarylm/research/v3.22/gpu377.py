@@ -365,10 +365,18 @@ def main():
     if a.all_panels:panels += [("wiki_valid_noise",wiki,True,True),("dev_clean",dev,False,False),("dev_noise",dev,True,False)]
     results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
     results378={k:evaluate(model378,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
+    champion_results={}
+    if champion_candidate is not None:
+        champion_results={k:evaluate(champion_candidate,data,a.chunk,a.eval_bits,noisy,external)
+                          for k,data,noisy,external in panels}
+        for panel in champion_results:
+            incumbent=results[panel]["metrics"]["transport365"]["bits_per_8bits"]
+            anchored=champion_results[panel]["metrics"]["transport365_champion"]["bits_per_8bits"]
+            assert abs(incumbent-anchored)<5e-5,("champion law changed in residual wrapper",panel,incumbent,anchored)
     generation={}
     prompts=(("The meaning of ",34501),("There was a time when ",34502),("The history of ",34903),("In the beginning, ",34904),
              ("A man walked ",35605),("The world is ",35606),("One day, ",35607),("I would like ",35608))
-    generation378={}
+    generation378={};champion_generation={}
     if a.samples:
         for mode in ("native","calibrated_small","calibrated_large","contextual3","transport365","robust367","symbiotic370","symbiotic371","symbiotic377"):
             model.mode=mode;generation[mode]=[sample(model,prompt,seed) for prompt,seed in prompts[:a.samples]]
@@ -376,10 +384,18 @@ def main():
         model378.mode="symbiotic378"
         generation378["symbiotic378"]=[sample(model378,prompt,seed) for prompt,seed in prompts[:a.samples]]
         print("GENERATION","symbiotic378",json.dumps(generation378["symbiotic378"]),flush=True)
+        if champion_candidate is not None:
+            champion_generation["transport_champion_symbiotic"]=[
+                sample_champion_residual(champion_candidate,prompt,seed)
+                for prompt,seed in prompts[:a.samples]
+            ]
+            print("GENERATION","transport_champion_symbiotic",
+                  json.dumps(champion_generation["transport_champion_symbiotic"]),flush=True)
     assert fingerprint(trunk.state_dict())==original
     assert tuple(evidence_hash(v) for v in primes)==prime_hashes
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
-    report=dict(version="3.78",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,fusion_stack="v3.74_symbiotic370 + v3.75_symbiotic371 + v3.77 comparator + v3.78 sym371-anchored residual transport",symbiotic370_calibration_bits=int(symbiotic_bits.numel()),stateful_calibration_bits=int(stateful_bits.numel()),
+    report=dict(version="3.78",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,fusion_stack="v3.74_symbiotic370 + v3.75_symbiotic371 + v3.77 comparator + v3.78 sym371-anchored residual transport + optional champion-anchored Transport365 residual",symbiotic370_calibration_bits=int(symbiotic_bits.numel()),stateful_calibration_bits=int(stateful_bits.numel()),
+        champion_residual=dict(enabled=champion_candidate is not None,steps=a.champion_residual_steps,max_delta=a.champion_residual_max_delta,calibration=champion_calibration,results=champion_results,generation=champion_generation),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity={"stateful377":parity,"residual378":parity378},checks={"stateful377":checks,"residual378":checks378},
         calibration_bpb=calibration,prime_hashes=prime_hashes,results={"stateful377":results,"residual378":results378},generation={"stateful377":generation,"residual378":generation378},
         residual_mean_alpha=float(model378.last_alpha.mean()) if model378.last_alpha is not None else None,residual_reliability={k:v.tolist() for k,v in model378.last_reliability.items()} if model378.last_reliability is not None else None,
