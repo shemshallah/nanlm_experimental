@@ -16,10 +16,19 @@ def sha(path):
 
 def cpu(x):
     if torch.is_tensor(x):return x.detach().cpu()
+    if isinstance(x,np.ndarray):return torch.from_numpy(x.copy())
     if isinstance(x,dict):return {k:cpu(v) for k,v in x.items()}
     if isinstance(x,tuple):return tuple(cpu(v) for v in x)
     if isinstance(x,list):return [cpu(v) for v in x]
     return x
+
+def numpy_state(x):
+    if torch.is_tensor(x):return x.detach().cpu().numpy().copy()
+    if isinstance(x,dict):return {k:numpy_state(v) for k,v in x.items()}
+    if isinstance(x,tuple):return tuple(numpy_state(v) for v in x)
+    if isinstance(x,list):return [numpy_state(v) for v in x]
+    return x
+
 
 def dense_bf16(model):
     # Precision islands: only nn.Linear operations use autocast. All
@@ -253,8 +262,9 @@ def main():
             assert pm==meta
             state=payload["state"];cursor=payload["step"];history=payload["history"]
             if transport_fusion is not None:
-                transport_state=payload.get("transport_state")
-                if transport_state is None:raise ValueError("resume checkpoint lacks repaired transport state")
+                saved_transport_state=payload.get("transport_state")
+                if saved_transport_state is None:raise ValueError("resume checkpoint lacks repaired transport state")
+                transport_state=numpy_state(saved_transport_state)
             parent_bits=payload["parent_bits"]
             def move(v):
                 if torch.is_tensor(v):return v.to(device)
@@ -273,10 +283,10 @@ def main():
         path=Path(a.checkpoint);path.parent.mkdir(parents=True,exist_ok=True)
         tmp=path.with_suffix(".tmp")
         torch.save(dict(weights=cpu(model.state_dict()),optimizer=cpu(opt.state_dict()),state=cpu(state),
-                        transport_state=transport_state,
+                        transport_state=cpu(transport_state),
                         transport_byte_fusion=cpu(transport_fusion.state_dict()) if transport_fusion is not None else None,
                         transport_jepa_adapter=cpu(tj_adapter.state_dict()) if tj_adapter is not None else None,
-                        transport_jepa_provider=(tj_provider.state_dict() if tj_provider is not None else None),
+                        transport_jepa_provider=(cpu(tj_provider.state_dict()) if tj_provider is not None else None),
                         metadata=meta,step=cursor,history=history,parent_bits=parent_bits,
                         rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state_all() if device.type=="cuda" else []),tmp)
         os.replace(tmp,path)
