@@ -171,7 +171,7 @@ def main():
         codec=torch.load(codec_path,map_location="cpu",weights_only=True)
         if codec["bank_dim"]!=bank_dim or codec["signature_dim"]!=latent_table.shape[1]:
             raise ValueError("Transport-JEPA frozen signature codec dimension mismatch")
-        tj_adapter.signature_weight.copy_(codec["signature_weight"])
+        tj_adapter.signature_weight.copy_(codec["signature_weight"].to(device))
         if payload is not None and "transport_jepa_adapter" in payload:
             tj_adapter.load_state_dict(payload["transport_jepa_adapter"],strict=True)
         elif a.resume:
@@ -276,7 +276,9 @@ def main():
     _,post=verify(model,probe.to(device))
     for handle in tj_handles:handle.remove()
     report=dict(args=vars(a),metadata=meta,parameters=PARAMETERS[a.scale],parent_bits=parent_bits,
-        transport_jepa_adapter=(cpu(tj_adapter.state_dict()) if tj_adapter is not None else None),
+        transport_jepa=(dict(gain=float((tj_adapter.max_gain*tj_adapter.gain_logit.tanh()).detach()),
+            horizon_weights=tj_adapter.horizon_logits.softmax(-1).detach().cpu().tolist())
+            if tj_adapter is not None else None),
         lifetime_bits=parent_bits+cursor*a.batch*a.chunk,steps=cursor,
         cpu_reference=reference,fp32_device_checks=fp_checks,fp32_max_logp_delta=fp_delta,
         active_checks=active_checks,active_max_logp_delta=delta,batch_checks=batch_checks,
