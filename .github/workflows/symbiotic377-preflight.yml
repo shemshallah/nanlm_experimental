@@ -192,7 +192,7 @@ jobs:
           assert torch.isfinite(adapter.gain_logit.grad) and adapter.gain_logit.grad.abs() > 0
           assert adapter.projection.weight.grad is not None
           assert torch.isfinite(adapter.projection.weight.grad).all()
-          bank_grad = model.core.banks[0].qkv.weight.grad
+          bank_grad = model.core.banks[1].qkv.weight.grad
           assert bank_grad is not None and torch.isfinite(bank_grad).all() and bank_grad.norm() > 0
           for handle in handles:
               handle.remove()
