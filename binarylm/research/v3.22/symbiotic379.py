@@ -1,8 +1,10 @@
 """v3.79: shell-resolved symbiotic transport arbitration.
 
-Extends the incumbent symbiotic371 law with four separately scored residual
-sources: legacy transport and repaired 8-11 / 12-15 / 16-byte shells.
-The controller is identity-preserving at initialization, causal, and bounded.
+Extends the highest incumbent symbiotic law with six separately scored
+retrieval candidates: three raw legacy lanes and repaired 8-11 / 12-15 /
+16-byte shells, while retaining the incumbent fused law as candidate zero.
+Requires parallel repaired retrieval; pooled compatibility-adapter features
+are rejected so the incumbent Fusion and anchor remain untouched.
 """
 from __future__ import annotations
 
@@ -216,11 +218,12 @@ class ShellSymbioticPredictor(nn.Module):
         # compatibility adapter may also expose last_transport_features, but
         # that is not a valid independent legacy candidate or incumbent input.
         legacy = _find_attr(self.base, "last_legacy_transport_features")
-        if legacy is None:
-            legacy = _find_attr(self.base, "last_transport_features")
         repaired = _find_attr(self.base, "last_repaired_transport_features")
         if legacy is None or repaired is None:
-            raise RuntimeError("v3.79 requires both legacy and repaired transport features")
+            raise RuntimeError(
+                "v3.79 requires raw legacy features and parallel repaired shells; "
+                "pooled HybridDisjointTransportView features are not accepted"
+            )
         # Source-specific prequential trust is maintained by this controller.
         # Do not reinterpret a nested wrapper's final state as another router.
         fused, next_fusion, alpha, weights = self.fusion(
@@ -355,11 +358,11 @@ def collect_shell_calibration(model, bits, chunk):
         _, state = model(block, state)
         laws = model.last_laws
         legacy = _find_attr(model.base, "last_legacy_transport_features")
-        if legacy is None:
-            legacy = _find_attr(model.base, "last_transport_features")
         repaired = _find_attr(model.base, "last_repaired_transport_features")
         if legacy is None or repaired is None:
-            raise RuntimeError("both transport feature families are required")
+            raise RuntimeError(
+                "calibration requires raw legacy features and parallel repaired shells"
+            )
         values = (laws[model.anchor_mode], laws["transport365"],
                   legacy, repaired, block)
         for bucket, value in zip(rows, values):
