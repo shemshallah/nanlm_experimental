@@ -93,12 +93,19 @@ def main() -> None:
     table[0] = 0
     state = None
     captured = []
+    captured_groups = []
+
+    def capture_groups(module, inputs):
+        if not inputs or not torch.is_tensor(inputs[0]):
+            raise RuntimeError("native core pre-hook did not receive raw groups")
+        captured_groups.append(inputs[0].detach())
 
     def capture_bank_input(module, inputs):
         if not inputs or not torch.is_tensor(inputs[0]):
             raise RuntimeError("bank pre-hook did not receive a tensor")
         captured.append(inputs[0].detach())
 
+    group_handle = model.core.register_forward_pre_hook(capture_groups)
     handle = bank.register_forward_pre_hook(capture_bank_input)
     started = time.monotonic()
     bytes_per_chunk = args.chunk_bytes
@@ -110,26 +117,44 @@ def main() -> None:
                 bits = np.unpackbits(block)[None, :]
                 tokens = torch.from_numpy(bits.copy()).long().to(device)
                 captured.clear()
+                captured_groups.clear()
                 result = model(tokens, state)
                 state = result[1]
                 if len(captured) != 1:
                     raise RuntimeError(
                         f"expected one selected-bank capture, observed {len(captured)}"
                     )
+                if len(captured_groups) != 1:
+                    raise RuntimeError(
+                        f"expected one native-core group capture, observed {len(captured_groups)}"
+                    )
                 activation = captured[0]
+                raw_groups = captured_groups[0]
                 if activation.ndim != 3 or activation.shape[0] != 1:
                     raise RuntimeError(f"unexpected bank input shape {tuple(activation.shape)}")
                 expected_bits = (end - start) * 8
-                if activation.shape[1] != expected_bits:
+                if raw_groups.ndim != 2 or raw_groups.shape != activation.shape[:2]:
                     raise RuntimeError(
-                        "selected bank must expose one state per input bit: "
-                        f"{activation.shape[1]} states for {expected_bits} bits"
+                        "native core groups and selected-bank inputs must share [lanes, steps]"
+                    )
+                if activation.shape[1] * activation.shape[0] != expected_bits:
+                    raise RuntimeError(
+                        "selected bank must expose one state per input bit across phase lanes: "
+                        f"{activation.shape[0]}x{activation.shape[1]} for {expected_bits} bits"
                     )
                 if activation.shape[-1] != bank_dim:
                     raise RuntimeError("bank activation width changed unexpectedly")
-                # Native NaNLM is bit-stepped; transport is byte-addressed.
-                # Pool each byte's eight bank-input states before encoding.
-                byte_states = activation.reshape(1, end - start, 8, bank_dim).float().mean(2)
+                # Native banks are arranged as interleaved phase lanes, not
+                # chronological bit order. Match the live provider exactly:
+                # [lanes, lane_steps, D] -> [time, lanes, D] -> [bits, D].
+                chronological = activation.reshape(
+                    1, activation.shape[0], activation.shape[1], bank_dim
+                ).permute(0, 2, 1, 3).reshape(1, expected_bits, bank_dim)
+                # A byte's boundary signature is the final bit-level bank
+                # input, exactly as used by the causal online provider.
+                byte_states = chronological.reshape(
+                    1, end - start, 8, bank_dim
+                )[:, :, -1, :].float()
                 signature = adapter.query_signature(byte_states).squeeze(0)
                 quantized = torch.round(signature.clamp(-1, 1) * 127.0)
                 table[start + 1:end + 1] = quantized.to(torch.int8).cpu().numpy()
@@ -143,6 +168,7 @@ def main() -> None:
                     )
     finally:
         handle.remove()
+        group_handle.remove()
         table.flush()
 
     metadata = {
