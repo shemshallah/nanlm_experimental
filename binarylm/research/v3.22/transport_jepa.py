@@ -486,6 +486,37 @@ class TransportJEPAEvidenceProvider:
         self.offsets = offsets
         self.training = True
 
+    def state_dict(self):
+        return {
+            "history": None if self.history is None else [list(row) for row in self.history],
+            "last_signatures": None if self.last_signatures is None else self.last_signatures.copy(),
+            "next_offsets": None if self.next_offsets is None else self.next_offsets.copy(),
+            "offsets": None if self.offsets is None else self.offsets.copy(),
+            "training": bool(self.training),
+        }
+
+    def load_state_dict(self, state) -> None:
+        history = state.get("history")
+        signatures = state.get("last_signatures")
+        if history is None or signatures is None:
+            raise ValueError("Transport-JEPA provider checkpoint is incomplete")
+        signatures = np.asarray(signatures, dtype=np.float32)
+        if signatures.ndim != 2 or signatures.shape[1] != self.memory.latent_dim:
+            raise ValueError("Transport-JEPA provider signature state shape mismatch")
+        if len(history) != signatures.shape[0]:
+            raise ValueError("Transport-JEPA provider history batch mismatch")
+        self.history = [list(map(int, row[-16:])) for row in history]
+        self.last_signatures = signatures.copy()
+        self.next_offsets = (
+            None if state.get("next_offsets") is None
+            else np.asarray(state["next_offsets"], dtype=np.int64).copy()
+        )
+        self.offsets = (
+            None if state.get("offsets") is None
+            else np.asarray(state["offsets"], dtype=np.int64).copy()
+        )
+        self.training = bool(state.get("training", False))
+
     def begin_external(self, batch_size: int) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
