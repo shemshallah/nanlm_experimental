@@ -349,10 +349,24 @@ def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
 
 
 @torch.no_grad()
-def collect_shell_calibration(model, bits, chunk):
-    """Collect causal training-only rows for fit_shell_fusion."""
+def collect_shell_calibration(model, bits, chunk, disjoint_from_index=False):
+    """Collect causal training-only rows for fit_shell_fusion.
+
+    If calibration bytes overlap the transport index, the parallel view must
+    have its exact absolute before_start byte offset configured. Otherwise the
+    caller must explicitly attest that the calibration stream is disjoint
+    from the index; in that case every indexed byte is historical.
+    """
     if bits.ndim != 2 or bits.shape[0] != 1 or chunk <= 0:
         raise ValueError("bits must be [1,T] and chunk must be positive")
+    view = _find_attr(model.base, "transport")
+    if view is None or getattr(view, "preserves_incumbent", False) is not True:
+        raise RuntimeError("calibration requires incumbent-preserving parallel transport")
+    if getattr(view, "before_start", None) is None and not disjoint_from_index:
+        raise ValueError(
+            "set the exact before_start byte offset or explicitly declare "
+            "that calibration bytes are disjoint from the transport index"
+        )
     model.generated = False
     model.mode = "symbiotic379"
     state = None
