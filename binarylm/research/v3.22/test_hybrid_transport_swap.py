@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from transport365 import BASE, Fusion, Integrated, Transport, DisjointTransportView
+from transport365 import BASE, Fusion, Integrated, Transport, HybridDisjointTransportView
 from hybrid_transport_swap import install_disjoint_transport, compare_transport_views
 
 
@@ -40,12 +40,14 @@ def test_repaired_swap_preserves_incumbent_fusion_contract_and_restore():
 
     swap = install_disjoint_transport(integrated)
     assert swap.legacy_transport is original_transport
-    assert isinstance(integrated.transport, DisjointTransportView)
+    assert isinstance(integrated.transport, HybridDisjointTransportView)
     assert integrated.fusion is legacy_fusion
 
     repaired_features, _ = integrated.transport.read(x)
     repaired_lp, _ = integrated(x, None)
     assert repaired_features.shape == legacy_features.shape == (1, 768, 3, 3)
+    # The old short/mid feature lanes retain exact incumbent semantics.
+    assert torch.equal(repaired_features[..., :2, :], legacy_features[..., :2, :])
     assert torch.isfinite(repaired_features).all()
     assert torch.isfinite(repaired_lp).all()
     assert torch.allclose(repaired_lp.exp().sum(-1), torch.ones_like(repaired_lp[..., 0]), atol=1e-6)
@@ -74,7 +76,7 @@ def test_paired_evaluator_runs_both_views_and_restores_legacy():
 
     result = compare_transport_views(integrated, evaluate)
     assert result == {"legacy": 1, "repaired": 2}
-    assert calls == ["Transport", "DisjointTransportView"]
+    assert calls == ["Transport", "HybridDisjointTransportView"]
     assert integrated.transport is legacy
 
 
@@ -84,7 +86,7 @@ def test_paired_evaluator_restores_legacy_after_failure():
     legacy = integrated.transport
 
     def fail():
-        if isinstance(integrated.transport, DisjointTransportView):
+        if isinstance(integrated.transport, HybridDisjointTransportView):
             raise RuntimeError("candidate evaluation failed")
         return "legacy"
 
