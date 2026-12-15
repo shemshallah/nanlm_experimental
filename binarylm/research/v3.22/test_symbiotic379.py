@@ -62,7 +62,7 @@ def test_shell_symbiosis_uses_repaired_shells_and_trains():
     assert not torch.allclose(a, legacy_pred) or not torch.allclose(wa, legacy_weights)
 
     rows = (base, transport, legacy, repaired, targets)
-    fitted = fit_shell_fusion(rows, steps=3, unroll=24, warmup=12)
+    fitted = fit_shell_fusion(rows, steps=3, unroll=24, warmup=12, device="cpu")
     pred, _, alpha, weights = fitted(
         base, transport, legacy, repaired, targets,
         return_diagnostics=True)
