@@ -150,6 +150,13 @@ class ChampionAnchoredPredictor(nn.Module):
                 raise ValueError("state must be (champion,repaired,jepa)")
             champion_state, repaired_state, jepa_state = state
 
+        # Restore the sidecar's stream state before the native core invokes
+        # its installed JEPA bank hook.
+        if self.jepa_provider is not None and jepa_state is not None:
+            loader = getattr(self.jepa_provider, "load_state_dict", None)
+            if loader is not None:
+                loader(jepa_state)
+
         # Preserve the original champion path exactly and keep it inference-only.
         with torch.no_grad():
             champion_logp, next_champion_state = self.champion(x, champion_state)
@@ -321,3 +328,72 @@ def collect_calibration(predictor, bits, chunk, compressed_cutoff):
         result["jepa_features"] = torch.cat(jepas, dim=1)
         result["jepa_confidence"] = torch.cat(confidences, dim=1)
     return result
+
+
+class TransportJEPAFeatureTap:
+    """Expose the shared JEPA provider's byte trajectories to arbitration.
+
+    Install the provider's native-bank hooks on the champion's existing core.
+    During the champion forward, those hooks populate chronological byte-level
+    transitions. This tap reshapes them to per-bit features for the residual
+    controller; it does not perform a second lookup or build another index.
+    """
+    def __init__(self, provider):
+        self.provider = provider
+        self.feature_dim = (
+            len(provider.memory.future_offsets) * provider.memory.latent_dim
+        )
+
+    def begin_training_chunk(self, offsets):
+        self.provider.begin_training_chunk(offsets)
+
+    def begin_external(self, batch_size):
+        self.provider.begin_external(batch_size)
+
+    def state_dict(self):
+        return self.provider.state_dict()
+
+    def load_state_dict(self, state):
+        self.provider.load_state_dict(state)
+
+    def __call__(self, x, base_logp, state):
+        transitions = self.provider.last_transition_sequence
+        confidence = self.provider.last_confidence_sequence
+        if transitions is None or confidence is None:
+            raise RuntimeError("JEPA hook did not emit transition evidence during champion forward")
+        if transitions.shape[0] != x.shape[0] or transitions.shape[1] * 8 != x.shape[1]:
+            raise ValueError("JEPA byte trajectories do not align with the current bit block")
+        features = torch.from_numpy(transitions.reshape(
+            transitions.shape[0], transitions.shape[1], -1
+        )).repeat_interleave(8, dim=1).to(device=x.device, dtype=torch.float32)
+        confidence = torch.from_numpy(confidence).repeat_interleave(
+            8, axis=1
+        )
+        confidence = torch.from_numpy(confidence).to(device=x.device, dtype=torch.float32)
+        return features, confidence, self.provider.state_dict()
+
+
+def install_champion_jepa_hooks(champion, adapter, provider, *, bank_indices=(1,)):
+    """Attach the existing Transport-JEPA adapter to the champion's native core."""
+    from collections import deque
+    seen = set()
+    queue = deque([champion.base])
+    core = None
+    while queue:
+        obj = queue.popleft()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if hasattr(obj, "banks") and hasattr(obj, "register_forward_pre_hook"):
+            core = obj
+            break
+        for name in ("base", "parent", "residual", "trunk", "core"):
+            child = getattr(obj, name, None)
+            if child is not None:
+                queue.append(child)
+    if core is None:
+        raise TypeError("could not locate the champion's existing native core/banks")
+    from transport_jepa import install_bank_transition_hooks
+    return install_bank_transition_hooks(
+        core, adapter, provider, bank_indices=bank_indices
+    )
