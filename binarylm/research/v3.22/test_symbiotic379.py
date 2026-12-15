@@ -61,3 +61,40 @@ def test_shell_symbiosis_uses_repaired_shells_and_trains():
     assert torch.isfinite(alpha).all()
     assert torch.isfinite(weights).all()
     assert torch.allclose(pred.exp().sum(-1), torch.ones_like(pred[..., 0]), atol=2e-6)
+
+
+def test_shell_symbiotic_wrapper_consumes_both_feature_families_and_freezes_generation():
+    from torch import nn
+    from symbiotic379 import ShellSymbioticPredictor
+
+    class IncumbentStub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.names = ("symbiotic371", "transport365")
+            self.temperature = 0.025
+            self.mode = "symbiotic371"
+            self.generated = False
+            self.last_laws = {}
+            self.last_transport_features = None
+            self.last_repaired_transport_features = None
+
+        def forward(self, x, state=None):
+            odds = x.float() * 0.4 - 0.2
+            law = torch.stack((F.logsigmoid(-odds), F.logsigmoid(odds)), -1)
+            self.last_laws = {"symbiotic371": law, "transport365": law * 1.0}
+            self.last_transport_features = torch.zeros(*x.shape, 3, 3)
+            self.last_repaired_transport_features = torch.ones(*x.shape, 3, 3)
+            return law, ()
+
+    torch.set_num_threads(1)
+    base = IncumbentStub()
+    model = ShellSymbioticPredictor(base)
+    bits = torch.randint(0, 2, (1, 64))
+    pred, state = model(bits)
+    assert pred.shape == (1, 64, 2)
+    assert torch.isfinite(pred).all()
+    assert model.last_alpha is not None
+    model.generated = True
+    _, frozen = model(bits, state)
+    assert torch.equal(state[1]["counts"], frozen[1]["counts"])
+    assert torch.equal(state[1]["global"], frozen[1]["global"])
