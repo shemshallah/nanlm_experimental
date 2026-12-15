@@ -325,6 +325,11 @@ def fit_residual(residual, champion_logp, base_logp, legacy_features,
         raise ValueError("targets must match [B,T] calibration positions")
     if steps < 1 or batch_size < 1 or learning_rate <= 0:
         raise ValueError("invalid residual calibration controls")
+    if residual.jepa_dim and (jepa_features is None or jepa_confidence is None):
+        raise ValueError(
+            "JEPA-enabled residual calibration requires the collected transition "
+            "features and confidence; refusing to silently train on zero placeholders"
+        )
     with torch.no_grad():
         features = residual.make_features(
             champion_logp, base_logp, legacy_features, repaired_features,
@@ -358,8 +363,15 @@ def fit_residual(residual, champion_logp, base_logp, legacy_features,
     with torch.no_grad():
         corrected = anchor + residual.delta_from_features(features).reshape(-1)
         after = float(F.binary_cross_entropy_with_logits(corrected, labels) * (8.0 / torch.log(torch.tensor(2.0))))
-    return {"calibration_before_bpb": before, "calibration_after_bpb": after,
-            "positions": int(n), "steps": int(steps), "seed": int(seed)}
+    report = {"calibration_before_bpb": before, "calibration_after_bpb": after,
+              "positions": int(n), "steps": int(steps), "seed": int(seed)}
+    if jepa_features is not None:
+        report["jepa_feature_rms"] = float(jepa_features.detach().float().square().mean().sqrt())
+        report["jepa_confidence_mean"] = float(jepa_confidence.detach().float().mean())
+    report["residual_delta_rms"] = float(
+        residual.delta_from_features(features).detach().square().mean().sqrt()
+    )
+    return report
 
 
 @torch.no_grad()
