@@ -104,8 +104,10 @@ python -u binarylm/research/v3.22/build_transport_jepa_memory.py \
   --chunk-bytes 32 --bank-index 1 --signature-dim 16
 ```
 
-The builder fails closed if the selected bank does not produce exactly one
-state per raw byte. The corpus hash, checkpoint hash, bank index, codec seed,
+The native core is bit-stepped, while transport is byte-addressed.
+The builder reshapes each eight consecutive bank inputs and averages them to
+produce one signature per raw byte. It fails closed unless the selected bank
+produces exactly eight states per raw byte. The corpus hash, checkpoint hash, bank index, codec seed,
 dimensions, and quantization scale are recorded. Build from the same parent
 checkpoint used for all matched arms; never build memory from validation/test
 data or from a model updated on the evaluation stream.
@@ -154,8 +156,11 @@ optimizer explicitly and its `state_dict` must be saved alongside the native
 checkpoint. The frozen signature codec is stored in the adapter state and also
 emitted separately by the memory builder for auditability.
 
-The provider includes the current input byte in the context and uses its
-post-byte boundary as the query coordinate. It preserves its 16-byte history
+The provider reconstructs each byte from the native core's eight binary input
+positions, pools the corresponding eight bank-input states, and expands the
+retrieved transition back across those eight positions. It includes the
+current input byte in the context and uses its post-byte boundary as the
+query coordinate. Training offsets are byte offsets, not bit offsets. It preserves its 16-byte history
 across contiguous chunks and reseeds only when a stream offset jumps. The
 operator test verifies chunk parity, nonzero historical retrieval, and
 future-byte prefix invariance.
