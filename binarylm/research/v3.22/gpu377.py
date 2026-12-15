@@ -233,8 +233,8 @@ def main():
     assert not any(paths) or all(paths),"supply all three verified promotion artifacts or none"
     known=all(paths)
     assert not(known and (a.adapted_in or a.adapted_out))
-    protected_paths={Path(x).resolve() for x in [a.parent,a.residual,a.posterior,a.train,a.valid,a.legacy_train,a.dev,*paths,a.adapted_in] if x}
-    outputs=[Path(x).resolve() for x in (a.out,a.adapted_out) if x]
+    protected_paths={Path(x).resolve() for x in [a.parent,a.residual,a.posterior,a.train,a.valid,a.legacy_train,a.dev,*paths,a.adapted_in,a.champion_jepa_source_checkpoint] if x}
+    outputs=[Path(x).resolve() for x in (a.out,a.adapted_out,a.champion_jepa_memory) if x]
     assert len(outputs)==len(set(outputs)) and not protected_paths.intersection(outputs),"refuse to overwrite input"
     if a.device=="cuda":
         assert torch.cuda.is_available(),"CUDA unavailable"
@@ -314,6 +314,8 @@ def main():
         metadata_path=Path(str(memory_path)+".json")
         codec_path=Path(str(memory_path)+".codec.pt")
         if a.build_champion_jepa_memory:
+            if a.device=="cpu" and len(transport.raw)>1_000_000:
+                raise RuntimeError("full-corpus JEPA memory build requires CUDA; CPU prefix builds are diagnostic only")
             raw_path=Path(str(memory_path)+".filtered.raw")
             source_path=(Path(a.champion_jepa_source_checkpoint).resolve()
                          if a.champion_jepa_source_checkpoint else Path(str(memory_path)+".native.pt"))
