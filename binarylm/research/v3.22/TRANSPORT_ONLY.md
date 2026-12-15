@@ -64,19 +64,27 @@ from symbiotic379 import ShellSymbioticPredictor
 # If calibration bytes overlap the indexed training corpus, set the exact
 # absolute raw-byte offset. The sidecar advances this byte clock across chunks.
 parallel = install_parallel_disjoint_transport(
-    integrated, before_start=calibration_start_byte, seed_history=True
+    integrated, before_start=calibration_start_byte, seed_history=True,
+    positions_are_source_offsets=True
 )
 incumbent_plus_sidecar = ShellSymbioticPredictor(symbiotic378)
 ```
 
-If calibration bytes are completely disjoint from the transport index, leave
-`before_start=None` and call
-`collect_shell_calibration(..., disjoint_from_index=True)`; all indexed bytes
-are then historical. If the stream overlaps the index, configure its exact
-absolute byte offset. The collector refuses an unspecified overlap policy.
-Failing to supply the offset would allow future index occurrences into
-repaired retrieval. The `seed_history=True` option initializes the repaired
-causal context from the 64 bytes preceding the configured start offset.
+Calibration must satisfy one of two temporal contracts. Either use a full
+source-coordinate index and configure the exact absolute raw-byte offset with
+`positions_are_source_offsets=True`, or build a prefix-only index that ends
+immediately before the calibration stream and call
+`collect_shell_calibration(..., index_is_strict_prefix=True)`. For the
+prefix-only case, use `seed_history=True` so the final 64 indexed bytes seed
+the calibration context.
+
+**Disjointness alone is not a causal guarantee.** An index made by concatenating
+the prefix and suffix around a held-out calibration span contains future
+positions even though the calibration bytes themselves are absent. Do not use
+`disjoint_from_index=True` for that layout, and do not apply original source
+offsets to compressed/concatenated positions. Use a source-coordinate full
+index with the strict cutoff, a prefix-only calibration index, or an explicit
+original-position map. The collector rejects an unspecified temporal contract.
 
 The controller also has a bounded second-order interaction path: 21 learned
 pair coefficients model which retrieval sources reinforce or cancel one
