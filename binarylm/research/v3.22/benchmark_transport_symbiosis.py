@@ -30,11 +30,15 @@ def main():
     p.add_argument("--jepa-latents", default=None,
                    help="Optional [len(raw)+1,dim] .npy latent table")
     p.add_argument("--start-byte", type=int, default=0)
-    p.add_argument("--bytes", type=int, default=262144)
+    # Keep profiling cheap enough to run before every GPU experiment.
+    # Increase --bytes/--repeats only after the short diagnostic identifies
+    # which lane needs a longer steady-state measurement.
+    p.add_argument("--bytes", type=int, default=16384)
     p.add_argument("--chunk-bytes", type=int, default=4096)
     p.add_argument("--warmup-chunks", type=int, default=1)
-    p.add_argument("--repeats", type=int, default=2)
-    p.add_argument("--max-candidates", type=int, default=8192)
+    p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--max-candidates", type=int, default=2048)
+    p.add_argument("--max-verify-candidates", type=int, default=8192)
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     a = p.parse_args()
 
@@ -53,7 +57,8 @@ def main():
     if a.jepa_latents:
         latent_table = np.load(a.jepa_latents, mmap_mode="r")
         memory = TransportJEPAIndex(
-            transport, latent_table, max_candidates=a.max_candidates
+            transport, latent_table, max_candidates=a.max_candidates,
+            max_verify_candidates=a.max_verify_candidates,
         )
 
     start, end = a.start_byte, a.start_byte + a.bytes
