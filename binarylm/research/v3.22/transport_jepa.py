@@ -568,6 +568,9 @@ def operator_check() -> None:
     assert np.allclose(byte_law.probabilities.sum(-1), 1.0, atol=1e-8)
     evidence = memory.retrieve(context, latent[before], before=before)
     assert evidence.support > 0
+    assert evidence.support == len(np.unique(
+        evidence.candidate_positions // memory.independence_gap
+    ))
     assert evidence.transitions.shape == (4, 8)
     assert np.isfinite(evidence.transitions).all()
     assert np.all(evidence.candidate_positions + memory.max_future < before)
