@@ -3,8 +3,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from transport365 import BASE, Fusion, Integrated, Transport, HybridDisjointTransportView
-from hybrid_transport_swap import install_disjoint_transport, compare_transport_views
+from transport365 import (BASE, Fusion, Integrated, Transport,
+                           HybridDisjointTransportView, HybridParallelDisjointTransportView)
+from hybrid_transport_swap import (install_disjoint_transport, compare_transport_views,
+                                    install_parallel_disjoint_transport)
 
 
 class StubBase(nn.Module):
@@ -97,3 +99,33 @@ def test_paired_evaluator_restores_legacy_after_failure():
     else:
         raise AssertionError("expected candidate evaluation failure")
     assert integrated.transport is legacy
+
+
+def test_parallel_repaired_sidecar_preserves_incumbent_prediction_exactly():
+    torch.set_num_threads(1)
+    raw = np.tile(np.frombuffer(b"parallel transport identity fixture ", dtype=np.uint8), 256)
+    transport = Transport(raw)
+    integrated = Integrated(StubBase(), transport, Fusion().eval()).eval()
+    x = torch.tensor(np.unpackbits(raw[128:224]), dtype=torch.long)[None]
+
+    incumbent_lp, _ = integrated(x, None)
+    original_fusion = integrated.fusion
+    install = install_parallel_disjoint_transport(
+        integrated, before_start=16, seed_history=True
+    )
+    assert isinstance(integrated.transport, HybridParallelDisjointTransportView)
+    candidate_lp, _ = integrated(x, None)
+
+    assert integrated.fusion is original_fusion
+    assert torch.equal(candidate_lp, incumbent_lp)
+    assert integrated.last_transport_parallel_safe is True
+    assert torch.equal(integrated.last_legacy_transport_features,
+                       integrated.last_transport_features)
+    assert integrated.last_repaired_transport_features is not None
+    assert install.parallel_view.before_start == 16
+    assert install.parallel_view.seed_history is True
+
+    install.restore_legacy()
+    assert integrated.transport is transport
+    restored_lp, _ = integrated(x, None)
+    assert torch.equal(restored_lp, incumbent_lp)
