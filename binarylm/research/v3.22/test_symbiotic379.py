@@ -138,6 +138,7 @@ def test_shell_symbiosis_preserves_v378_incumbent_anchor():
                 "symbiotic378": anchor,
             }
             self.last_transport_features = torch.zeros(*x.shape, 3, 3)
+            self.last_legacy_transport_features = self.last_transport_features
             self.last_repaired_transport_features = torch.ones(*x.shape, 3, 3)
             return self.last_laws[self.mode], ()
 
