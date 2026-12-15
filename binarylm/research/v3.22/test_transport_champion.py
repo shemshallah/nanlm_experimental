@@ -101,6 +101,9 @@ def test_jepa_feature_tap_reuses_provider_trajectory():
         memory = Memory()
         last_transition_sequence = np.ones((2, 3, 4, 3), dtype=np.float32)
         last_confidence_sequence = np.full((2, 3), 0.75, dtype=np.float32)
+        last_support_sequence = np.full((2, 3), 4.0, dtype=np.float32)
+        last_ess_sequence = np.full((2, 3), 3.0, dtype=np.float32)
+        last_horizon_counts_sequence = np.ones((2, 3, 3), dtype=np.float32)
         def state_dict(self):
             return {"cursor": 3}
         def load_state_dict(self, state):
@@ -109,9 +112,9 @@ def test_jepa_feature_tap_reuses_provider_trajectory():
     tap = TransportJEPAFeatureTap(Provider())
     x = torch.zeros(2, 24, dtype=torch.long)
     features, confidence, state = tap(x, None, {"cursor": 3})
-    assert features.shape == (2, 24, 12)
+    assert features.shape == (2, 24, 18)
     assert confidence.shape == (2, 24)
-    assert torch.all(features == 1.0) and torch.all(confidence == 0.75)
+    assert torch.all(features[..., :12] == 1.0) and torch.all(confidence == 0.75)
     assert state == {"cursor": 3}
 
 
