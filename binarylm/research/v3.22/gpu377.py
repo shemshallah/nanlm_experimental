@@ -6,7 +6,7 @@ reads and calibrators. Never moves the outer model to CUDA, never
 modifies the input checkpoint or its optimizer. User-supplied weights
 must reacquire and recalibrate; no promise of inherited sub-2 BPB.
 """
-import argparse,json,time,math,resource,os
+import argparse,json,time,math,resource,os,hashlib,subprocess,sys
 from pathlib import Path
 import numpy as np
 import torch
@@ -214,9 +214,20 @@ def main():
     p.add_argument("--champion-residual-steps",type=int,default=0,
                    help="Fit a new bounded residual around the immutable Transport365 champion; zero disables it")
     p.add_argument("--champion-residual-max-delta",type=float,default=2.5)
+    p.add_argument("--champion-jepa-memory")
+    p.add_argument("--champion-jepa-source-checkpoint")
+    p.add_argument("--build-champion-jepa-memory",action="store_true")
+    p.add_argument("--champion-jepa-chunk-bytes",type=int,default=4096)
+    p.add_argument("--champion-jepa-bank-index",type=int,default=1)
+    p.add_argument("--champion-jepa-max-candidates",type=int,default=1024)
+    p.add_argument("--champion-jepa-signature-dim",type=int,default=16)
+    p.add_argument("--champion-jepa-signature-seed",type=int,default=38101)
     p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
     p.add_argument("--all-panels",action=argparse.BooleanOptionalAction,default=True)
     a=p.parse_args();torch.set_num_threads(a.threads);torch.manual_seed(37701)
+    assert not a.build_champion_jepa_memory or a.champion_jepa_memory, "--build-champion-jepa-memory requires --champion-jepa-memory"
+    assert not a.champion_jepa_memory or a.champion_residual_steps>0, "JEPA evidence requires --champion-residual-steps"
+    assert a.champion_jepa_chunk_bytes>0 and a.champion_jepa_max_candidates>0 and a.champion_jepa_signature_dim>0
     assert a.chunk>=64 and a.chunk%8==0 and LENGTH%a.chunk==0 and CAL_BITS%a.chunk==0 and a.eval_bits%a.chunk==0
     paths=[a.primes,a.delta62,a.delta63]
     assert not any(paths) or all(paths),"supply all three verified promotion artifacts or none"
