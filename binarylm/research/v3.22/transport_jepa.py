@@ -19,6 +19,24 @@ from torch.nn import functional as F
 DEFAULT_FUTURE_OFFSETS = (1, 2, 4, 8)
 
 
+def relative1_bits_to_bytes(innovation_bits: np.ndarray, previous_raw_bits: np.ndarray):
+    """Vectorized inverse of z[t]=raw[t] XOR raw[t-1], then pack MSB-first bytes."""
+    innovation_bits = np.asarray(innovation_bits, dtype=np.uint8)
+    previous_raw_bits = np.asarray(previous_raw_bits, dtype=np.uint8)
+    if innovation_bits.ndim != 2 or previous_raw_bits.shape != (innovation_bits.shape[0],):
+        raise ValueError("relative1 inputs must be [batch,bits] and [batch]")
+    if innovation_bits.shape[1] == 0:
+        return np.empty((innovation_bits.shape[0], 0), dtype=np.uint8), previous_raw_bits.copy()
+    if innovation_bits.shape[1] % 8:
+        raise ValueError("relative1 byte packing requires complete bytes")
+    if np.any(innovation_bits > 1) or np.any(previous_raw_bits > 1):
+        raise ValueError("relative1 values must be binary")
+    raw_bits = np.bitwise_xor.accumulate(innovation_bits, axis=1)
+    raw_bits ^= previous_raw_bits[:, None]
+    final_raw_bits = raw_bits[:, -1].copy()
+    return np.packbits(raw_bits, axis=1, bitorder="big"), final_raw_bits
+
+
 @dataclass
 class SuffixVerification:
     positions: np.ndarray       # byte boundary immediately after the 8-byte key
@@ -599,22 +617,11 @@ class TransportJEPAEvidenceProvider:
         # The native RelationalLattice runs in relative1 coordinates:
         # z[t] = raw_bit[t] XOR raw_bit[t-1]. Invert that reversible transform
         # with the last raw bit from the causally seeded history.
-        bits = np.empty_like(innovation_bits)
         if self.previous_raw_bits is None or self.previous_raw_bits.shape != (base_batch,):
             raise RuntimeError("relative1 decoder state is not initialized")
-        final_raw_bits = self.previous_raw_bits.copy()
-        for b in range(base_batch):
-            previous_raw_bit = int(final_raw_bits[b])
-            for t in range(total_bits):
-                previous_raw_bit ^= int(innovation_bits[b, t])
-                bits[b, t] = previous_raw_bit
-            final_raw_bits[b] = previous_raw_bit
-        self.previous_raw_bits = final_raw_bits
-        byte_weights = np.asarray((128, 64, 32, 16, 8, 4, 2, 1), dtype=np.uint16)
-        byte_groups = np.tensordot(
-            bits.reshape(base_batch, total_bits // 8, 8),
-            byte_weights, axes=([-1], [0])
-        ).astype(np.uint8)
+        byte_groups, self.previous_raw_bits = relative1_bits_to_bytes(
+            innovation_bits, self.previous_raw_bits
+        )
         byte_steps = byte_groups.shape[1]
         if self.last_signatures.shape[0] != base_batch:
             raise ValueError("provider signature batch mismatch")
