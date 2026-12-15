@@ -50,6 +50,42 @@ jobs:
         env:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/train342_native.py --help
+      - name: Smoke-test byte-boundary latent memory builder on the actual 50M model
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: |
+          python - <<'PY'
+          import json, os, subprocess, sys, tempfile
+          from pathlib import Path
+          import numpy as np
+          import torch
+          from nangenesis341 import NaNGenesis
+          torch.set_num_threads(1)
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              raw = root / "tiny.raw"
+              raw.write_bytes(bytes(range(32)))
+              parent = root / "parent.pt"
+              model = NaNGenesis(50)
+              torch.save({"weights": model.state_dict(),
+                          "metadata": {"scale": 50}}, parent)
+              del model
+              out = root / "latent.i8.npy"
+              subprocess.run([
+                  sys.executable, "binarylm/research/v3.22/build_transport_jepa_memory.py",
+                  "--raw", str(raw), "--checkpoint", str(parent), "--out", str(out),
+                  "--scale", "50", "--device", "cpu", "--backend", "reference",
+                  "--chunk-bytes", "8", "--bank-index", "1", "--signature-dim", "4",
+                  "--threads", "1"
+              ], check=True)
+              table = np.load(out, mmap_mode="r")
+              meta = json.loads(Path(str(out) + ".json").read_text())
+              assert table.shape == (33, 4) and table.dtype == np.int8
+              assert np.all(table[0] == 0)
+              assert meta["byte_alignment"] == "final bit-level bank input at each raw-byte boundary"
+              assert meta["raw_bytes"] == 32
+              print("TRANSPORT_JEPA_MEMORY_BUILDER_SMOKE_PASS", table.shape)
+          PY
       - name: Verify preserved v3.74 and v3.75 symbiotic layers
         env:
           PYTHONPATH: binarylm/research/v3.22
