@@ -62,11 +62,14 @@ def verify(model,b):
     return n.cpu(),result
 
 @torch.no_grad()
-def evaluate(model,stream,device):
-    model.eval();s=None;loss=hits=bits=0
+def evaluate(model,stream,device,transport=None,transport_fusion=None):
+    model.eval();s=None;transport_state=None;loss=hits=bits=0
     for i in range(stream.steps):
         b=stream.block(i,device)
         n,s,*_=model(b,s)
+        if transport is not None and transport_fusion is not None:
+            features,transport_state=transport.read(b,transport_state)
+            n,_=transport_fusion(n,features.to(device))
         loss+=float(-n.gather(-1,b[...,None]).sum()/math.log(2))
         hits+=int((n.argmax(-1)==b).sum());bits+=b.numel()
     return dict(bits=bits,bits_per_bit=loss/bits,bits_per_byte=8*loss/bits,accuracy=hits/bits)
@@ -112,6 +115,7 @@ def main():
     p.add_argument("--eval-steps",type=int,default=64)
     p.add_argument("--save-every",type=int,default=1024)
     p.add_argument("--threads",type=int,default=4);p.add_argument("--episodic-curriculum",action="store_true")
+    p.add_argument("--transport-repair",action="store_true")
     p.add_argument("--transport-jepa-memory")
     p.add_argument("--transport-jepa-source-checkpoint")
     p.add_argument("--transport-jepa-cache")
@@ -144,10 +148,22 @@ def main():
     # Optional associative transport-JEPA sidecar. Memory is frozen and
     # built from the exact parent checkpoint; only its bounded adapter trains.
     tj_adapter=None;tj_provider=None;tj_handles=[];tj_meta=None
+    transport=None;transport_view=None;transport_fusion=None;transport_state=None
+    if a.transport_repair or a.transport_jepa_memory:
+        from transport365 import Transport,DisjointTransportView
+        transport=Transport(stream.data,cache_dir=a.transport_jepa_cache,cache_key=th)
+    if a.transport_repair:
+        from transport_jepa import TransportByteFusion
+        transport_view=DisjointTransportView(transport)
+        transport_fusion=TransportByteFusion().to(device)
+        if payload is not None and "transport_byte_fusion" in payload:
+            transport_fusion.load_state_dict(payload["transport_byte_fusion"],strict=True)
+        elif a.resume:
+            raise ValueError("resume checkpoint lacks repaired transport fusion state")
+        meta["transport_repair"]=dict(index="transport365-8byte",law="disjoint-8-12-16",raw_sha256=th)
     if a.transport_jepa_memory:
         if not a.transport_jepa_source_checkpoint:
             raise ValueError("--transport-jepa-source-checkpoint is required with --transport-jepa-memory")
-        from transport365 import Transport
         from transport_jepa import (TransportJEPAAdapter,TransportJEPAIndex,
                                     TransportJEPAEvidenceProvider,install_bank_transition_hooks)
         memory_path=Path(a.transport_jepa_memory)
@@ -176,7 +192,6 @@ def main():
             tj_adapter.load_state_dict(payload["transport_jepa_adapter"],strict=True)
         elif a.resume:
             raise ValueError("resume checkpoint lacks Transport-JEPA adapter state")
-        transport=Transport(stream.data,cache_dir=a.transport_jepa_cache,cache_key=th)
         tj_index=TransportJEPAIndex(
             transport,latent_table,latent_scale=float(memory_meta["latent_scale"]),
             max_candidates=a.transport_jepa_max_candidates
@@ -207,7 +222,9 @@ def main():
         tj_handles=install_bank_transition_hooks(
             model.core,tj_adapter,tj_provider,bank_indices=(a.transport_jepa_bank_index,)
         )
-    trainable=list(model.parameters())+(list(tj_adapter.parameters()) if tj_adapter is not None else [])
+    trainable=list(model.parameters())
+    if transport_fusion is not None:trainable+=list(transport_fusion.parameters())
+    if tj_adapter is not None:trainable+=list(tj_adapter.parameters())
     opt=torch.optim.AdamW(trainable,lr=.0003,foreach=False)
     state=None;cursor=0;history=[];parent_bits=0;curriculum_counts={"full":0,"retrieval_suppressed":0,"semantic_ablation":0}
     if payload is not None:
@@ -217,6 +234,9 @@ def main():
         if a.resume:
             assert pm==meta
             state=payload["state"];cursor=payload["step"];history=payload["history"]
+            if transport_fusion is not None:
+                transport_state=payload.get("transport_state")
+                if transport_state is None:raise ValueError("resume checkpoint lacks repaired transport state")
             parent_bits=payload["parent_bits"]
             def move(v):
                 if torch.is_tensor(v):return v.to(device)
@@ -228,13 +248,15 @@ def main():
             if device.type=="cuda":torch.cuda.set_rng_state_all(payload["cuda_rng"])
         del payload
     if tj_provider is not None:tj_provider.begin_external(1)
-    before=evaluate(model,valid,device)
+    before=evaluate(model,valid,device,transport_view,transport_fusion)
     model.train();sync(device);start=time.monotonic();start_cursor=cursor
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
     def checkpoint():
         path=Path(a.checkpoint);path.parent.mkdir(parents=True,exist_ok=True)
         tmp=path.with_suffix(".tmp")
         torch.save(dict(weights=cpu(model.state_dict()),optimizer=cpu(opt.state_dict()),state=cpu(state),
+                        transport_state=transport_state,
+                        transport_byte_fusion=cpu(transport_fusion.state_dict()) if transport_fusion is not None else None,
                         transport_jepa_adapter=cpu(tj_adapter.state_dict()) if tj_adapter is not None else None,
                         metadata=meta,step=cursor,history=history,parent_bits=parent_bits,
                         rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state_all() if device.type=="cuda" else []),tmp)
@@ -253,6 +275,9 @@ def main():
             byte_offsets=np.asarray(stream.offsets,dtype=np.int64)+cursor*(a.chunk//8)
             tj_provider.begin_training_chunk(byte_offsets)
         n,state,e,k,_=model(b,state)
+        if transport_view is not None and transport_fusion is not None:
+            features,transport_state=transport_view.read(b,transport_state)
+            n,_=transport_fusion(n,features.to(device))
         nt=n.gather(-1,b[...,None]).mean()
         aux=e[1].gather(-1,b[:,None,:,None].expand(-1,e[1].shape[1],-1,-1)).mean()
         opt.zero_grad(set_to_none=True)
@@ -272,12 +297,15 @@ def main():
     model.episode_disabled=False
     model.episode_raw_only=False
     if tj_provider is not None:tj_provider.begin_external(1)
-    after=evaluate(model,valid,device)
+    after=evaluate(model,valid,device,transport_view,transport_fusion)
     # The generic parity verifier assumes a pure model call. Remove the
     # stateful sidecar hooks before checking the native checkpoint itself.
     for handle in tj_handles:handle.remove()
     _,post=verify(model,probe.to(device))
     report=dict(args=vars(a),metadata=meta,parameters=PARAMETERS[a.scale],parent_bits=parent_bits,
+        transport_repair=(dict(gain=float((transport_fusion.max_gain*transport_fusion.gain_logit.tanh()).detach()),
+            shell_weights=transport_fusion.shell_logits.softmax(-1).detach().cpu().tolist())
+            if transport_fusion is not None else None),
         transport_jepa=(dict(gain=float((tj_adapter.max_gain*tj_adapter.gain_logit.tanh()).detach()),
             horizon_weights=tj_adapter.horizon_logits.softmax(-1).detach().cpu().tolist())
             if tj_adapter is not None else None),
