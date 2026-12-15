@@ -385,6 +385,7 @@ class Integrated(nn.Module):
         _,q=self.base(x,None if s is None else s[:-1]);f,t=self.transport.read(x,None if s is None else s[-1])
         # Prediction-time retrieval support/coverage features for outer arbitration.
         self.last_transport_features=f
+        self.last_repaired_transport_features=getattr(self.transport,"last_repaired_features",None)
         base=torch.stack([self.base.last_laws[k] for k in BASE],-2)
         device=next(self.fusion.parameters()).device
         lp=self.fusion(base.to(device),f.to(device)).cpu()
