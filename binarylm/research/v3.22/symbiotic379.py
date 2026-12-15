@@ -13,6 +13,8 @@ from torch.nn import functional as F
 SOURCES = 7  # incumbent fused law + three legacy lanes + three repaired shells
 SHELLS = 6
 FEATURES = 95
+PAIR_I = (0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5)
+PAIR_J = (1, 2, 3, 4, 5, 6, 2, 3, 4, 5, 6, 3, 4, 5, 6, 4, 5, 6, 5, 6, 6)
 
 
 def _odds(law):
@@ -49,13 +51,10 @@ def make_features(base, transport, legacy, repaired, global_rel, local_rel, coun
     mass = retrieval[..., 2].clamp(-12, 12) / 8.0
     candidates = torch.cat((t.unsqueeze(-1), raw_odds), -1)
     scaled = candidates / 8.0
-    pair_delta, pair_agreement = [], []
-    for i in range(SOURCES):
-        for j in range(i + 1, SOURCES):
-            pair_delta.append((scaled[..., i] - scaled[..., j]).unsqueeze(-1))
-            pair_agreement.append((scaled[..., i] * scaled[..., j]).unsqueeze(-1))
-    pair_delta = torch.cat(pair_delta, -1)
-    pair_agreement = torch.cat(pair_agreement, -1)
+    # Fixed pair ordering keeps the seven-way relation map vectorized.
+    left, right = scaled[..., list(PAIR_I)], scaled[..., list(PAIR_J)]
+    pair_delta = left - right
+    pair_agreement = left * right
     disagreement = scaled.std(-1, unbiased=False, keepdim=True)
     gr = global_rel[:, None].expand(-1, b.shape[1], -1, -1).flatten(-2)
     lr = local_rel[:, None].expand(-1, b.shape[1], -1, -1).flatten(-2)
