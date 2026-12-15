@@ -135,3 +135,23 @@ reproducible improvement over that anchor on the original clean panels, no
 material regression on noise/dev, stronger or preserved all8 accuracy, and
 better or at least non-degraded generation. Keep the incumbent checkpoint,
 Fusion state, and optimizer lineage intact until that evidence exists.
+
+
+## Execution-path optimizations
+
+The immutable legacy Transport365 path is deliberately unchanged. The repaired
+past-only transport now bounds pathological repeated-key scans to 16,384
+deterministically rank-stratified occurrences per query. Since the shared
+index is sorted by (key, position), this samples the full chronological
+occurrence range while preserving order; queries below the cap remain
+exhaustive and bit-identical. The repaired path still verifies exact suffixes
+for every sampled candidate and retains one deepest match per temporal
+independence region. This is an approximation only in the new auxiliary
+repaired-evidence lane, never in the 1.446 incumbent lane.
+
+JEPA relative1 decoding now uses vectorized XOR-prefix accumulation and
+NumPy's MSB-first packbits instead of nested Python bit loops and a temporary
+tensordot. A scalar-reference regression test verifies exact bytes and final
+decoder state. The full CPU preflight measures correctness; GPU throughput,
+retrieval coverage, and BPB effects of the bounded auxiliary scan remain
+unmeasured and must be reported before promotion.
