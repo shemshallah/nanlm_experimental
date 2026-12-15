@@ -90,7 +90,12 @@ class ChampionAnchoredResidual(nn.Module):
         raw = self.controller(features).squeeze(-1)
         delta = self.max_delta * torch.tanh(raw)
         corrected = anchor + delta
-        output = torch.stack((F.logsigmoid(-corrected), F.logsigmoid(corrected)), -1)
+        canonical_anchor = torch.stack((F.logsigmoid(-anchor), F.logsigmoid(anchor)), -1)
+        canonical_corrected = torch.stack((F.logsigmoid(-corrected), F.logsigmoid(corrected)), -1)
+        # Apply only the residual change to the incumbent log law. At delta=0,
+        # canonical_corrected-canonical_anchor is exactly zero, so the
+        # original probability tensor is returned bit-for-bit.
+        output = champion_logp.detach() + (canonical_corrected - canonical_anchor)
         if return_diagnostics:
             return output, {
                 "delta": delta.detach(),
