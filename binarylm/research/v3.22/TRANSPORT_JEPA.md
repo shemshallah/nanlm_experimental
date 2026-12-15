@@ -52,7 +52,10 @@ nested-evidence bug (12-byte subsets counted again after their 8-byte parent)
 and false support inflation from overlapping repeated windows. The returned three posteriors show the
 progressive contribution of each disjoint shell. The native transport repair
 uses the same 4096-byte independence gap and chooses the deepest suffix match
-within each neighborhood.
+within each neighborhood. Its transport-only prior is uniform; it deliberately
+does not consult corpus-global unigram/bigram tables, which would leak future
+training counts into an earlier query. The native AR law supplies the learned
+prior during fusion.
 
 ## Native bank adapter
 
@@ -139,6 +142,9 @@ shells. In training, pass the absolute byte origin for each stream to
 `read_disjoint(..., before=stream_offsets)`. Its checkpointed byte clock
 advances that origin across chunks, and candidate continuations are admitted
 only when their next byte is strictly before the current query boundary.
+Corpus-global unigram/bigram priors are excluded from this path; otherwise
+their full-corpus counts would leak future training bytes even if individual
+occurrences were cutoff correctly.
 Validation defaults to the frozen training-corpus boundary. A future-corpus
 mutation test verifies that later indexed occurrences cannot change an
 earlier query. Compare it against the original `Transport` on identical
