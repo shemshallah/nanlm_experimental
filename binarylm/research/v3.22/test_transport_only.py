@@ -58,7 +58,8 @@ def test_parallel_repaired_view_preserves_legacy_fusion_inputs():
     x = torch.zeros((1, 19), dtype=torch.long)
     transport = StubTransport()
     view = HybridParallelDisjointTransportView(
-        transport, before_start=12345, seed_history=True
+        transport, before_start=12345, seed_history=True,
+        positions_are_source_offsets=True
     )
     features, state = view.read(x)
     expected = torch.arange(x.numel() * 9, dtype=torch.float32).reshape(*x.shape, 3, 3)
