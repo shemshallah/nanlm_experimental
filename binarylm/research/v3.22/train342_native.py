@@ -180,7 +180,7 @@ def main():
             transport_fusion.load_state_dict(payload["transport_byte_fusion"],strict=True)
         elif a.resume:
             raise ValueError("resume checkpoint lacks repaired transport fusion state")
-        meta["transport_repair"]=dict(index="transport365-8byte",law="disjoint-8-12-16",raw_sha256=th)
+        meta["transport_repair"]=dict(index="transport365-8byte",law="disjoint-8-12-16",causal_state="past-only-independent-v2",raw_sha256=th)
     if a.transport_jepa_memory:
         if not a.transport_jepa_source_checkpoint:
             raise ValueError("--transport-jepa-source-checkpoint is required with --transport-jepa-memory")
@@ -225,7 +225,8 @@ def main():
         tj_meta=dict(memory_sha256=sha(a.transport_jepa_memory),
             source_checkpoint_sha256=source_sha,raw_sha256=th,
             bank_index=a.transport_jepa_bank_index,latent_dim=int(latent_table.shape[1]),
-            bank_dim=bank_dim,max_candidates=a.transport_jepa_max_candidates)
+            bank_dim=bank_dim,max_candidates=a.transport_jepa_max_candidates,
+            provider_state="phase-lane-relative1-causal-v2")
         meta["transport_jepa"]=tj_meta
     elif a.transport_jepa_source_checkpoint:
         raise ValueError("source checkpoint supplied without a Transport-JEPA memory")
