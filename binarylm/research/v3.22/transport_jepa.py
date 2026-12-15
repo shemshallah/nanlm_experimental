@@ -699,8 +699,12 @@ def operator_check() -> None:
     left_trans, left_conf = split_provider(
         1, latent_block[:, :64], group_block[:, :64]
     )
-    split_provider.begin_training_chunk([108])
-    right_trans, right_conf = split_provider(
+    # A checkpoint/resume must preserve both raw context and the live native
+    # boundary signature, not reseed from the frozen parent memory.
+    resumed_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
+    resumed_provider.load_state_dict(split_provider.state_dict())
+    resumed_provider.begin_training_chunk([108])
+    right_trans, right_conf = resumed_provider(
         1, latent_block[:, 64:], group_block[:, 64:]
     )
     assert torch.equal(full_trans, torch.cat((left_trans, right_trans), 1))
