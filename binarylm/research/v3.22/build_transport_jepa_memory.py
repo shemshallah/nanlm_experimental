@@ -159,7 +159,7 @@ def main() -> None:
         "latent_dtype": "int8",
         "latent_scale": 1.0 / 127.0,
         "latent_shape": [int(len(raw) + 1), int(args.signature_dim)],
-        "byte_alignment": "mean of eight consecutive bit-level bank inputs per raw byte",
+        "byte_alignment": "final bit-level bank input at each raw-byte boundary",
         "seconds": time.monotonic() - started,
         "torch_version": str(torch.__version__),
         "device": args.device,
