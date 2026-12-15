@@ -349,6 +349,8 @@ def self_test():
     laws,support=retrieve_disjoint(t.raw,t.keys,t.pos,t.dense,t.one,t.zero,hist,64)
     assert np.isfinite(laws).all() and np.allclose(laws.sum(-1),1.0,atol=1e-10)
     assert np.isfinite(support).all()
+    # At most one exact 8-byte occurrence per 4096-byte neighborhood.
+    assert support.sum() <= len(raw)//4096 + 1
     altered=x.clone();altered[:,213:]^=1
     assert torch.equal(fd[:,:214],t.read_disjoint(altered)[0][:,:214])
     assert torch.isfinite(fd).all()
