@@ -46,13 +46,18 @@ The adapter is intentionally separate from the transport index. The index is
 immutable/read-only; the adapter is trainable. Retrieval confidence scales the
 bounded update, and an ablation sets confidence to zero.
 
-## Current integration boundary
+## Native integration seam
 
-The retrieval/index and differentiable bank adapter are implemented as a
-standalone research module. The next integration step is to install it at the
-existing `DelayedField` bank pre-hook, after the exact per-position raw context
-and bank input are available. Do not inject it into the outer probability
-router: that would repeat the failed auxiliary/output-level approach.
+`install_bank_transition_hooks` attaches the adapter to selected existing
+`core.banks` pre-hooks. It captures the raw group tensor using the same core
+input-hook contract as `DelayedField`, and delegates causal occurrence lookup
+to an explicit evidence-provider callback. The provider must return one
+transition trajectory and confidence per bank input position. This makes the
+injection point real and testable without silently assuming corpus offsets or
+stream state. The remaining production task is a stateful provider that maps
+byte histories and stream coordinates to `TransportJEPAIndex.retrieve` calls.
+Do not inject into the outer probability router: that would repeat the failed
+auxiliary/output-level approach.
 
 ## Required experiment
 
