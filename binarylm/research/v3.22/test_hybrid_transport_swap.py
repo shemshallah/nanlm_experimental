@@ -1,0 +1,60 @@
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from transport365 import BASE, Fusion, Integrated, Transport, DisjointTransportView
+from hybrid_transport_swap import install_disjoint_transport
+
+
+class StubBase(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.names = BASE
+        self.mode = "contextual3"
+        self.generated = False
+        self.last_laws = {}
+
+    def forward(self, x, state=None):
+        # Deterministic normalized laws standing in for the already-frozen
+        # native/dictionary/contextual expert outputs.
+        odds = torch.full(x.shape, 0.35, dtype=torch.float32, device=x.device)
+        lp = torch.stack((F.logsigmoid(-odds), F.logsigmoid(odds)), -1)
+        self.last_laws = {name: lp for name in self.names}
+        return lp, (None,)
+
+
+def test_repaired_swap_preserves_incumbent_fusion_contract_and_restore():
+    torch.set_num_threads(1)
+    raw = np.tile(np.frombuffer(b"transport hybrid parity fixture ", dtype=np.uint8), 256)
+    transport = Transport(raw)
+    base = StubBase()
+    fusion = Fusion().eval()
+    integrated = Integrated(base, transport, fusion).eval()
+
+    x = torch.tensor(np.unpackbits(raw[:96]), dtype=torch.long)[None]
+    original_transport = integrated.transport
+    legacy_features, _ = transport.read(x)
+    legacy_lp, _ = integrated(x, None)
+    legacy_fusion = integrated.fusion
+
+    swap = install_disjoint_transport(integrated)
+    assert swap.legacy_transport is original_transport
+    assert isinstance(integrated.transport, DisjointTransportView)
+    assert integrated.fusion is legacy_fusion
+
+    repaired_features, _ = integrated.transport.read(x)
+    repaired_lp, _ = integrated(x, None)
+    assert repaired_features.shape == legacy_features.shape == (1, 768, 3, 3)
+    assert torch.isfinite(repaired_features).all()
+    assert torch.isfinite(repaired_lp).all()
+    assert torch.allclose(repaired_lp.exp().sum(-1), torch.ones_like(repaired_lp[..., 0]), atol=1e-6)
+
+    # Repaired retrieval must not mutate the preserved legacy index/read path.
+    legacy_after, _ = transport.read(x)
+    assert torch.equal(legacy_features, legacy_after)
+
+    swap.restore_legacy()
+    assert integrated.transport is original_transport
+    restored_lp, _ = integrated(x, None)
+    assert torch.equal(legacy_lp, restored_lp)
