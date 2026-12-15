@@ -297,3 +297,26 @@ def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
         optimizer.step()
     model.eval().requires_grad_(False)
     return model
+
+
+@torch.no_grad()
+def collect_shell_calibration(model, bits, chunk):
+    """Collect causal training-only rows for fit_shell_fusion."""
+    if bits.ndim != 2 or bits.shape[0] != 1 or chunk <= 0:
+        raise ValueError("bits must be [1,T] and chunk must be positive")
+    model.generated = False
+    model.mode = "symbiotic379"
+    state = None
+    rows = [[] for _ in range(5)]
+    for block in bits.split(chunk, dim=1):
+        _, state = model(block, state)
+        laws = model.last_laws
+        legacy = _find_attr(model.base, "last_transport_features")
+        repaired = _find_attr(model.base, "last_repaired_transport_features")
+        if legacy is None or repaired is None:
+            raise RuntimeError("both transport feature families are required")
+        values = (laws["symbiotic371"], laws["transport365"],
+                  legacy, repaired, block)
+        for bucket, value in zip(rows, values):
+            bucket.append(value.detach().cpu())
+    return tuple(torch.cat(bucket, 1) for bucket in rows)
