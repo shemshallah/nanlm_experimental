@@ -655,6 +655,14 @@ def operator_check() -> None:
     )
     assert torch.equal(full_trans[:, :80], altered_trans[:, :80])
     assert torch.equal(full_conf[:, :80], altered_conf[:, :80])
+    # Altering any bit inside the current byte must not alter that byte's
+    # forecast: the query uses the previous byte boundary only.
+    same_byte_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
+    same_byte_provider.begin_training_chunk([100])
+    same_byte_groups = group_block.clone()
+    same_byte_groups[:, :8] ^= 1
+    same_byte_trans, _ = same_byte_provider(1, latent_block, same_byte_groups)
+    assert torch.equal(full_trans[:, :8], same_byte_trans[:, :8])
     assert float(full_conf.max()) > 0.0
 
     class TinyCore(nn.Module):
