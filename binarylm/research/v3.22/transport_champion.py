@@ -365,7 +365,7 @@ class TransportJEPAFeatureTap:
     def __init__(self, provider):
         self.provider = provider
         self.feature_dim = (
-            len(provider.memory.future_offsets) * provider.memory.latent_dim
+            len(provider.memory.future_offsets) * provider.memory.latent_dim + 6
         )
 
     def begin_training_chunk(self, offsets, *, advance_cutoff=True):
@@ -383,13 +383,25 @@ class TransportJEPAFeatureTap:
     def __call__(self, x, base_logp, state):
         transitions = self.provider.last_transition_sequence
         confidence = self.provider.last_confidence_sequence
-        if transitions is None or confidence is None:
-            raise RuntimeError("JEPA hook did not emit transition evidence during champion forward")
+        support = self.provider.last_support_sequence
+        ess = self.provider.last_ess_sequence
+        horizon_counts = self.provider.last_horizon_counts_sequence
+        if any(value is None for value in (transitions, confidence, support, ess, horizon_counts)):
+            raise RuntimeError("JEPA hook did not emit complete transition diagnostics during champion forward")
         if transitions.shape[0] != x.shape[0] or transitions.shape[1] * 8 != x.shape[1]:
             raise ValueError("JEPA byte trajectories do not align with the current bit block")
-        features = torch.from_numpy(transitions.reshape(
-            transitions.shape[0], transitions.shape[1], -1
-        )).repeat_interleave(8, dim=1).to(device=x.device, dtype=torch.float32)
+        transition_flat = transitions.reshape(transitions.shape[0], transitions.shape[1], -1)
+        horizon_disagreement = np.std(transitions, axis=2).mean(axis=-1)
+        diagnostics = np.concatenate((
+            np.log1p(support)[..., None] / 8.0,
+            np.log1p(ess)[..., None] / 8.0,
+            np.log1p(horizon_counts) / 8.0,
+            horizon_disagreement[..., None],
+        ), axis=-1)
+        byte_features = np.concatenate((transition_flat, diagnostics), axis=-1)
+        features = torch.from_numpy(byte_features).repeat_interleave(
+            8, dim=1
+        ).to(device=x.device, dtype=torch.float32)
         confidence = torch.from_numpy(confidence).repeat_interleave(
             8, dim=1
         ).to(device=x.device, dtype=torch.float32)
