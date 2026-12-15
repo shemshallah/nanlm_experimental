@@ -58,6 +58,39 @@ jobs:
         env:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/benchmark_transport_symbiosis.py --help
+      - name: Benchmark bounded transport and JEPA retrieval on CPU
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: |
+          python - <<'PY'
+          import os, subprocess, sys, tempfile, time
+          from pathlib import Path
+          import numpy as np
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              # Highly repetitive 1 MiB corpus deliberately stresses common
+              # 8-byte keys, the rank-stratified verification cap, and causal
+              # filtering. Compact latents keep the fixture inexpensive.
+              raw = np.tile(np.arange(256, dtype=np.uint8), 4096)
+              latent = np.random.default_rng(38123).integers(
+                  -127, 128, size=(len(raw) + 1, 8), dtype=np.int8
+              )
+              raw_path, latent_path = root / "cpu-bench.raw", root / "cpu-bench.latents.npy"
+              raw.tofile(raw_path)
+              np.save(latent_path, latent)
+              command = [
+                  sys.executable, "binarylm/research/v3.22/benchmark_transport_symbiosis.py",
+                  "--raw", str(raw_path), "--jepa-latents", str(latent_path),
+                  "--start-byte", "65536", "--bytes", "16384",
+                  "--chunk-bytes", "4096", "--warmup-chunks", "1",
+                  "--repeats", "1", "--max-candidates", "256",
+                  "--max-verify-candidates", "512", "--device", "cpu",
+              ]
+              started = time.perf_counter()
+              subprocess.run(command, check=True)
+              print("CPU_TRANSPORT_JEPA_BENCHMARK_WALL_SECONDS",
+                    round(time.perf_counter() - started, 3), flush=True)
+          PY
       - name: Verify native trainer curriculum schedule
         env:
           PYTHONPATH: binarylm/research/v3.22
