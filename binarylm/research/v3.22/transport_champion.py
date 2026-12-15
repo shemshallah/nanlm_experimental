@@ -368,8 +368,8 @@ class TransportJEPAFeatureTap:
             len(provider.memory.future_offsets) * provider.memory.latent_dim
         )
 
-    def begin_training_chunk(self, offsets):
-        self.provider.begin_training_chunk(offsets)
+    def begin_training_chunk(self, offsets, *, advance_cutoff=True):
+        self.provider.begin_training_chunk(offsets, advance_offsets=advance_cutoff)
 
     def begin_external(self, batch_size):
         self.provider.begin_external(batch_size)
