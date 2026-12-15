@@ -41,7 +41,7 @@ jobs:
       - name: Install numerical CPU dependencies
         run: python -m pip install --no-cache-dir numpy numba pytest
       - name: Compile all research modules
-        run: python -m py_compile jepa/model.py jepa/ar_forecast.py jepa/train.py jepa/tests/test_jepa.py jepa/tests/test_ar_forecast.py binarylm/research/v3.22/transport_jepa.py binarylm/research/v3.22/test_transport_jepa.py binarylm/research/v3.22/build_transport_jepa_memory.py binarylm/research/v3.22/shared_phase299.py binarylm/research/v3.22/symbiotic370.py binarylm/research/v3.22/symbiotic371.py binarylm/research/v3.22/symbiotic377.py binarylm/research/v3.22/symbiotic378.py binarylm/research/v3.22/transport365.py binarylm/research/v3.22/transport_horizons379.py binarylm/research/v3.22/gpu377.py binarylm/research/v3.22/consolidated_handoff365.py binarylm/research/v3.22/evaluate_consolidated365.py
+        run: python -m py_compile jepa/model.py jepa/ar_forecast.py jepa/train.py jepa/tests/test_jepa.py jepa/tests/test_ar_forecast.py binarylm/research/v3.22/transport_jepa.py binarylm/research/v3.22/test_transport_jepa.py binarylm/research/v3.22/build_transport_jepa_memory.py binarylm/research/v3.22/train342_native.py binarylm/research/v3.22/shared_phase299.py binarylm/research/v3.22/symbiotic370.py binarylm/research/v3.22/symbiotic371.py binarylm/research/v3.22/symbiotic377.py binarylm/research/v3.22/symbiotic378.py binarylm/research/v3.22/transport365.py binarylm/research/v3.22/transport_horizons379.py binarylm/research/v3.22/gpu377.py binarylm/research/v3.22/consolidated_handoff365.py binarylm/research/v3.22/evaluate_consolidated365.py
       - name: Verify native trainer curriculum schedule
         env:
           PYTHONPATH: binarylm/research/v3.22
