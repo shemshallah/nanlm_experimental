@@ -182,9 +182,6 @@ def main():
             max_candidates=a.transport_jepa_max_candidates
         )
         tj_provider=TransportJEPAEvidenceProvider(tj_index,tj_adapter)
-        tj_handles=install_bank_transition_hooks(
-            model.core,tj_adapter,tj_provider,bank_indices=(a.transport_jepa_bank_index,)
-        )
         tj_meta=dict(memory_sha256=sha(a.transport_jepa_memory),
             source_checkpoint_sha256=source_sha,raw_sha256=th,
             bank_index=a.transport_jepa_bank_index,latent_dim=int(latent_table.shape[1]),
@@ -206,6 +203,10 @@ def main():
     assert delta<(.25 if a.precision=="bf16-linear" else .005),("precision parity",delta)
     # Test actual requested batch size and chunk length after transfer.
     _,batch_checks=verify(model,stream.block(0,device))
+    if tj_provider is not None:
+        tj_handles=install_bank_transition_hooks(
+            model.core,tj_adapter,tj_provider,bank_indices=(a.transport_jepa_bank_index,)
+        )
     trainable=list(model.parameters())+(list(tj_adapter.parameters()) if tj_adapter is not None else [])
     opt=torch.optim.AdamW(trainable,lr=.0003,foreach=False)
     state=None;cursor=0;history=[];parent_bits=0;curriculum_counts={"full":0,"retrieval_suppressed":0,"semantic_ablation":0}
