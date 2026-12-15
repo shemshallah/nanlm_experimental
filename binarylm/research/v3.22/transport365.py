@@ -310,15 +310,14 @@ class DisjointTransportView:
 
 
 class HybridDisjointTransportView:
-    preserves_incumbent = False
-
-    """Compatibility view for the incumbent Transport365 Fusion contract.
+    """Diagnostic pooled adapter; changes the incumbent Fusion input law.
 
     Keep legacy short/mid evidence lanes byte-for-byte unchanged. Replace only
     the legacy long lane with a support-weighted pool of repaired disjoint
     8-11, 12-15, and 16-byte shells. The returned [B,T,3,3] feature tensor
-    retains the original Fusion input shape and lane roles.
+    retains the original Fusion input shape but not its learned distribution.
     """
+    preserves_incumbent = False
     def __init__(self, transport):
         self.base = transport
 
