@@ -141,10 +141,18 @@ provider = TransportJEPAEvidenceProvider(memory, adapter)
 handles = install_bank_transition_hooks(
     model.core, adapter, provider, bank_indices=(1,)
 )
+optimizer = torch.optim.AdamW(
+    list(model.parameters()) + list(adapter.parameters()), lr=learning_rate
+)
 # before each training block:
 provider.begin_training_chunk(current_stream_offsets)
 logp, state, extra, latent, _ = model(bits, state)
 ```
+
+The adapter is an external module, so its parameters must be included in the
+optimizer explicitly and its `state_dict` must be saved alongside the native
+checkpoint. The frozen signature codec is stored in the adapter state and also
+emitted separately by the memory builder for auditability.
 
 The provider includes the current input byte in the context and uses its
 post-byte boundary as the query coordinate. It preserves its 16-byte history
