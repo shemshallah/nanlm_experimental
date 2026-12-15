@@ -292,6 +292,40 @@ def operator_check() -> None:
     assert torch.isfinite(adapter.projection.weight.grad).all()
     assert bank.grad is not None and torch.isfinite(bank.grad).all()
     assert float(diag["update_rms"]) > 0.0
+
+    # Exercise the actual bank pre-hook contract used by DelayedField.
+    class TinyCore(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embedding = nn.Embedding(256, 8)
+            self.banks = nn.ModuleList([nn.Linear(8, 8), nn.Linear(8, 8)])
+        def forward(self, groups):
+            h = self.embedding(groups)
+            for bank in self.banks:
+                h = bank(h)
+            return h
+
+    core = TinyCore().eval()
+    hook_adapter = TransportJEPAAdapter(8)
+    groups = torch.randint(0, 256, (2, 7))
+    calls = []
+    def provider(bank_index, bank_input, raw_groups):
+        calls.append((bank_index, tuple(raw_groups.shape)))
+        return torch.ones(2, 7, 4, 8, device=bank_input.device), torch.ones(2, 7, device=bank_input.device)
+    baseline = core(groups)
+    handles = install_bank_transition_hooks(
+        core, hook_adapter, provider, bank_indices=(1,)
+    )
+    hooked_identity = core(groups)
+    assert torch.equal(baseline, hooked_identity)
+    with torch.no_grad():
+        hook_adapter.gain_logit.fill_(0.3)
+    hooked_active = core(groups)
+    assert not torch.equal(hooked_identity, hooked_active)
+    assert calls and calls[-1] == (1, (2, 7))
+    for handle in handles:
+        handle.remove()
+    print("TRANSPORT_JEPA_BANK_HOOK_PASS", flush=True)
     print("TRANSPORT_JEPA_OPERATOR_PASS", evidence.support, evidence.effective_support,
           evidence.confidence, flush=True)
 
