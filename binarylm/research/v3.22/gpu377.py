@@ -326,8 +326,14 @@ def main():
                 rebuild_raw=digest.hexdigest()!=expected_raw_hash
             if rebuild_raw:
                 transport.raw.tofile(raw_path)
-            weights={k:v.detach().cpu() for k,v in trunk.state_dict().items()}
-            torch.save({"weights":weights,"metadata":{"scale":a.scale}},source_path)
+            if a.champion_jepa_source_checkpoint:
+                assert source_path.is_file(), "provided JEPA source checkpoint does not exist"
+                source_payload=torch.load(source_path,map_location="cpu",weights_only=True)
+                source_weights=source_payload.get("weights",source_payload.get("state_dict"))
+                assert source_weights is not None and fingerprint(source_weights)==original, "provided JEPA source checkpoint differs from incumbent trunk"
+            else:
+                weights={k:v.detach().cpu() for k,v in trunk.state_dict().items()}
+                torch.save({"weights":weights,"metadata":{"scale":a.scale}},source_path)
             builder=Path(__file__).with_name("build_transport_jepa_memory.py")
             command=[sys.executable,str(builder),"--raw",str(raw_path),
                 "--checkpoint",str(source_path),"--out",str(memory_path),
@@ -372,10 +378,6 @@ def main():
         )
         champion_jepa_provider=TransportJEPAEvidenceProvider(jepa_index,champion_jepa_adapter)
         champion_jepa_tap=TransportJEPAFeatureTap(champion_jepa_provider)
-        champion_jepa_handles=install_champion_jepa_hooks(
-            integrated,champion_jepa_adapter,champion_jepa_provider,
-            bank_indices=(a.champion_jepa_bank_index,)
-        )
         print("CHAMPION_JEPA_MEMORY_READY",json.dumps({
             "raw_sha256":raw_hash,"checkpoint_sha256":memory_meta["checkpoint_sha256"],
             "signature_dim":memory_meta["signature_dim"],"feature_dim":champion_jepa_tap.feature_dim,
@@ -392,9 +394,18 @@ def main():
         champion_candidate=ChampionAnchoredPredictor(
             integrated,DisjointTransportView(transport),champion_residual
         )
-        champion_rows=collect_champion_calibration(
-            champion_candidate,symbiotic_bits,a.chunk,lo
-        )
+        if champion_jepa_provider is not None:
+            champion_jepa_handles=install_champion_jepa_hooks(
+                integrated,champion_jepa_adapter,champion_jepa_provider,
+                bank_indices=(a.champion_jepa_bank_index,)
+            )
+        try:
+            champion_rows=collect_champion_calibration(
+                champion_candidate,symbiotic_bits,a.chunk,lo
+            )
+        finally:
+            for handle in champion_jepa_handles:handle.remove()
+            champion_jepa_handles=[]
         champion_calibration=fit_champion_residual(
             champion_residual,
             champion_rows["champion_logp"],champion_rows["base_logp"],
@@ -431,7 +442,10 @@ def main():
     cpu_model=StatefulSymbioticPredictor(cpu_symbiotic371,fusion3);cpu_model.eval()
     cpu_model(probe,None)
     laws={k:v.clone() for k,v in cpu_model.last_laws.items() if k in ("native","contextual3","transport365","robust367","symbiotic370","symbiotic371","symbiotic377")}
-    trunk.to(a.device);model(probe,None)
+    trunk.to(a.device)
+    if champion_jepa_adapter is not None:
+        champion_jepa_adapter.to(a.device)
+    model(probe,None)
     parity={k:float((v-model.last_laws[k]).abs().max()) for k,v in laws.items()}
     assert max(parity.values())<(.02 if a.device=="cuda" else 5e-5),parity
     checks=verify(model,probe)
@@ -453,6 +467,11 @@ def main():
     results378={k:evaluate(model378,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
     champion_results={}
     if champion_candidate is not None:
+        if champion_jepa_provider is not None:
+            champion_jepa_handles=install_champion_jepa_hooks(
+                integrated,champion_jepa_adapter,champion_jepa_provider,
+                bank_indices=(a.champion_jepa_bank_index,)
+            )
         champion_results={k:evaluate(champion_candidate,data,a.chunk,a.eval_bits,noisy,external)
                           for k,data,noisy,external in panels}
         for panel in champion_results:
@@ -477,6 +496,8 @@ def main():
             ]
             print("GENERATION","transport_champion_symbiotic",
                   json.dumps(champion_generation["transport_champion_symbiotic"]),flush=True)
+    for handle in champion_jepa_handles:handle.remove()
+    champion_jepa_handles=[]
     assert fingerprint(trunk.state_dict())==original
     assert tuple(evidence_hash(v) for v in primes)==prime_hashes
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
