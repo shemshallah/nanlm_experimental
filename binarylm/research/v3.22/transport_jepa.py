@@ -578,6 +578,11 @@ def operator_check() -> None:
     verified = memory.verify_suffixes(context, before=before)
     assert verified.horizon_counts[0] > 0
     assert verified.horizon_counts[2] > 0
+    sampled_positions, sampled_extra = memory._sample(verified)
+    assert len(sampled_positions) == len(np.unique(
+        sampled_positions // memory.independence_gap
+    ))
+    assert sampled_extra.max() == verified.extra_bytes.max()
     byte_law = memory.byte_evidence(context, before=before)
     assert int(byte_law.counts.sum()) == len(verified.positions)
     assert np.all(byte_law.sampled_counts <= byte_law.counts)
