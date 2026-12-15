@@ -130,3 +130,33 @@ def test_parallel_repaired_sidecar_preserves_incumbent_prediction_exactly():
     assert integrated.transport is transport
     restored_lp, _ = integrated(x, None)
     assert torch.equal(restored_lp, incumbent_lp)
+
+
+
+def test_parallel_sidecar_rejects_unmapped_source_offsets():
+    raw = np.tile(np.frombuffer(b"coordinate safety fixture ", dtype=np.uint8), 64)
+    integrated = Integrated(StubBase(), Transport(raw), Fusion().eval()).eval()
+    try:
+        install_parallel_disjoint_transport(integrated, before_start=16)
+    except ValueError as exc:
+        assert "positions_are_source_offsets=True" in str(exc)
+    else:
+        raise AssertionError("accepted source offsets for an unmapped index")
+
+
+def test_prefix_only_parallel_index_seeds_from_its_historical_tail():
+    torch.set_num_threads(1)
+    prefix = np.tile(np.frombuffer(b"historical prefix only ", dtype=np.uint8), 64)
+    future = np.tile(np.frombuffer(b"calibration stream ", dtype=np.uint8), 8)
+    transport = Transport(prefix)
+    integrated = Integrated(StubBase(), transport, Fusion().eval()).eval()
+    install = install_parallel_disjoint_transport(
+        integrated, before_start=None, seed_history=True
+    )
+    x = torch.tensor(np.unpackbits(future), dtype=torch.long)[None]
+    integrated(x, None)
+    expected, _ = transport.read_disjoint(
+        x, before=[len(prefix)], seed_history=True
+    )
+    assert torch.equal(integrated.last_repaired_transport_features, expected)
+    assert install.parallel_view.before_start is None
