@@ -77,7 +77,8 @@ class TransportJEPAIndex:
         transport,
         latent_by_byte: np.ndarray,
         *,
-        max_candidates: int = 262144,
+        max_candidates: int = 2048,
+        max_verify_candidates: int = 8192,
         independence_gap: int = 4096,
         temperature: float = 0.12,
         future_offsets: Sequence[int] = DEFAULT_FUTURE_OFFSETS,
@@ -105,9 +106,11 @@ class TransportJEPAIndex:
             self.latent_scale.ndim == 1 and self.latent_scale.shape != (self.latents.shape[1],)
         ) or not np.isfinite(self.latent_scale).all() or np.any(self.latent_scale <= 0):
             raise ValueError("latent_scale must be positive scalar or [latent_dim]")
-        if max_candidates < 1 or independence_gap < 1 or temperature <= 0:
+        if (max_candidates < 1 or max_verify_candidates < max_candidates
+                or independence_gap < 1 or temperature <= 0):
             raise ValueError("invalid retrieval controls")
         self.max_candidates = int(max_candidates)
+        self.max_verify_candidates = int(max_verify_candidates)
         self.independence_gap = int(independence_gap)
         self.temperature = float(temperature)
         self.latent_dim = int(self.latents.shape[1])
@@ -121,12 +124,12 @@ class TransportJEPAIndex:
     def verify_suffixes(
         self, context: np.ndarray, *, before: int | None = None
     ) -> SuffixVerification:
-        """Discover via exact 8-byte transport keys, then verify 9..16 raw bytes.
+        """Bounded rank-stratified discovery followed by exact 9..16-byte checks.
 
-        transport365 stores each 8-byte key at its starting raw offset. Its
-        position plus eight is the byte boundary at which the continuation
-        begins. Longer suffixes are checked directly in raw; no sampled
-        12/16-byte index can silently report false zero coverage.
+        For common keys, only max_verify_candidates positions are checked.
+        The deterministic sample spans the complete chronological bucket;
+        every selected candidate is still verified byte-for-byte. This bounds
+        worst-case JEPA latency independently of corpus repetition frequency.
         """
         context = np.asarray(context, dtype=np.uint8)
         if len(context) < 8:
@@ -140,20 +143,32 @@ class TransportJEPAIndex:
         left = int(np.searchsorted(self.transport.keys, key, side="left"))
         right = int(np.searchsorted(self.transport.keys, key, side="right"))
         starts = np.asarray(self.transport.pos[left:right], dtype=np.int64)
+        # Hard-bound work BEFORE touching corpus bytes. Rank-stratified sampling
+        # preserves the complete chronological span of a repetitive key bucket;
+        # exact suffix verification is then applied to every sampled occurrence.
+        # This is an explicitly approximate retrieval lane, never the immutable
+        # legacy champion lane.
+        if len(starts) > self.max_verify_candidates:
+            n = len(starts)
+            ranks = (np.arange(self.max_verify_candidates, dtype=np.int64) * n) // self.max_verify_candidates
+            starts = starts[ranks]
         ends = starts + 8
         causal = ends < before
         starts = starts[causal]
         ends = ends[causal]
 
-        extra = np.zeros(len(starts), dtype=np.int16)
-        active = np.ones(len(starts), dtype=bool)
         max_extra = min(8, len(context) - 8)
-        for k in range(max_extra):
-            valid = starts > k
-            raw_at = np.maximum(starts - 1 - k, 0)
-            match = valid & (self.raw[raw_at] == context[-9 - k])
-            active &= match
-            extra += active.astype(np.int16)
+        if len(starts) and max_extra:
+            steps = np.arange(max_extra, dtype=np.int64)
+            raw_at = np.maximum(starts[:, None] - 1 - steps[None, :], 0)
+            valid = starts[:, None] > steps[None, :]
+            matched = valid & (self.raw[raw_at] == context[-9 - steps][None, :])
+            mismatch = ~matched
+            has_mismatch = mismatch.any(axis=1)
+            first_mismatch = mismatch.argmax(axis=1)
+            extra = np.where(has_mismatch, first_mismatch, max_extra).astype(np.int16)
+        else:
+            extra = np.zeros(len(starts), dtype=np.int16)
 
         counts = np.asarray([
             len(ends),
