@@ -77,8 +77,8 @@ class TransportJEPAIndex:
         transport,
         latent_by_byte: np.ndarray,
         *,
-        max_candidates: int = 2048,
-        max_verify_candidates: int = 8192,
+        max_candidates: int = 256,
+        max_verify_candidates: int = 512,
         independence_gap: int = 4096,
         temperature: float = 0.12,
         future_offsets: Sequence[int] = DEFAULT_FUTURE_OFFSETS,
@@ -106,7 +106,7 @@ class TransportJEPAIndex:
             self.latent_scale.ndim == 1 and self.latent_scale.shape != (self.latents.shape[1],)
         ) or not np.isfinite(self.latent_scale).all() or np.any(self.latent_scale <= 0):
             raise ValueError("latent_scale must be positive scalar or [latent_dim]")
-        if (max_candidates < 1 or max_verify_candidates < max_candidates
+        if (max_candidates < 1 or max_verify_candidates < 1
                 or independence_gap < 1 or temperature <= 0):
             raise ValueError("invalid retrieval controls")
         self.max_candidates = int(max_candidates)
