@@ -296,6 +296,9 @@ def main():
         history.append(float(-nt.detach()/math.log(2)))
         if cursor%16==0:
             line=dict(step=cursor,bpb=history[-1],grad_norm=float(gn))
+            if transport_fusion is not None:
+                line["transport_repair_gain"]=float((transport_fusion.max_gain*transport_fusion.gain_logit.tanh()).detach())
+                line["transport_shell_weights"]=transport_fusion.shell_logits.softmax(-1).detach().cpu().tolist()
             if tj_adapter is not None:
                 line["transport_jepa_gain"]=float((tj_adapter.max_gain*tj_adapter.gain_logit.tanh()).detach())
                 line["transport_jepa_horizon_weights"]=tj_adapter.horizon_logits.softmax(-1).detach().cpu().tolist()
