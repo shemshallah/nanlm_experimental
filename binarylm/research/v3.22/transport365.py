@@ -93,7 +93,7 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
     return laws,support
 
 @njit(cache=True)
-def retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used):
+def retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used,before):
     """Exact 8-byte discovery, disjoint suffix shells, independent neighborhoods.
 
     Each 4096-byte temporal bucket contributes at most one occurrence, chosen
@@ -123,6 +123,8 @@ def retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used):
     best_byte=0
     for j in range(hi-lo):
         at=int(pos[lo+j])+8
+        if at>=before:
+            continue
         extra=0
         limit=min(8,used-8,at-8)
         while extra<limit and hist[used-9-extra]==raw[at-9-extra]:
@@ -176,13 +178,15 @@ def scan(x,raw,keys,pos,dense,one,zero,old):
 
 
 @njit(cache=True)
-def scan_disjoint(x,raw,keys,pos,dense,one,zero,old):
-    hist,used,phase,prefix,dist,support=old
+def scan_disjoint(x,raw,keys,pos,dense,one,zero,old,before_start):
+    hist,used,phase,prefix,dist,support,clock=old
     hist=hist.copy();dist=dist.copy();support=support.copy()
     f=np.empty((len(x),3,3),np.float32)
     for t in range(len(x)):
         if phase==0:
-            dist,support=retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used)
+            dist,support=retrieve_disjoint(
+                raw,keys,pos,dense,one,zero,hist,used,before_start+clock
+            )
         width=1<<(8-phase);lo=prefix*width;mid=lo+width//2;hi=lo+width
         for e in range(3):
             a=dist[e,lo:mid].sum();b=dist[e,mid:hi].sum()
@@ -198,7 +202,8 @@ def scan_disjoint(x,raw,keys,pos,dense,one,zero,old):
             else:
                 hist[used]=prefix;used+=1
             phase=prefix=0
-    return f,(hist,used,phase,prefix,dist,support)
+            clock+=1
+    return f,(hist,used,phase,prefix,dist,support,clock)
 
 
 class Transport:
@@ -258,12 +263,22 @@ class Transport:
               for b,s in zip(x.detach().to("cpu").contiguous().numpy(),state)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
 
-    def read_disjoint(self,x,state=None):
-        """Read the alternative exact, disjoint-shell transport laws."""
+    def read_disjoint(self,x,state=None,before=None):
+        """Read repaired byte laws with a strict per-stream-position past cutoff.
+
+        before gives the byte boundary at the start of each stream. A
+        checkpointed byte clock advances it across calls/chunks. If omitted,
+        all indexed corpus bytes are treated as historical (validation mode).
+        """
         if state is None:
-            state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
-        rows=[scan_disjoint(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s)
-              for b,s in zip(x.detach().to("cpu").contiguous().numpy(),state)]
+            state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3),0) for _ in range(len(x)))
+        if before is None:
+            before=np.full(len(x),len(self.raw),dtype=np.int64)
+        before=np.asarray(before,dtype=np.int64)
+        if before.shape!=(len(x),) or np.any(before<0):
+            raise ValueError("before must provide one nonnegative byte boundary per batch item")
+        rows=[scan_disjoint(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s,int(o))
+              for b,s,o in zip(x.detach().to("cpu").contiguous().numpy(),state,before)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
 
 class DisjointTransportView:
@@ -346,7 +361,7 @@ def self_test():
     assert torch.equal(fd,torch.cat((fa,fb),1))
     assert torch.isfinite(fd).all()
     hist=np.zeros(64,np.uint8);hist[:64]=raw[:64]
-    laws,support=retrieve_disjoint(t.raw,t.keys,t.pos,t.dense,t.one,t.zero,hist,64)
+    laws,support=retrieve_disjoint(t.raw,t.keys,t.pos,t.dense,t.one,t.zero,hist,64,len(raw))
     assert np.isfinite(laws).all() and np.allclose(laws.sum(-1),1.0,atol=1e-10)
     assert np.isfinite(support).all()
     # At most one exact 8-byte occurrence per 4096-byte neighborhood.
