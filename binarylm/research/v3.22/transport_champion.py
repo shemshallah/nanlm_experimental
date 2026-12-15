@@ -249,14 +249,15 @@ def fit_residual(residual, champion_logp, base_logp, legacy_features,
     n = labels.numel()
     residual.train()
     for _ in range(steps):
-        order = torch.randperm(n, generator=generator)
-        for ids_cpu in order.split(batch_size):
-            ids = ids_cpu.to(device)
-            loss = loss_for(ids)
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(residual.parameters(), 1.0, error_if_nonfinite=True)
-            optimizer.step()
+        # One optimizer update per requested step; sample with replacement so
+        # a large calibration corpus does not turn "500 steps" into hundreds
+        # of thousands of minibatch updates.
+        ids = torch.randint(n, (min(batch_size, n),), generator=generator).to(device)
+        loss = loss_for(ids)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(residual.parameters(), 1.0, error_if_nonfinite=True)
+        optimizer.step()
     residual.eval()
     with torch.no_grad():
         corrected = anchor + residual.max_delta * torch.tanh(
