@@ -289,7 +289,11 @@ def main():
             tj_provider.begin_training_chunk(byte_offsets)
         n,state,e,k,_=model(b,state)
         if transport_view is not None and transport_fusion is not None:
-            features,transport_state=transport_view.read(b,transport_state)
+            # The transport state carries a byte clock across chunks; the
+            # fixed stream origin plus that clock is the strict past cutoff.
+            features,transport_state=transport_view.read(
+                b,transport_state,before=np.asarray(stream.offsets,dtype=np.int64)
+            )
             n,_=transport_fusion(n,features.to(device))
         nt=n.gather(-1,b[...,None]).mean()
         aux=e[1].gather(-1,b[:,None,:,None].expand(-1,e[1].shape[1],-1,-1)).mean()
