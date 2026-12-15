@@ -337,9 +337,8 @@ def fit_residual(residual, champion_logp, base_logp, legacy_features,
     optimizer = torch.optim.AdamW(residual.parameters(), lr=learning_rate, weight_decay=1e-3)
     generator = torch.Generator(device="cpu").manual_seed(int(seed))
     def loss_for(ids):
-        logits = anchor[ids] + residual.max_delta * torch.tanh(
-            residual.controller(features[ids]).squeeze(-1)
-        )
+        delta = residual.delta_from_features(features[ids]).reshape(-1)
+        logits = anchor[ids] + delta
         return F.binary_cross_entropy_with_logits(logits, labels[ids])
     with torch.no_grad():
         before = float(F.binary_cross_entropy_with_logits(anchor, labels) * (8.0 / torch.log(torch.tensor(2.0))))
