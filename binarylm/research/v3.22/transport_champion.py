@@ -128,14 +128,19 @@ class ChampionAnchoredPredictor(nn.Module):
         self.generated = False
         self.last_laws = {}
         self.last_diagnostics = None
+        self.last_repaired_features = None
+        self.last_jepa_features = None
+        self.last_jepa_confidence = None
         self._stream_offsets = None
+        self._freeze_cutoff = False
 
-    def begin_training_chunk(self, byte_offsets):
+    def begin_training_chunk(self, byte_offsets, *, advance_cutoff=True):
         import numpy as np
         offsets = np.asarray(byte_offsets, dtype=np.int64)
         if offsets.ndim != 1 or np.any(offsets < 0):
             raise ValueError("byte_offsets must be a nonnegative vector")
         self._stream_offsets = offsets.copy()
+        self._freeze_cutoff = not bool(advance_cutoff)
 
     def forward(self, x, state=None):
         if state is None:
@@ -152,11 +157,21 @@ class ChampionAnchoredPredictor(nn.Module):
             base_logp = torch.stack([base_laws[name] for name in BASE], dim=-2)
             legacy_features = self.champion.last_transport_features
 
+        before = self._stream_offsets
+        if before is not None and self._freeze_cutoff and repaired_state is not None:
+            # When the indexed corpus omits the entire calibration window,
+            # keep its compressed-index cutoff fixed across chunks. The
+            # transport scanner adds its internal byte clock, so subtract
+            # that clock here to preserve one absolute cutoff.
+            import numpy as np
+            clocks = np.asarray([int(row[-1]) for row in repaired_state], dtype=np.int64)
+            before = before - clocks
         repaired_features, next_repaired_state = self.repaired_transport.read(
-            x, repaired_state, before=self._stream_offsets
+            x, repaired_state, before=before
         )
         repaired_features = repaired_features.to(device=champion_logp.device)
-        if self._stream_offsets is not None:
+        self.last_repaired_features = repaired_features.detach()
+        if self._stream_offsets is not None and not self._freeze_cutoff:
             self._stream_offsets = self._stream_offsets + (x.shape[1] // 8)
 
         next_jepa_state = jepa_state
@@ -167,6 +182,8 @@ class ChampionAnchoredPredictor(nn.Module):
             )
             jepa_features = jepa_features.to(champion_logp.device)
             jepa_confidence = jepa_confidence.to(champion_logp.device)
+        self.last_jepa_features = None if jepa_features is None else jepa_features.detach()
+        self.last_jepa_confidence = None if jepa_confidence is None else jepa_confidence.detach()
 
         output, diagnostics = self.residual(
             champion_logp, base_logp, legacy_features.to(champion_logp.device),
@@ -220,9 +237,10 @@ def fit_residual(residual, champion_logp, base_logp, legacy_features,
                  learning_rate=1e-3, seed=36592):
     """Fit only the residual controller on a caller-reserved training split.
 
-    The caller is responsible for ensuring this split is disjoint from every
-    incumbent fusion/calibrator fit and from evaluation panels. The champion
-    and all evidence tensors are detached before optimization.
+    The caller is responsible for reserving this split outside the incumbent
+    Transport365 Fusion fit and all evaluation panels. Other independent
+    downstream calibrators may use their own separately evaluated views. The
+    champion and all evidence tensors are detached before optimization.
     """
     if targets.shape != champion_logp.shape[:2]:
         raise ValueError("targets must match [B,T] calibration positions")
