@@ -370,9 +370,17 @@ class HybridParallelDisjointTransportView:
     replace or pool into any legacy lane.
     """
     preserves_incumbent = True
-    def __init__(self, transport, before_start=None, seed_history=None):
+    def __init__(self, transport, before_start=None, seed_history=None,
+                 positions_are_source_offsets=False):
         self.base = transport
         self.before_start = None if before_start is None else int(before_start)
+        self.positions_are_source_offsets = bool(positions_are_source_offsets)
+        if self.before_start is not None and not self.positions_are_source_offsets:
+            raise ValueError(
+                "before_start is a source-corpus offset; set "
+                "positions_are_source_offsets=True only when index positions "
+                "preserve those coordinates (never for concatenated/compressed indexes)"
+            )
         self.seed_history = (
             self.before_start is not None if seed_history is None else bool(seed_history)
         )
