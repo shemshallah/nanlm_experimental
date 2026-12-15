@@ -4,7 +4,8 @@ on:
   push:
     branches:
       - "research/nanlm-symbiotic377-stateful"
-      - "research/transport-jepa-shared"\n      - "research/champion-anchored-transport-jepa"
+      - "research/transport-jepa-shared"
+      - "research/champion-anchored-transport-jepa"
     paths:
       - "binarylm/research/v3.22/**"
       - "jepa/**"
@@ -21,7 +22,9 @@ on:
       - "binarylm/research/v3.22/gpu377.py"
       - "binarylm/research/v3.22/checkpoint_handoff379.py"
       - "binarylm/research/v3.22/train342_native.py"
-      - "binarylm/research/v3.22/transport_jepa.py"\n      - "binarylm/research/v3.22/transport_champion.py"\n      - "binarylm/research/v3.22/test_transport_champion.py"
+      - "binarylm/research/v3.22/transport_jepa.py"
+      - "binarylm/research/v3.22/transport_champion.py"
+      - "binarylm/research/v3.22/test_transport_champion.py"
       - "binarylm/research/v3.22/test_transport_jepa.py"
       - "binarylm/research/v3.22/build_transport_jepa_memory.py"
       - "binarylm/research/v3.22/run_transport_jepa_arms.sh"
@@ -122,7 +125,12 @@ jobs:
           PYTHONPATH: binarylm/research/v3.22
         run: python -m pytest binarylm/research/v3.22/test_transport_jepa.py -q
 
-      - name: Run champion-anchored transport residual identity, isolation, and calibration tests\n        env:\n          PYTHONPATH: binarylm/research/v3.22\n        run: python -m pytest binarylm/research/v3.22/test_transport_champion.py -q\n\n      - name: Run JEPA anti-shortcut and trunk-gradient tests
+      - name: Run champion-anchored transport residual identity, isolation, and calibration tests
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python -m pytest binarylm/research/v3.22/test_transport_champion.py -q
+
+      - name: Run JEPA anti-shortcut and trunk-gradient tests
         env:
           PYTHONPATH: .
         run: python -m pytest jepa/tests -q
