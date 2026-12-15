@@ -257,6 +257,8 @@ def main():
         assert original.startswith(a.expected_weights_hash),("native checkpoint hash mismatch",original,a.expected_weights_hash)
     cpu_ref,cpu_checks=native_verify(trunk,probe)
     trunk.to(a.device)
+    if champion_jepa_adapter is not None:
+        champion_jepa_adapter.to(a.device)
     device_ref,device_checks=native_verify(trunk,probe.to(a.device))
     native_delta=float((cpu_ref-device_ref).abs().max())
     assert native_delta<.005,("native CPU/device parity",native_delta)
@@ -391,10 +393,13 @@ def main():
     champion_candidate=None;champion_calibration=None;champion_fusion_hash=fingerprint(fusion.state_dict())
     if a.champion_residual_steps:
         champion_residual=ChampionAnchoredResidual(
-            base_experts=len(BASE),jepa_dim=0,max_delta=a.champion_residual_max_delta
+            base_experts=len(BASE),
+            jepa_dim=champion_jepa_tap.feature_dim if champion_jepa_tap is not None else 0,
+            max_delta=a.champion_residual_max_delta
         )
         champion_candidate=ChampionAnchoredPredictor(
-            integrated,DisjointTransportView(transport),champion_residual
+            integrated,DisjointTransportView(transport),champion_residual,
+            jepa_provider=champion_jepa_tap
         )
         if champion_jepa_provider is not None:
             champion_jepa_handles=install_champion_jepa_hooks(
