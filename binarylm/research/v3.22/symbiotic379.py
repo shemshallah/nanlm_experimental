@@ -10,9 +10,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-SOURCES = 4
-SHELLS = 6  # three legacy lanes followed by three repaired disjoint shells
-FEATURES = 40
+SOURCES = 7  # incumbent fused law + three legacy lanes + three repaired shells
+SHELLS = 6
+FEATURES = 95
 
 
 def _odds(law):
@@ -36,19 +36,36 @@ def _find_attr(root, name):
 
 
 def make_features(base, transport, legacy, repaired, global_rel, local_rel, count):
+    """Build relational features for all seven competing predictive laws."""
     b, t = _odds(base), _odds(transport)
     if legacy.shape != (*b.shape, 3, 3) or repaired.shape != (*b.shape, 3, 3):
         raise ValueError("legacy and repaired features must both be [B,T,3,3]")
     retrieval = torch.cat((legacy.detach().float(), repaired.detach().float()), -2)
-    odds = retrieval[..., 0].clamp(-16, 16) / 8.0
-    support = torch.sigmoid(retrieval[..., 1].clamp(-12, 12))
+    raw_odds = retrieval[..., 0].clamp(-16, 16)
+    # Retrieval stores log1p(support)/16. Decode counts before compression.
+    support_counts = torch.expm1((retrieval[..., 1] * 16.0).clamp(0.0, 20.0))
+    support_counts = support_counts.clamp_min(0.0)
+    support = torch.log1p(support_counts) / 8.0
     mass = retrieval[..., 2].clamp(-12, 12) / 8.0
-    disagreement = odds.std(-1, unbiased=False, keepdim=True)
+    candidates = torch.cat((t.unsqueeze(-1), raw_odds), -1)
+    scaled = candidates / 8.0
+    pair_delta, pair_agreement = [], []
+    for i in range(SOURCES):
+        for j in range(i + 1, SOURCES):
+            pair_delta.append((scaled[..., i] - scaled[..., j]).unsqueeze(-1))
+            pair_agreement.append((scaled[..., i] * scaled[..., j]).unsqueeze(-1))
+    pair_delta = torch.cat(pair_delta, -1)
+    pair_agreement = torch.cat(pair_agreement, -1)
+    disagreement = scaled.std(-1, unbiased=False, keepdim=True)
     gr = global_rel[:, None].expand(-1, b.shape[1], -1, -1).flatten(-2)
     lr = local_rel[:, None].expand(-1, b.shape[1], -1, -1).flatten(-2)
     cf = (torch.log1p(count.clamp_min(0.0)) / 8.0)[:, None, None].expand(-1, b.shape[1], 1)
     core = torch.stack((b / 8.0, t / 8.0, (t-b) / 8.0, (t-b).abs() / 8.0), -1)
-    return torch.cat((core, odds, support, mass, disagreement, gr, lr, cf), -1), retrieval
+    features = torch.cat((core, scaled, support, mass, disagreement,
+                          pair_delta, pair_agreement, gr, lr, cf), -1)
+    if features.shape[-1] != FEATURES:
+        raise RuntimeError(f"symbiotic379 feature schema mismatch: {features.shape[-1]} != {FEATURES}")
+    return features, retrieval, support_counts
 
 
 class ResidualBlock(nn.Module):
@@ -104,9 +121,15 @@ class ShellSymbioticFusion(nn.Module):
             outer_cap = torch.ones(bsz, device=base.device)
         batch_ids = torch.arange(bsz, device=base.device)
         bo, to = _odds(base), _odds(transport)
-        # Candidate 0 is incumbent transport; candidates 1-3 are repaired shells.
+        # Candidate 0 is the incumbent fused law; 1-3 are legacy lanes;
+        # 4-6 are repaired disjoint shells. Keep each law independently visible.
+        legacy_odds = legacy[..., 0].float().clamp(-16, 16)
         repaired_odds = repaired[..., 0].float().clamp(-16, 16)
-        candidates = torch.cat((to.unsqueeze(-1), repaired_odds), -1)
+        candidates = torch.cat((to.unsqueeze(-1), legacy_odds, repaired_odds), -1)
+        support_counts = torch.expm1(
+            (torch.cat((legacy[..., 1], repaired[..., 1]), -1).float() * 16.0)
+            .clamp(0.0, 20.0)
+        ).clamp_min(0.0)
         outputs, all_alpha, all_weights = [], [], []
         for i in range(steps):
             slot = code
@@ -121,6 +144,11 @@ class ShellSymbioticFusion(nn.Module):
             trust_l = torch.sigmoid((0.65 * local[..., 0] + 0.35 * local[..., 1]) / 0.25)
             confidence = local_count[:, None] / (local_count[:, None] + 4.0)
             trust = trust_g * (0.5 + 0.5 * confidence * trust_l)
+            lane_support = support_counts[:, i]
+            source_support = torch.cat((lane_support.sum(-1, keepdim=True), lane_support), -1)
+            support_confidence = torch.ones_like(source_support)
+            support_confidence[:, 1:] = source_support[:, 1:] / (source_support[:, 1:] + 2.0)
+            trust = trust * (0.25 + 0.75 * support_confidence)
             weights = torch.softmax(raw[:, :SOURCES], -1) * trust
             weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-8)
             alpha = (2.0 * (torch.sigmoid(raw[:, SOURCES]) - 0.5)).clamp(0.0, 1.0)
@@ -135,12 +163,13 @@ class ShellSymbioticFusion(nn.Module):
             if trusted and targets is not None:
                 y = targets[:, i].long()
                 base_lp = base[:, i].float().gather(-1, y[:, None]).squeeze(-1)
-                candidate_lp = torch.stack((
-                    transport[:, i].float().gather(-1, y[:, None]).squeeze(-1),
-                    *[torch.stack((F.logsigmoid(-candidates[:, i, j]),
-                                  F.logsigmoid(candidates[:, i, j])), -1)
-                      .gather(-1, y[:, None]).squeeze(-1) for j in range(1, SOURCES)]
+                candidate_laws = torch.stack((
+                    F.logsigmoid(-candidates[:, i]),
+                    F.logsigmoid(candidates[:, i]),
                 ), -1)
+                candidate_lp = candidate_laws.gather(
+                    -1, y[:, None, None].expand(-1, SOURCES, 1)
+                ).squeeze(-1)
                 improvement = (candidate_lp - base_lp[:, None]).clamp(-4.0, 4.0)
                 fast = self.fast_decay * gs[..., 0] + (1-self.fast_decay) * improvement
                 slow = self.slow_decay * gs[..., 1] + (1-self.slow_decay) * improvement
@@ -288,8 +317,8 @@ def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
         nll = F.nll_loss(pred.reshape(-1, 2), y.reshape(-1))
         sparse = alpha.square().mean()
         smooth = (alpha[:, 1:] - alpha[:, :-1]).abs().mean() if unroll > 1 else alpha.new_zeros(())
-        balance = (weights.mean((0, 1)) - 0.25).square().mean()
-        loss = nll + 0.001 * sparse + 0.001 * smooth + 0.0001 * balance
+        # Avoid forcing equal traffic across heterogeneous evidence sources.
+        loss = nll + 0.001 * sparse + 0.001 * smooth
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0,
