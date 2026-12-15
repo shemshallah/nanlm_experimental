@@ -41,19 +41,30 @@ def test_parallel_repaired_view_preserves_legacy_fusion_inputs():
     from transport365 import HybridParallelDisjointTransportView
 
     class StubTransport:
+        def __init__(self):
+            self.seen_before = None
+            self.seen_seed_history = None
+
         def read(self, x, state=None):
             legacy = torch.arange(x.numel() * 9, dtype=torch.float32).reshape(*x.shape, 3, 3)
             return legacy, ("legacy-next",)
 
         def read_disjoint(self, x, state=None, before=None, seed_history=False):
+            self.seen_before = before
+            self.seen_seed_history = seed_history
             repaired = torch.full((*x.shape, 3, 3), 7.0)
             return repaired, ("repaired-next",)
 
     x = torch.zeros((1, 19), dtype=torch.long)
-    view = HybridParallelDisjointTransportView(StubTransport())
+    transport = StubTransport()
+    view = HybridParallelDisjointTransportView(
+        transport, before_start=12345, seed_history=True
+    )
     features, state = view.read(x)
     expected = torch.arange(x.numel() * 9, dtype=torch.float32).reshape(*x.shape, 3, 3)
     assert torch.equal(features, expected)
     assert torch.equal(view.last_legacy_features, expected)
     assert torch.equal(view.last_repaired_features, torch.full((*x.shape, 3, 3), 7.0))
     assert state == (("legacy-next",), ("repaired-next",))
+    assert transport.seen_before.tolist() == [12345]
+    assert transport.seen_seed_history is True
