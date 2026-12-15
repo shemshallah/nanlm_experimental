@@ -142,7 +142,10 @@ shells. In training, pass the absolute byte origin for each stream to
 `read_disjoint(..., before=stream_offsets)`. Its checkpointed byte clock
 advances that origin across chunks, and candidate continuations are admitted
 only when their next byte is strictly before the current query boundary.
-Corpus-global unigram/bigram priors are excluded from this path; otherwise
+A new training stream seeds its rolling byte history from the preceding 64
+training bytes; the byte clock is then checkpointed across chunks. Validation
+starts with an empty context and can retrieve only from the frozen training
+index. Corpus-global unigram/bigram priors are excluded from this path; otherwise
 their full-corpus counts would leak future training bytes even if individual
 occurrences were cutoff correctly.
 Validation defaults to the frozen training-corpus boundary. A future-corpus
