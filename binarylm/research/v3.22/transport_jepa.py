@@ -26,6 +26,15 @@ class SuffixVerification:
 
 
 @dataclass
+class HierarchicalByteEvidence:
+    probabilities: np.ndarray   # [8-shell, 12-shell, 16-shell, 256]
+    counts: np.ndarray          # exact disjoint-shell counts in the full 8-byte bucket
+    sampled_counts: np.ndarray  # candidates actually used per shell
+    effective_support: np.ndarray
+    fused: np.ndarray           # final normalized 256-way byte law
+
+
+@dataclass
 class TransitionEvidence:
     transitions: np.ndarray       # [future_horizons, latent_dim]
     future_states: np.ndarray     # [future_horizons, latent_dim]
@@ -99,8 +108,6 @@ class TransportJEPAIndex:
         starts = np.asarray(self.transport.pos[left:right], dtype=np.int64)
         ends = starts + 8
         causal = ends < before
-        if self.max_future:
-            causal &= (ends + self.max_future) < before
         starts = starts[causal]
         ends = ends[causal]
 
@@ -144,6 +151,57 @@ class TransportJEPAIndex:
         selected = np.asarray(sorted(set(selected)), dtype=np.int64)
         return positions[selected], extra[selected]
 
+    def byte_evidence(
+        self,
+        context: np.ndarray,
+        prior: np.ndarray | None = None,
+        *,
+        before: int | None = None,
+        alpha: float = 8.0,
+    ) -> HierarchicalByteEvidence:
+        """Build a transport byte law from disjoint 8/12/16 evidence shells.
+
+        The 8-byte bucket is partitioned into mutually exclusive groups:
+        extra<4 (8..11-byte matches), 4<=extra<8 (12..15), and extra>=8
+        (16-byte matches). Each occurrence is consumed exactly once. This
+        avoids repeatedly updating a parent posterior with its own 12/16
+        subsets, which would double-count nested observations.
+        """
+        if alpha <= 0:
+            raise ValueError("alpha must be positive")
+        verification = self.verify_suffixes(context, before=before)
+        positions, extra = self._sample(verification)
+        p0 = (np.full(256, 1.0 / 256.0, dtype=np.float64)
+              if prior is None else np.asarray(prior, dtype=np.float64))
+        if (p0.shape != (256,) or not np.isfinite(p0).all()
+                or np.any(p0 < 0) or p0.sum() <= 0):
+            raise ValueError("prior must be a finite nonnegative 256-way law")
+        parent = p0 / p0.sum()
+        masks_full = (verification.extra_bytes < 4,
+                      (verification.extra_bytes >= 4) & (verification.extra_bytes < 8),
+                      verification.extra_bytes >= 8)
+        masks_sampled = (extra < 4, (extra >= 4) & (extra < 8), extra >= 8)
+        counts = np.asarray([int(mask.sum()) for mask in masks_full], dtype=np.int64)
+        sampled_counts = np.zeros(3, dtype=np.int64)
+        ess = np.zeros(3, dtype=np.float64)
+        laws = np.empty((3, 256), dtype=np.float64)
+        before_value = len(self.raw) if before is None else int(before)
+        for tier, mask in enumerate(masks_sampled):
+            selected = positions[mask]
+            sampled_counts[tier] = len(selected)
+            if len(selected):
+                age = (before_value - selected).astype(np.float64)
+                w = 1.0 / np.sqrt(1.0 + age / max(1.0, len(self.raw) * 0.05))
+                ess[tier] = float(w.sum() ** 2 / max(float(np.square(w).sum()), 1e-12))
+                observed = self.raw[selected]
+                mass = np.bincount(observed, weights=w, minlength=256)
+                q = mass / max(float(mass.sum()), 1e-12)
+                parent = (ess[tier] * q + alpha * parent) / (ess[tier] + alpha)
+                parent = np.maximum(parent, 1e-15)
+                parent /= parent.sum()
+            laws[tier] = parent
+        return HierarchicalByteEvidence(laws, counts, sampled_counts, ess, parent.copy())
+
     def retrieve(
         self,
         context: np.ndarray,
@@ -159,12 +217,22 @@ class TransportJEPAIndex:
             raise ValueError("query_latent shape or values are invalid")
         before = len(self.raw) if before is None else int(before)
         verification = self.verify_suffixes(context, before=before)
-        positions, extra = self._sample(verification)
+        eligible = (verification.positions + self.max_future) < before
+        future_verification = SuffixVerification(
+            verification.positions[eligible],
+            verification.extra_bytes[eligible],
+            np.asarray([
+                int(eligible.sum()),
+                int(np.count_nonzero(eligible & (verification.extra_bytes >= 4))),
+                int(np.count_nonzero(eligible & (verification.extra_bytes >= 8))),
+            ], dtype=np.int64),
+        )
+        positions, extra = self._sample(future_verification)
         if not len(positions):
             zeros = np.zeros((len(self.future_offsets), self.latent_dim), dtype=np.float32)
             return TransitionEvidence(
                 zeros, zeros.copy(), 0.0, 0, 0.0,
-                verification.horizon_counts, np.empty(0, dtype=np.int64),
+                future_verification.horizon_counts, np.empty(0, dtype=np.int64),
             )
 
         keys = self.latents[positions]
@@ -191,7 +259,7 @@ class TransportJEPAIndex:
             np.asarray(transitions, dtype=np.float32),
             np.asarray(future_states, dtype=np.float32),
             confidence, support, ess,
-            verification.horizon_counts, positions,
+            future_verification.horizon_counts, positions,
         )
 
 
@@ -297,6 +365,11 @@ def operator_check() -> None:
     verified = memory.verify_suffixes(context, before=before)
     assert verified.horizon_counts[0] > 0
     assert verified.horizon_counts[2] > 0
+    byte_law = memory.byte_evidence(context, before=before)
+    assert int(byte_law.counts.sum()) == len(verified.positions)
+    assert np.all(byte_law.sampled_counts <= byte_law.counts)
+    assert np.isfinite(byte_law.probabilities).all()
+    assert np.allclose(byte_law.probabilities.sum(-1), 1.0, atol=1e-8)
     evidence = memory.retrieve(context, latent[before], before=before)
     assert evidence.support > 0
     assert evidence.transitions.shape == (4, 8)
@@ -359,7 +432,7 @@ def operator_check() -> None:
         handle.remove()
     print("TRANSPORT_JEPA_BANK_HOOK_PASS", flush=True)
     print("TRANSPORT_JEPA_OPERATOR_PASS", evidence.support, evidence.effective_support,
-          evidence.confidence, "HORIZON_COUNTS", verified.horizon_counts.tolist(),
+          evidence.confidence, "HORIZON_COUNTS", verified.horizon_counts.tolist(), "BYTE_SHELL_COUNTS", byte_law.counts.tolist(),
           flush=True)
 
 
