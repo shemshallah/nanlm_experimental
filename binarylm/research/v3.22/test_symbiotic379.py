@@ -147,3 +147,49 @@ def test_shell_symbiosis_preserves_v378_incumbent_anchor():
     pred, _ = model(bits)
     assert base.mode == "symbiotic378"
     assert torch.allclose(pred, base.last_laws["symbiotic378"], atol=2e-6, rtol=0)
+
+
+def test_shell_wrapper_prefers_raw_legacy_features_over_pooled_adapter():
+    from torch import nn
+    from symbiotic379 import ShellSymbioticPredictor
+
+    class BaseStub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.names = ("symbiotic371", "transport365", "symbiotic378")
+            self.mode = "symbiotic378"
+            self.generated = False
+            self.last_laws = {}
+            self.raw_legacy = None
+            self.last_legacy_transport_features = None
+            self.last_transport_features = None
+            self.last_repaired_transport_features = None
+
+        def forward(self, x, state=None):
+            odds = torch.zeros_like(x, dtype=torch.float32)
+            law = torch.stack((F.logsigmoid(-odds), F.logsigmoid(odds)), -1)
+            self.raw_legacy = torch.full((*x.shape, 3, 3), 2.0)
+            self.last_legacy_transport_features = self.raw_legacy
+            self.last_transport_features = torch.full((*x.shape, 3, 3), 99.0)
+            self.last_repaired_transport_features = torch.full((*x.shape, 3, 3), 3.0)
+            self.last_laws = {"symbiotic371": law, "transport365": law,
+                              "symbiotic378": law}
+            return law, ()
+
+    class RecordingFusion(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.seen_legacy = None
+
+        def forward(self, base, transport, legacy, repaired, **kwargs):
+            self.seen_legacy = legacy.detach().clone()
+            alpha = torch.zeros(base.shape[:2], device=base.device)
+            weights = torch.full((*base.shape[:2], 7), 1.0 / 7, device=base.device)
+            return base, None, alpha, weights
+
+    base, fusion = BaseStub(), RecordingFusion()
+    model = ShellSymbioticPredictor(base, fusion=fusion)
+    bits = torch.zeros((1, 32), dtype=torch.long)
+    model(bits)
+    assert torch.equal(fusion.seen_legacy, base.raw_legacy)
+    assert not torch.equal(fusion.seen_legacy, base.last_transport_features)
