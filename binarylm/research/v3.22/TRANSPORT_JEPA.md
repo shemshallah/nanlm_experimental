@@ -135,8 +135,14 @@ model = Integrated(existing_base, repaired, Fusion())
 ```
 
 This emits three progressive posteriors from mutually exclusive evidence
-shells. Compare it against the original `Transport` on identical clean/noise
-panels before allowing the sidecar to consume the repaired transport law.
+shells. In training, pass the absolute byte origin for each stream to
+`read_disjoint(..., before=stream_offsets)`. Its checkpointed byte clock
+advances that origin across chunks, and candidate continuations are admitted
+only when their next byte is strictly before the current query boundary.
+Validation defaults to the frozen training-corpus boundary. A future-corpus
+mutation test verifies that later indexed occurrences cannot change an
+earlier query. Compare it against the original `Transport` on identical
+clean/noise panels before allowing the sidecar to consume the repaired law.
 
 ## Stateful evidence provider
 
