@@ -93,20 +93,15 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
     return laws,support
 
 @njit(cache=True)
-def retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used,before):
-    """Exact 8-byte discovery, disjoint suffix shells, independent neighborhoods.
+def retrieve_disjoint(raw,keys,pos,hist,used,before):
+    """Past-only 8-byte discovery with disjoint shells and independent neighborhoods.
 
-    Each 4096-byte temporal bucket contributes at most one occurrence, chosen
-    by its longest verified suffix. This keeps repeated/overlapping windows
-    from masquerading as independent evidence.
+    The transport prior is uniform: global unigram/bigram tables are deliberately
+    not consulted because they contain future-corpus counts during training.
+    Each 4096-byte temporal bucket contributes at most one past occurrence,
+    chosen by its longest verified suffix.
     """
-    parent=zero.copy()
-    if used>=1:
-        c=one[hist[used-1]].astype(np.float64)
-        parent=(c+8*parent)/(c.sum()+8)
-    if used>=2:
-        c=dense[int(hist[used-2])*256+int(hist[used-1])].astype(np.float64)
-        parent=(c+12*parent)/(c.sum()+12)
+    parent=np.full(256,1.0/256.0,np.float64)
     laws=np.empty((3,256),np.float64)
     support=np.zeros(3,np.float64)
     for tier in range(3):
@@ -178,14 +173,14 @@ def scan(x,raw,keys,pos,dense,one,zero,old):
 
 
 @njit(cache=True)
-def scan_disjoint(x,raw,keys,pos,dense,one,zero,old,before_start):
+def scan_disjoint(x,raw,keys,pos,old,before_start):
     hist,used,phase,prefix,dist,support,clock=old
     hist=hist.copy();dist=dist.copy();support=support.copy()
     f=np.empty((len(x),3,3),np.float32)
     for t in range(len(x)):
         if phase==0:
             dist,support=retrieve_disjoint(
-                raw,keys,pos,dense,one,zero,hist,used,before_start+clock
+                raw,keys,pos,hist,used,before_start+clock
             )
         width=1<<(8-phase);lo=prefix*width;mid=lo+width//2;hi=lo+width
         for e in range(3):
@@ -277,7 +272,7 @@ class Transport:
         before=np.asarray(before,dtype=np.int64)
         if before.shape!=(len(x),) or np.any(before<0):
             raise ValueError("before must provide one nonnegative byte boundary per batch item")
-        rows=[scan_disjoint(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s,int(o))
+        rows=[scan_disjoint(b,self.raw,self.keys,self.pos,s,int(o))
               for b,s,o in zip(x.detach().to("cpu").contiguous().numpy(),state,before)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
 
@@ -361,7 +356,7 @@ def self_test():
     assert torch.equal(fd,torch.cat((fa,fb),1))
     assert torch.isfinite(fd).all()
     hist=np.zeros(64,np.uint8);hist[:64]=raw[:64]
-    laws,support=retrieve_disjoint(t.raw,t.keys,t.pos,t.dense,t.one,t.zero,hist,64,64)
+    laws,support=retrieve_disjoint(t.raw,t.keys,t.pos,hist,64,64)
     assert np.isfinite(laws).all() and np.allclose(laws.sum(-1),1.0,atol=1e-10)
     assert np.isfinite(support).all()
     assert support.sum() > 0
@@ -369,8 +364,7 @@ def self_test():
     future_changed=raw.copy();future_changed[64:]^=np.uint8(0xA5)
     future_index=Transport(future_changed)
     future_laws,future_support=retrieve_disjoint(
-        future_index.raw,future_index.keys,future_index.pos,future_index.dense,
-        future_index.one,future_index.zero,hist,64,64
+        future_index.raw,future_index.keys,future_index.pos,hist,64,64
     )
     assert np.allclose(laws,future_laws,atol=1e-12)
     assert np.array_equal(support,future_support)
