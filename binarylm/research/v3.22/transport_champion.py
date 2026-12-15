@@ -5,6 +5,7 @@ Causal repaired transport and optional JEPA transition evidence enter only
 through a zero-initialized bounded residual. The incumbent Fusion is untouched.
 """
 from __future__ import annotations
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
