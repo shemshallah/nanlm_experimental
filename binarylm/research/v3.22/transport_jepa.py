@@ -308,7 +308,14 @@ class TransportByteFusion(nn.Module):
         confidence = 1.0 - torch.exp(-support.sum(-1) / 4.0)
         gain = self.max_gain * self.gain_logit.tanh()
         corrected = native_logit + gain * confidence * torch.tanh(retrieved - native_logit)
-        return torch.stack((F.logsigmoid(-corrected), F.logsigmoid(corrected)), -1), {
+        # Express the change as a delta from the native log law. At zero gain,
+        # both deltas are exactly zero, preserving bit-identical native output
+        # while retaining a live gradient into gain_logit.
+        out = native_logp + torch.stack((
+            F.logsigmoid(-corrected) - F.logsigmoid(-native_logit),
+            F.logsigmoid(corrected) - F.logsigmoid(native_logit),
+        ), -1)
+        return out, {
             "gain": gain.detach(),
             "mean_confidence": confidence.detach().mean(),
             "shell_weights": weights.detach().mean(tuple(range(weights.ndim - 1))),
