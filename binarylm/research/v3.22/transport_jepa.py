@@ -156,15 +156,23 @@ class TransportJEPAIndex:
         sorted_positions = positions[order]
         sorted_extra = extra[order]
         buckets = sorted_positions // self.independence_gap
-        selected = []
         starts = np.r_[0, np.flatnonzero(buckets[1:] != buckets[:-1]) + 1]
         ends = np.r_[starts[1:], len(order)]
-        for left, right in zip(starts, ends):
-            local = np.arange(left, right)
-            deepest = sorted_extra[left:right].max()
-            candidates = local[sorted_extra[left:right] == deepest]
-            selected.append(int(order[candidates[len(candidates) // 2]]))
-        selected = np.asarray(selected, dtype=np.int64)
+        # Vectorized deepest-match selection. The old Python loop performed
+        # one iteration per occupied 4096-byte bucket, which became a major
+        # corpus-scale bottleneck for repetitive keys with huge occurrence
+        # lists. reduceat + grouped ranks preserve the exact middle-deepest
+        # representative without per-bucket Python dispatch.
+        group_count = len(starts)
+        deepest = np.maximum.reduceat(sorted_extra, starts)
+        group_ids = np.repeat(np.arange(group_count, dtype=np.int64), ends - starts)
+        deepest_mask = sorted_extra == deepest[group_ids]
+        deepest_order = np.flatnonzero(deepest_mask)
+        deepest_groups = group_ids[deepest_mask]
+        deepest_counts = np.bincount(deepest_groups, minlength=group_count)
+        deepest_starts = np.cumsum(deepest_counts, dtype=np.int64) - deepest_counts
+        chosen = deepest_order[deepest_starts + deepest_counts // 2]
+        selected = order[chosen].astype(np.int64, copy=False)
         if len(selected) > self.max_candidates:
             # Allocate the finite budget deep-first so rare 16-byte matches
             # cannot disappear behind a large population of shallow matches.
