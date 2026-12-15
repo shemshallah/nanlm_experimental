@@ -310,6 +310,8 @@ class DisjointTransportView:
 
 
 class HybridDisjointTransportView:
+    preserves_incumbent = False
+
     """Compatibility view for the incumbent Transport365 Fusion contract.
 
     Keep legacy short/mid evidence lanes byte-for-byte unchanged. Replace only
@@ -337,6 +339,7 @@ class HybridDisjointTransportView:
         )
         # Expose all three repaired shells to the next symbiotic controller;
         # never force them through the legacy single-lane pooling adapter.
+        self.last_legacy_features = legacy
         self.last_repaired_features = repaired
         # The repaired feature's support channel is log1p(count)/16.
         support = torch.expm1((repaired[..., 1] * 16.0).clamp(0.0, 20.0))
@@ -361,6 +364,8 @@ class HybridDisjointTransportView:
 
 
 class HybridParallelDisjointTransportView:
+    preserves_incumbent = True
+
     """Parallel repaired retrieval that leaves incumbent Fusion inputs untouched.
 
     The original Transport.read result is returned byte-for-byte. Repaired
@@ -428,6 +433,7 @@ class Integrated(nn.Module):
         self.last_transport_features=f
         self.last_legacy_transport_features=getattr(self.transport,"last_legacy_features",f)
         self.last_repaired_transport_features=getattr(self.transport,"last_repaired_features",None)
+        self.last_transport_parallel_safe=bool(getattr(self.transport,"preserves_incumbent",True))
         base=torch.stack([self.base.last_laws[k] for k in BASE],-2)
         device=next(self.fusion.parameters()).device
         lp=self.fusion(base.to(device),f.to(device)).cpu()
