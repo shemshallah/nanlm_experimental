@@ -219,7 +219,7 @@ def main():
     p.add_argument("--build-champion-jepa-memory",action="store_true")
     p.add_argument("--champion-jepa-chunk-bytes",type=int,default=4096)
     p.add_argument("--champion-jepa-bank-index",type=int,default=1)
-    p.add_argument("--champion-jepa-max-candidates",type=int,default=1024)
+    p.add_argument("--champion-jepa-max-candidates",type=int,default=262144)
     p.add_argument("--champion-jepa-signature-dim",type=int,default=16)
     p.add_argument("--champion-jepa-signature-seed",type=int,default=38101)
     p.add_argument("--samples",type=int,default=4,choices=(0,4,8))
