@@ -167,15 +167,16 @@ class TransportJEPAIndex:
         extra = verification.extra_bytes
         if not len(positions):
             return positions, extra
-        # One representative per independent temporal neighborhood. Within
-        # each gap, preserve the candidate with the longest verified suffix;
-        # this prevents dense/repeated passages from inflating support.
-        order = np.argsort(positions, kind="stable")
-        sorted_positions = positions[order]
-        sorted_extra = extra[order]
+        # The shared transport index is sorted by (key, raw_position), so
+        # every exact-key bucket is already chronological. verify_suffixes
+        # preserves that order while applying the causal cutoff. Do not sort
+        # it again here: for highly repetitive keys this used to allocate and
+        # sort millions of positions on every query.
+        sorted_positions = positions
+        sorted_extra = extra
         buckets = sorted_positions // self.independence_gap
         starts = np.r_[0, np.flatnonzero(buckets[1:] != buckets[:-1]) + 1]
-        ends = np.r_[starts[1:], len(order)]
+        ends = np.r_[starts[1:], len(positions)]
         # Vectorized deepest-match selection. The old Python loop performed
         # one iteration per occupied 4096-byte bucket, which became a major
         # corpus-scale bottleneck for repetitive keys with huge occurrence
@@ -190,7 +191,7 @@ class TransportJEPAIndex:
         deepest_counts = np.bincount(deepest_groups, minlength=group_count)
         deepest_starts = np.cumsum(deepest_counts, dtype=np.int64) - deepest_counts
         chosen = deepest_order[deepest_starts + deepest_counts // 2]
-        selected = order[chosen].astype(np.int64, copy=False)
+        selected = chosen.astype(np.int64, copy=False)
         if len(selected) > self.max_candidates:
             # Allocate the finite budget deep-first so rare 16-byte matches
             # cannot disappear behind a large population of shallow matches.
