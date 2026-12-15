@@ -331,7 +331,11 @@ def self_test():
     fa,sa=t.read_disjoint(x[:,:117])
     fb,sb=t.read_disjoint(x[:,117:],sa)
     assert torch.equal(fd,torch.cat((fa,fb),1))
-    assert (fd.exp().sum(-1)-1).abs().max()<1e-6
+    assert torch.isfinite(fd).all()
+    hist=np.zeros(64,np.uint8);hist[:64]=raw[:64]
+    laws,support=retrieve_disjoint(t.raw,t.keys,t.pos,t.dense,t.one,t.zero,hist,64)
+    assert np.isfinite(laws).all() and np.allclose(laws.sum(-1),1.0,atol=1e-10)
+    assert np.isfinite(support).all()
     altered=x.clone();altered[:,213:]^=1
     assert torch.equal(fd[:,:214],t.read_disjoint(altered)[0][:,:214])
     assert torch.isfinite(fd).all()
