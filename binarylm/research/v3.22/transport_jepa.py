@@ -147,24 +147,27 @@ class TransportJEPAIndex:
     def _sample(self, verification: SuffixVerification):
         positions = verification.positions
         extra = verification.extra_bytes
-        if len(positions) <= self.max_candidates:
+        if not len(positions):
             return positions, extra
-        # Protect rare deep matches from being lost in a large 8-byte bucket.
-        shells = (extra >= 8, (extra >= 4) & (extra < 8), extra < 4)
+        # One representative per independent temporal neighborhood. Within
+        # each gap, preserve the candidate with the longest verified suffix;
+        # this prevents dense/repeated passages from inflating support.
+        order = np.argsort(positions, kind="stable")
+        sorted_positions = positions[order]
+        sorted_extra = extra[order]
+        buckets = sorted_positions // self.independence_gap
         selected = []
-        remaining = self.max_candidates
-        for tier, mask in enumerate(shells):
-            ids = np.flatnonzero(mask)
-            if not len(ids) or remaining <= 0:
-                continue
-            slots = len(shells) - tier
-            take = min(len(ids), max(1, remaining // slots))
-            chosen = ids if take == len(ids) else ids[
-                np.linspace(0, len(ids) - 1, take, dtype=np.int64)
-            ]
-            selected.extend(chosen.tolist())
-            remaining -= len(chosen)
-        selected = np.asarray(sorted(set(selected)), dtype=np.int64)
+        starts = np.r_[0, np.flatnonzero(buckets[1:] != buckets[:-1]) + 1]
+        ends = np.r_[starts[1:], len(order)]
+        for left, right in zip(starts, ends):
+            local = np.arange(left, right)
+            deepest = sorted_extra[left:right].max()
+            candidates = local[sorted_extra[left:right] == deepest]
+            selected.append(int(order[candidates[len(candidates) // 2]]))
+        selected = np.asarray(selected, dtype=np.int64)
+        if len(selected) > self.max_candidates:
+            keep = np.linspace(0, len(selected) - 1, self.max_candidates, dtype=np.int64)
+            selected = selected[keep]
         return positions[selected], extra[selected]
 
     def byte_evidence(
