@@ -178,6 +178,7 @@ python -u binarylm/research/v3.22/train342_native.py \
   --train /path/to/wiki.train.raw --valid /path/to/wiki.valid.raw \
   --steps 4096 --batch 2 --chunk 256 --start-byte 0 \
   --seed 38101 --eval-steps 64 \
+  --transport-repair \
   --transport-jepa-memory /path/to/transport_jepa_latents.i8.npy \
   --transport-jepa-source-checkpoint /path/to/native_parent.pt \
   --transport-jepa-cache /path/to/transport365_cache \
@@ -193,9 +194,14 @@ CPU/device parity probes, so the reference check remains an unmodified native
 baseline. Training offsets are converted from the stream's byte offsets;
 validation uses only the frozen training memory and its own causal byte stream.
 
-For matched ablations, run the same command without the three
-`--transport-jepa-*` memory arguments for the native control. The repaired
-transport-only and transport-plus-JEPA arms must use identical cache/index,
+For matched ablations, run the same command without `--transport-repair` and
+the `--transport-jepa-*` memory arguments for the native control. Use only
+`--transport-repair` for the repaired transport-only arm; add both
+`--transport-repair` and `--transport-jepa-memory` for the full symbiotic
+arm. The trainer applies the disjoint-shell byte posterior to native AR
+log-probabilities through a zero-initialized trainable fusion gate, while the
+JEPA sidecar modifies the selected native bank input. These two paths share
+one transport index. All arms must use identical cache/index,
 parent, data, offsets, seed, batch, chunk and optimizer exposure. No promotion
 is justified by auxiliary loss or adapter activity alone; native held-out BPB,
 clean/noise robustness and generation remain the acceptance gates.
