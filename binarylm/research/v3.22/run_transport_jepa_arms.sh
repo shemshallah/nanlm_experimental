@@ -52,18 +52,23 @@ run_arm() {
   echo "FINISH_ARM $name"
 }
 
-# All four arms are sequential on one GPU, but share exact parent, corpus,
-# offsets, seed, batch, chunk, backend, and optimizer exposure.
-run_arm native_control
+# All four arms are sequential on one GPU and share exact parent, corpus,
+# offsets, seed, batch, chunk, backend, and optimizer exposure. The legacy arm
+# intentionally preserves Transport.read's full-index behavior as a historical
+# reference; it is noncausal during training and is never promotion-eligible.
+run_arm original_transport \
+  --transport-original --transport-jepa-cache "$CACHE"
 
 run_arm repaired_transport \
   --transport-repair --transport-jepa-cache "$CACHE"
 
-run_arm latent_jepa_only \
+run_arm repaired_jepa_disabled \
+  --transport-repair \
   --transport-jepa-memory "$MEMORY" \
   --transport-jepa-source-checkpoint "$PARENT_CKPT" \
   --transport-jepa-cache "$CACHE" \
-  --transport-jepa-bank-index "$BANK_INDEX"
+  --transport-jepa-bank-index "$BANK_INDEX" \
+  --transport-jepa-disable-adapter
 
 run_arm full_transport_jepa \
   --transport-repair \
