@@ -13,6 +13,7 @@ from typing import Callable, Sequence
 import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 
 DEFAULT_FUTURE_OFFSETS = (1, 2, 4, 8)
