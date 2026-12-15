@@ -8,7 +8,7 @@ training/inference targets are never consulted at query time.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 import torch
@@ -198,6 +198,52 @@ class TransportJEPAAdapter(nn.Module):
             "update_rms": update.detach().float().square().mean().sqrt(),
             "horizon_weights": weights.detach(),
         }
+
+
+
+def install_bank_transition_hooks(
+    core: nn.Module,
+    adapter: TransportJEPAAdapter,
+    evidence_provider: Callable[[int, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+    *,
+    bank_indices: Sequence[int] = (1, 2, 3, 4, 5),
+):
+    """Install the adapter on existing native bank inputs without replacing banks.
+
+    evidence_provider(bank_index, bank_input, raw_groups) returns
+    (transitions[B,T,4,D], confidence[B,T]). It must perform causal lookup;
+    this function deliberately does not invent stream offsets or hide a
+    noncausal provider. The raw group IDs are captured from the existing core
+    input, matching DelayedField's own input-hook contract.
+    """
+    banks = getattr(core, "banks", None)
+    if banks is None:
+        raise TypeError("core must expose the existing banks collection")
+    if not bank_indices:
+        raise ValueError("at least one bank index is required")
+    if any(int(i) < 0 or int(i) >= len(banks) for i in bank_indices):
+        raise IndexError("bank index outside the existing core")
+    captured: dict[str, torch.Tensor] = {}
+
+    def capture_groups(module, args):
+        if not args or not torch.is_tensor(args[0]):
+            raise RuntimeError("native core did not expose its raw group tensor")
+        captured["groups"] = args[0]
+
+    handles = [core.register_forward_pre_hook(capture_groups)]
+    for bank_index in tuple(int(i) for i in bank_indices):
+        def inject(module, args, index=bank_index):
+            if not args or not torch.is_tensor(args[0]):
+                raise RuntimeError("native bank input is not a tensor")
+            groups = captured.get("groups")
+            if groups is None:
+                raise RuntimeError("raw groups were not captured before bank execution")
+            bank_input = args[0]
+            transitions, confidence = evidence_provider(index, bank_input, groups)
+            updated, _ = adapter(bank_input, transitions, confidence)
+            return (updated, *args[1:])
+        handles.append(banks[bank_index].register_forward_pre_hook(inject))
+    return handles
 
 
 def operator_check() -> None:
