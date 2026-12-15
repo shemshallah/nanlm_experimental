@@ -549,16 +549,16 @@ def operator_check() -> None:
         transport, unit_latent, max_candidates=128, independence_gap=16,
     )
     full_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
-    full_provider.begin_training_chunk([16])
-    group_block = torch.from_numpy(raw[16:32].astype(np.int64))[None, :]
-    latent_block = torch.from_numpy(unit_latent[17:33])[None, :, :]
+    full_provider.begin_training_chunk([100])
+    group_block = torch.from_numpy(raw[100:116].astype(np.int64))[None, :]
+    latent_block = torch.from_numpy(unit_latent[101:117])[None, :, :]
     full_trans, full_conf = full_provider(1, latent_block, group_block)
     split_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
-    split_provider.begin_training_chunk([16])
+    split_provider.begin_training_chunk([100])
     left_trans, left_conf = split_provider(
         1, latent_block[:, :8], group_block[:, :8]
     )
-    split_provider.begin_training_chunk([24])
+    split_provider.begin_training_chunk([108])
     right_trans, right_conf = split_provider(
         1, latent_block[:, 8:], group_block[:, 8:]
     )
@@ -573,6 +573,7 @@ def operator_check() -> None:
     )
     assert torch.equal(full_trans[:, :10], altered_trans[:, :10])
     assert torch.equal(full_conf[:, :10], altered_conf[:, :10])
+    assert float(full_conf.max()) > 0.0
 
     class TinyCore(nn.Module):
         def __init__(self):
