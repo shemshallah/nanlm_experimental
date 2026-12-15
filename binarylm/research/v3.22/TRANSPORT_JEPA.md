@@ -40,11 +40,13 @@ discovers from the full transport365 8-byte index and checks longer suffixes
 against raw bytes. Its 8/12/16 counts therefore describe actual verified
 occurrences, not the coverage of a second sparse index.
 
-The sidecar exposes those verified counts to the caller. The native byte
-transport law itself is not silently changed; the next step is to feed the
-verified deeper-tier evidence into its hierarchical posterior with disjoint
-evidence accounting, so a 12-byte subset is not counted again after its
-8-byte parent has already consumed it.
+The sidecar exposes those verified counts to the caller and includes
+`byte_evidence`, which partitions the full 8-byte bucket into mutually
+exclusive shells: 8..11-byte matches, 12..15-byte matches, and 16-byte
+matches. Each occurrence updates the posterior exactly once. This avoids the
+nested-evidence bug where a 12-byte subset is added again after its 8-byte
+parent has already consumed it. The returned three posteriors show the
+progressive contribution of each disjoint shell.
 
 ## Native bank adapter
 
