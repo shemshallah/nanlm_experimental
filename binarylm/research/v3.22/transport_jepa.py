@@ -142,14 +142,17 @@ class TransportJEPAIndex:
             key |= np.uint64(context[-1 - j]) << np.uint64(56 - 8 * j)
         left = int(np.searchsorted(self.transport.keys, key, side="left"))
         right = int(np.searchsorted(self.transport.keys, key, side="right"))
-        starts = np.asarray(self.transport.pos[left:right], dtype=np.int64)
+        # The shared index stores each key bucket in chronological order.
+        # Binary-search the strict-past boundary before materializing candidates:
+        # scanning and boolean-filtering a large repetitive bucket for every
+        # byte query made the JEPA lane scale with *all* occurrences, including
+        # future ones. This is exactly equivalent to (position + 8) < before.
+        bucket_positions = self.transport.pos[left:right]
+        eligible_count = int(np.searchsorted(
+            bucket_positions, before - 8, side="left"
+        ))
+        starts = np.asarray(bucket_positions[:eligible_count], dtype=np.int64)
         ends = starts + 8
-        # Apply causality BEFORE sampling. Otherwise a query early in the
-        # corpus could spend its entire sample budget on future occurrences
-        # and miss eligible historical evidence.
-        causal = ends < before
-        starts = starts[causal]
-        ends = ends[causal]
         # Hard-bound work BEFORE touching corpus bytes. Rank-stratified sampling
         # preserves the complete chronological span of the eligible bucket;
         # exact suffix verification is then applied to every sampled occurrence.
