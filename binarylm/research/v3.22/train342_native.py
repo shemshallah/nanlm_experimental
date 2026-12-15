@@ -241,6 +241,7 @@ def main():
             # layout, so both native and sidecar optimizer states are restored.
             opt.load_state_dict(payload["optimizer"])
     state=None;cursor=0;history=[];parent_bits=0;curriculum_counts={"full":0,"retrieval_suppressed":0,"semantic_ablation":0}
+    if payload is not None:
         pm=payload["metadata"]
         parent_bits=int(pm.get("cumulative_training_bits",pm.get("training_bits",0)+pm.get("parent",{}).get("training_bits",0)))
         if a.resume:
