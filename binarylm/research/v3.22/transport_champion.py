@@ -242,11 +242,12 @@ class ChampionAnchoredPredictor(nn.Module):
             legacy_features = self.champion.last_transport_features
 
         before = self._stream_offsets
-        if before is not None and self._freeze_cutoff and repaired_state is not None:
-            # When the indexed corpus omits the entire calibration window,
-            # keep its compressed-index cutoff fixed across chunks. The
-            # transport scanner adds its internal byte clock, so subtract
-            # that clock here to preserve one absolute cutoff.
+        if before is not None and repaired_state is not None:
+            # The scanner adds its checkpointed byte clock to the supplied
+            # origin. Keep _stream_offsets as the desired absolute cutoff and
+            # subtract the already-consumed bytes for BOTH advancing streams
+            # and fixed-cutoff calibration streams. Otherwise the origin and
+            # scanner clock double-count every completed chunk.
             import numpy as np
             clocks = np.asarray([int(row[-1]) for row in repaired_state], dtype=np.int64)
             before = before - clocks
