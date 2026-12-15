@@ -72,7 +72,7 @@ jobs:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/symbiotic379.py
 
-      - name: Test v3.79 shell-resolved symbiotic calibration and causality
+      - name: Test v3.79 seven-source calibration, causality, and device selection
         env:
           PYTHONPATH: binarylm/research/v3.22
         run: python -m pytest binarylm/research/v3.22/test_symbiotic379.py -q
