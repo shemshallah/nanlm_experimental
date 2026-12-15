@@ -551,7 +551,7 @@ def operator_check() -> None:
     full_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
     full_provider.begin_training_chunk([100])
     group_block = torch.from_numpy(raw[100:116].astype(np.int64))[None, :]
-    latent_block = torch.from_numpy(unit_latent[101:117])[None, :, :]
+    latent_block = torch.from_numpy(unit_latent[101:117].copy())[None, :, :]
     full_trans, full_conf = full_provider(1, latent_block, group_block)
     split_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
     split_provider.begin_training_chunk([100])
@@ -565,7 +565,7 @@ def operator_check() -> None:
     assert torch.equal(full_trans, torch.cat((left_trans, right_trans), 1))
     assert torch.equal(full_conf, torch.cat((left_conf, right_conf), 1))
     altered_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
-    altered_provider.begin_training_chunk([16])
+    altered_provider.begin_training_chunk([100])
     altered_groups = group_block.clone()
     altered_groups[:, 10:] ^= 1
     altered_trans, altered_conf = altered_provider(
