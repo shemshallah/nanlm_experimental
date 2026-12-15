@@ -310,9 +310,10 @@ class TransportJEPAAdapter(nn.Module):
     def query_signature(self, bank_input: torch.Tensor) -> torch.Tensor:
         if bank_input.shape[-1] != self.bank_dim:
             raise ValueError("bank input dimension does not match the frozen signature codec")
-        return torch.nn.functional.linear(
+        signature = torch.nn.functional.linear(
             bank_input.float(), self.signature_weight.float()
         )
+        return torch.nn.functional.normalize(signature, dim=-1, eps=1e-6)
 
     def forward(self, bank_input, retrieved_transitions, confidence):
         if bank_input.shape != retrieved_transitions.shape[:-2] + (self.bank_dim,):
