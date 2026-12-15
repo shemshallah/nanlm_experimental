@@ -387,13 +387,14 @@ def install_bank_transition_hooks(
 
 
 class TransportJEPAEvidenceProvider:
-    """Stateful causal evidence callback for existing native bank hooks.
+    """Causal byte-aligned evidence provider for the bit-level native core.
 
-    Training mode receives the exact byte offsets of each Stream chunk.
-    External/evaluation mode queries a training-only memory, so every stored
-    training occurrence is eligible and validation groups supply the context.
-    The current group is appended to the context before retrieval; the
-    position cutoff is its byte boundary (offset + t + 1).
+    Native NaNLM banks process one binary position per timestep. Transport
+    indexes raw bytes. We pool each consecutive group of eight bank inputs to
+    one byte signature, reconstruct that byte from its eight input bits, query
+    once per byte, then repeat the retrieved transition over its eight bit
+    positions. Training offsets are byte coordinates and must align to the
+    Stream's byte boundary.
     """
 
     def __init__(self, memory: TransportJEPAIndex, adapter: TransportJEPAAdapter):
@@ -431,28 +432,34 @@ class TransportJEPAEvidenceProvider:
     def __call__(self, bank_index: int, bank_input: torch.Tensor,
                  raw_groups: torch.Tensor):
         if bank_input.ndim != 3 or raw_groups.shape != bank_input.shape[:2]:
-            raise ValueError("bank input/raw groups must be [B,T,D] and [B,T]")
-        groups = raw_groups.detach().to("cpu").numpy()
-        if groups.size and (groups.min() < 0 or groups.max() > 255):
-            raise ValueError("raw group IDs must be bytes in [0,255]")
-        groups = groups.astype(np.uint8, copy=False)
-        batch, steps = groups.shape
+            raise ValueError("bank input/raw bit groups must be [B,T,D] and [B,T]")
+        batch, bit_steps, width = bank_input.shape
+        if bit_steps % 8:
+            raise ValueError("native hook chunks must end on a complete 8-bit byte boundary")
+        bits = raw_groups.detach().to("cpu").numpy()
+        if bits.size and (bits.min() < 0 or bits.max() > 1):
+            raise ValueError("native core input must contain binary bits")
+        bits = bits.astype(np.uint8, copy=False).reshape(batch, bit_steps // 8, 8)
+        byte_weights = (128, 64, 32, 16, 8, 4, 2, 1)
+        byte_groups = np.tensordot(bits, np.asarray(byte_weights, dtype=np.uint16), axes=([-1], [0])).astype(np.uint8)
+        byte_steps = byte_groups.shape[1]
         if self.history is None:
             if self.training:
                 raise RuntimeError("call begin_training_chunk before training forward")
             self.begin_external(batch)
         if len(self.history) != batch:
             raise ValueError("provider history batch size changed; reset the provider")
-        signatures = self.adapter.query_signature(bank_input).detach().float().cpu().numpy()
+        pooled_bank = bank_input.reshape(batch, byte_steps, 8, width).float().mean(2)
+        signatures = self.adapter.query_signature(pooled_bank).detach().cpu().numpy()
         transitions = np.zeros(
-            (batch, steps, len(DEFAULT_FUTURE_OFFSETS), self.memory.latent_dim),
+            (batch, byte_steps, len(DEFAULT_FUTURE_OFFSETS), self.memory.latent_dim),
             dtype=np.float32,
         )
-        confidence = np.zeros((batch, steps), dtype=np.float32)
+        confidence = np.zeros((batch, byte_steps), dtype=np.float32)
         for b in range(batch):
             history = list(self.history[b])
-            for t in range(steps):
-                history.append(int(groups[b, t]))
+            for t in range(byte_steps):
+                history.append(int(byte_groups[b, t]))
                 context = np.asarray(history[-16:], dtype=np.uint8)
                 if len(context) >= 8:
                     before = (int(self.offsets[b]) + t + 1
@@ -464,10 +471,12 @@ class TransportJEPAEvidenceProvider:
                     confidence[b, t] = evidence.confidence
             self.history[b] = history[-16:]
         if self.training:
-            self.next_offsets = self.offsets + steps
+            self.next_offsets = self.offsets + byte_steps
+        bit_transitions = np.repeat(transitions, 8, axis=1)
+        bit_confidence = np.repeat(confidence, 8, axis=1)
         return (
-            torch.from_numpy(transitions).to(device=bank_input.device, dtype=bank_input.dtype),
-            torch.from_numpy(confidence).to(device=bank_input.device, dtype=bank_input.dtype),
+            torch.from_numpy(bit_transitions).to(device=bank_input.device, dtype=bank_input.dtype),
+            torch.from_numpy(bit_confidence).to(device=bank_input.device, dtype=bank_input.dtype),
         )
 
 
