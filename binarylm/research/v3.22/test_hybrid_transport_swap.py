@@ -111,7 +111,8 @@ def test_parallel_repaired_sidecar_preserves_incumbent_prediction_exactly():
     incumbent_lp, _ = integrated(x, None)
     original_fusion = integrated.fusion
     install = install_parallel_disjoint_transport(
-        integrated, before_start=16, seed_history=True
+        integrated, before_start=16, seed_history=True,
+        positions_are_source_offsets=True
     )
     assert isinstance(integrated.transport, HybridParallelDisjointTransportView)
     candidate_lp, _ = integrated(x, None)
