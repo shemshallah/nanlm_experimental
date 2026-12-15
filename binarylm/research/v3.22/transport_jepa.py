@@ -62,19 +62,30 @@ class TransportJEPAIndex:
         independence_gap: int = 4096,
         temperature: float = 0.12,
         future_offsets: Sequence[int] = DEFAULT_FUTURE_OFFSETS,
+        latent_scale: float | np.ndarray = 1.0,
     ):
         if not all(hasattr(transport, name) for name in ("raw", "keys", "pos")):
             raise TypeError("transport must be an existing transport365.Transport index")
         self.transport = transport
         self.raw = transport.raw
-        self.latents = np.ascontiguousarray(latent_by_byte, dtype=np.float32)
+        # Preserve memmaps and compact int8/float16 tables; never materialize
+        # a corpus-sized float32 copy. A learned offline projection may write
+        # int8 signatures with a per-dimension dequantization scale.
+        self.latents = np.asarray(latent_by_byte)
+        self.latent_scale = np.asarray(latent_scale, dtype=np.float32)
         self.future_offsets = tuple(int(x) for x in future_offsets)
         if not self.future_offsets or min(self.future_offsets) < 1:
             raise ValueError("future offsets must be positive")
         if self.latents.ndim != 2 or self.latents.shape[0] != len(self.raw) + 1:
             raise ValueError("latent_by_byte must have shape [len(raw)+1, latent_dim]")
-        if self.latents.shape[1] < 1 or not np.isfinite(self.latents).all():
-            raise ValueError("latent table must be finite and nonempty")
+        if self.latents.shape[1] < 1 or self.latents.dtype not in (
+            np.dtype("int8"), np.dtype("uint8"), np.dtype("float16"), np.dtype("float32")
+        ):
+            raise ValueError("latent table must be nonempty int8/uint8/float16/float32")
+        if self.latent_scale.ndim > 1 or (
+            self.latent_scale.ndim == 1 and self.latent_scale.shape != (self.latents.shape[1],)
+        ) or not np.isfinite(self.latent_scale).all() or np.any(self.latent_scale <= 0):
+            raise ValueError("latent_scale must be positive scalar or [latent_dim]")
         if max_candidates < 1 or independence_gap < 1 or temperature <= 0:
             raise ValueError("invalid retrieval controls")
         self.max_candidates = int(max_candidates)
@@ -83,6 +94,10 @@ class TransportJEPAIndex:
         self.latent_dim = int(self.latents.shape[1])
         self.max_future = max(self.future_offsets)
         self.latents.flags.writeable = False
+
+    def _decode_latents(self, positions: np.ndarray) -> np.ndarray:
+        values = np.asarray(self.latents[positions], dtype=np.float32)
+        return values * self.latent_scale
 
     def verify_suffixes(
         self, context: np.ndarray, *, before: int | None = None
@@ -235,7 +250,7 @@ class TransportJEPAIndex:
                 future_verification.horizon_counts, np.empty(0, dtype=np.int64),
             )
 
-        keys = self.latents[positions]
+        keys = self._decode_latents(positions)
         qnorm = float(np.linalg.norm(query))
         knorm = np.linalg.norm(keys, axis=1)
         cosine = (keys @ query) / np.maximum(qnorm * knorm, 1e-8)
@@ -247,10 +262,10 @@ class TransportJEPAIndex:
         weights /= max(float(weights.sum()), 1e-12)
         ess = float(weights.sum() ** 2 / max(float(np.square(weights).sum()), 1e-12))
 
-        origin = self.latents[positions]
+        origin = self._decode_latents(positions)
         transitions, future_states = [], []
         for offset in self.future_offsets:
-            future = self.latents[positions + offset]
+            future = self._decode_latents(positions + offset)
             transitions.append((weights[:, None] * (future - origin)).sum(0))
             future_states.append((weights[:, None] * future).sum(0))
         support = int(len(positions))
@@ -306,7 +321,7 @@ def install_bank_transition_hooks(
     adapter: TransportJEPAAdapter,
     evidence_provider: Callable[[int, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
     *,
-    bank_indices: Sequence[int] = (1, 2, 3, 4, 5),
+    bank_indices: Sequence[int] = (1,),
 ):
     """Install the adapter on existing native bank inputs without replacing banks.
 
