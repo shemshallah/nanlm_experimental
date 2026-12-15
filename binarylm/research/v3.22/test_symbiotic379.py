@@ -86,6 +86,7 @@ def test_shell_symbiotic_wrapper_consumes_both_feature_families_and_freezes_gene
             self.last_laws = {}
             self.last_transport_features = None
             self.last_legacy_transport_features = None
+            self.last_transport_parallel_safe = True
             self.last_repaired_transport_features = None
 
         def forward(self, x, state=None):
@@ -94,6 +95,7 @@ def test_shell_symbiotic_wrapper_consumes_both_feature_families_and_freezes_gene
             self.last_laws = {"symbiotic371": law, "transport365": law * 1.0}
             self.last_transport_features = torch.zeros(*x.shape, 3, 3)
             self.last_legacy_transport_features = self.last_transport_features
+            self.last_transport_parallel_safe = True
             self.last_repaired_transport_features = torch.ones(*x.shape, 3, 3)
             return law, ()
 
@@ -139,6 +141,7 @@ def test_shell_symbiosis_preserves_v378_incumbent_anchor():
             }
             self.last_transport_features = torch.zeros(*x.shape, 3, 3)
             self.last_legacy_transport_features = self.last_transport_features
+            self.last_transport_parallel_safe = True
             self.last_repaired_transport_features = torch.ones(*x.shape, 3, 3)
             return self.last_laws[self.mode], ()
 
@@ -165,6 +168,7 @@ def test_shell_wrapper_prefers_raw_legacy_features_over_pooled_adapter():
             self.last_laws = {}
             self.raw_legacy = None
             self.last_legacy_transport_features = None
+            self.last_transport_parallel_safe = True
             self.last_transport_features = None
             self.last_repaired_transport_features = None
 
@@ -173,6 +177,7 @@ def test_shell_wrapper_prefers_raw_legacy_features_over_pooled_adapter():
             law = torch.stack((F.logsigmoid(-odds), F.logsigmoid(odds)), -1)
             self.raw_legacy = torch.full((*x.shape, 3, 3), 2.0)
             self.last_legacy_transport_features = self.raw_legacy
+            self.last_transport_parallel_safe = True
             self.last_transport_features = torch.full((*x.shape, 3, 3), 99.0)
             self.last_repaired_transport_features = torch.full((*x.shape, 3, 3), 3.0)
             self.last_laws = {"symbiotic371": law, "transport365": law,
