@@ -373,7 +373,16 @@ class TransportJEPAFeatureTap:
 
 
 def install_champion_jepa_hooks(champion, adapter, provider, *, bank_indices=(1,)):
-    """Attach the existing Transport-JEPA adapter to the champion's native core."""
+    """Attach JEPA observation hooks without changing the immutable champion.
+
+    The hook's adapter must remain at exact zero gain in this mode. It still
+    computes the frozen query signature and retrieves trajectories, but does
+    not perturb native bank inputs. A nonzero-gain bank-adapter experiment
+    must be evaluated as a separate specialist, never as the champion anchor.
+    """
+    gain = float(adapter.gain_logit.detach().cpu())
+    if gain != 0.0:
+        raise ValueError("champion observation requires exact-zero JEPA bank gain")
     from collections import deque
     seen = set()
     queue = deque([champion.base])
