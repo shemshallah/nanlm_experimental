@@ -298,10 +298,13 @@ class TransportJEPAIndex:
                 future_verification.horizon_counts, np.empty(0, dtype=np.int64),
             )
 
-        keys = self._decode_latents(positions)
+        # The retrieved key latent is also the transition origin. Reuse
+        # this decoded block instead of indexing/dequantizing the same memory
+        # rows a second time (a large avoidable read on wide latent tables).
+        origin = self._decode_latents(positions)
         qnorm = float(np.linalg.norm(query))
-        knorm = np.linalg.norm(keys, axis=1)
-        cosine = (keys @ query) / np.maximum(qnorm * knorm, 1e-8)
+        knorm = np.linalg.norm(origin, axis=1)
+        cosine = (origin @ query) / np.maximum(qnorm * knorm, 1e-8)
         age = np.maximum(0, before - positions).astype(np.float32)
         recency = 1.0 / np.sqrt(1.0 + age / max(1.0, len(self.raw) * 0.05))
         logits = cosine / self.temperature + 0.04 * extra.astype(np.float32)
@@ -310,7 +313,6 @@ class TransportJEPAIndex:
         weights /= max(float(weights.sum()), 1e-12)
         ess = float(weights.sum() ** 2 / max(float(np.square(weights).sum()), 1e-12))
 
-        origin = self._decode_latents(positions)
         transitions, future_states = [], []
         for offset in self.future_offsets:
             future = self._decode_latents(positions + offset)
