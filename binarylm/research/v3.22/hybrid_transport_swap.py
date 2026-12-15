@@ -70,14 +70,19 @@ class ParallelTransportInstall:
 
 
 def install_parallel_disjoint_transport(
-    integrated: Integrated, before_start=None, seed_history=None
+    integrated: Integrated, before_start=None, seed_history=None,
+    positions_are_source_offsets=False
 ) -> ParallelTransportInstall:
     """Expose repaired shells without changing a single incumbent Fusion input.
 
     before_start is the absolute raw-byte offset of the first bit in the
     calibration/evaluation stream when it overlaps the indexed corpus.
-    If the stream is disjoint from the index, leave it None (all indexed bytes
-    are historical). The view advances its byte clock across chunks.
+    If the index is a strict prefix ending immediately before calibration,
+    leave it None; every indexed byte is then historical. Mere disjointness
+    is insufficient if the index also contains a later suffix. When using a
+    source-coordinate cutoff, positions_are_source_offsets must be explicitly
+    true; never use source offsets against concatenated/compressed index positions.
+    The view advances its byte clock across chunks.
     """
     if not isinstance(integrated, Integrated):
         raise TypeError("expected the incumbent transport365.Integrated instance")
@@ -89,7 +94,8 @@ def install_parallel_disjoint_transport(
     ):
         raise TypeError("transport must expose read and read_disjoint")
     view = HybridParallelDisjointTransportView(
-        legacy, before_start=before_start, seed_history=seed_history
+        legacy, before_start=before_start, seed_history=seed_history,
+        positions_are_source_offsets=positions_are_source_offsets,
     )
     integrated.transport = view
     return ParallelTransportInstall(integrated, legacy, view)
