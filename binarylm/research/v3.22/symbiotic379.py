@@ -135,7 +135,7 @@ class ShellSymbioticFusion(nn.Module):
             slot = code
             local = cs[batch_ids, slot]
             local_count = counts[batch_ids, slot]
-            feat, _ = make_features(base[:, i:i+1], transport[:, i:i+1],
+            feat, _, _ = make_features(base[:, i:i+1], transport[:, i:i+1],
                                     legacy[:, i:i+1], repaired[:, i:i+1],
                                     gs, local, local_count)
             h = self.blocks(self.input(feat[:, 0]))
