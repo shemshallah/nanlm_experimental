@@ -135,6 +135,7 @@ class ChampionAnchoredPredictor(nn.Module):
         self._stream_offsets = None
         self._freeze_cutoff = False
         self._seed_history = False
+        self._prepared_stream = False
 
     def begin_training_chunk(self, byte_offsets, *, advance_cutoff=True, seed_history=False):
         import numpy as np
@@ -144,8 +145,22 @@ class ChampionAnchoredPredictor(nn.Module):
         self._stream_offsets = offsets.copy()
         self._freeze_cutoff = not bool(advance_cutoff)
         self._seed_history = bool(seed_history)
+        self._prepared_stream = True
+        if self.jepa_provider is not None and hasattr(self.jepa_provider, "begin_training_chunk"):
+            self.jepa_provider.begin_training_chunk(offsets, advance_cutoff=advance_cutoff)
+
+    def begin_external(self, batch_size):
+        self._stream_offsets = None
+        self._freeze_cutoff = False
+        self._seed_history = False
+        self._prepared_stream = True
+        if self.jepa_provider is not None and hasattr(self.jepa_provider, "begin_external"):
+            self.jepa_provider.begin_external(batch_size)
 
     def forward(self, x, state=None):
+        if state is None and not self._prepared_stream:
+            self.begin_external(x.shape[0])
+        self._prepared_stream = False
         if state is None:
             champion_state = repaired_state = jepa_state = None
         else:
@@ -315,8 +330,10 @@ def collect_calibration(predictor, bits, chunk, compressed_cutoff):
     state = None
     champions, bases, legacies, repaired, jepas, confidences = [], [], [], [], [], []
     for block in bits.split(chunk, dim=1):
-        _, state = predictor(block, state)
-        champions.append(predictor.last_laws["transport365_champion"].detach())
+        candidate_logp, state = predictor(block, state)
+        champion_logp = predictor.last_laws["transport365_champion"].detach()
+        assert torch.equal(candidate_logp, champion_logp), "zero-initialized candidate changed champion output"
+        champions.append(champion_logp)
         base_laws = predictor.champion.base.last_laws
         bases.append(torch.stack([base_laws[name] for name in BASE], dim=-2).detach())
         legacies.append(predictor.champion.last_transport_features.detach())
