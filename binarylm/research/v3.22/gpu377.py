@@ -417,7 +417,10 @@ def main():
             champion_residual,
             champion_rows["champion_logp"],champion_rows["base_logp"],
             champion_rows["legacy_features"],champion_rows["repaired_features"],
-            champion_rows["targets"],steps=a.champion_residual_steps,
+            champion_rows["targets"],
+            champion_rows.get("jepa_features"),
+            champion_rows.get("jepa_confidence"),
+            steps=a.champion_residual_steps,
             batch_size=2048,seed=37891,
         )
         assert fingerprint(fusion.state_dict())==champion_fusion_hash, "incumbent Transport365 Fusion changed"
