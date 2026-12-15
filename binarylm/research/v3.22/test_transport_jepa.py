@@ -181,3 +181,21 @@ def test_vectorized_relative1_decode_matches_scalar_reference():
     actual_bytes, actual_final = relative1_bits_to_bytes(innovations, previous)
     assert np.array_equal(actual_bytes, expected_bytes)
     assert np.array_equal(actual_final, final)
+
+def test_repaired_transport_stress_scan_is_finite_and_bounded_by_independence():
+    import numpy as np
+    from transport365 import (
+        DISJOINT_CANDIDATE_BUDGET, Transport, retrieve_disjoint,
+    )
+
+    raw = np.tile(np.frombuffer(b"abcdefgh", dtype=np.uint8), 20000)
+    transport = Transport(raw)
+    history = np.tile(np.frombuffer(b"abcdefgh", dtype=np.uint8), 8)
+    laws, support = retrieve_disjoint(
+        transport.raw, transport.keys, transport.pos,
+        history, len(history), len(raw),
+    )
+    assert np.isfinite(laws).all()
+    assert np.allclose(laws.sum(-1), 1.0, atol=1e-10)
+    assert support.sum() <= DISJOINT_CANDIDATE_BUDGET
+    assert support.sum() <= len(raw) // 4096 + 1
