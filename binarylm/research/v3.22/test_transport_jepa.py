@@ -199,3 +199,34 @@ def test_repaired_transport_stress_scan_is_finite_and_bounded_by_independence():
     assert np.allclose(laws.sum(-1), 1.0, atol=1e-10)
     assert support.sum() <= DISJOINT_CANDIDATE_BUDGET
     assert support.sum() <= len(raw) // 4096 + 1
+
+
+def test_jepa_verification_work_is_hard_bounded_and_exact_on_sample():
+    import numpy as np
+    from transport365 import Transport
+    from transport_jepa import TransportJEPAIndex
+
+    # Highly repetitive keys create a huge posting list. Retrieval must verify
+    # only the configured deterministic sample, not scan the whole bucket.
+    raw = np.tile(np.frombuffer(b"abcdefgh", dtype=np.uint8), 20000)
+    transport = Transport(raw)
+    latent = np.ones((len(raw) + 1, 4), dtype=np.float32)
+    index = TransportJEPAIndex(
+        transport, latent, max_candidates=64, max_verify_candidates=256,
+        independence_gap=4096,
+    )
+    context = raw[0:16].copy()
+    result = index.verify_suffixes(context, before=len(raw))
+    assert len(result.positions) <= 256
+    assert np.all(np.diff(result.positions) > 0)
+    assert np.all((result.extra_bytes >= 0) & (result.extra_bytes <= 8))
+    # All sampled suffix labels must agree with a scalar exact reference.
+    for end, extra in zip(result.positions[:32], result.extra_bytes[:32]):
+        start = int(end) - 8
+        expected = 0
+        for k in range(8):
+            if start <= k or raw[start - 1 - k] != context[-9 - k]:
+                break
+            expected += 1
+        assert int(extra) == expected
+
