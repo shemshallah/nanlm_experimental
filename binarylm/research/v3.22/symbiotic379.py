@@ -212,7 +212,12 @@ class ShellSymbioticPredictor(nn.Module):
         laws = self.base.last_laws
         if self.anchor_mode not in laws or "transport365" not in laws:
             raise RuntimeError("v3.79 anchor/transport law missing from incumbent stack")
-        legacy = _find_attr(self.base, "last_transport_features")
+        # Prefer the raw, unmodified legacy tensor. A diagnostic pooled
+        # compatibility adapter may also expose last_transport_features, but
+        # that is not a valid independent legacy candidate or incumbent input.
+        legacy = _find_attr(self.base, "last_legacy_transport_features")
+        if legacy is None:
+            legacy = _find_attr(self.base, "last_transport_features")
         repaired = _find_attr(self.base, "last_repaired_transport_features")
         if legacy is None or repaired is None:
             raise RuntimeError("v3.79 requires both legacy and repaired transport features")
@@ -349,7 +354,9 @@ def collect_shell_calibration(model, bits, chunk):
     for block in bits.split(chunk, dim=1):
         _, state = model(block, state)
         laws = model.last_laws
-        legacy = _find_attr(model.base, "last_transport_features")
+        legacy = _find_attr(model.base, "last_legacy_transport_features")
+        if legacy is None:
+            legacy = _find_attr(model.base, "last_transport_features")
         repaired = _find_attr(model.base, "last_repaired_transport_features")
         if legacy is None or repaired is None:
             raise RuntimeError("both transport feature families are required")
