@@ -453,6 +453,15 @@ def install_bank_transition_hooks(
                 raise RuntimeError("raw groups were not captured before bank execution")
             bank_input = args[0]
             transitions, confidence = evidence_provider(index, bank_input, groups)
+            # Frozen zero-gain observation mode is a strict identity hook:
+            # retrieve and expose JEPA evidence, but do not even add a zero
+            # tensor to the incumbent bank input.
+            frozen_zero = (
+                not any(parameter.requires_grad for parameter in adapter.parameters())
+                and float(adapter.gain_logit.detach().cpu()) == 0.0
+            )
+            if frozen_zero:
+                return args
             updated, _ = adapter(bank_input, transitions, confidence)
             return (updated, *args[1:])
         handles.append(banks[bank_index].register_forward_pre_hook(inject))
