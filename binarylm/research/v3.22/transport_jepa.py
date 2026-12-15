@@ -534,36 +534,51 @@ class TransportJEPAEvidenceProvider:
     def __call__(self, bank_index: int, bank_input: torch.Tensor,
                  raw_groups: torch.Tensor):
         if bank_input.ndim != 3 or raw_groups.shape != bank_input.shape[:2]:
-            raise ValueError("bank input/raw bit groups must be [B,T,D] and [B,T]")
-        batch, bit_steps, width = bank_input.shape
-        if bit_steps % 8:
-            raise ValueError("native hook chunks must end on a complete 8-bit byte boundary")
-        bits = raw_groups.detach().to("cpu").numpy()
-        if bits.size and (bits.min() < 0 or bits.max() > 1):
-            raise ValueError("native core input must contain binary bits")
-        bits = bits.astype(np.uint8, copy=False).reshape(batch, bit_steps // 8, 8)
-        byte_weights = np.asarray((128, 64, 32, 16, 8, 4, 2, 1), dtype=np.uint16)
-        byte_groups = np.tensordot(bits, byte_weights, axes=([-1], [0])).astype(np.uint8)
-        byte_steps = byte_groups.shape[1]
+            raise ValueError("bank input/raw groups must be [B*lanes,T/lanes,D] and [B*lanes,T/lanes]")
+        lane_rows, lane_steps, width = bank_input.shape
         if self.history is None:
             if self.training:
                 raise RuntimeError("call begin_training_chunk before training forward")
-            self.begin_external(batch)
-        if len(self.history) != batch or self.last_signatures.shape[0] != batch:
-            raise ValueError("provider history batch size changed; reset the provider")
+            raise RuntimeError("call begin_external before external inference")
+        base_batch = len(self.history)
+        if lane_rows % base_batch:
+            raise ValueError("native phase lanes do not divide the provider batch")
+        lanes = lane_rows // base_batch
+        total_bits = lane_steps * lanes
+        if total_bits % 8:
+            raise ValueError("native hook chunks must cover complete raw bytes")
+        # SharedPhaseLattice groups sliding 8-bit context codes by phase lane.
+        # The low bit of each code is the newly observed bit at that position.
+        # Interleave lanes back into chronological order before byte grouping.
+        codes = raw_groups.detach().to("cpu").numpy().reshape(
+            base_batch, lanes, lane_steps
+        ).transpose(0, 2, 1).reshape(base_batch, total_bits)
+        bits = (codes & 1).astype(np.uint8, copy=False)
+        byte_weights = np.asarray((128, 64, 32, 16, 8, 4, 2, 1), dtype=np.uint16)
+        byte_groups = np.tensordot(
+            bits.reshape(base_batch, total_bits // 8, 8),
+            byte_weights, axes=([-1], [0])
+        ).astype(np.uint8)
+        byte_steps = byte_groups.shape[1]
+        if self.last_signatures.shape[0] != base_batch:
+            raise ValueError("provider signature batch mismatch")
         transitions = np.zeros(
-            (batch, byte_steps, len(DEFAULT_FUTURE_OFFSETS), self.memory.latent_dim),
+            (base_batch, byte_steps, len(DEFAULT_FUTURE_OFFSETS), self.memory.latent_dim),
             dtype=np.float32,
         )
-        confidence = np.zeros((batch, byte_steps), dtype=np.float32)
+        confidence = np.zeros((base_batch, byte_steps), dtype=np.float32)
         boundary_signatures = self.last_signatures.copy()
-        # Encode every byte boundary in one device operation; do not launch a
-        # GPU projection and synchronize to CPU once per byte.
-        last_bit_inputs = bank_input.reshape(batch, byte_steps, 8, width)[:, :, -1, :]
+        # Reassemble native bit-position bank inputs in chronological order.
+        chronological_inputs = bank_input.reshape(
+            base_batch, lanes, lane_steps, width
+        ).transpose(0, 2, 1, 3).reshape(base_batch, total_bits, width)
+        last_bit_inputs = chronological_inputs.reshape(
+            base_batch, byte_steps, 8, width
+        )[:, :, -1, :]
         live_boundary_signatures = self.adapter.query_signature(
             last_bit_inputs
         ).detach().float().cpu().numpy()
-        for b in range(batch):
+        for b in range(base_batch):
             history = list(self.history[b])
             query_signature = boundary_signatures[b]
             for t in range(byte_steps):
@@ -579,8 +594,6 @@ class TransportJEPAEvidenceProvider:
                     transitions[b, t] = evidence.transitions
                     confidence[b, t] = evidence.confidence
                 history.append(int(byte_groups[b, t]))
-                # The final bit state is the next byte-boundary query. It is
-                # causal for the following byte, never for this one.
                 query_signature = live_boundary_signatures[b, t]
             self.history[b] = history[-16:]
             boundary_signatures[b] = query_signature
@@ -589,9 +602,19 @@ class TransportJEPAEvidenceProvider:
             self.next_offsets = self.offsets + byte_steps
         bit_transitions = np.repeat(transitions, 8, axis=1)
         bit_confidence = np.repeat(confidence, 8, axis=1)
+        # Return to the native phase-lane layout expected by the bank hook.
+        lane_transitions = bit_transitions.reshape(
+            base_batch, lane_steps, lanes, len(DEFAULT_FUTURE_OFFSETS),
+            self.memory.latent_dim
+        ).transpose(0, 2, 1, 3, 4).reshape(
+            lane_rows, lane_steps, len(DEFAULT_FUTURE_OFFSETS), self.memory.latent_dim
+        )
+        lane_confidence = bit_confidence.reshape(
+            base_batch, lane_steps, lanes
+        ).transpose(0, 2, 1).reshape(lane_rows, lane_steps)
         return (
-            torch.from_numpy(bit_transitions).to(device=bank_input.device, dtype=bank_input.dtype),
-            torch.from_numpy(bit_confidence).to(device=bank_input.device, dtype=bank_input.dtype),
+            torch.from_numpy(lane_transitions).to(device=bank_input.device, dtype=bank_input.dtype),
+            torch.from_numpy(lane_confidence).to(device=bank_input.device, dtype=bank_input.dtype),
         )
 
 
