@@ -46,40 +46,46 @@ bash binarylm/research/v3.22/run_transport_only_arms.sh
 - Do not promote a transport checkpoint solely from a retrieval microbenchmark.
 
 
-## Incumbent hybrid integration (feature-compatible swap)
+## Incumbent hybrid integration (shape-compatible, not drop-in compatible)
 
-`HybridDisjointTransportView` is the correct adapter for the trained v3.65
-`Fusion`; do not install the raw `DisjointTransportView` directly into that
-`Fusion`. The incumbent Fusion's three lanes have learned semantics:
+`HybridDisjointTransportView` preserves the legacy `[batch,time,3,3]`
+tensor shape and retains the legacy short/mid lanes. It replaces the long
+lane with a support-weighted pool of the three repaired shells. This is only
+a structural adapter: it does **not** preserve the learned feature
+distribution expected by the incumbent v3.65 `Fusion`.
 
-- Lane 0 (short) and lane 1 (mid) are returned byte-for-byte from standard
-  `Transport.read`.
-- Lane 2 (long) is replaced by a support-weighted log-odds pool over the
-  repaired disjoint 8–11, 12–15, and 16-byte shells.
-- If no repaired shell has evidence, lane 2 falls back to the exact legacy
-  long lane.
+The measured frozen-Fusion comparison confirms the mismatch:
 
-The result remains `[batch,time,3,3]`, and the existing `Integrated.forward`
-continues to invoke the exact same trained `Fusion` instance. No transport
-Fusion retraining is part of the first parity comparison.
+- Exact incumbent reproduction: **1.445703244768083 BPB**.
+- Repaired transport with frozen incumbent Fusion: **1.6940 BPB**.
+- Difference: **+0.2483 BPB**, worse.
 
-After the actual consol366c incumbent has been loaded and its original
-`Integrated` object constructed, use the paired evaluator:
+Therefore this adapter is useful for controlled diagnostics, not as a
+production drop-in. Do not describe equal tensor shape as semantic
+compatibility, and do not promote the frozen-Fusion swap.
+
+The additive v3.79 controller instead receives the original legacy features
+and the three repaired shell features separately. It can arbitrate the
+incumbent fused law, all three legacy lanes, and all three repaired shells.
+Its new parameters require training-only calibration. The incumbent weights
+remain frozen; the controller has not yet demonstrated a hybrid BPB gain.
+
+The helper below performs a structural paired swap only after the actual
+incumbent `Integrated` object has been loaded. The caller must supply a
+verified panel evaluator and reset recurrent state for each invocation:
 
 ```python
 from hybrid_transport_swap import compare_transport_views
 
 def evaluate_incumbent_panels():
-    # Call the existing panel evaluator here. It must reset recurrent state
-    # on each invocation and use the incumbent offsets/seeds unchanged.
-    return run_existing_panels(offsets=(286324, 858848))
+    return run_verified_panels(offsets=(286324, 858848))
 
 paired = compare_transport_views(integrated, evaluate_incumbent_panels)
-# paired['legacy'] is the untouched incumbent; paired['repaired'] is the swap.
 ```
 
-This runs both arms in one process with shared trunk, dictionaries, calibrators,
-Fusion weights, and outer controllers; the helper restores legacy transport
-afterward. The actual 1.446 panel reproduction still must be checked on the
-consol366c runtime. The repository's old `gpu377.py` expects the v3.56 lineage
-and must not be used as a consol366c loader.
+This helper restores the legacy transport even if evaluation fails. It does
+not load `consol366c.pt`, construct the incumbent runtime, or prove parity.
+The repository's current `gpu377.py` is tied to the v3.56 lineage and must
+not be used as a `consol366c.pt` loader; it also has no
+`--transport-parity` option. The actual consol366c runtime wiring and
+four-panel paired evaluation remain outstanding.
