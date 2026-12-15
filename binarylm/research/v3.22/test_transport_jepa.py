@@ -56,3 +56,35 @@ def test_vectorized_neighborhood_sampling_matches_reference():
     actual_positions, actual_extra = index._sample(verification)
     assert np.array_equal(actual_positions, positions[selected])
     assert np.array_equal(actual_extra, extra[selected])
+
+
+def test_provider_keeps_fixed_cutoff_across_calibration_chunks():
+    import numpy as np
+    import torch
+    from transport365 import Transport
+    from transport_jepa import (
+        TransportJEPAAdapter, TransportJEPAEvidenceProvider,
+        TransportJEPAIndex,
+    )
+
+    torch.set_num_threads(1)
+    raw = np.tile(np.frombuffer(b"0123456789abcdef", dtype=np.uint8), 256)
+    latent = np.random.default_rng(36595).normal(
+        size=(len(raw) + 1, 8)
+    ).astype(np.float32)
+    latent /= np.maximum(np.linalg.norm(latent, axis=1, keepdims=True), 1e-8)
+    memory = TransportJEPAIndex(Transport(raw), latent, max_candidates=64,
+                                independence_gap=32)
+    adapter = TransportJEPAAdapter(8, bank_dim=8, signature_seed=36595)
+    provider = TransportJEPAEvidenceProvider(memory, adapter)
+    cutoff = 1024
+    provider.begin_training_chunk([cutoff], advance_offsets=False)
+    bank_input = torch.randn(8, 1, 8)
+    groups = torch.zeros(8, 1, dtype=torch.long)
+    provider(1, bank_input, groups)
+    assert np.array_equal(provider.next_offsets, np.asarray([cutoff]))
+    assert provider.last_transition_sequence.shape == (1, 1, 4, 8)
+    assert provider.last_confidence_sequence.shape == (1, 1)
+    provider(1, bank_input, groups)
+    assert np.array_equal(provider.next_offsets, np.asarray([cutoff]))
+    assert provider.advance_offsets is False
