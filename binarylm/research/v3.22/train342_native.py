@@ -227,17 +227,20 @@ def main():
     if transport_fusion is not None:sidecar_parameters+=list(transport_fusion.parameters())
     if tj_adapter is not None:sidecar_parameters+=list(tj_adapter.parameters())
     trainable=base_parameters+sidecar_parameters
+    opt=torch.optim.AdamW(base_parameters,lr=.0003,foreach=False)
     if payload is not None and a.parent and sidecar_parameters and "optimizer" in payload:
         # Preserve the native optimizer history from the parent, then add
-        # fresh parameter state for the newly introduced sidecar modules.
-        opt=torch.optim.AdamW(base_parameters,lr=.0003,foreach=False)
+        # a fresh, separate parameter group for the new sidecars.
         opt.load_state_dict(payload["optimizer"])
         opt.add_param_group(dict(params=sidecar_parameters,lr=.0003))
     else:
-        opt=torch.optim.AdamW(trainable,lr=.0003,foreach=False)
+        if sidecar_parameters:
+            opt.add_param_group(dict(params=sidecar_parameters,lr=.0003))
+        if payload is not None and "optimizer" in payload:
+            # Resume checkpoints were saved with the same stable two-group
+            # layout, so both native and sidecar optimizer states are restored.
+            opt.load_state_dict(payload["optimizer"])
     state=None;cursor=0;history=[];parent_bits=0;curriculum_counts={"full":0,"retrieval_suppressed":0,"semantic_ablation":0}
-    if payload is not None:
-        if "optimizer" in payload and not (a.parent and sidecar_parameters):opt.load_state_dict(payload["optimizer"])
         pm=payload["metadata"]
         parent_bits=int(pm.get("cumulative_training_bits",pm.get("training_bits",0)+pm.get("parent",{}).get("training_bits",0)))
         if a.resume:
