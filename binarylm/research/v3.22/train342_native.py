@@ -112,6 +112,11 @@ def main():
     p.add_argument("--eval-steps",type=int,default=64)
     p.add_argument("--save-every",type=int,default=1024)
     p.add_argument("--threads",type=int,default=4);p.add_argument("--episodic-curriculum",action="store_true")
+    p.add_argument("--transport-jepa-memory")
+    p.add_argument("--transport-jepa-source-checkpoint")
+    p.add_argument("--transport-jepa-cache")
+    p.add_argument("--transport-jepa-bank-index",type=int,default=1)
+    p.add_argument("--transport-jepa-max-candidates",type=int,default=1024)
     p.add_argument("--seed",type=int,default=34101)
     a=p.parse_args()
     assert not(a.parent and a.resume)
@@ -136,6 +141,57 @@ def main():
         payload=torch.load(a.resume or a.parent,map_location="cpu",weights_only=True)
         model.load_state_dict(payload.get("weights",payload.get("state_dict")),strict=True)
         assert payload["metadata"]["scale"]==a.scale
+    # Optional associative transport-JEPA sidecar. Memory is frozen and
+    # built from the exact parent checkpoint; only its bounded adapter trains.
+    tj_adapter=None;tj_provider=None;tj_handles=[];tj_meta=None
+    if a.transport_jepa_memory:
+        if not a.transport_jepa_source_checkpoint:
+            raise ValueError("--transport-jepa-source-checkpoint is required with --transport-jepa-memory")
+        from transport365 import Transport
+        from transport_jepa import (TransportJEPAAdapter,TransportJEPAIndex,
+                                    TransportJEPAEvidenceProvider,install_bank_transition_hooks)
+        memory_path=Path(a.transport_jepa_memory)
+        memory_meta_path=memory_path.with_suffix(memory_path.suffix+".json")
+        codec_path=memory_path.with_suffix(memory_path.suffix+".codec.pt")
+        memory_meta=json.loads(memory_meta_path.read_text())
+        source_sha=sha(a.transport_jepa_source_checkpoint)
+        if memory_meta.get("raw_sha256")!=th or memory_meta.get("checkpoint_sha256")!=source_sha:
+            raise ValueError("Transport-JEPA memory must match this exact training corpus and source checkpoint")
+        if memory_meta.get("scale")!=a.scale or memory_meta.get("bank_index")!=a.transport_jepa_bank_index:
+            raise ValueError("Transport-JEPA memory scale/bank index mismatch")
+        latent_table=np.load(memory_path,mmap_mode="r")
+        if latent_table.shape!=(len(stream.data)+1,memory_meta["signature_dim"]):
+            raise ValueError("Transport-JEPA latent table shape does not match training corpus")
+        bank=model.core.banks[a.transport_jepa_bank_index]
+        bank_dim=int(bank.qkv.weight.shape[-1])
+        tj_adapter=TransportJEPAAdapter(
+            int(latent_table.shape[1]),bank_dim=bank_dim,
+            signature_seed=int(memory_meta["signature_seed"])
+        ).to(device)
+        codec=torch.load(codec_path,map_location="cpu",weights_only=True)
+        if codec["bank_dim"]!=bank_dim or codec["signature_dim"]!=latent_table.shape[1]:
+            raise ValueError("Transport-JEPA frozen signature codec dimension mismatch")
+        tj_adapter.signature_weight.copy_(codec["signature_weight"])
+        if payload is not None and "transport_jepa_adapter" in payload:
+            tj_adapter.load_state_dict(payload["transport_jepa_adapter"],strict=True)
+        elif a.resume:
+            raise ValueError("resume checkpoint lacks Transport-JEPA adapter state")
+        transport=Transport(stream.data,cache_dir=a.transport_jepa_cache,cache_key=th)
+        tj_index=TransportJEPAIndex(
+            transport,latent_table,latent_scale=float(memory_meta["latent_scale"]),
+            max_candidates=a.transport_jepa_max_candidates
+        )
+        tj_provider=TransportJEPAEvidenceProvider(tj_index,tj_adapter)
+        tj_handles=install_bank_transition_hooks(
+            model.core,tj_adapter,tj_provider,bank_indices=(a.transport_jepa_bank_index,)
+        )
+        tj_meta=dict(memory_sha256=sha(a.transport_jepa_memory),
+            source_checkpoint_sha256=source_sha,raw_sha256=th,
+            bank_index=a.transport_jepa_bank_index,latent_dim=int(latent_table.shape[1]),
+            bank_dim=bank_dim,max_candidates=a.transport_jepa_max_candidates)
+        meta["transport_jepa"]=tj_meta
+    elif a.transport_jepa_source_checkpoint:
+        raise ValueError("source checkpoint supplied without a Transport-JEPA memory")
     # Actual full-scale CPU FP32 reference, not a reduced surrogate.
     probe=stream.block(0,torch.device("cpu"))[:1,:64]
     ref,reference=verify(model,probe)
@@ -150,7 +206,8 @@ def main():
     assert delta<(.25 if a.precision=="bf16-linear" else .005),("precision parity",delta)
     # Test actual requested batch size and chunk length after transfer.
     _,batch_checks=verify(model,stream.block(0,device))
-    opt=torch.optim.AdamW(model.parameters(),lr=.0003,foreach=False)
+    trainable=list(model.parameters())+(list(tj_adapter.parameters()) if tj_adapter is not None else [])
+    opt=torch.optim.AdamW(trainable,lr=.0003,foreach=False)
     state=None;cursor=0;history=[];parent_bits=0;curriculum_counts={"full":0,"retrieval_suppressed":0,"semantic_ablation":0}
     if payload is not None:
         if "optimizer" in payload:opt.load_state_dict(payload["optimizer"])
@@ -169,6 +226,7 @@ def main():
             state=move(state);torch.set_rng_state(payload["rng"])
             if device.type=="cuda":torch.cuda.set_rng_state_all(payload["cuda_rng"])
         del payload
+    if tj_provider is not None:tj_provider.begin_external(1)
     before=evaluate(model,valid,device)
     model.train();sync(device);start=time.monotonic();start_cursor=cursor
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
@@ -176,6 +234,7 @@ def main():
         path=Path(a.checkpoint);path.parent.mkdir(parents=True,exist_ok=True)
         tmp=path.with_suffix(".tmp")
         torch.save(dict(weights=cpu(model.state_dict()),optimizer=cpu(opt.state_dict()),state=cpu(state),
+                        transport_jepa_adapter=cpu(tj_adapter.state_dict()) if tj_adapter is not None else None,
                         metadata=meta,step=cursor,history=history,parent_bits=parent_bits,
                         rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state_all() if device.type=="cuda" else []),tmp)
         os.replace(tmp,path)
@@ -189,6 +248,9 @@ def main():
         else:
             curriculum_mode="full"
         b=stream.block(cursor,device)
+        if tj_provider is not None:
+            byte_offsets=np.asarray(stream.offsets,dtype=np.int64)+cursor*(a.chunk//8)
+            tj_provider.begin_training_chunk(byte_offsets)
         n,state,e,k,_=model(b,state)
         nt=n.gather(-1,b[...,None]).mean()
         aux=e[1].gather(-1,b[:,None,:,None].expand(-1,e[1].shape[1],-1,-1)).mean()
@@ -203,8 +265,10 @@ def main():
     peak=torch.cuda.max_memory_allocated(device) if device.type=="cuda" else None
     model.episode_disabled=False
     model.episode_raw_only=False
+    if tj_provider is not None:tj_provider.begin_external(1)
     after=evaluate(model,valid,device)
     _,post=verify(model,probe.to(device))
+    for handle in tj_handles:handle.remove()
     report=dict(args=vars(a),metadata=meta,parameters=PARAMETERS[a.scale],parent_bits=parent_bits,
         lifetime_bits=parent_bits+cursor*a.batch*a.chunk,steps=cursor,
         cpu_reference=reference,fp32_device_checks=fp_checks,fp32_max_logp_delta=fp_delta,
