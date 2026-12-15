@@ -230,3 +230,32 @@ def test_jepa_verification_work_is_hard_bounded_and_exact_on_sample():
             expected += 1
         assert int(extra) == expected
 
+
+def test_jepa_suffix_cache_is_exact_across_causal_cutoffs():
+    import numpy as np
+    from transport365 import Transport
+    from transport_jepa import TransportJEPAIndex
+
+    raw = np.tile(np.arange(256, dtype=np.uint8), 4096)
+    transport = Transport(raw)
+    latent = np.zeros((len(raw) + 1, 4), dtype=np.float32)
+    cached = TransportJEPAIndex(
+        transport, latent, max_candidates=256, max_verify_candidates=512,
+    )
+    uncached = TransportJEPAIndex(
+        transport, latent, max_candidates=256, max_verify_candidates=512,
+    )
+    uncached._verification_cache_limit_bytes = 0
+    context = raw[65520:65536].copy()
+
+    # First call populates exact suffix labels for this bounded key bucket;
+    # later cutoffs must still filter strictly-past candidates before sampling.
+    for before in (65536, 65792, 70001, 81920):
+        got = cached.verify_suffixes(context, before=before)
+        expected = uncached.verify_suffixes(context, before=before)
+        assert np.array_equal(got.positions, expected.positions)
+        assert np.array_equal(got.extra_bytes, expected.extra_bytes)
+        assert np.array_equal(got.horizon_counts, expected.horizon_counts)
+    assert len(cached._verification_cache) == 1
+    assert cached._verification_cache_bytes <= cached._verification_cache_limit_bytes
+
