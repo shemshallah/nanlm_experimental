@@ -6,6 +6,7 @@ from transport365 import BASE, Transport, DisjointTransportView
 from transport_champion import (
     ChampionAnchoredPredictor,
     ChampionAnchoredResidual,
+    TransportJEPAFeatureTap,
     fit_residual,
     operator_check,
 )
@@ -67,6 +68,51 @@ def test_wrapper_preserves_champion_and_routes_residual_gradients():
     assert grads and all(torch.isfinite(g).all() for g in grads)
     assert any(g.norm() > 0 for g in grads)
     assert all(p.grad is None for p in champion.parameters())
+
+
+def test_fixed_compressed_cutoff_survives_chunking():
+    torch.set_num_threads(1)
+    raw = np.tile(np.frombuffer(b"repeated causal suffix ", dtype=np.uint8), 32)
+    transport = Transport(raw)
+    repaired = DisjointTransportView(transport)
+    champion = MockChampion()
+    residual = ChampionAnchoredResidual(base_experts=len(BASE), jepa_dim=16)
+    model = ChampionAnchoredPredictor(champion, repaired, residual)
+    bits = torch.from_numpy(np.unpackbits(raw[32:48][None, :].copy(), axis=1).reshape(1, -1)).long()
+    model.begin_training_chunk([32], advance_cutoff=False)
+    _, state = model(bits[:, :64], None)
+    first = model.last_repaired_features.clone()
+    _, state = model(bits[:, 64:], state)
+    second = model.last_repaired_features.clone()
+    direct_first, direct_state = transport.read_disjoint(bits[:, :64], before=[32])
+    direct_second, _ = transport.read_disjoint(bits[:, 64:], direct_state, before=[24])
+    assert torch.equal(first, direct_first)
+    assert torch.equal(second, direct_second), "fixed cutoff admitted post-gap future occurrences"
+
+
+def test_jepa_feature_tap_reuses_provider_trajectory():
+    from transport_champion import TransportJEPAFeatureTap
+
+    class Memory:
+        future_offsets = (1, 2, 4, 8)
+        latent_dim = 3
+
+    class Provider:
+        memory = Memory()
+        last_transition_sequence = np.ones((2, 3, 4, 3), dtype=np.float32)
+        last_confidence_sequence = np.full((2, 3), 0.75, dtype=np.float32)
+        def state_dict(self):
+            return {"cursor": 3}
+        def load_state_dict(self, state):
+            assert state == {"cursor": 3}
+
+    tap = TransportJEPAFeatureTap(Provider())
+    x = torch.zeros(2, 24, dtype=torch.long)
+    features, confidence, state = tap(x, None, {"cursor": 3})
+    assert features.shape == (2, 24, 12)
+    assert confidence.shape == (2, 24)
+    assert torch.all(features == 1.0) and torch.all(confidence == 0.75)
+    assert state == {"cursor": 3}
 
 
 def test_residual_fitting_changes_only_controller():
