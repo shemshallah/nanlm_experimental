@@ -565,11 +565,11 @@ def operator_check() -> None:
     split_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
     split_provider.begin_training_chunk([100])
     left_trans, left_conf = split_provider(
-        1, latent_block[:, :8], group_block[:, :8]
+        1, latent_block[:, :64], group_block[:, :64]
     )
     split_provider.begin_training_chunk([108])
     right_trans, right_conf = split_provider(
-        1, latent_block[:, 8:], group_block[:, 8:]
+        1, latent_block[:, 64:], group_block[:, 64:]
     )
     assert torch.equal(full_trans, torch.cat((left_trans, right_trans), 1))
     assert torch.equal(full_conf, torch.cat((left_conf, right_conf), 1))
