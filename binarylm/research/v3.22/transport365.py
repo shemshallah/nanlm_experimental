@@ -15,6 +15,7 @@ from numba import njit
 
 BASE=('native','adaptive','contextual5','calibrated_small','calibrated_large','global3','contextual3')
 NEX=3
+DISJOINT_CANDIDATE_BUDGET=16384
 
 INDEX_DTYPE = np.dtype([("key", np.uint64), ("pos", np.uint32)])
 
@@ -116,8 +117,15 @@ def retrieve_disjoint(raw,keys,pos,hist,used,before):
     current_bucket=-1
     best_tier=-1
     best_byte=0
-    for j in range(hi-lo):
-        at=int(pos[lo+j])+8
+    # Bound worst-case repetitive-key work. Records are sorted by (key,pos),
+    # so deterministic rank-stratified sampling spans the full historical
+    # occurrence range while preserving chronological order. Below the cap,
+    # this is exactly the original exhaustive scan.
+    occurrence_count=hi-lo
+    sampled_count=min(occurrence_count,DISJOINT_CANDIDATE_BUDGET)
+    for j in range(sampled_count):
+        rank=(j*occurrence_count)//sampled_count
+        at=int(pos[lo+rank])+8
         if at>=before:
             continue
         extra=0
