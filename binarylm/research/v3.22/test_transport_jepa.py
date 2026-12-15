@@ -158,3 +158,26 @@ def test_provider_advancing_absolute_origin_survives_chunks_and_resume():
     assert np.array_equal(resumed.offsets, np.asarray([origin + 2]))
     assert np.array_equal(resumed.next_offsets, np.asarray([origin + 2]))
     assert resumed.last_transition_sequence.shape == (1, 1, 4, 8)
+
+def test_vectorized_relative1_decode_matches_scalar_reference():
+    import numpy as np
+    from transport_jepa import relative1_bits_to_bytes
+
+    rng = np.random.default_rng(36597)
+    innovations = rng.integers(0, 2, size=(7, 4096), dtype=np.uint8)
+    previous = rng.integers(0, 2, size=7, dtype=np.uint8)
+    expected = np.empty_like(innovations)
+    final = previous.copy()
+    for b in range(len(previous)):
+        value = int(previous[b])
+        for t in range(innovations.shape[1]):
+            value ^= int(innovations[b, t])
+            expected[b, t] = value
+        final[b] = value
+    weights = np.asarray((128, 64, 32, 16, 8, 4, 2, 1), dtype=np.uint16)
+    expected_bytes = np.tensordot(
+        expected.reshape(7, -1, 8), weights, axes=([-1], [0])
+    ).astype(np.uint8)
+    actual_bytes, actual_final = relative1_bits_to_bytes(innovations, previous)
+    assert np.array_equal(actual_bytes, expected_bytes)
+    assert np.array_equal(actual_final, final)
