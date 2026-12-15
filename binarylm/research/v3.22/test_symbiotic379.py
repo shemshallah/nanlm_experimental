@@ -1,7 +1,8 @@
 import torch
 import torch.nn.functional as F
 
-from symbiotic379 import ShellSymbioticFusion, fit_shell_fusion
+from symbiotic379 import (ShellSymbioticFusion, fit_shell_fusion,
+                          collect_shell_calibration)
 
 
 def test_shell_symbiosis_identity_causality_and_chunking():
@@ -232,3 +233,22 @@ def test_shell_wrapper_rejects_pooled_nonincumbent_transport_view():
         assert "HybridParallelDisjointTransportView" in str(exc)
     else:
         raise AssertionError("v3.79 accepted a pooled non-incumbent transport view")
+
+
+def test_shell_calibration_requires_explicit_index_separation_or_offset():
+    from types import SimpleNamespace
+
+    model = SimpleNamespace(
+        base=SimpleNamespace(
+            transport=SimpleNamespace(preserves_incumbent=True, before_start=None)
+        ),
+        generated=False,
+        mode="symbiotic379",
+    )
+    bits = torch.zeros((1, 32), dtype=torch.long)
+    try:
+        collect_shell_calibration(model, bits, chunk=8)
+    except ValueError as exc:
+        assert "before_start" in str(exc) and "disjoint" in str(exc)
+    else:
+        raise AssertionError("calibration accepted an unspecified index-overlap policy")
