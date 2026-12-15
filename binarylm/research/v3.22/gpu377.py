@@ -179,6 +179,7 @@ def main():
     p.add_argument("--primes");p.add_argument("--delta62");p.add_argument("--delta63")
     p.add_argument("--adapted-in");p.add_argument("--adapted-out");p.add_argument("--expected-weights-hash")
     p.add_argument("--transport-cache",default="/content/drive/MyDrive/NaNLM_colab/transport365_index")
+    p.add_argument("--transport-parity",action="store_true",help="Evaluate repaired disjoint retrieval inside the exact legacy gpu377 hybrid, reusing every legacy-fitted Fusion/router weight")
     p.add_argument("--chunk",type=int,default=256);p.add_argument("--eval-bits",type=int,default=65536)
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--stateful-steps",type=int,default=1200)
@@ -283,6 +284,28 @@ def main():
     residual_rows=collect_residual_calibration(symbiotic371_model,stateful_bits,a.chunk)
     fusion378=fit_residual(residual_rows,steps=a.residual_steps)
     model378=ResidualTransportPredictor(symbiotic371_model,fusion378);model378.eval()
+    # Paired transport parity: build a second view over the SAME immutable index.
+    # Every trunk, dictionary, calibrator, prime, legacy-fitted Fusion and outer
+    # router weight is shared unchanged. Only the Integrated retrieval reader
+    # differs. This isolates the retrieval-law substitution from all retraining.
+    repaired_model=None;repaired_model378=None
+    if a.transport_parity:
+        repaired_transport=DisjointTransportView(transport)
+        repaired_integrated=Integrated(base_model,repaired_transport,fusion);repaired_integrated.eval()
+        repaired_robust=RobustEvidence(repaired_integrated);repaired_robust.eval()
+        repaired_symbiotic370=SymbioticPredictor(repaired_robust,fusion370);repaired_symbiotic370.eval()
+        repaired_symbiotic371=RobustSymbioticPredictor(repaired_symbiotic370);repaired_symbiotic371.eval()
+        repaired_model=StatefulSymbioticPredictor(repaired_symbiotic371,fusion3);repaired_model.eval()
+        repaired_model378=ResidualTransportPredictor(repaired_symbiotic371,fusion378);repaired_model378.eval()
+        # Probe both paths before panel evaluation; no candidate weights are fit.
+        model.mode="transport365";model(probe,None)
+        legacy_probe=model.last_laws["transport365"].clone()
+        repaired_model.mode="transport365";repaired_model(probe,None)
+        repaired_probe=repaired_model.last_laws["transport365"].clone()
+        assert torch.isfinite(legacy_probe).all() and torch.isfinite(repaired_probe).all()
+        assert torch.allclose(legacy_probe.exp().sum(-1),torch.ones_like(legacy_probe[...,0]),atol=5e-5,rtol=0)
+        assert torch.allclose(repaired_probe.exp().sum(-1),torch.ones_like(repaired_probe[...,0]),atol=5e-5,rtol=0)
+        print("TRANSPORT_PARITY_PAIR_READY",json.dumps({"shared":"trunk+dictionaries+calibrators+primes+legacy-trained transport Fusion+symbiotic370/371/377/378 weights","only_change":"Transport.read -> DisjointTransportView.read","legacy_probe_sha256":__import__("hashlib").sha256(legacy_probe.cpu().numpy().tobytes()).hexdigest(),"repaired_probe_sha256":__import__("hashlib").sha256(repaired_probe.cpu().numpy().tobytes()).hexdigest()}),flush=True)
     print("SYMBIOTIC378_TRAIN_ONLY_FIT",json.dumps({"positions":int(stateful_bits.numel()),"anchor":"symbiotic371","corruption_augmentation":["stale-match","conflicting-continuation","long-horizon-support-loss"],"transport":"bounded residual correction with fast/slow prequential recovery","steps":a.residual_steps}),flush=True)
     print("SYMBIOTIC377_TRAIN_ONLY_FIT",json.dumps({"positions":int(stateful_bits.numel()),"experts":["native","contextual3","transport365","robust367","symbiotic370","symbiotic371"],"preserved_layers":["v3.74 associative-memory/dual-geometry fusion","v3.75 prequential outer reliability router"],"fusion":"fast-medium-slow recurrent state + bounded residual specialists","steps":a.stateful_steps}),flush=True)
     # Compare a CPU reference against the hybrid implementation on the
@@ -354,6 +377,25 @@ def main():
     else:
         results={k:evaluate(model,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
         results378={k:evaluate(model378,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
+    repaired_results={};repaired_results378={};transport_pair_metrics={}
+    if a.transport_parity:
+        repaired_results={k:evaluate(repaired_model,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
+        repaired_results378={k:evaluate(repaired_model378,data,a.chunk,a.eval_bits,noisy,external) for k,data,noisy,external in panels}
+        for panel_name in results:
+            legacy_metrics=results[panel_name]["metrics"]
+            candidate_metrics=repaired_results[panel_name]["metrics"]
+            legacy_residual=results378[panel_name]["metrics"]
+            candidate_residual=repaired_results378[panel_name]["metrics"]
+            transport_pair_metrics[panel_name]={}
+            for law in ("transport365","robust367","symbiotic370","symbiotic371","symbiotic377"):
+                if law in legacy_metrics and law in candidate_metrics:
+                    old=float(legacy_metrics[law]["bits_per_8bits"]);new=float(candidate_metrics[law]["bits_per_8bits"])
+                    transport_pair_metrics[panel_name][law]={"legacy_bpb":old,"repaired_bpb":new,"delta_bpb":new-old}
+            for law in ("symbiotic371","symbiotic378","transport365"):
+                if law in legacy_residual and law in candidate_residual:
+                    old=float(legacy_residual[law]["bits_per_8bits"]);new=float(candidate_residual[law]["bits_per_8bits"])
+                    transport_pair_metrics[panel_name]["residual_"+law]={"legacy_bpb":old,"repaired_bpb":new,"delta_bpb":new-old}
+        print("TRANSPORT_PARITY_METRICS",json.dumps(transport_pair_metrics),flush=True)
     generation={}
     prompts=(("The meaning of ",34501),("There was a time when ",34502),("The history of ",34903),("In the beginning, ",34904),
              ("A man walked ",35605),("The world is ",35606),("One day, ",35607),("I would like ",35608))
@@ -368,7 +410,7 @@ def main():
     assert fingerprint(trunk.state_dict())==original
     assert tuple(evidence_hash(v) for v in primes)==prime_hashes
     assert (dict_hash(small),dict_hash(large))==DICTIONARY_HASHES
-    report=dict(version="3.78",device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,fusion_stack="v3.74_symbiotic370 + v3.75_symbiotic371 + v3.77 comparator + v3.78 sym371-anchored residual transport",symbiotic370_calibration_bits=int(symbiotic_bits.numel()),stateful_calibration_bits=int(stateful_bits.numel()),
+    report=dict(version="3.78-transport-parity" if a.transport_parity else "3.78",transport_parity_enabled=bool(a.transport_parity),transport_parity_metrics=transport_pair_metrics if a.transport_parity else None,repaired_results={"stateful377":repaired_results,"residual378":repaired_results378} if a.transport_parity else None,device=a.device,scale=a.scale,known_checkpoint=known,weights_hash=original,expected_weights_hash=a.expected_weights_hash,fusion_stack="v3.74_symbiotic370 + v3.75_symbiotic371 + v3.77 comparator + v3.78 sym371-anchored residual transport",symbiotic370_calibration_bits=int(symbiotic_bits.numel()),stateful_calibration_bits=int(stateful_bits.numel()),
         native_cpu_device_delta=native_delta,native_checks=device_checks,hybrid_parity={"stateful377":parity,"residual378":parity378},checks={"stateful377":checks,"residual378":checks378},
         calibration_bpb=calibration,prime_hashes=prime_hashes,transport_swap_parity=transport_swap_parity,results={"stateful377":results,"residual378":results378},generation={"stateful377":generation,"residual378":generation378},
         residual_mean_alpha=float(model378.last_alpha.mean()) if model378.last_alpha is not None else None,residual_reliability={k:v.tolist() for k,v in model378.last_reliability.items()} if model378.last_reliability is not None else None,
