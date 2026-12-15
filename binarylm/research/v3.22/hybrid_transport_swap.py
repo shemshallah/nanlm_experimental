@@ -40,3 +40,19 @@ def install_disjoint_transport(integrated: Integrated) -> TransportSwap:
     view = DisjointTransportView(legacy)
     integrated.transport = view
     return TransportSwap(integrated, legacy, view)
+
+
+def compare_transport_views(integrated: Integrated, evaluate):
+    """Run one caller-supplied panel evaluator under both retrieval laws.
+
+    The evaluator must reset its recurrent evaluation state for each call.
+    Its learned model/Fusion/checkpoint objects are shared and never modified.
+    The legacy transport is restored even if the repaired evaluation raises.
+    """
+    legacy_result = evaluate()
+    swap = install_disjoint_transport(integrated)
+    try:
+        repaired_result = evaluate()
+    finally:
+        swap.restore_legacy()
+    return {"legacy": legacy_result, "repaired": repaired_result}
