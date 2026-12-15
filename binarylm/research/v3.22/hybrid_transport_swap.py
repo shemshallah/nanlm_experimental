@@ -7,7 +7,7 @@ The returned handle restores the original Transport object exactly.
 """
 from dataclasses import dataclass
 
-from transport365 import HybridHybridDisjointTransportView, Integrated
+from transport365 import HybridDisjointTransportView, Integrated
 
 
 @dataclass
