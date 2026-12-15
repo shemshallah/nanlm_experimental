@@ -109,3 +109,20 @@ state per raw byte. The corpus hash, checkpoint hash, bank index, codec seed,
 dimensions, and quantization scale are recorded. Build from the same parent
 checkpoint used for all matched arms; never build memory from validation/test
 data or from a model updated on the evaluation stream.
+
+## Running the repaired transport ablation
+
+The original `Transport.read` remains the control. The repaired alternative
+uses the same already-built index and changes only the retrieval law:
+
+```python
+from transport365 import Transport, DisjointTransportView, Integrated, Fusion
+
+index = Transport(train_raw, cache_dir=transport_cache, cache_key=train_sha256)
+repaired = DisjointTransportView(index)
+model = Integrated(existing_base, repaired, Fusion())
+```
+
+This emits three progressive posteriors from mutually exclusive evidence
+shells. Compare it against the original `Transport` on identical clean/noise
+panels before allowing the sidecar to consume the repaired transport law.
