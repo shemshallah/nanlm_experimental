@@ -363,14 +363,13 @@ class HybridDisjointTransportView:
 
 
 class HybridParallelDisjointTransportView:
-    preserves_incumbent = True
-
     """Parallel repaired retrieval that leaves incumbent Fusion inputs untouched.
 
     The original Transport.read result is returned byte-for-byte. Repaired
     shells are exposed separately for an outer symbiotic sidecar; they never
     replace or pool into any legacy lane.
     """
+    preserves_incumbent = True
     def __init__(self, transport, before_start=None, seed_history=None):
         self.base = transport
         self.before_start = None if before_start is None else int(before_start)
