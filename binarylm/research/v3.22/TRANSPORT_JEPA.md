@@ -164,3 +164,38 @@ query coordinate. Training offsets are byte offsets, not bit offsets. It preserv
 across contiguous chunks and reseeds only when a stream offset jumps. The
 operator test verifies chunk parity, nonzero historical retrieval, and
 future-byte prefix invariance.
+
+## Native trainer integration
+
+The native trainer now accepts the frozen memory as an optional sidecar. The
+memory must be built from the exact same parent checkpoint and training corpus
+used by the run. Example after the memory builder completes:
+
+```bash
+python -u binarylm/research/v3.22/train342_native.py \
+  --scale 50 --device cuda --precision fp32 --backend reference \
+  --parent /path/to/native_parent.pt \
+  --train /path/to/wiki.train.raw --valid /path/to/wiki.valid.raw \
+  --steps 4096 --batch 2 --chunk 256 --start-byte 0 \
+  --seed 38101 --eval-steps 64 \
+  --transport-jepa-memory /path/to/transport_jepa_latents.i8.npy \
+  --transport-jepa-source-checkpoint /path/to/native_parent.pt \
+  --transport-jepa-cache /path/to/transport365_cache \
+  --transport-jepa-bank-index 1 \
+  --checkpoint /path/to/transport_jepa_native.pt \
+  --out /path/to/transport_jepa_native.json
+```
+
+The trainer checks corpus and parent hashes, includes adapter parameters in
+AdamW and gradient clipping, saves adapter state with every checkpoint, and
+restores it on resume. Its bank hooks are installed only after the existing
+CPU/device parity probes, so the reference check remains an unmodified native
+baseline. Training offsets are converted from the stream's byte offsets;
+validation uses only the frozen training memory and its own causal byte stream.
+
+For matched ablations, run the same command without the three
+`--transport-jepa-*` memory arguments for the native control. The repaired
+transport-only and transport-plus-JEPA arms must use identical cache/index,
+parent, data, offsets, seed, batch, chunk and optimizer exposure. No promotion
+is justified by auxiliary loss or adapter activity alone; native held-out BPB,
+clean/noise robustness and generation remain the acceptance gates.
