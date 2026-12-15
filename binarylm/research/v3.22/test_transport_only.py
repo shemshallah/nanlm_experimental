@@ -34,3 +34,26 @@ def test_repaired_sampling_filters_future_occurrences_before_budget():
     assert np.array_equal(full_support, prefix_support)
     assert np.allclose(full_law, prefix_law, atol=1e-12)
     assert full_support[2] > 0, "historical 16-byte match was lost to future-key sampling"
+
+
+def test_parallel_repaired_view_preserves_legacy_fusion_inputs():
+    import torch
+    from transport365 import HybridParallelDisjointTransportView
+
+    class StubTransport:
+        def read(self, x, state=None):
+            legacy = torch.arange(x.numel() * 9, dtype=torch.float32).reshape(*x.shape, 3, 3)
+            return legacy, ("legacy-next",)
+
+        def read_disjoint(self, x, state=None, before=None, seed_history=False):
+            repaired = torch.full((*x.shape, 3, 3), 7.0)
+            return repaired, ("repaired-next",)
+
+    x = torch.zeros((1, 19), dtype=torch.long)
+    view = HybridParallelDisjointTransportView(StubTransport())
+    features, state = view.read(x)
+    expected = torch.arange(x.numel() * 9, dtype=torch.float32).reshape(*x.shape, 3, 3)
+    assert torch.equal(features, expected)
+    assert torch.equal(view.last_legacy_features, expected)
+    assert torch.equal(view.last_repaired_features, torch.full((*x.shape, 3, 3), 7.0))
+    assert state == (("legacy-next",), ("repaired-next",))
