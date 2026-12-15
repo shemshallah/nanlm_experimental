@@ -143,8 +143,15 @@ class TransportJEPAIndex:
         left = int(np.searchsorted(self.transport.keys, key, side="left"))
         right = int(np.searchsorted(self.transport.keys, key, side="right"))
         starts = np.asarray(self.transport.pos[left:right], dtype=np.int64)
+        ends = starts + 8
+        # Apply causality BEFORE sampling. Otherwise a query early in the
+        # corpus could spend its entire sample budget on future occurrences
+        # and miss eligible historical evidence.
+        causal = ends < before
+        starts = starts[causal]
+        ends = ends[causal]
         # Hard-bound work BEFORE touching corpus bytes. Rank-stratified sampling
-        # preserves the complete chronological span of a repetitive key bucket;
+        # preserves the complete chronological span of the eligible bucket;
         # exact suffix verification is then applied to every sampled occurrence.
         # This is an explicitly approximate retrieval lane, never the immutable
         # legacy champion lane.
@@ -152,10 +159,7 @@ class TransportJEPAIndex:
             n = len(starts)
             ranks = (np.arange(self.max_verify_candidates, dtype=np.int64) * n) // self.max_verify_candidates
             starts = starts[ranks]
-        ends = starts + 8
-        causal = ends < before
-        starts = starts[causal]
-        ends = ends[causal]
+            ends = ends[ranks]
 
         max_extra = min(8, len(context) - 8)
         if len(starts) and max_extra:
