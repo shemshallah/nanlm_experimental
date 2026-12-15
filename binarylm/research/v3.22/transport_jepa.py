@@ -737,6 +737,19 @@ def operator_check() -> None:
     assert torch.isfinite(adapter.projection.weight.grad).all()
     assert bank.grad is not None and torch.isfinite(bank.grad).all()
     assert float(diag["update_rms"]) > 0.0
+    # A retrieved transition can be exactly zero (no useful forecast). The
+    # bounded RMS path must remain differentiable and finite at that boundary.
+    zero_adapter = TransportJEPAAdapter(8)
+    with torch.no_grad():
+        zero_adapter.gain_logit.fill_(0.25)
+    zero_bank = torch.randn(2, 5, 8, requires_grad=True)
+    zero_transitions = torch.zeros(2, 5, 4, 8)
+    zero_out, _ = zero_adapter(zero_bank, zero_transitions, torch.ones(2, 5))
+    zero_out.square().mean().backward()
+    assert zero_adapter.projection.weight.grad is not None
+    assert torch.isfinite(zero_adapter.projection.weight.grad).all()
+    assert zero_adapter.gain_logit.grad is not None
+    assert torch.isfinite(zero_adapter.gain_logit.grad)
     codec = TransportJEPAAdapter(4, bank_dim=8, signature_seed=38101)
     signature = codec.query_signature(torch.randn(2, 5, 8))
     assert signature.shape == (2, 5, 4)
