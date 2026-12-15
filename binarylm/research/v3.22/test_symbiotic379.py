@@ -240,7 +240,7 @@ def test_shell_calibration_requires_explicit_index_separation_or_offset():
 
     model = SimpleNamespace(
         base=SimpleNamespace(
-            transport=SimpleNamespace(preserves_incumbent=True, before_start=None)
+            transport=SimpleNamespace(preserves_incumbent=True, before_start=None, positions_are_source_offsets=False)
         ),
         generated=False,
         mode="symbiotic379",
@@ -249,9 +249,9 @@ def test_shell_calibration_requires_explicit_index_separation_or_offset():
     try:
         collect_shell_calibration(model, bits, chunk=8)
     except ValueError as exc:
-        assert "before_start" in str(exc) and "disjoint" in str(exc)
+        assert "before_start" in str(exc) and "index_is_strict_prefix" in str(exc)
     else:
-        raise AssertionError("calibration accepted an unspecified index-overlap policy")
+        raise AssertionError("calibration accepted an index with unspecified temporal ordering")
 
 
 def test_shell_symbiosis_learns_second_order_source_interactions():
