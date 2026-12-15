@@ -432,20 +432,20 @@ def install_bank_transition_hooks(
 
 
 class TransportJEPAEvidenceProvider:
-    """Causal byte-aligned evidence provider for the bit-level native core.
+    """Causal byte-boundary provider for the bit-level native core.
 
-    Native NaNLM banks process one binary position per timestep. Transport
-    indexes raw bytes. We pool each consecutive group of eight bank inputs to
-    one byte signature, reconstruct that byte from its eight input bits, query
-    once per byte, then repeat the retrieved transition over its eight bit
-    positions. Training offsets are byte coordinates and must align to the
-    Stream's byte boundary.
+    Transport queries for a byte must be made before observing any of its
+    eight bits. We therefore carry the previous byte-boundary signature,
+    retrieve against the previous-byte context, and only then advance history
+    and the boundary signature using the current byte's final bit state.
+    Forecasts are repeated over the eight bit positions of the current byte.
     """
 
     def __init__(self, memory: TransportJEPAIndex, adapter: TransportJEPAAdapter):
         self.memory = memory
         self.adapter = adapter
         self.history = None
+        self.last_signatures = None
         self.next_offsets = None
         self.offsets = None
         self.training = False
@@ -460,6 +460,7 @@ class TransportJEPAEvidenceProvider:
                            dtype=np.uint8).tolist()
                 for offset in offsets
             ]
+            self.last_signatures = self.memory._decode_latents(offsets)
         if self.history is None or len(self.history) != len(offsets):
             raise RuntimeError("provider history batch mismatch")
         self.offsets = offsets
@@ -469,6 +470,11 @@ class TransportJEPAEvidenceProvider:
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
         self.history = [[] for _ in range(batch_size)]
+        # Frozen parent state at the end of the training corpus is the initial
+        # boundary query; no validation/test bytes enter the memory.
+        self.last_signatures = self.memory._decode_latents(
+            np.asarray([len(self.memory.raw)], dtype=np.int64)
+        ).repeat(batch_size, axis=0)
         self.offsets = None
         self.next_offsets = None
         self.training = False
@@ -485,36 +491,44 @@ class TransportJEPAEvidenceProvider:
         if bits.size and (bits.min() < 0 or bits.max() > 1):
             raise ValueError("native core input must contain binary bits")
         bits = bits.astype(np.uint8, copy=False).reshape(batch, bit_steps // 8, 8)
-        byte_weights = (128, 64, 32, 16, 8, 4, 2, 1)
-        byte_groups = np.tensordot(bits, np.asarray(byte_weights, dtype=np.uint16), axes=([-1], [0])).astype(np.uint8)
+        byte_weights = np.asarray((128, 64, 32, 16, 8, 4, 2, 1), dtype=np.uint16)
+        byte_groups = np.tensordot(bits, byte_weights, axes=([-1], [0])).astype(np.uint8)
         byte_steps = byte_groups.shape[1]
         if self.history is None:
             if self.training:
                 raise RuntimeError("call begin_training_chunk before training forward")
             self.begin_external(batch)
-        if len(self.history) != batch:
+        if len(self.history) != batch or self.last_signatures.shape[0] != batch:
             raise ValueError("provider history batch size changed; reset the provider")
-        pooled_bank = bank_input.reshape(batch, byte_steps, 8, width).float().mean(2)
-        signatures = self.adapter.query_signature(pooled_bank).detach().cpu().numpy()
         transitions = np.zeros(
             (batch, byte_steps, len(DEFAULT_FUTURE_OFFSETS), self.memory.latent_dim),
             dtype=np.float32,
         )
         confidence = np.zeros((batch, byte_steps), dtype=np.float32)
+        boundary_signatures = self.last_signatures.copy()
         for b in range(batch):
             history = list(self.history[b])
+            query_signature = boundary_signatures[b]
             for t in range(byte_steps):
-                history.append(int(byte_groups[b, t]))
+                # Query using only completed bytes and the previous boundary
+                # state. The current byte is appended only after retrieval.
                 context = np.asarray(history[-16:], dtype=np.uint8)
                 if len(context) >= 8:
-                    before = (int(self.offsets[b]) + t + 1
+                    before = (int(self.offsets[b]) + t
                               if self.training else len(self.memory.raw))
                     evidence = self.memory.retrieve(
-                        context, signatures[b, t], before=before
+                        context, query_signature, before=before
                     )
                     transitions[b, t] = evidence.transitions
                     confidence[b, t] = evidence.confidence
+                history.append(int(byte_groups[b, t]))
+                # The final bit state is the next byte-boundary query. It is
+                # causal for the following byte, never for this one.
+                boundary = bank_input[b, t * 8 + 7]
+                query_signature = self.adapter.query_signature(boundary).detach().float().cpu().numpy()
             self.history[b] = history[-16:]
+            boundary_signatures[b] = query_signature
+        self.last_signatures = boundary_signatures
         if self.training:
             self.next_offsets = self.offsets + byte_steps
         bit_transitions = np.repeat(transitions, 8, axis=1)
