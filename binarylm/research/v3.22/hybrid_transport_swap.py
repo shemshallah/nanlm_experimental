@@ -7,7 +7,8 @@ The returned handle restores the original Transport object exactly.
 """
 from dataclasses import dataclass
 
-from transport365 import HybridDisjointTransportView, Integrated
+from transport365 import (HybridDisjointTransportView,
+                           HybridParallelDisjointTransportView, Integrated)
 
 
 @dataclass
@@ -56,3 +57,39 @@ def compare_transport_views(integrated: Integrated, evaluate):
     finally:
         swap.restore_legacy()
     return {"legacy": legacy_result, "repaired": repaired_result}
+
+
+@dataclass
+class ParallelTransportInstall:
+    integrated: Integrated
+    legacy_transport: object
+    parallel_view: HybridParallelDisjointTransportView
+
+    def restore_legacy(self):
+        self.integrated.transport = self.legacy_transport
+
+
+def install_parallel_disjoint_transport(
+    integrated: Integrated, before_start=None, seed_history=None
+) -> ParallelTransportInstall:
+    """Expose repaired shells without changing a single incumbent Fusion input.
+
+    before_start is the absolute raw-byte offset of the first bit in the
+    calibration/evaluation stream when it overlaps the indexed corpus.
+    If the stream is disjoint from the index, leave it None (all indexed bytes
+    are historical). The view advances its byte clock across chunks.
+    """
+    if not isinstance(integrated, Integrated):
+        raise TypeError("expected the incumbent transport365.Integrated instance")
+    legacy = integrated.transport
+    if isinstance(legacy, (HybridDisjointTransportView, HybridParallelDisjointTransportView)):
+        raise ValueError("integrated model already has a repaired transport view")
+    if not callable(getattr(legacy, "read", None)) or not callable(
+        getattr(legacy, "read_disjoint", None)
+    ):
+        raise TypeError("transport must expose read and read_disjoint")
+    view = HybridParallelDisjointTransportView(
+        legacy, before_start=before_start, seed_history=seed_history
+    )
+    integrated.transport = view
+    return ParallelTransportInstall(integrated, legacy, view)
