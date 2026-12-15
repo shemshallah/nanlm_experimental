@@ -20,6 +20,7 @@ def test_shell_symbiosis_identity_causality_and_chunking():
     assert torch.equal(alpha, torch.zeros_like(alpha))
     assert torch.allclose(full, base, atol=2e-6, rtol=0)
     assert torch.isfinite(weights).all()
+    assert weights.shape[-1] == 7
     left, sl = model(base[:, :77], transport[:, :77], legacy[:, :77],
                      repaired[:, :77], targets[:, :77])
     right, sr = model(base[:, 77:], transport[:, 77:], legacy[:, 77:],
@@ -51,6 +52,14 @@ def test_shell_symbiosis_uses_repaired_shells_and_trains():
     z, _, _, wz = model(base, transport, legacy, changed, targets,
                         return_diagnostics=True)
     assert not torch.allclose(a, z) or not torch.allclose(wa, wz)
+    # Each legacy retrieval lane is now a first-class predictive candidate,
+    # not merely a descriptive input feature.
+    changed_legacy = legacy.clone()
+    changed_legacy[..., 0, 0] += 5.0
+    legacy_pred, _, _, legacy_weights = model(
+        base, transport, changed_legacy, repaired, targets,
+        return_diagnostics=True)
+    assert not torch.allclose(a, legacy_pred) or not torch.allclose(wa, legacy_weights)
 
     rows = (base, transport, legacy, repaired, targets)
     fitted = fit_shell_fusion(rows, steps=3, unroll=24, warmup=12)
