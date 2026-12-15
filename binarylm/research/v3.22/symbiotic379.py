@@ -277,7 +277,7 @@ if __name__ == "__main__":
 
 
 def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
-                     unroll=128, warmup=256):
+                     unroll=128, warmup=256, device="cpu"):
     """Fit only the new arbitration controller on causal training-only rows.
 
     rows = (symbiotic371, transport365, legacy_features,
@@ -285,7 +285,8 @@ def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
     be supplied. Warmup reconstructs the recurrent reliability state without
     gradients before each truncated-BPTT update.
     """
-    base, transport, legacy, repaired, targets = rows
+    device = torch.device(device)
+    base, transport, legacy, repaired, targets = (value.to(device) for value in rows)
     if base.shape != transport.shape or base.shape[:2] != targets.shape:
         raise ValueError("calibration law/target shapes disagree")
     expected = (*targets.shape, 3, 3)
@@ -296,7 +297,7 @@ def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
     if steps <= 0 or unroll <= 0 or warmup < 0:
         raise ValueError("invalid optimization schedule")
     torch.manual_seed(seed)
-    model = ShellSymbioticFusion().train()
+    model = ShellSymbioticFusion().to(device).train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     generator = torch.Generator().manual_seed(seed + 1)
     total = base.shape[1]
@@ -329,8 +330,10 @@ def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0,
                                        error_if_nonfinite=True)
         optimizer.step()
+    # The incumbent hybrid's outer laws are CPU-resident. Keep the fitted
+    # sidecar portable and return it to CPU after optional accelerator training.
     model.eval().requires_grad_(False)
-    return model
+    return model.cpu()
 
 
 @torch.no_grad()
