@@ -242,7 +242,7 @@ class Transport:
         if state is None:
             state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
         rows=[scan(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s)
-              for b,s in zip(x.contiguous().numpy(),state)]
+              for b,s in zip(x.detach().to("cpu").contiguous().numpy(),state)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
 
     def read_disjoint(self,x,state=None):
@@ -250,7 +250,7 @@ class Transport:
         if state is None:
             state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
         rows=[scan_disjoint(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s)
-              for b,s in zip(x.contiguous().numpy(),state)]
+              for b,s in zip(x.detach().to("cpu").contiguous().numpy(),state)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
 
 class DisjointTransportView:
