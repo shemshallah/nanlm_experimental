@@ -33,10 +33,13 @@ def _retrieval_features(value, batch, steps, name):
 
 
 class ChampionAnchoredResidual(nn.Module):
-    """Bounded residual around the exact incumbent champion law.
+    """Parallel evidence specialists gated around the exact incumbent law.
 
-    The final layer is zero-initialized, making initial output bit-identical
-    to champion_logp. The incumbent law and source experts are detached.
+    Native-expert, repaired-transport, JEPA-transition, and cross-evidence
+    heads are independent specialists. A learned softmax arbitrator combines
+    them, then a bounded residual changes only the champion's log odds.
+    Every specialist starts at exact zero, so the entire system is an exact
+    identity at initialization.
     """
     def __init__(self, *, base_experts=len(BASE), jepa_dim=64, hidden=64, max_delta=2.5):
         super().__init__()
@@ -46,12 +49,24 @@ class ChampionAnchoredResidual(nn.Module):
         self.jepa_dim = int(jepa_dim)
         self.max_delta = float(max_delta)
         self.feature_dim = 1 + self.base_experts + 9 + 9 + 3 + self.jepa_dim + 1
-        self.controller = nn.Sequential(
+        self.num_experts = 4 if self.jepa_dim else 3
+
+        def head(width):
+            module = nn.Sequential(nn.Linear(width, hidden), nn.SiLU(), nn.Linear(hidden, 1))
+            nn.init.zeros_(module[-1].weight)
+            nn.init.zeros_(module[-1].bias)
+            return module
+
+        self.native_head = head(1 + self.base_experts)
+        self.transport_head = head(1 + 9 + 9 + 3)
+        self.jepa_head = head(1 + self.jepa_dim + 1) if self.jepa_dim else None
+        self.cross_head = head(self.feature_dim)
+        self.gate_net = nn.Sequential(
             nn.Linear(self.feature_dim, hidden), nn.SiLU(),
-            nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, 1),
+            nn.Linear(hidden, self.num_experts),
         )
-        nn.init.zeros_(self.controller[-1].weight)
-        nn.init.zeros_(self.controller[-1].bias)
+        nn.init.zeros_(self.gate_net[-1].weight)
+        nn.init.zeros_(self.gate_net[-1].bias)
 
     def make_features(self, champion_logp, base_logp, legacy_features,
                       repaired_features, jepa_features=None, jepa_confidence=None):
@@ -83,6 +98,43 @@ class ChampionAnchoredResidual(nn.Module):
             raise RuntimeError("internal champion feature-width mismatch")
         return features
 
+    def delta_from_features(self, features, *, return_diagnostics=False):
+        if features.shape[-1] != self.feature_dim:
+            raise ValueError("feature width does not match residual controller")
+        cursor = 0
+        champion = features[..., cursor:cursor + 1]; cursor += 1
+        base = features[..., cursor:cursor + self.base_experts]; cursor += self.base_experts
+        legacy = features[..., cursor:cursor + 9]; cursor += 9
+        repaired = features[..., cursor:cursor + 9]; cursor += 9
+        disagreement = features[..., cursor:cursor + 3]; cursor += 3
+        jepa = features[..., cursor:cursor + self.jepa_dim]; cursor += self.jepa_dim
+        confidence = features[..., cursor:cursor + 1]
+
+        native_input = torch.cat((champion, base), dim=-1)
+        transport_input = torch.cat((champion, legacy, repaired, disagreement), dim=-1)
+        expert_values = [
+            self.native_head(native_input).squeeze(-1),
+            self.transport_head(transport_input).squeeze(-1),
+        ]
+        if self.jepa_head is not None:
+            expert_values.append(
+                self.jepa_head(torch.cat((champion, jepa, confidence), dim=-1)).squeeze(-1)
+            )
+        expert_values.append(self.cross_head(features).squeeze(-1))
+        expert_values = torch.stack(expert_values, dim=-1)
+        gates = self.gate_net(features).softmax(dim=-1)
+        combined = (gates * expert_values).sum(dim=-1)
+        delta = self.max_delta * torch.tanh(combined)
+        if return_diagnostics:
+            return delta, {
+                "gate_weights": gates.detach(),
+                "gate_mean": gates.detach().mean(dim=tuple(range(gates.ndim - 1))),
+                "expert_values": expert_values.detach(),
+                "delta_rms": delta.detach().square().mean().sqrt(),
+                "delta_abs_max": delta.detach().abs().max(),
+            }
+        return delta
+
     def forward(self, champion_logp, base_logp, legacy_features, repaired_features,
                 jepa_features=None, jepa_confidence=None, *, return_diagnostics=False):
         features = self.make_features(champion_logp, base_logp, legacy_features,
@@ -91,25 +143,24 @@ class ChampionAnchoredResidual(nn.Module):
 
     def forward_from_features(self, champion_logp, features, *, return_diagnostics=False):
         anchor = _odds(champion_logp).detach()
-        raw = self.controller(features).squeeze(-1)
-        delta = self.max_delta * torch.tanh(raw)
+        if return_diagnostics:
+            delta, diagnostics = self.delta_from_features(features, return_diagnostics=True)
+        else:
+            delta = self.delta_from_features(features)
         corrected = anchor + delta
         canonical_anchor = torch.stack((F.logsigmoid(-anchor), F.logsigmoid(anchor)), -1)
         canonical_corrected = torch.stack((F.logsigmoid(-corrected), F.logsigmoid(corrected)), -1)
-        # Apply only the residual change to the incumbent log law. At delta=0,
-        # canonical_corrected-canonical_anchor is exactly zero, so the
-        # original probability tensor is returned bit-for-bit.
+        # At delta=0 this difference is exactly zero, preserving the original
+        # champion log-law tensor bit-for-bit.
         output = champion_logp.detach() + (canonical_corrected - canonical_anchor)
         if return_diagnostics:
-            return output, {
+            diagnostics.update({
                 "delta": delta.detach(),
-                "delta_rms": delta.detach().square().mean().sqrt(),
-                "delta_abs_max": delta.detach().abs().max(),
                 "anchor_odds": anchor.detach(),
                 "feature_rms": features.detach().square().mean().sqrt(),
-            }
+            })
+            return output, diagnostics
         return output
-
 
 class ChampionAnchoredPredictor(nn.Module):
     """Wrap the original Integrated champion; add repaired/JEPA evidence only residually.
@@ -236,19 +287,19 @@ def operator_check():
     module = ChampionAnchoredResidual(base_experts=e, jepa_dim=j)
     initial = module(champion_logp, base_logp, legacy, repaired, jepa, confidence)
     assert torch.equal(initial, champion_logp), "zero-init must preserve champion output exactly"
-    module.controller[-1].bias.data.fill_(20.0)
+    module.cross_head[-1].bias.data.fill_(20.0)
     changed, diag = module(champion_logp, base_logp, legacy, repaired, jepa, confidence,
                            return_diagnostics=True)
     assert torch.isfinite(changed).all()
     assert float(diag["delta_abs_max"]) <= module.max_delta + 1e-6
     assert torch.allclose(changed.exp().sum(-1), torch.ones(b, t), atol=1e-6)
     module.zero_grad(set_to_none=True)
-    module.controller[-1].bias.data.zero_()
+    module.cross_head[-1].bias.data.zero_()
     loss = -module(champion_logp, base_logp, legacy, repaired, jepa, confidence)[..., 1].mean()
     loss.backward()
-    assert module.controller[-1].weight.grad is not None
-    assert torch.isfinite(module.controller[-1].weight.grad).all()
-    assert torch.count_nonzero(module.controller[-1].weight.grad) > 0
+    assert module.cross_head[-1].weight.grad is not None
+    assert torch.isfinite(module.cross_head[-1].weight.grad).all()
+    assert torch.count_nonzero(module.cross_head[-1].weight.grad) > 0
     assert champion_logp.grad is None and base_logp.grad is None
     print("TRANSPORT_CHAMPION_RESIDUAL_PASS", flush=True)
     return True
@@ -306,9 +357,7 @@ def fit_residual(residual, champion_logp, base_logp, legacy_features,
         optimizer.step()
     residual.eval()
     with torch.no_grad():
-        corrected = anchor + residual.max_delta * torch.tanh(
-            residual.controller(features).squeeze(-1)
-        )
+        corrected = anchor + residual.delta_from_features(features).reshape(-1)
         after = float(F.binary_cross_entropy_with_logits(corrected, labels) * (8.0 / torch.log(torch.tensor(2.0))))
     return {"calibration_before_bpb": before, "calibration_after_bpb": after,
             "positions": int(n), "steps": int(steps), "seed": int(seed)}
