@@ -360,6 +360,37 @@ class HybridDisjointTransportView:
         return features, (next_legacy, next_repaired)
 
 
+class HybridParallelDisjointTransportView:
+    """Parallel repaired retrieval that leaves incumbent Fusion inputs untouched.
+
+    The original Transport.read result is returned byte-for-byte. Repaired
+    shells are exposed separately for an outer symbiotic sidecar; they never
+    replace or pool into any legacy lane.
+    """
+    def __init__(self, transport):
+        self.base = transport
+        self.last_legacy_features = None
+        self.last_repaired_features = None
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def read(self, x, state=None, before=None, seed_history=False):
+        if state is None:
+            legacy_state = repaired_state = None
+        else:
+            if not isinstance(state, (tuple, list)) or len(state) != 2:
+                raise ValueError("parallel transport state must contain legacy and repaired states")
+            legacy_state, repaired_state = state
+        legacy, next_legacy = self.base.read(x, legacy_state)
+        repaired, next_repaired = self.base.read_disjoint(
+            x, repaired_state, before=before, seed_history=seed_history
+        )
+        self.last_legacy_features = legacy
+        self.last_repaired_features = repaired
+        return legacy, (next_legacy, next_repaired)
+
+
 class Fusion(nn.Module):
     def __init__(self):
         super().__init__();self.net=nn.Sequential(nn.Linear(len(BASE)+9,64),nn.SiLU(),nn.Linear(64,64),nn.SiLU(),nn.Linear(64,len(BASE)+NEX+1))
@@ -385,6 +416,7 @@ class Integrated(nn.Module):
         _,q=self.base(x,None if s is None else s[:-1]);f,t=self.transport.read(x,None if s is None else s[-1])
         # Prediction-time retrieval support/coverage features for outer arbitration.
         self.last_transport_features=f
+        self.last_legacy_transport_features=getattr(self.transport,"last_legacy_features",f)
         self.last_repaired_transport_features=getattr(self.transport,"last_repaired_features",None)
         base=torch.stack([self.base.last_laws[k] for k in BASE],-2)
         device=next(self.fusion.parameters()).device
