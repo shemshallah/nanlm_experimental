@@ -137,3 +137,31 @@ def test_residual_fitting_changes_only_controller():
     assert report["positions"] == b * t
     assert torch.isfinite(torch.tensor(report["calibration_after_bpb"]))
     assert any(p.grad is not None for p in residual.parameters())
+
+def test_jepa_enabled_fit_requires_and_uses_real_transition_features():
+    torch.manual_seed(36594)
+    b, t, e, j = 1, 96, len(BASE), 12
+    p = torch.rand(b, t, e, 2).clamp_min(0.1)
+    p = p / p.sum(-1, keepdim=True)
+    base = p.log()
+    champion = torch.logsumexp(base - torch.log(torch.tensor(float(e))), -2)
+    legacy = torch.randn(b, t, 3, 3)
+    repaired = torch.randn(b, t, 3, 3)
+    targets = torch.randint(0, 2, (b, t))
+    jepa = torch.randn(b, t, j)
+    confidence = torch.rand(b, t)
+    residual = ChampionAnchoredResidual(base_experts=e, jepa_dim=j)
+    try:
+        fit_residual(residual, champion, base, legacy, repaired, targets,
+                     steps=1, batch_size=48)
+    except ValueError as exc:
+        assert "requires the collected transition features" in str(exc)
+    else:
+        raise AssertionError("JEPA-enabled fit silently accepted missing JEPA features")
+    report = fit_residual(
+        residual, champion, base, legacy, repaired, targets, jepa, confidence,
+        steps=3, batch_size=48, learning_rate=1e-2,
+    )
+    assert report["jepa_feature_rms"] > 0
+    assert report["jepa_confidence_mean"] > 0
+    assert np.isfinite(report["residual_delta_rms"])
