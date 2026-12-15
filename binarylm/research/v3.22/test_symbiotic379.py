@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 
 from symbiotic379 import (ShellSymbioticFusion, fit_shell_fusion,
-                          collect_shell_calibration)
+                          collect_shell_calibration, SOURCES, PAIR_I)
 
 
 def test_shell_symbiosis_identity_causality_and_chunking():
