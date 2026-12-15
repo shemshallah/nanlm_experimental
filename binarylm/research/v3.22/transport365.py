@@ -380,8 +380,8 @@ def self_test():
     assert np.array_equal(support,future_support)
     # Per-stream cutoff and byte clock must survive arbitrary chunk splits.
     cut_x=torch.tensor(np.unpackbits(raw[64:76])[None, :],dtype=torch.long)
-    cut_full,cut_state=t.read_disjoint(cut_x,before=[64])
-    cut_left,cut_mid=t.read_disjoint(cut_x[:,:53],before=[64])
+    cut_full,cut_state=t.read_disjoint(cut_x,before=[64],seed_history=True)
+    cut_left,cut_mid=t.read_disjoint(cut_x[:,:53],before=[64],seed_history=True)
     cut_right,cut_end=t.read_disjoint(cut_x[:,53:],cut_mid,before=[64])
     assert torch.equal(cut_full,torch.cat((cut_left,cut_right),1))
     assert cut_end[0][-1]==12
@@ -389,7 +389,7 @@ def self_test():
     # change any prediction made strictly before that boundary.
     cutoff_changed=raw.copy();cutoff_changed[76:]^=np.uint8(0x5A)
     cutoff_index=Transport(cutoff_changed)
-    cutoff_law,_=cutoff_index.read_disjoint(cut_x,before=[64])
+    cutoff_law,_=cutoff_index.read_disjoint(cut_x,before=[64],seed_history=True)
     assert torch.equal(cut_full,cutoff_law)
     # At most one exact 8-byte occurrence per 4096-byte neighborhood.
     assert support.sum() <= len(raw)//4096 + 1
