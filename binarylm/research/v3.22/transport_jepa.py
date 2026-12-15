@@ -23,7 +23,7 @@ DEFAULT_FUTURE_OFFSETS = (1, 2, 4, 8)
 class SuffixVerification:
     positions: np.ndarray       # byte boundary immediately after the 8-byte key
     extra_bytes: np.ndarray     # exact preceding-byte agreement, in [0,8]
-    horizon_counts: np.ndarray  # counts for >=8, >=12, >=16-byte matches
+    horizon_counts: np.ndarray  # counts for >=8, >=12, 16-byte matches
 
 
 @dataclass
@@ -302,7 +302,7 @@ class TransportJEPAIndex:
 class TransportByteFusion(nn.Module):
     """Bounded native-logit fusion over the repaired disjoint transport laws.
 
-    The three transport shells are the 8..11, 12..15 and 16+ byte evidence
+    The three transport shells are the 8..11, 12..15 and 16-byte evidence
     tiers. Exact zero gain is the native model. Native AR loss learns whether
     and how strongly to trust the retrieved byte law.
     """
