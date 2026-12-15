@@ -201,3 +201,34 @@ def test_shell_wrapper_prefers_raw_legacy_features_over_pooled_adapter():
     model(bits)
     assert torch.equal(fusion.seen_legacy, base.raw_legacy)
     assert not torch.equal(fusion.seen_legacy, base.last_transport_features)
+
+
+def test_shell_wrapper_rejects_pooled_nonincumbent_transport_view():
+    from torch import nn
+    from symbiotic379 import ShellSymbioticPredictor
+
+    class PooledStub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.names = ("symbiotic371", "transport365", "symbiotic378")
+            self.mode = "symbiotic378"
+            self.generated = False
+            self.last_laws = {}
+
+        def forward(self, x, state=None):
+            odds = torch.zeros_like(x, dtype=torch.float32)
+            law = torch.stack((F.logsigmoid(-odds), F.logsigmoid(odds)), -1)
+            self.last_laws = {"symbiotic371": law, "transport365": law,
+                              "symbiotic378": law}
+            self.last_transport_parallel_safe = False
+            self.last_legacy_transport_features = torch.zeros(*x.shape, 3, 3)
+            self.last_repaired_transport_features = torch.ones(*x.shape, 3, 3)
+            return law, ()
+
+    model = ShellSymbioticPredictor(PooledStub())
+    try:
+        model(torch.zeros((1, 16), dtype=torch.long))
+    except RuntimeError as exc:
+        assert "HybridParallelDisjointTransportView" in str(exc)
+    else:
+        raise AssertionError("v3.79 accepted a pooled non-incumbent transport view")
