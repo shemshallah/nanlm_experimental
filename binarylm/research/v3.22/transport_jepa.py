@@ -571,7 +571,7 @@ class TransportJEPAEvidenceProvider:
         # Reassemble native bit-position bank inputs in chronological order.
         chronological_inputs = bank_input.reshape(
             base_batch, lanes, lane_steps, width
-        ).transpose(0, 2, 1, 3).reshape(base_batch, total_bits, width)
+        ).permute(0, 2, 1, 3).reshape(base_batch, total_bits, width)
         last_bit_inputs = chronological_inputs.reshape(
             base_batch, byte_steps, 8, width
         )[:, :, -1, :]
