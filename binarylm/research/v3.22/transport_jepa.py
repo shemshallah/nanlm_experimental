@@ -474,8 +474,9 @@ class TransportJEPAEvidenceProvider:
         self.last_transition_sequence = None
         self.last_confidence_sequence = None
         self.training = False
+        self.advance_offsets = True
 
-    def begin_training_chunk(self, offsets: Sequence[int]) -> None:
+    def begin_training_chunk(self, offsets: Sequence[int], *, advance_offsets: bool = True) -> None:
         offsets = np.asarray(offsets, dtype=np.int64)
         if offsets.ndim != 1 or np.any(offsets < 0) or np.any(offsets > len(self.memory.raw)):
             raise ValueError("training offsets must be valid corpus byte coordinates")
@@ -493,6 +494,7 @@ class TransportJEPAEvidenceProvider:
         if self.history is None or len(self.history) != len(offsets):
             raise RuntimeError("provider history batch mismatch")
         self.offsets = offsets
+        self.advance_offsets = bool(advance_offsets)
         self.training = True
 
     def state_dict(self):
@@ -503,6 +505,7 @@ class TransportJEPAEvidenceProvider:
             "offsets": None if self.offsets is None else self.offsets.copy(),
             "previous_raw_bits": None if self.previous_raw_bits is None else self.previous_raw_bits.copy(),
             "training": bool(self.training),
+            "advance_offsets": bool(self.advance_offsets),
         }
 
     def load_state_dict(self, state) -> None:
@@ -533,6 +536,7 @@ class TransportJEPAEvidenceProvider:
         if self.previous_raw_bits.shape != (signatures.shape[0],):
             raise ValueError("Transport-JEPA relative-bit decoder state batch mismatch")
         self.training = bool(state.get("training", False))
+        self.advance_offsets = bool(state.get("advance_offsets", True))
 
     def begin_external(self, batch_size: int) -> None:
         if batch_size < 1:
@@ -618,8 +622,10 @@ class TransportJEPAEvidenceProvider:
                 # state. The current byte is appended only after retrieval.
                 context = np.asarray(history[-16:], dtype=np.uint8)
                 if len(context) >= 8:
-                    before = (int(self.offsets[b]) + t
-                              if self.training else len(self.memory.raw))
+                    before = (
+                        int(self.offsets[b]) + (t if self.advance_offsets else 0)
+                        if self.training else len(self.memory.raw)
+                    )
                     evidence = self.memory.retrieve(
                         context, query_signature, before=before
                     )
@@ -631,7 +637,9 @@ class TransportJEPAEvidenceProvider:
             boundary_signatures[b] = query_signature
         self.last_signatures = boundary_signatures
         if self.training:
-            self.next_offsets = self.offsets + byte_steps
+            self.next_offsets = (
+                self.offsets + byte_steps if self.advance_offsets else self.offsets.copy()
+            )
         # Preserve a chronological byte-level view for the outer
         # champion-arbitration sidecar. The native bank adapter below still
         # receives the original phase-lane layout.
