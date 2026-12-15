@@ -212,16 +212,14 @@ def main():
             raise ValueError("Transport-JEPA latent table shape does not match training corpus")
         bank=model.core.banks[a.transport_jepa_bank_index]
         bank_dim=int(bank.qkv.weight.shape[-1])
-        # The disabled-adapter arm must be a true zero-effect control:
-        # constructing an unused Linear adapter must not consume the global
-        # RNG and perturb the otherwise matched repaired-transport training.
-        saved_rng = torch.get_rng_state() if a.transport_jepa_disable_adapter else None
+        # Sidecar initialization must not perturb the matched native RNG stream:
+        # all four arms should see identical model/curriculum randomness.
+        saved_rng = torch.get_rng_state()
         tj_adapter=TransportJEPAAdapter(
             int(latent_table.shape[1]),bank_dim=bank_dim,
             signature_seed=int(memory_meta["signature_seed"])
         ).to(device)
-        if saved_rng is not None:
-            torch.set_rng_state(saved_rng)
+        torch.set_rng_state(saved_rng)
         codec=torch.load(codec_path,map_location="cpu",weights_only=True)
         if codec["bank_dim"]!=bank_dim or codec["signature_dim"]!=latent_table.shape[1]:
             raise ValueError("Transport-JEPA frozen signature codec dimension mismatch")
