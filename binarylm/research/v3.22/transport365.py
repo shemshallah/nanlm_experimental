@@ -287,8 +287,8 @@ class DisjointTransportView:
         self.base=transport
     def __getattr__(self,name):
         return getattr(self.base,name)
-    def read(self,x,state=None):
-        return self.base.read_disjoint(x,state)
+    def read(self,x,state=None,before=None):
+        return self.base.read_disjoint(x,state,before=before)
 
 
 class Fusion(nn.Module):
@@ -361,9 +361,19 @@ def self_test():
     assert torch.equal(fd,torch.cat((fa,fb),1))
     assert torch.isfinite(fd).all()
     hist=np.zeros(64,np.uint8);hist[:64]=raw[:64]
-    laws,support=retrieve_disjoint(t.raw,t.keys,t.pos,t.dense,t.one,t.zero,hist,64,len(raw))
+    laws,support=retrieve_disjoint(t.raw,t.keys,t.pos,t.dense,t.one,t.zero,hist,64,64)
     assert np.isfinite(laws).all() and np.allclose(laws.sum(-1),1.0,atol=1e-10)
     assert np.isfinite(support).all()
+    assert support.sum() > 0
+    # Future corpus mutations must not affect a query at byte boundary 64.
+    future_changed=raw.copy();future_changed[64:]^=np.uint8(0xA5)
+    future_index=Transport(future_changed)
+    future_laws,future_support=retrieve_disjoint(
+        future_index.raw,future_index.keys,future_index.pos,future_index.dense,
+        future_index.one,future_index.zero,hist,64,64
+    )
+    assert np.allclose(laws,future_laws,atol=1e-12)
+    assert np.array_equal(support,future_support)
     # At most one exact 8-byte occurrence per 4096-byte neighborhood.
     assert support.sum() <= len(raw)//4096 + 1
     altered=x.clone();altered[:,213:]^=1
