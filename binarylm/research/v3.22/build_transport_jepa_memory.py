@@ -58,6 +58,9 @@ def main() -> None:
         raise RuntimeError("CUDA requested but unavailable")
     torch.set_num_threads(args.threads)
     device = torch.device(args.device)
+    if args.device == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
 
     payload = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     weights = payload.get("weights", payload.get("state_dict"))
