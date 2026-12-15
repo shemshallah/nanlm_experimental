@@ -70,11 +70,13 @@ incumbent_plus_sidecar = ShellSymbioticPredictor(symbiotic378)
 ```
 
 If calibration bytes are completely disjoint from the transport index, leave
-`before_start=None`; all indexed bytes are then historical. If the stream
-overlaps the index, failing to supply its absolute byte offset would allow
-future index occurrences into repaired retrieval. The `seed_history=True`
-option initializes the repaired causal context from the 64 bytes preceding
-the configured start offset.
+`before_start=None` and call
+`collect_shell_calibration(..., disjoint_from_index=True)`; all indexed bytes
+are then historical. If the stream overlaps the index, configure its exact
+absolute byte offset. The collector refuses an unspecified overlap policy.
+Failing to supply the offset would allow future index occurrences into
+repaired retrieval. The `seed_history=True` option initializes the repaired
+causal context from the 64 bytes preceding the configured start offset.
 
 The original `Transport365` law and learned Fusion remain untouched. The
 exact incumbent reproduction is **1.445703244768083 BPB**. The older pooled
