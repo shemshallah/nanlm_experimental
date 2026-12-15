@@ -199,6 +199,10 @@ jobs:
                             if p.grad is not None]
           finite_nonzero = [(name, grad) for name, grad in bank_gradients
                             if torch.isfinite(grad).all() and grad.norm() > 0]
+          print("TRANSPORT_JEPA_BANK_GRAD_DIAGNOSTIC",
+                [(name, tuple(p.shape), p.requires_grad,
+                  None if p.grad is None else float(p.grad.norm()))
+                 for name, p in bank_parameters])
           assert finite_nonzero, "sidecar did not train any parameter in the hooked native bank"
           for handle in handles:
               handle.remove()
