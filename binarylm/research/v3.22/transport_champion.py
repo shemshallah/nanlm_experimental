@@ -37,7 +37,7 @@ class ChampionAnchoredResidual(nn.Module):
     The final layer is zero-initialized, making initial output bit-identical
     to champion_logp. The incumbent law and source experts are detached.
     """
-    def __init__(self, *, base_experts=len(BASE), jepa_dim=16, hidden=64, max_delta=2.5):
+    def __init__(self, *, base_experts=len(BASE), jepa_dim=64, hidden=64, max_delta=2.5):
         super().__init__()
         if base_experts < 1 or jepa_dim < 0 or hidden < 8 or max_delta <= 0:
             raise ValueError("invalid champion residual dimensions")
