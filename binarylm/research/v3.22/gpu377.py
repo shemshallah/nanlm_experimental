@@ -305,6 +305,81 @@ def main():
     fusion_rows=collect(base_model,transport,fusion_bits,a.chunk)
     fusion=fit_transport([fusion_rows],"cpu")
     integrated=Integrated(base_model,transport,fusion);integrated.eval()
+    champion_jepa_adapter=None;champion_jepa_provider=None;champion_jepa_tap=None;champion_jepa_handles=[]
+    if a.champion_jepa_memory:
+        from transport_jepa import TransportJEPAAdapter,TransportJEPAIndex,TransportJEPAEvidenceProvider
+        from transport_champion import TransportJEPAFeatureTap,install_champion_jepa_hooks
+        memory_path=Path(a.champion_jepa_memory).resolve()
+        memory_path.parent.mkdir(parents=True,exist_ok=True)
+        metadata_path=Path(str(memory_path)+".json")
+        codec_path=Path(str(memory_path)+".codec.pt")
+        if a.build_champion_jepa_memory:
+            raw_path=Path(str(memory_path)+".filtered.raw")
+            source_path=(Path(a.champion_jepa_source_checkpoint).resolve()
+                         if a.champion_jepa_source_checkpoint else Path(str(memory_path)+".native.pt"))
+            expected_raw_hash=hashlib.sha256(memoryview(transport.raw)).hexdigest()
+            rebuild_raw=(not raw_path.exists() or raw_path.stat().st_size!=len(transport.raw))
+            if not rebuild_raw:
+                digest=hashlib.sha256()
+                with raw_path.open("rb") as handle:
+                    for block in iter(lambda:handle.read(1<<20),b""):digest.update(block)
+                rebuild_raw=digest.hexdigest()!=expected_raw_hash
+            if rebuild_raw:
+                transport.raw.tofile(raw_path)
+            weights={k:v.detach().cpu() for k,v in trunk.state_dict().items()}
+            torch.save({"weights":weights,"metadata":{"scale":a.scale}},source_path)
+            builder=Path(__file__).with_name("build_transport_jepa_memory.py")
+            command=[sys.executable,str(builder),"--raw",str(raw_path),
+                "--checkpoint",str(source_path),"--out",str(memory_path),
+                "--scale",str(a.scale),"--device",a.device,"--backend","reference",
+                "--chunk-bytes",str(a.champion_jepa_chunk_bytes),
+                "--bank-index",str(a.champion_jepa_bank_index),
+                "--signature-dim",str(a.champion_jepa_signature_dim),
+                "--signature-seed",str(a.champion_jepa_signature_seed),
+                "--threads",str(a.threads)]
+            print("CHAMPION_JEPA_MEMORY_BUILD_START",json.dumps({"raw_sha256":expected_raw_hash,
+                "source_checkpoint":str(source_path),"chunk_bytes":a.champion_jepa_chunk_bytes}),flush=True)
+            subprocess.run(command,check=True)
+        else:
+            if not a.champion_jepa_source_checkpoint:
+                raise ValueError("--champion-jepa-source-checkpoint is required for prebuilt JEPA memory")
+            source_path=Path(a.champion_jepa_source_checkpoint).resolve()
+        if not memory_path.is_file() or not metadata_path.is_file() or not codec_path.is_file():
+            raise FileNotFoundError("JEPA memory, metadata, and codec artifacts must all exist")
+        memory_meta=json.loads(metadata_path.read_text())
+        raw_hash=hashlib.sha256(memoryview(transport.raw)).hexdigest()
+        assert memory_meta["raw_bytes"]==len(transport.raw) and memory_meta["raw_sha256"]==raw_hash, "JEPA memory corpus mismatch"
+        assert memory_meta["checkpoint_sha256"]==sha(source_path), "JEPA memory source-checkpoint hash mismatch"
+        assert memory_meta["scale"]==a.scale and memory_meta["bank_index"]==a.champion_jepa_bank_index
+        source_payload=torch.load(source_path,map_location="cpu",weights_only=True)
+        source_weights=source_payload.get("weights",source_payload.get("state_dict"))
+        assert source_weights is not None and fingerprint(source_weights)==original, "JEPA source weights do not match the incumbent native trunk"
+        latent_table=np.load(memory_path,mmap_mode="r")
+        assert tuple(latent_table.shape)==tuple(memory_meta["latent_shape"])
+        codec=torch.load(codec_path,map_location="cpu",weights_only=True)
+        assert int(codec["signature_dim"])==int(memory_meta["signature_dim"])
+        champion_jepa_adapter=TransportJEPAAdapter(
+            int(memory_meta["signature_dim"]),bank_dim=int(memory_meta["bank_dim"]),
+            signature_seed=int(memory_meta["signature_seed"])
+        )
+        with torch.no_grad():
+            champion_jepa_adapter.signature_weight.copy_(codec["signature_weight"])
+            champion_jepa_adapter.gain_logit.zero_()
+        champion_jepa_adapter.requires_grad_(False)
+        jepa_index=TransportJEPAIndex(
+            transport,latent_table,max_candidates=a.champion_jepa_max_candidates,
+            latent_scale=float(memory_meta["latent_scale"])
+        )
+        champion_jepa_provider=TransportJEPAEvidenceProvider(jepa_index,champion_jepa_adapter)
+        champion_jepa_tap=TransportJEPAFeatureTap(champion_jepa_provider)
+        champion_jepa_handles=install_champion_jepa_hooks(
+            integrated,champion_jepa_adapter,champion_jepa_provider,
+            bank_indices=(a.champion_jepa_bank_index,)
+        )
+        print("CHAMPION_JEPA_MEMORY_READY",json.dumps({
+            "raw_sha256":raw_hash,"checkpoint_sha256":memory_meta["checkpoint_sha256"],
+            "signature_dim":memory_meta["signature_dim"],"feature_dim":champion_jepa_tap.feature_dim,
+            "bank_index":a.champion_jepa_bank_index,"gain":float(champion_jepa_adapter.gain_logit)}),flush=True)
     robust_model=RobustEvidence(integrated);robust_model.eval()
     # Preserve the existing v3.74 learned fusion and v3.75 prequential
     # controller. Their calibration span is disjoint from both earlier fits.
