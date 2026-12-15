@@ -753,6 +753,8 @@ def operator_check() -> None:
     group_block = torch.from_numpy(relative_bit_block[None, :].astype(np.int64))
     latent_block = torch.from_numpy(unit_latent[101:117].copy())[None, :, :].repeat_interleave(8, dim=1)
     full_trans, full_conf = full_provider(1, latent_block, group_block)
+    assert full_provider.history[0] == raw[100:116].tolist()
+    assert int(full_provider.previous_raw_bits[0]) == (int(raw[115]) & 1)
     split_provider = TransportJEPAEvidenceProvider(provider_memory, provider_adapter)
     split_provider.begin_training_chunk([100])
     left_trans, left_conf = split_provider(
