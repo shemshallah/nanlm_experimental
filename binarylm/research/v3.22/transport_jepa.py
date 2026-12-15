@@ -490,6 +490,9 @@ class TransportJEPAEvidenceProvider:
         self.previous_raw_bits = None
         self.last_transition_sequence = None
         self.last_confidence_sequence = None
+        self.last_support_sequence = None
+        self.last_ess_sequence = None
+        self.last_horizon_counts_sequence = None
         self.training = False
         self.advance_offsets = True
 
@@ -620,6 +623,9 @@ class TransportJEPAEvidenceProvider:
             dtype=np.float32,
         )
         confidence = np.zeros((base_batch, byte_steps), dtype=np.float32)
+        support_sequence = np.zeros((base_batch, byte_steps), dtype=np.float32)
+        ess_sequence = np.zeros((base_batch, byte_steps), dtype=np.float32)
+        horizon_counts_sequence = np.zeros((base_batch, byte_steps, 3), dtype=np.float32)
         boundary_signatures = self.last_signatures.copy()
         # Reassemble native bit-position bank inputs in chronological order.
         chronological_inputs = bank_input.reshape(
@@ -648,6 +654,9 @@ class TransportJEPAEvidenceProvider:
                     )
                     transitions[b, t] = evidence.transitions
                     confidence[b, t] = evidence.confidence
+                    support_sequence[b, t] = evidence.support
+                    ess_sequence[b, t] = evidence.effective_support
+                    horizon_counts_sequence[b, t] = evidence.horizon_counts
                 history.append(int(byte_groups[b, t]))
                 query_signature = live_boundary_signatures[b, t]
             self.history[b] = history[-16:]
@@ -662,6 +671,9 @@ class TransportJEPAEvidenceProvider:
         # receives the original phase-lane layout.
         self.last_transition_sequence = transitions.copy()
         self.last_confidence_sequence = confidence.copy()
+        self.last_support_sequence = support_sequence.copy()
+        self.last_ess_sequence = ess_sequence.copy()
+        self.last_horizon_counts_sequence = horizon_counts_sequence.copy()
         bit_transitions = np.repeat(transitions, 8, axis=1)
         bit_confidence = np.repeat(confidence, 8, axis=1)
         # Return to the native phase-lane layout expected by the bank hook.
