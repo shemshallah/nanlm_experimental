@@ -17,8 +17,11 @@ For a query, the sidecar:
 
 For each occurrence at byte boundary `p`, the latent table contains
 `k[p]`, `k[p+1]`, `k[p+2]`, `k[p+4]`, and `k[p+8]`. The JEPA values are
-`k[p+h] - k[p]`. A position contributes once, tagged with its longest exact
-suffix match, so nested horizons do not double-count the same occurrence.
+`k[p+h] - k[p]`. Within each 4096-byte temporal neighborhood, only one occurrence contributes:
+the occurrence with the deepest verified suffix. Raw match counts remain
+available separately from independent support and weighted effective sample
+size. This prevents overlapping/repeated passages from masquerading as many
+independent observations.
 
 ## Causality contract
 
@@ -43,10 +46,13 @@ occurrences, not the coverage of a second sparse index.
 The sidecar exposes those verified counts to the caller and includes
 `byte_evidence`, which partitions the full 8-byte bucket into mutually
 exclusive shells: 8..11-byte matches, 12..15-byte matches, and 16-byte
-matches. Each occurrence updates the posterior exactly once. This avoids the
-nested-evidence bug where a 12-byte subset is added again after its 8-byte
-parent has already consumed it. The returned three posteriors show the
-progressive contribution of each disjoint shell.
+matches. Each independent temporal neighborhood updates the posterior once, and each
+occurrence belongs to exactly one suffix shell. This avoids both the
+nested-evidence bug (12-byte subsets counted again after their 8-byte parent)
+and false support inflation from overlapping repeated windows. The returned three posteriors show the
+progressive contribution of each disjoint shell. The native transport repair
+uses the same 4096-byte independence gap and chooses the deepest suffix match
+within each neighborhood.
 
 ## Native bank adapter
 
