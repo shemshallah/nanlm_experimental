@@ -177,8 +177,11 @@ logp, state, extra, latent, _ = model(bits, state)
 
 The adapter is an external module, so its parameters must be included in the
 optimizer explicitly and its `state_dict` must be saved alongside the native
-checkpoint. The frozen signature codec is stored in the adapter state and also
-emitted separately by the memory builder for auditability.
+checkpoint. The provider's rolling raw-byte history, live byte-boundary
+signature and next stream offsets are checkpointed too; a resumed run must not
+reseed them from the frozen parent. The frozen signature codec is stored in
+the adapter state and also emitted separately by the memory builder for
+auditability.
 
 The provider reconstructs each byte from the native core's eight binary input
 positions, pools the corresponding eight bank-input states, and expands the
