@@ -88,3 +88,34 @@ def test_provider_keeps_fixed_cutoff_across_calibration_chunks():
     provider(1, bank_input, groups)
     assert np.array_equal(provider.next_offsets, np.asarray([cutoff]))
     assert provider.advance_offsets is False
+
+
+def test_frozen_zero_gain_observer_is_exact_bank_identity():
+    import torch
+    from torch import nn
+    from transport_jepa import TransportJEPAAdapter, install_bank_transition_hooks
+
+    class Core(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.banks = nn.ModuleList([nn.Identity()])
+        def forward(self, groups, bank_input):
+            return self.banks[0](bank_input)
+
+    calls = []
+    def provider(index, bank_input, groups):
+        calls.append(index)
+        b, t, _ = bank_input.shape
+        return torch.ones(b, t, 4, 2), torch.ones(b, t)
+
+    core = Core()
+    adapter = TransportJEPAAdapter(2, bank_dim=4)
+    adapter.requires_grad_(False)
+    handles = install_bank_transition_hooks(core, adapter, provider, bank_indices=(0,))
+    groups = torch.randint(0, 256, (2, 8))
+    bank_input = torch.randn(2, 8, 4)
+    output = core(groups, bank_input)
+    assert torch.equal(output, bank_input)
+    assert calls == [0]
+    for handle in handles:
+        handle.remove()
