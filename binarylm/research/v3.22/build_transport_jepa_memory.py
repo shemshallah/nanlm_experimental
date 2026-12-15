@@ -119,14 +119,18 @@ def main() -> None:
                 activation = captured[0]
                 if activation.ndim != 3 or activation.shape[0] != 1:
                     raise RuntimeError(f"unexpected bank input shape {tuple(activation.shape)}")
-                if activation.shape[1] != end - start:
+                expected_bits = (end - start) * 8
+                if activation.shape[1] != expected_bits:
                     raise RuntimeError(
-                        "selected bank is not byte-aligned: "
-                        f"{activation.shape[1]} states for {end-start} raw bytes"
+                        "selected bank must expose one state per input bit: "
+                        f"{activation.shape[1]} states for {expected_bits} bits"
                     )
                 if activation.shape[-1] != bank_dim:
                     raise RuntimeError("bank activation width changed unexpectedly")
-                signature = adapter.query_signature(activation).squeeze(0)
+                # Native NaNLM is bit-stepped; transport is byte-addressed.
+                # Pool each byte's eight bank-input states before encoding.
+                byte_states = activation.reshape(1, end - start, 8, bank_dim).float().mean(2)
+                signature = adapter.query_signature(byte_states).squeeze(0)
                 quantized = torch.round(signature.clamp(-1, 1) * 127.0)
                 table[start + 1:end + 1] = quantized.to(torch.int8).cpu().numpy()
                 if end == len(raw) or end % max(bytes_per_chunk * 4096, 1) == 0:
@@ -155,7 +159,7 @@ def main() -> None:
         "latent_dtype": "int8",
         "latent_scale": 1.0 / 127.0,
         "latent_shape": [int(len(raw) + 1), int(args.signature_dim)],
-        "byte_alignment": "one bank-input state per raw byte",
+        "byte_alignment": "mean of eight consecutive bit-level bank inputs per raw byte",
         "seconds": time.monotonic() - started,
         "torch_version": str(torch.__version__),
         "device": args.device,
