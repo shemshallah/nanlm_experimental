@@ -1,4 +1,5 @@
 name: symbiotic377-preflight
+# Re-run full CPU gates after the strict-past binary-search optimization.
 
 on:
   push:
