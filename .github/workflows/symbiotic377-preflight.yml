@@ -186,7 +186,8 @@ jobs:
                                                    bank_indices=(1,))
           adapted = model(bits, None)[0]
           assert not torch.equal(baseline, adapted), "sidecar had no native effect"
-          loss = -adapted[..., 1].mean()
+          probe = torch.randn_like(adapted)
+          loss = (adapted * probe).sum() / adapted.numel()
           loss.backward()
           assert adapter.gain_logit.grad is not None
           assert torch.isfinite(adapter.gain_logit.grad) and adapter.gain_logit.grad.abs() > 0
