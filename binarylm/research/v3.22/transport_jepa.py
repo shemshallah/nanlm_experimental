@@ -553,7 +553,16 @@ class TransportJEPAEvidenceProvider:
         codes = raw_groups.detach().to("cpu").numpy().reshape(
             base_batch, lanes, lane_steps
         ).transpose(0, 2, 1).reshape(base_batch, total_bits)
-        bits = (codes & 1).astype(np.uint8, copy=False)
+        innovation_bits = (codes & 1).astype(np.uint8, copy=False)
+        # The native RelationalLattice runs in relative1 coordinates:
+        # z[t] = raw_bit[t] XOR raw_bit[t-1]. Invert that reversible transform
+        # with the last raw bit from the causally seeded history.
+        bits = np.empty_like(innovation_bits)
+        for b in range(base_batch):
+            previous_raw_bit = (int(self.history[b][-1]) & 1) if self.history[b] else 0
+            for t in range(total_bits):
+                previous_raw_bit ^= int(innovation_bits[b, t])
+                bits[b, t] = previous_raw_bit
         byte_weights = np.asarray((128, 64, 32, 16, 8, 4, 2, 1), dtype=np.uint16)
         byte_groups = np.tensordot(
             bits.reshape(base_batch, total_bits // 8, 8),
