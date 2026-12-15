@@ -91,9 +91,12 @@ class ShellSymbioticFusion(nn.Module):
         self.fast_decay, self.slow_decay = float(fast_decay), float(slow_decay)
         self.input = nn.Sequential(nn.Linear(FEATURES, width), nn.SiLU())
         self.blocks = nn.Sequential(ResidualBlock(width), ResidualBlock(width), ResidualBlock(width))
-        self.output = nn.Linear(width, SOURCES + 1)
+        # Seven source logits + residual gate + 21 pair-interaction
+        # coefficients + bounded interaction gate.
+        self.output = nn.Linear(width, SOURCES + 2 + len(PAIR_I))
         nn.init.zeros_(self.output.weight)
         nn.init.zeros_(self.output.bias)
+        self.last_interaction = None
 
     def initial_state(self, batch, device):
         return {
@@ -131,7 +134,7 @@ class ShellSymbioticFusion(nn.Module):
             (torch.cat((legacy[..., 1], repaired[..., 1]), -1).float() * 16.0)
             .clamp(0.0, 20.0)
         ).clamp_min(0.0)
-        outputs, all_alpha, all_weights = [], [], []
+        outputs, all_alpha, all_weights, all_interaction = [], [], [], []
         for i in range(steps):
             slot = code
             local = cs[batch_ids, slot]
@@ -155,10 +158,21 @@ class ShellSymbioticFusion(nn.Module):
             alpha = (2.0 * (torch.sigmoid(raw[:, SOURCES]) - 0.5)).clamp(0.0, 1.0)
             alpha = alpha * (weights * trust).sum(-1) * outer_cap.to(base.device)
             delta = candidates[:, i] - bo[:, i, None]
-            logit = bo[:, i] + alpha * (weights * delta).sum(-1)
+            # Explicit second-order symbiosis: learn which pairs of sources
+            # become useful together (or cancel each other), beyond a simple
+            # seven-way weighted average. Pair coefficients start at zero;
+            # the interaction gate is nonzero but sees an exactly zero signal,
+            # so the entire controller remains an exact identity at init.
+            pair_delta = (delta[:, list(PAIR_I)] / 8.0) * (delta[:, list(PAIR_J)] / 8.0)
+            pair_coeff = torch.tanh(raw[:, SOURCES + 1:SOURCES + 1 + len(PAIR_I)])
+            pair_signal = torch.tanh((pair_coeff * pair_delta).sum(-1) / len(PAIR_I))
+            interaction_gate = 0.5 * torch.sigmoid(raw[:, -1])
+            interaction = interaction_gate * pair_signal
+            logit = bo[:, i] + alpha * (weights * delta).sum(-1) + interaction
             outputs.append(torch.stack((torch.zeros_like(logit), logit), -1).log_softmax(-1))
             all_alpha.append(alpha)
             all_weights.append(weights)
+            all_interaction.append(interaction)
             # Strictly prequential: current target updates reliability only
             # after this position's prediction has been emitted.
             if trusted and targets is not None:
@@ -181,6 +195,10 @@ class ShellSymbioticFusion(nn.Module):
                 counts[batch_ids, slot] += 1.0
                 code = ((code << 1) | y) & 255
         out = torch.stack(outputs, 1) if outputs else base.new_empty((bsz, 0, 2))
+        self.last_interaction = (
+            torch.stack(all_interaction, 1) if all_interaction
+            else base.new_empty((bsz, 0))
+        )
         next_state = {"global": gs, "context": cs, "counts": counts, "code": code}
         if return_diagnostics:
             return out, next_state, torch.stack(all_alpha, 1), torch.stack(all_weights, 1)
@@ -336,7 +354,8 @@ def fit_shell_fusion(rows, steps=1200, lr=0.0005, seed=37901,
         sparse = alpha.square().mean()
         smooth = (alpha[:, 1:] - alpha[:, :-1]).abs().mean() if unroll > 1 else alpha.new_zeros(())
         # Avoid forcing equal traffic across heterogeneous evidence sources.
-        loss = nll + 0.001 * sparse + 0.001 * smooth
+        interaction_penalty = model.last_interaction.square().mean()
+        loss = nll + 0.001 * sparse + 0.001 * smooth + 0.001 * interaction_penalty
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0,
