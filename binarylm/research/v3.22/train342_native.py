@@ -292,7 +292,8 @@ def main():
             # The transport state carries a byte clock across chunks; the
             # fixed stream origin plus that clock is the strict past cutoff.
             features,transport_state=transport_view.read(
-                b,transport_state,before=np.asarray(stream.offsets,dtype=np.int64)
+                b,transport_state,before=np.asarray(stream.offsets,dtype=np.int64),
+                seed_history=True
             )
             n,_=transport_fusion(n,features.to(device))
         nt=n.gather(-1,b[...,None]).mean()
