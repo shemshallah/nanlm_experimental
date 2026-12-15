@@ -89,9 +89,12 @@ gradient norms. Promote only on reproducible native AR improvement.
 `build_transport_jepa_memory.py` runs the frozen 50M/128M parent over the
 training-only raw corpus and captures one selected native bank's input per
 byte. The adapter's frozen signature codec maps the 1052-wide bank state to a
-normalized compact signature (default 16 dimensions). The script writes an
-int8 memory-mapped `[raw_bytes+1, signature_dim]` table plus a metadata file
-and the exact codec weights. The int8 dequantization scale is `1/127`.
+normalized compact signature (default 16 dimensions). It stores the final
+bit-level bank input at each byte boundary, not a mean over the byte: this is
+the state available before the next byte and prevents within-byte lookahead.
+The script writes an int8 memory-mapped `[raw_bytes+1, signature_dim]` table
+plus a metadata file and the exact codec weights. The int8 dequantization
+scale is `1/127`.
 
 Example (paths are supplied by the runtime):
 
