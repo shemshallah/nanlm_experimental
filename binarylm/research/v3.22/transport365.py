@@ -93,6 +93,54 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
     return laws,support
 
 @njit(cache=True)
+def retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used):
+    """Exact 8-byte discovery followed by mutually exclusive 8/12/16 shells.
+
+    Every exact 8-byte occurrence is inspected and assigned to exactly one
+    shell: 8..11 bytes, 12..15 bytes, or >=16 bytes of suffix agreement.
+    This prevents the nested 12/16 subsets from being counted again after
+    their 8-byte parent evidence has already been consumed.
+    """
+    parent=zero.copy()
+    if used>=1:
+        c=one[hist[used-1]].astype(np.float64)
+        parent=(c+8*parent)/(c.sum()+8)
+    if used>=2:
+        c=dense[int(hist[used-2])*256+int(hist[used-1])].astype(np.float64)
+        parent=(c+12*parent)/(c.sum()+12)
+    laws=np.empty((3,256),np.float64)
+    support=np.zeros(3,np.float64)
+    for tier in range(3):
+        laws[tier]=parent
+    if used<8:
+        return laws,support
+    key=np.uint64(0)
+    for j in range(8):
+        key|=np.uint64(hist[used-1-j])<<np.uint64(56-8*j)
+    lo,hi=interval(keys,key,8)
+    counts=np.zeros((3,256),np.float64)
+    for j in range(hi-lo):
+        at=int(pos[lo+j])+8
+        extra=0
+        limit=min(8,used-8,at-8)
+        while extra<limit and hist[used-9-extra]==raw[at-9-extra]:
+            extra+=1
+        tier=0
+        if extra>=8:
+            tier=2
+        elif extra>=4:
+            tier=1
+        counts[tier,raw[at]]+=1.0
+    for tier in range(3):
+        total=counts[tier].sum()
+        support[tier]=total
+        if total>0.0:
+            parent=(counts[tier]+6.0*parent)/(total+6.0)
+        laws[tier]=parent
+    return laws,support
+
+
+@njit(cache=True)
 def scan(x,raw,keys,pos,dense,one,zero,old):
     hist,used,phase,prefix,dist,support=old
     hist=hist.copy();dist=dist.copy();support=support.copy()
@@ -112,6 +160,33 @@ def scan(x,raw,keys,pos,dense,one,zero,old):
             else:hist[used]=prefix;used+=1
             phase=prefix=0
     return f,(hist,used,phase,prefix,dist,support)
+
+
+@njit(cache=True)
+def scan_disjoint(x,raw,keys,pos,dense,one,zero,old):
+    hist,used,phase,prefix,dist,support=old
+    hist=hist.copy();dist=dist.copy();support=support.copy()
+    f=np.empty((len(x),3,3),np.float32)
+    for t in range(len(x)):
+        if phase==0:
+            dist,support=retrieve_disjoint(raw,keys,pos,dense,one,zero,hist,used)
+        width=1<<(8-phase);lo=prefix*width;mid=lo+width//2;hi=lo+width
+        for e in range(3):
+            a=dist[e,lo:mid].sum();b=dist[e,mid:hi].sum()
+            q=min(1-1e-7,max(1e-7,b/(a+b)))
+            f[t,e,0]=math.log(q/(1-q))
+            f[t,e,1]=math.log1p(support[e])/16.
+            f[t,e,2]=math.log(max(a+b,1e-20))/16.
+        prefix=2*prefix+int(x[t]);phase+=1
+        if phase==8:
+            if used==64:
+                for j in range(63):hist[j]=hist[j+1]
+                hist[63]=prefix
+            else:
+                hist[used]=prefix;used+=1
+            phase=prefix=0
+    return f,(hist,used,phase,prefix,dist,support)
+
 
 class Transport:
     """Stable-order sorted transport index with persistent read-only mmap cache."""
@@ -169,6 +244,24 @@ class Transport:
         rows=[scan(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s)
               for b,s in zip(x.contiguous().numpy(),state)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
+
+    def read_disjoint(self,x,state=None):
+        """Read the alternative exact, disjoint-shell transport laws."""
+        if state is None:
+            state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
+        rows=[scan_disjoint(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s)
+              for b,s in zip(x.contiguous().numpy(),state)]
+        return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
+
+class DisjointTransportView:
+    """Read-only view selecting disjoint-shell laws over an existing index."""
+    def __init__(self, transport):
+        self.base=transport
+    def __getattr__(self,name):
+        return getattr(self.base,name)
+    def read(self,x,state=None):
+        return self.base.read_disjoint(x,state)
+
 
 class Fusion(nn.Module):
     def __init__(self):
@@ -234,6 +327,18 @@ def self_test():
         assert not first.cache_hit and second.cache_hit
         cached_law,_=second.read(x)
         assert torch.equal(f,cached_law)
+    fd,sd=t.read_disjoint(x)
+    fa,sa=t.read_disjoint(x[:,:117])
+    fb,sb=t.read_disjoint(x[:,117:],sa)
+    assert torch.equal(fd,torch.cat((fa,fb),1))
+    assert (fd.exp().sum(-1)-1).abs().max()<1e-6
+    altered=x.clone();altered[:,213:]^=1
+    assert torch.equal(fd[:,:214],t.read_disjoint(altered)[0][:,:214])
+    assert torch.isfinite(fd).all()
+    assert len(sd)==1
+    view=DisjointTransportView(t)
+    assert torch.equal(view.read(x)[0],fd)
+    print("TRANSPORT365_DISJOINT_SHELL_PASS",flush=True)
     p=torch.tensor(rng.uniform(.1,.9,(1,x.shape[1],len(BASE))),dtype=torch.float32)
     base=torch.stack((torch.log1p(-p),p.log()),-1);m=fit([(base,f,x)],'cpu')
     lp=m(base,f);assert torch.isfinite(lp).all() and (lp.exp().sum(-1)-1).abs().max()<1e-6
