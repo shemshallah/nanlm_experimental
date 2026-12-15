@@ -557,6 +557,12 @@ class TransportJEPAEvidenceProvider:
         )
         confidence = np.zeros((batch, byte_steps), dtype=np.float32)
         boundary_signatures = self.last_signatures.copy()
+        # Encode every byte boundary in one device operation; do not launch a
+        # GPU projection and synchronize to CPU once per byte.
+        last_bit_inputs = bank_input.reshape(batch, byte_steps, 8, width)[:, :, -1, :]
+        live_boundary_signatures = self.adapter.query_signature(
+            last_bit_inputs
+        ).detach().float().cpu().numpy()
         for b in range(batch):
             history = list(self.history[b])
             query_signature = boundary_signatures[b]
@@ -575,8 +581,7 @@ class TransportJEPAEvidenceProvider:
                 history.append(int(byte_groups[b, t]))
                 # The final bit state is the next byte-boundary query. It is
                 # causal for the following byte, never for this one.
-                boundary = bank_input[b, t * 8 + 7]
-                query_signature = self.adapter.query_signature(boundary).detach().float().cpu().numpy()
+                query_signature = live_boundary_signatures[b, t]
             self.history[b] = history[-16:]
             boundary_signatures[b] = query_signature
         self.last_signatures = boundary_signatures
