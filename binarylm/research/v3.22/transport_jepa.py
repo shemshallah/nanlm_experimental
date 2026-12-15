@@ -438,6 +438,10 @@ def operator_check() -> None:
     assert torch.isfinite(adapter.projection.weight.grad).all()
     assert bank.grad is not None and torch.isfinite(bank.grad).all()
     assert float(diag["update_rms"]) > 0.0
+    codec = TransportJEPAAdapter(4, bank_dim=8, signature_seed=38101)
+    signature = codec.query_signature(torch.randn(2, 5, 8))
+    assert signature.shape == (2, 5, 4)
+    assert torch.allclose(signature.norm(dim=-1), torch.ones(2, 5), atol=2e-6)
 
     class TinyCore(nn.Module):
         def __init__(self):
