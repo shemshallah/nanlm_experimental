@@ -144,6 +144,57 @@ jobs:
                 "FORECAST_LOSS", float(loss), "TASKS", metrics["tasks"])
           PY
 
+      - name: Verify Transport-JEPA sidecar injects into the actual 50M NaNGenesis bank
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: |
+          python - <<'PY'
+          import numpy as np
+          import torch
+          from nangenesis341 import NaNGenesis
+          from transport365 import Transport
+          from transport_jepa import (TransportJEPAAdapter, TransportJEPAIndex,
+              TransportJEPAEvidenceProvider, install_bank_transition_hooks)
+          torch.set_num_threads(1)
+          torch.manual_seed(38107)
+          raw = np.tile(np.frombuffer(b"abcdefgh", dtype=np.uint8), 64)
+          rng = np.random.default_rng(38107)
+          latent = rng.normal(size=(len(raw)+1, 8)).astype(np.float32)
+          latent /= np.maximum(np.linalg.norm(latent, axis=1, keepdims=True), 1e-8)
+          transport = Transport(raw)
+          memory = TransportJEPAIndex(transport, latent, max_candidates=128,
+                                      independence_gap=16)
+          model = NaNGenesis(50)
+          bank_dim = int(model.core.banks[1].qkv.weight.shape[-1])
+          adapter = TransportJEPAAdapter(8, bank_dim=bank_dim,
+                                         signature_seed=38107)
+          with torch.no_grad():
+              adapter.gain_logit.fill_(0.15)
+          provider = TransportJEPAEvidenceProvider(memory, adapter)
+          provider.begin_external(1)
+          bits = torch.from_numpy(np.unpackbits(raw[:9])[None, :].copy()).long()
+          baseline = model(bits, None)[0].detach()
+          provider.begin_external(1)
+          handles = install_bank_transition_hooks(model.core, adapter, provider,
+                                                   bank_indices=(1,))
+          adapted = model(bits, None)[0]
+          assert not torch.equal(baseline, adapted), "sidecar had no native effect"
+          loss = -adapted[..., 1].mean()
+          loss.backward()
+          assert adapter.gain_logit.grad is not None
+          assert torch.isfinite(adapter.gain_logit.grad) and adapter.gain_logit.grad.abs() > 0
+          assert adapter.projection.weight.grad is not None
+          assert torch.isfinite(adapter.projection.weight.grad).all()
+          bank_grad = model.core.banks[0].qkv.weight.grad
+          assert bank_grad is not None and torch.isfinite(bank_grad).all() and bank_grad.norm() > 0
+          for handle in handles:
+              handle.remove()
+          print("NANGENESIS_TRANSPORT_JEPA_BANK_GRAD",
+                float(adapter.gain_logit.grad.abs()),
+                float(adapter.projection.weight.grad.norm()),
+                float(bank_grad.norm()))
+          PY
+
       - name: Verify JEPA39 reaches live shared-bank parameters
         env:
           PYTHONPATH: binarylm/research/v3.22
