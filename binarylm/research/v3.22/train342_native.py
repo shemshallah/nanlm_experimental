@@ -1,5 +1,5 @@
 """Portable native training and full-size CPU/CUDA acceptance gate."""
-import argparse,hashlib,json,math,os,time
+import argparse,hashlib,json,math,os,time,io
 from pathlib import Path
 import numpy as np
 import torch
@@ -96,6 +96,17 @@ def episodic_curriculum_mode(step,total_steps,draw):
     if draw<suppressed:return "retrieval_suppressed"
     if draw<suppressed+semantic:return "semantic_ablation"
     return "full"
+
+
+def checkpoint_codec_self_test():
+    source=(np.arange(12,dtype=np.float64).reshape(3,4),{"offsets":np.asarray([7,19],dtype=np.int64)})
+    buffer=io.BytesIO()
+    torch.save(cpu(source),buffer)
+    buffer.seek(0)
+    restored=numpy_state(torch.load(buffer,map_location="cpu",weights_only=True))
+    assert np.array_equal(source[0],restored[0])
+    assert np.array_equal(source[1]["offsets"],restored[1]["offsets"])
+    print("SIDECAR_WEIGHTS_ONLY_CHECKPOINT_CODEC_PASS")
 
 
 def curriculum_self_test():
