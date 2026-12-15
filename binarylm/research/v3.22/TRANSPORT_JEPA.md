@@ -87,9 +87,9 @@ gradient norms. Promote only on reproducible native AR improvement.
 ## Memory construction
 
 `build_transport_jepa_memory.py` runs the frozen 50M/128M parent over the
-training-only raw corpus and captures one selected native bank's input per
-byte. The adapter's frozen signature codec maps the 1052-wide bank state to a
-normalized compact signature (default 16 dimensions). It stores the final
+training-only raw corpus and captures the selected native bank's bit-level
+inputs. The adapter's frozen signature codec maps the 1052-wide bank state to
+a normalized compact signature (default 16 dimensions). It stores the final
 bit-level bank input at each byte boundary, not a mean over the byte: this is
 the state available before the next byte and prevents within-byte lookahead.
 The script writes an int8 memory-mapped `[raw_bytes+1, signature_dim]` table
@@ -108,9 +108,9 @@ python -u binarylm/research/v3.22/build_transport_jepa_memory.py \
 ```
 
 The native core is bit-stepped, while transport is byte-addressed.
-The builder reshapes each eight consecutive bank inputs and averages them to
-produce one signature per raw byte. It fails closed unless the selected bank
-produces exactly eight states per raw byte. The corpus hash, checkpoint hash, bank index, codec seed,
+The builder groups the eight bit positions for each raw byte and stores the
+final bit's bank input as the next byte's boundary signature. It fails closed
+unless the selected bank produces exactly eight states per raw byte. The corpus hash, checkpoint hash, bank index, codec seed,
 dimensions, and quantization scale are recorded. Build from the same parent
 checkpoint used for all matched arms; never build memory from validation/test
 data or from a model updated on the evaluation stream.
