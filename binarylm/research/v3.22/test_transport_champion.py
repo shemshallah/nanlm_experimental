@@ -169,3 +169,22 @@ def test_jepa_enabled_fit_requires_and_uses_real_transition_features():
     assert report["jepa_feature_rms"] > 0
     assert report["jepa_confidence_mean"] > 0
     assert np.isfinite(report["residual_delta_rms"])
+
+def test_advancing_transport_cutoff_is_chunk_invariant():
+    torch.set_num_threads(1)
+    raw = np.tile(np.frombuffer(b"repeated causal suffix ", dtype=np.uint8), 64)
+    transport = Transport(raw)
+    repaired = DisjointTransportView(transport)
+    champion = MockChampion()
+    residual = ChampionAnchoredResidual(base_experts=len(BASE), jepa_dim=0)
+    model = ChampionAnchoredPredictor(champion, repaired, residual)
+    bits = torch.from_numpy(np.unpackbits(raw[32:56][None, :].copy(), axis=1).reshape(1, -1)).long()
+    model.begin_training_chunk([32], advance_cutoff=True)
+    _, state = model(bits[:, :64], None)
+    first = model.last_repaired_features.clone()
+    _, state = model(bits[:, 64:128], state)
+    second = model.last_repaired_features.clone()
+    direct_first, direct_state = transport.read_disjoint(bits[:, :64], before=[32])
+    direct_second, _ = transport.read_disjoint(bits[:, 64:128], direct_state, before=[32])
+    assert torch.equal(first, direct_first)
+    assert torch.equal(second, direct_second), "advancing cutoff double-counted the chunk clock"
