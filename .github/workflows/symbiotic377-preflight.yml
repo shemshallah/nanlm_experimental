@@ -65,6 +65,16 @@ jobs:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/symbiotic378.py
 
+      - name: Run v3.79 shell-resolved symbiotic fusion checks
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python binarylm/research/v3.22/symbiotic379.py
+
+      - name: Test v3.79 shell-resolved symbiotic calibration and causality
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python -m pytest binarylm/research/v3.22/test_symbiotic379.py -q
+
       - name: Run transport365 retrieval and cache self-test
         env:
           PYTHONPATH: binarylm/research/v3.22
