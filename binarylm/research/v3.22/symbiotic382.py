@@ -142,6 +142,45 @@ class RelationalFusion(nn.Module):
         return out, next_state
 
 
+
+@torch.no_grad()
+def pairwise_oracle_diagnostics(rows, mixtures=(0.25, 0.5, 0.75)):
+    """Non-deployable upper bound for pairwise source mixtures.
+
+    Targets select the best pair and mixture independently at each position.
+    This measures whether expert combinations contain headroom beyond the
+    best single source; it is strictly a diagnostic, never an inference path.
+    """
+    anchor, candidates, support, targets = rows
+    laws = torch.cat((anchor.unsqueeze(-2), candidates), dim=-2).float()
+    odds = _odds(laws)
+    y = targets.long()
+    sign = 2.0 * y.float() - 1.0
+    anchor_lp = F.logsigmoid(sign * odds[..., 0])
+    best = anchor_lp.clone()
+    best_pair = torch.full_like(y, -1)
+    best_mix = torch.zeros_like(y, dtype=torch.float32)
+    pair_count = 0
+    for j in range(odds.shape[-1]):
+        for k in range(j + 1, odds.shape[-1]):
+            for alpha in mixtures:
+                mixed = alpha * odds[..., j] + (1.0-alpha) * odds[..., k]
+                lp = F.logsigmoid(sign * mixed)
+                take = lp > best
+                best = torch.where(take, lp, best)
+                best_pair = torch.where(take, torch.full_like(best_pair, j * odds.shape[-1] + k), best_pair)
+                best_mix = torch.where(take, torch.full_like(best_mix, float(alpha)), best_mix)
+                pair_count += 1
+    gain = (best - anchor_lp) * (8.0 / 0.6931471805599453)
+    return {
+        "pair_candidates_evaluated": pair_count,
+        "oracle_pair_gain_bpb": float(gain.mean()),
+        "fraction_pair_beats_anchor": float((best > anchor_lp).float().mean()),
+        "fraction_no_pair_beats_anchor": float((best <= anchor_lp).float().mean()),
+        "mean_selected_mixture": float(best_mix[best_pair >= 0].mean()) if bool((best_pair >= 0).any()) else 0.0,
+    }
+
+
 def fit_relational(rows, steps=1600, lr=0.00035, seed=38201,
                    unroll=128, warmup=256, device="cpu", teacher_weight=.01):
     if steps <= 0 or unroll <= 0 or warmup < 0:
