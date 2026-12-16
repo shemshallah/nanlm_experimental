@@ -39,7 +39,7 @@ from symbiotic377 import StatefulSymbioticPredictor, collect_calibration as coll
 from symbiotic378 import ResidualTransportPredictor, collect_residual_calibration, fit_residual, operator_check as residual_check
 from symbiotic379 import ShellSymbioticFusion, ShellSymbioticPredictor, collect_shell_calibration, fit_shell_fusion, operator_check as shell_check
 from symbiotic380 import SignedShellPredictor, fit_signed_shell, operator_check as signed_shell_check
-from symbiotic381 import MultiViewPredictor, collect_multiview_calibration, fit_multiview, operator_check as multiview_check
+from symbiotic381 import MultiViewPredictor, collect_multiview_calibration, fit_multiview, multiview_oracle_diagnostics, operator_check as multiview_check
 from transport365 import Transport, Integrated, collect, fit as fit_transport, BASE, self_test as transport_check, HybridParallelDisjointTransportView
 from train343 import PARENT, WIKI_VALID
 from train337_wide import rawbits
@@ -404,6 +404,8 @@ def main():
     rows381, expert_names381 = collect_multiview_calibration(
         model378, shell_bits, a.chunk
     )
+    oracle381 = multiview_oracle_diagnostics(rows381, expert_names381)
+    print("MULTIVIEW_ORACLE_HEADROOM", json.dumps(oracle381), flush=True)
     print("SHELL_CALIBRATION_INDEPENDENT_PREFIX_PASS",
           json.dumps({"offset_bits": a.shell_offset, "length_bits": a.shell_bits}),
           flush=True)
@@ -505,6 +507,7 @@ def main():
         "shell_steps": a.shell_steps,
         "multiview_steps": a.multiview_steps,
         "multiview_expert_names": list(expert_names381),
+        "multiview_oracle_headroom": oracle381,
         "shell_calibration_offset_bits": a.shell_offset,
         "shell_calibration_length_bits": a.shell_bits,
         "probe_diagnostics": {"post_panel_max_diff": post_panel_diff,
