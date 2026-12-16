@@ -40,7 +40,7 @@ from symbiotic378 import ResidualTransportPredictor, collect_residual_calibratio
 from symbiotic379 import ShellSymbioticFusion, ShellSymbioticPredictor, collect_shell_calibration, fit_shell_fusion, operator_check as shell_check
 from symbiotic380 import SignedShellPredictor, fit_signed_shell, operator_check as signed_shell_check
 from symbiotic381 import MultiViewPredictor, collect_multiview_calibration, fit_multiview, multiview_oracle_diagnostics, operator_check as multiview_check
-from symbiotic382 import RelationalPredictor, fit_relational, operator_check as relational_check
+from symbiotic382 import RelationalPredictor, fit_relational, pairwise_oracle_diagnostics, operator_check as relational_check
 from transport365 import Transport, Integrated, collect, fit as fit_transport, BASE, self_test as transport_check, HybridParallelDisjointTransportView
 from train343 import PARENT, WIKI_VALID
 from train337_wide import rawbits
@@ -452,6 +452,8 @@ def main():
     split381 = int(rows381[0].shape[1] * 0.8)
     oracle381_train = multiview_oracle_diagnostics(tuple(v[:, :split381] for v in rows381), expert_names381)
     oracle381_holdout = multiview_oracle_diagnostics(tuple(v[:, split381:] for v in rows381), expert_names381)
+    pairwise_oracle382_train = pairwise_oracle_diagnostics(tuple(v[:, :split381] for v in rows381))
+    pairwise_oracle382_holdout = pairwise_oracle_diagnostics(tuple(v[:, split381:] for v in rows381))
     print("MULTIVIEW_ORACLE_TRAIN", json.dumps(oracle381_train), flush=True)
     print("MULTIVIEW_ORACLE_HOLDOUT", json.dumps(oracle381_holdout), flush=True)
     print("SHELL_CALIBRATION_INDEPENDENT_PREFIX_PASS",
@@ -574,6 +576,8 @@ def main():
         "multiview_expert_names": list(expert_names381),
         "multiview_oracle_train": oracle381_train,
         "multiview_oracle_holdout": oracle381_holdout,
+        "pairwise_oracle382_train": pairwise_oracle382_train,
+        "pairwise_oracle382_holdout": pairwise_oracle382_holdout,
         "multiview_fit_summary": candidate381.fusion.fit_summary,
         "shell_calibration_offset_bits": a.shell_offset,
         "shell_calibration_length_bits": a.shell_bits,
