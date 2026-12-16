@@ -131,8 +131,36 @@ def verify366(model,x):
     return checks
 
 
+def snapshot_runtime_flags(root):
+    """Capture wrapper mode flags so generation cannot leak into later probes."""
+    seen, stack, snapshot = set(), [root], []
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        flags = {}
+        if hasattr(obj, "generated"):
+            flags["generated"] = getattr(obj, "generated")
+        if hasattr(obj, "mode"):
+            flags["mode"] = getattr(obj, "mode")
+        if flags:
+            snapshot.append((obj, flags))
+        child = getattr(obj, "base", None)
+        if child is not None:
+            stack.append(child)
+    return snapshot
+
+
+def restore_runtime_flags(snapshot):
+    for obj, flags in snapshot:
+        for name, value in flags.items():
+            setattr(obj, name, value)
+
+
 def generate_incumbent(model,prompt,seed,length=32):
     """gpu377.sample logic with local state helpers (generation-freeze checked)."""
+    flags = snapshot_runtime_flags(model)
     model.generated=False;state=None
     x=torch.tensor(np.unpackbits(np.frombuffer(prompt.encode(),np.uint8)),dtype=torch.long)[None]
     for i in range(0,x.shape[1],256):_,state=model(x[:,i:i+256],state)
@@ -149,7 +177,7 @@ def generate_incumbent(model,prompt,seed,length=32):
             assert float((lp[0]-torch.stack(laws)).abs().max())<5e-4
         assert state_equal(protected,state[0][-1]),"prequential router state changed during generation"
     finally:
-        model.generated=False
+        restore_runtime_flags(flags)
     raw=np.packbits(np.asarray(bits,np.uint8)).tobytes()
     try:raw.decode("utf8");valid=True
     except UnicodeDecodeError:valid=False
@@ -191,12 +219,15 @@ def verify_checkpoint(path, expected_weights, expected_parent):
 
 def generate_candidate(model, prompt, seed, length=32):
     """Autoregressive generation for the v3.79 wrapper with freeze check."""
+    flags = snapshot_runtime_flags(model)
     model.generated = False
     state = None
     x = torch.tensor(np.unpackbits(np.frombuffer(prompt.encode(), np.uint8)), dtype=torch.long)[None]
     for i in range(0, x.shape[1], 256):
         _, state = model(x[:, i:i + 256], state)
-    fusion_before = (state[1]["counts"].clone(), state[1]["global"].clone())
+    fusion_before = clone_state(state[1])
+    residual_before = clone_state(state[0][-1])
+    router_before = clone_state(state[0][0][-1])
     rng = torch.Generator().manual_seed(seed)
     bits = []
     model.generated = True
@@ -210,9 +241,13 @@ def generate_candidate(model, prompt, seed, length=32):
                 bits.append(bit)
             _, state = model(block, state)
     finally:
-        model.generated = False
-    frozen = bool(torch.equal(fusion_before[0], state[1]["counts"])
-                  and torch.equal(fusion_before[1], state[1]["global"]))
+        restore_runtime_flags(flags)
+    fusion_frozen = state_equal(fusion_before, state[1])
+    residual_frozen = state_equal(residual_before, state[0][-1])
+    router_frozen = state_equal(router_before, state[0][0][-1])
+    frozen = bool(fusion_frozen and residual_frozen and router_frozen)
+    assert frozen, ("generation mutated prequential reliability state",
+                    fusion_frozen, residual_frozen, router_frozen)
     raw = np.packbits(np.asarray(bits, np.uint8)).tobytes()
     try:
         decoded = raw.decode("utf8")
@@ -223,7 +258,10 @@ def generate_candidate(model, prompt, seed, length=32):
     return {"prompt": prompt, "seed": seed, "temperature": 1.0,
             "generated_hex": raw.hex(), "decoded_utf8": decoded,
             "valid_utf8": valid, "generated_bits": len(bits),
-            "reliability_frozen": frozen}
+            "reliability_frozen": frozen,
+            "fusion_state_frozen": fusion_frozen,
+            "symbiotic378_state_frozen": residual_frozen,
+            "symbiotic371_router_frozen": router_frozen}
 
 
 def main():
@@ -491,7 +529,7 @@ def main():
                         "delta_bpb": cand - incumbent,
                         "transport365_incumbent": inc_t, "transport365_candidate": cand_t}
     report = {
-        "runner": "hybrid366", "version": "3.79-shell366",
+        "runner": "hybrid366", "version": "3.81-multiview366",
         "checkpoint_verification": verification,
         "incumbent_reproduction_target_transport365_wiki_clean": INCUMBENT_TRANSPORT365_WIKI_CLEAN,
         "incumbent_panels_stateful377": results,
