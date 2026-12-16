@@ -547,6 +547,7 @@ def main():
         "multiview_steps": a.multiview_steps,
         "multiview_expert_names": list(expert_names381),
         "multiview_oracle_headroom": oracle381,
+        "multiview_fit_summary": candidate381.fusion.fit_summary,
         "shell_calibration_offset_bits": a.shell_offset,
         "shell_calibration_length_bits": a.shell_bits,
         "probe_diagnostics": {"post_panel_max_diff": post_panel_diff,
