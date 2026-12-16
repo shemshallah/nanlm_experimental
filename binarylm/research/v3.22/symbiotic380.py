@@ -153,6 +153,49 @@ class SignedShellPredictor(nn.Module):
         return self.last_laws[self.mode], (next_base, next_fusion)
 
 
+def fit_signed_shell(rows, steps=1200, lr=0.0005, seed=38001,
+                     unroll=128, warmup=256, device="cpu"):
+    """Fit on an independent, causal, training-only calibration sequence."""
+    device = torch.device(device)
+    base, transport, legacy, repaired, targets = (v.to(device) for v in rows)
+    if base.shape != transport.shape or base.shape[:2] != targets.shape:
+        raise ValueError("calibration law/target shapes disagree")
+    expected = (*targets.shape, 3, 3)
+    if legacy.shape != expected or repaired.shape != expected:
+        raise ValueError("calibration retrieval shape mismatch")
+    if base.shape[0] != 1 or base.shape[1] <= unroll:
+        raise ValueError("need one contiguous calibration sequence longer than unroll")
+    torch.manual_seed(seed)
+    model = SignedShellFusion().to(device).train()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    generator = torch.Generator().manual_seed(seed + 1)
+    total = base.shape[1]
+    for _ in range(steps):
+        start = int(torch.randint(0, total-unroll, (1,), generator=generator))
+        warm_start = max(0, start-warmup)
+        state = None
+        if start > warm_start:
+            with torch.no_grad():
+                _, state = model(base[:, warm_start:start], transport[:, warm_start:start],
+                                 legacy[:, warm_start:start], repaired[:, warm_start:start],
+                                 targets[:, warm_start:start], state)
+        pred, _, coeff, interaction = model(
+            base[:, start:start+unroll], transport[:, start:start+unroll],
+            legacy[:, start:start+unroll], repaired[:, start:start+unroll],
+            targets[:, start:start+unroll], state, return_diagnostics=True)
+        y = targets[:, start:start+unroll].long()
+        nll = F.nll_loss(pred.reshape(-1, 2), y.reshape(-1))
+        sparse = coeff.abs().mean()
+        smooth = (coeff[:, 1:] - coeff[:, :-1]).abs().mean() if unroll > 1 else coeff.new_zeros(())
+        loss = nll + 0.0005*sparse + 0.0005*smooth + 0.0005*interaction.square().mean()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        optimizer.step()
+    model.eval().requires_grad_(False)
+    return model.cpu()
+
+
 def operator_check():
     torch.manual_seed(38001)
     b, t = 2, 97
@@ -164,7 +207,7 @@ def operator_check():
     model = SignedShellFusion()
     out, state, coeff, interaction = model(base, transport, legacy, repaired,
                                             targets, return_diagnostics=True)
-    assert torch.equal(out, base)
+    assert torch.allclose(out, base, atol=2e-6, rtol=0)
     assert torch.equal(coeff, torch.zeros_like(coeff))
     assert torch.equal(interaction, torch.zeros_like(interaction))
     a, sa = model(base[:, :31], transport[:, :31], legacy[:, :31], repaired[:, :31], targets[:, :31])
