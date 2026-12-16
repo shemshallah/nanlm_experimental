@@ -2,7 +2,7 @@
 import torch
 import torch.nn.functional as F
 from symbiotic381 import (
-    MultiViewFusion, build_multiview_candidates, operator_check
+    MultiViewFusion, build_multiview_candidates, multiview_oracle_diagnostics, operator_check
 )
 
 
@@ -61,3 +61,22 @@ def test_multiview_teacher_distillation_has_finite_gradients():
     ).sum(-1).mean()
     loss.backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+
+def test_oracle_diagnostic_detects_headroom_and_identifies_source():
+    targets = torch.tensor([[1, 0, 1]])
+    anchor = torch.full((1, 3, 2), -0.69314718)
+    good = torch.where(targets[..., None] == 1,
+                       torch.tensor([-4.6051702, -0.0100503]),
+                       torch.tensor([-0.0100503, -4.6051702]))
+    bad = good.flip(-1)
+    uniform = anchor.unsqueeze(-2).expand(-1, -1, 3, -1)
+    candidates = torch.cat((good.unsqueeze(-2), bad.unsqueeze(-2), uniform), -2)
+    support = torch.zeros(1, 3, 5)
+    diag = multiview_oracle_diagnostics(
+        (anchor, candidates, support, targets), ("expert_a", "expert_b")
+    )
+    assert diag["oracle_best_gain_bpb"] > 5.0
+    assert diag["fraction_any_source_beats_anchor"] == 1.0
+    assert diag["winner_share"]["expert_a"] == 1.0
