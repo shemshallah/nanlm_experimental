@@ -39,6 +39,7 @@ from symbiotic377 import StatefulSymbioticPredictor, collect_calibration as coll
 from symbiotic378 import ResidualTransportPredictor, collect_residual_calibration, fit_residual, operator_check as residual_check
 from symbiotic379 import ShellSymbioticFusion, ShellSymbioticPredictor, collect_shell_calibration, fit_shell_fusion, operator_check as shell_check
 from symbiotic380 import SignedShellPredictor, fit_signed_shell, operator_check as signed_shell_check
+from symbiotic381 import MultiViewPredictor, collect_multiview_calibration, fit_multiview, operator_check as multiview_check
 from transport365 import Transport, Integrated, collect, fit as fit_transport, BASE, self_test as transport_check, HybridParallelDisjointTransportView
 from train343 import PARENT, WIKI_VALID
 from train337_wide import rawbits
@@ -248,6 +249,7 @@ def main():
     p.add_argument("--shell-steps", type=int, default=1200)
     p.add_argument("--shell-offset", type=int, default=CAL_OFFSET + CAL_BITS)
     p.add_argument("--shell-bits", type=int, default=1048576)
+    p.add_argument("--multiview-steps", type=int, default=2400)
     a = p.parse_args()
     if a.device == "cuda":
         assert torch.cuda.is_available()
@@ -259,7 +261,7 @@ def main():
         torch.cuda.reset_peak_memory_stats()
     start = time.monotonic()
     assert operator_check() and router_check() and robust_check()
-    transport_check(); symbiotic370_check(); symbiotic371_check(); symbiotic_check(); residual_check(); shell_check(); signed_shell_check()
+    transport_check(); symbiotic370_check(); symbiotic371_check(); symbiotic_check(); residual_check(); shell_check(); signed_shell_check(); multiview_check()
     assert sha(a.train) == TRAIN and sha(a.valid) == WIKI_VALID and sha(a.legacy_train) == LEGACY_TRAIN
     assert a.shell_offset >= CAL_OFFSET + CAL_BITS, "shell calibration must not reuse upstream fusion calibration bytes"
     assert a.shell_offset % 8 == 0 and a.shell_bits % 8 == 0 and a.shell_bits > 128
@@ -399,6 +401,9 @@ def main():
     rows = collect_shell_calibration(
         candidate, shell_bits, a.chunk, index_is_strict_prefix=True
     )
+    rows381, expert_names381 = collect_multiview_calibration(
+        model378, shell_bits, a.chunk
+    )
     print("SHELL_CALIBRATION_INDEPENDENT_PREFIX_PASS",
           json.dumps({"offset_bits": a.shell_offset, "length_bits": a.shell_bits}),
           flush=True)
@@ -434,6 +439,21 @@ def main():
         k: evaluate(candidate380, data, a.chunk, a.eval_bits, noisy, external)
         for k, data, noisy, external in panels
     }
+
+    # v3.81 restores the full expert ensemble that v3.79/v3.80 collapsed
+    # into one anchor law. Every upstream predictive law and each repaired
+    # shell remains independently visible to the source-conditioned gate.
+    candidate381 = MultiViewPredictor(model378)
+    assert candidate381.expert_names == expert_names381
+    fusion381 = fit_multiview(
+        rows381, steps=a.multiview_steps,
+        device="cuda" if a.device == "cuda" else "cpu"
+    )
+    candidate381.fusion = fusion381
+    candidate381_results = {
+        k: evaluate(candidate381, data, a.chunk, a.eval_bits, noisy, external)
+        for k, data, noisy, external in panels
+    }
     model378.mode = "symbiotic378"; model378(probe, None)
     post_panel_diff = {k: float((v - model378.last_laws[k]).abs().max()) for k, v in incumbent_probe.items()}
     print("POST_PANEL_PROBE_DIFF", post_panel_diff, flush=True)
@@ -444,8 +464,11 @@ def main():
                                           for prompt, seed in prompts[:a.samples]]
         candidate380_gen = [generate_candidate(candidate380, prompt, seed)
                             for prompt, seed in prompts[:a.samples]]
+        candidate381_gen = [generate_candidate(candidate381, prompt, seed)
+                            for prompt, seed in prompts[:a.samples]]
     else:
         candidate380_gen = []
+        candidate381_gen = []
 
     integrated.transport = legacy_transport
     model378.mode = "symbiotic378"; model378(probe, None)
@@ -473,11 +496,15 @@ def main():
         "incumbent_panels_residual378": results378,
         "candidate_panels_symbiotic379": candidate_results,
         "candidate_panels_symbiotic380": candidate380_results,
+        "candidate_panels_symbiotic381": candidate381_results,
         "candidate_vs_anchor_deltas": deltas,
         "generation_incumbent": incumbent_gen,
         "generation_candidate_symbiotic379": candidate_gen,
         "generation_candidate_symbiotic380": candidate380_gen,
+        "generation_candidate_symbiotic381": candidate381_gen,
         "shell_steps": a.shell_steps,
+        "multiview_steps": a.multiview_steps,
+        "multiview_expert_names": list(expert_names381),
         "shell_calibration_offset_bits": a.shell_offset,
         "shell_calibration_length_bits": a.shell_bits,
         "probe_diagnostics": {"post_panel_max_diff": post_panel_diff,
@@ -498,9 +525,16 @@ def main():
         for name in results378
     }
     report["symbiotic380_deltas_vs_anchor"] = deltas380
+    deltas381 = {
+        name: float(candidate381_results[name]["metrics"]["symbiotic381"]["bits_per_8bits"]
+                    - results378[name]["metrics"]["symbiotic378"]["bits_per_8bits"])
+        for name in results378
+    }
+    report["symbiotic381_deltas_vs_anchor"] = deltas381
     Path(a.out).write_text(json.dumps(report, indent=2, allow_nan=False))
     print("DONE", json.dumps({"symbiotic379_deltas": deltas,
                               "symbiotic380_deltas": deltas380,
+                              "symbiotic381_deltas": deltas381,
                               "transport365_wiki_clean": deltas["wiki_valid_clean"]["transport365_incumbent"]}), flush=True)
 
 
