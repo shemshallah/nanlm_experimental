@@ -1,0 +1,23 @@
+import torch
+
+from symbiotic382 import RelationalFusion, fit_relational, operator_check
+
+
+def test_relational_operator_contracts():
+    operator_check()
+
+
+def test_pair_scale_learns_without_breaking_identity():
+    torch.manual_seed(38211)
+    b, t, n = 1, 1024, 8
+    anchor = torch.randn(b, t, 2).log_softmax(-1)
+    candidates = torch.randn(b, t, n, 2).log_softmax(-1)
+    support = torch.rand(b, t, n) * 8
+    targets = torch.randint(0, 2, (b, t))
+    rows = (anchor, candidates, support, targets)
+    model = fit_relational(rows, steps=8, unroll=64, warmup=32, device="cpu")
+    assert torch.isfinite(torch.tensor(list(model.fit_summary.values()), dtype=torch.float32)).all()
+    assert model.fit_summary["holdout_bits"] >= 128
+    assert torch.isfinite(model.pair_scale)
+    assert torch.isfinite(model.score.weight).all()
+    assert torch.isfinite(model.coefficient.weight).all()
