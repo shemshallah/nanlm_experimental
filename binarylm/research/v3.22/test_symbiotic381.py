@@ -31,8 +31,8 @@ def test_multiview_signed_head_can_correct_in_both_directions():
     anchor = torch.zeros(b, t, 2)
     anchor[..., 0] = anchor[..., 1] = -0.69314718
     candidates = anchor.unsqueeze(-2).expand(-1, -1, n, -1).clone()
-    candidates[..., 0] = torch.tensor([-0.1, -2.4])
-    candidates[..., 1] = torch.tensor([-2.4, -0.1])
+    candidates[:, :, 0, :] = torch.tensor([-0.1, -2.4])
+    candidates[:, :, 1, :] = torch.tensor([-2.4, -0.1])
     support = torch.ones(b, t, n)
     model = MultiViewFusion(n)
     with torch.no_grad():
