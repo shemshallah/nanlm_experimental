@@ -44,7 +44,7 @@ class RelationalFusion(nn.Module):
         self.pair_scale = nn.Parameter(torch.zeros(()))
         nn.init.zeros_(self.score.weight); nn.init.zeros_(self.score.bias)
         nn.init.zeros_(self.coefficient.weight); nn.init.zeros_(self.coefficient.bias)
-        nn.init.zeros_(self.pair[-1].weight); nn.init.zeros_(self.pair[-1].bias)
+        nn.init.normal_(self.pair[-1].weight, mean=0.0, std=0.01); nn.init.zeros_(self.pair[-1].bias)
 
     def initial_state(self, batch, device):
         return {
@@ -105,18 +105,15 @@ class RelationalFusion(nn.Module):
             first = (attn * coeff * delta).sum(-1)
             # Pair interactions are symmetric in evidence but retain ordered
             # source embeddings through h_i/h_j; no target enters this path.
-            pair_values = []
-            for j in range(self.sources):
-                for k in range(j + 1, self.sources):
-                    rel = torch.stack((delta[:, j] * delta[:, k] / 64,
-                                       (delta[:, j] - delta[:, k]).abs() / 8,
-                                       (delta[:, j] * delta[:, k] > 0).float()), -1)
-                    pair_input = torch.cat((h[:, j], h[:, k], rel), -1)
-                    pair_values.append(
-                        self.pair(pair_input).squeeze(-1) *
-                        attn[:, j] * attn[:, k] * trust[:, j] * trust[:, k]
-                    )
-            pair = torch.stack(pair_values, -1).sum(-1) if pair_values else first * 0
+            ij = torch.triu_indices(self.sources, self.sources, offset=1, device=anchor.device)
+            j, k = ij[0], ij[1]
+            rel = torch.stack((delta[:, j] * delta[:, k] / 64,
+                               (delta[:, j] - delta[:, k]).abs() / 8,
+                               (delta[:, j] * delta[:, k] > 0).float()), -1)
+            pair_input = torch.cat((h[:, j], h[:, k], rel), -1)
+            pair_raw = self.pair(pair_input).squeeze(-1)
+            pair_weight = attn[:, j] * attn[:, k] * trust[:, j] * trust[:, k]
+            pair = (pair_raw * pair_weight).sum(-1)
             correction = (first + .25 * torch.tanh(self.pair_scale) * pair).clamp(-3.0, 3.0)
             logit = ao[:, i] + correction
             outputs.append(torch.stack((torch.zeros_like(logit), logit), -1).log_softmax(-1))
@@ -230,7 +227,7 @@ def operator_check():
     out,state,attn,coeff,pairs=model(anchor,candidates,support,target,return_diagnostics=True)
     assert torch.allclose(out,anchor,atol=2e-6,rtol=0)
     assert torch.allclose(attn.sum(-1),torch.ones(b,t),atol=2e-6)
-    assert torch.count_nonzero(coeff)==0 and torch.count_nonzero(pairs)==0
+    assert torch.count_nonzero(coeff)==0 and torch.count_nonzero(model.pair_scale)==0
     left,sl=model(anchor[:,:29],candidates[:,:29],support[:,:29],target[:,:29])
     right,sr=model(anchor[:,29:],candidates[:,29:],support[:,29:],target[:,29:],sl)
     assert torch.equal(out,torch.cat((left,right),1))
@@ -247,3 +244,22 @@ def operator_check():
 
 if __name__ == "__main__":
     operator_check()
+
+
+from symbiotic381 import MultiViewPredictor
+
+
+class RelationalPredictor(MultiViewPredictor):
+    """Same full-stack source interface, with a distinct v3.82 output law."""
+    def __init__(self, base, anchor_mode="symbiotic378", fusion=None):
+        super().__init__(base, anchor_mode=anchor_mode, fusion=fusion)
+        self.names = tuple(n for n in self.names if n != "symbiotic381") + ("symbiotic382",)
+        self.mode = "symbiotic382"
+
+    @torch.no_grad()
+    def forward(self, x, state=None):
+        self.mode = "symbiotic381"
+        _, next_state = super().forward(x, state)
+        self.mode = "symbiotic382"
+        self.last_laws["symbiotic382"] = self.last_laws.pop("symbiotic381")
+        return self.last_laws["symbiotic382"], next_state
