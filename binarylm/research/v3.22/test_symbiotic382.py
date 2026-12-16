@@ -1,6 +1,6 @@
 import torch
 
-from symbiotic382 import RelationalFusion, fit_relational, operator_check
+from symbiotic382 import RelationalFusion, fit_relational, operator_check, pairwise_oracle_diagnostics
 
 
 def test_relational_operator_contracts():
@@ -22,3 +22,16 @@ def test_pair_scale_learns_without_breaking_identity():
     assert float(model.pair_scale.detach().abs()) > 0.0, "pairwise intervention scale did not learn"
     assert torch.isfinite(model.score.weight).all()
     assert torch.isfinite(model.coefficient.weight).all()
+
+
+def test_pairwise_oracle_is_diagnostic_and_finite():
+    torch.manual_seed(38212)
+    b, t, n = 1, 257, 5
+    anchor = torch.randn(b, t, 2).log_softmax(-1)
+    candidates = torch.randn(b, t, n, 2).log_softmax(-1)
+    support = torch.rand(b, t, n)
+    targets = torch.randint(0, 2, (b, t))
+    result = pairwise_oracle_diagnostics((anchor, candidates, support, targets))
+    assert result["pair_candidates_evaluated"] == (n + 1) * n // 2 * 3
+    assert torch.isfinite(torch.tensor(list(result.values()), dtype=torch.float32)).all()
+    assert 0.0 <= result["fraction_pair_beats_anchor"] <= 1.0
