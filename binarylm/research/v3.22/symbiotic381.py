@@ -253,6 +253,39 @@ def collect_multiview_calibration(model, bits, chunk):
     return tuple(torch.cat(bucket, 1) for bucket in rows), expert_names
 
 
+def multiview_oracle_diagnostics(rows, expert_names):
+    """Measure whether the exposed source set contains any conditional headroom.
+
+    This is a deliberately non-deployable per-position oracle: it sees the
+    target only to establish an upper bound. It separates missing information
+    from a controller that fails to route information already present.
+    """
+    anchor, candidates, support, targets = rows
+    y = targets.long()
+    anchor_lp = anchor.gather(-1, y[..., None]).squeeze(-1)
+    candidate_lp = candidates.gather(
+        -1, y[..., None, None].expand(-1, -1, candidates.shape[-2], 1)
+    ).squeeze(-1)
+    all_lp = torch.cat((anchor_lp.unsqueeze(-1), candidate_lp), -1)
+    best_lp, winner = all_lp.max(-1)
+    gain = (candidate_lp - anchor_lp.unsqueeze(-1)) * (8.0 / 0.6931471805599453)
+    oracle_gain = (best_lp - anchor_lp).mean() * (8.0 / 0.6931471805599453)
+    names = ["symbiotic378", *expert_names,
+             "repaired_8_11", "repaired_12_15", "repaired_16_plus"]
+    winner_share = torch.bincount(winner.reshape(-1), minlength=len(names)).float()
+    winner_share /= max(1, winner.numel())
+    return {
+        "candidate_count_excluding_anchor": int(candidates.shape[-2]),
+        "oracle_best_gain_bpb": float(oracle_gain),
+        "fraction_any_source_beats_anchor": float((candidate_lp > anchor_lp.unsqueeze(-1)).any(-1).float().mean()),
+        "anchor_winner_fraction": float(winner_share[0]),
+        "winner_share": {name: float(winner_share[i]) for i, name in enumerate(names)},
+        "mean_source_gain_bpb": {
+            name: float(gain[..., i].mean()) for i, name in enumerate(names[1:])
+        },
+    }
+
+
 def fit_multiview(rows, steps=2400, lr=0.0005, seed=38101,
                   unroll=128, warmup=256, device="cpu", teacher_weight=0.025):
     device = torch.device(device)
