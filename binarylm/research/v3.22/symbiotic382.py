@@ -17,7 +17,7 @@ def _odds(law):
 
 
 class RelationalFusion(nn.Module):
-    def __init__(self, candidate_sources, width=96, embedding=16,
+    def __init__(self, candidate_sources, width=192, embedding=24,
                  fast_decay=0.80, slow_decay=0.98, pair_rank=32):
         super().__init__()
         if candidate_sources < 2 or width < 64 or width % 4:
@@ -33,13 +33,20 @@ class RelationalFusion(nn.Module):
         )
         self.cross = nn.MultiheadAttention(width, 4, batch_first=True)
         self.cross_norm = nn.LayerNorm(width)
-        self.context = nn.Sequential(nn.Linear(width * 2, width), nn.SiLU(),
-                                     nn.Linear(width, width), nn.SiLU())
+        # Three learned context transformations: fuse each expert with the
+        # pooled ensemble, then refine the shared representation twice.
+        self.context = nn.Sequential(
+            nn.Linear(width * 2, width), nn.SiLU(),
+            nn.Linear(width, width), nn.SiLU(),
+            nn.Linear(width, width), nn.SiLU(),
+        )
         self.score = nn.Linear(width, 1)
         self.coefficient = nn.Linear(width, 1)
+        # Explicit 32 -> 16 bottleneck before the scalar pair interaction.
         self.pair = nn.Sequential(
-            nn.Linear(width * 2 + 3, pair_rank), nn.SiLU(),
-            nn.Linear(pair_rank, 1),
+            nn.Linear(width * 2 + 3, 32), nn.SiLU(),
+            nn.Linear(32, 16), nn.SiLU(),
+            nn.Linear(16, 1),
         )
         self.pair_scale = nn.Parameter(torch.zeros(()))
         nn.init.zeros_(self.score.weight); nn.init.zeros_(self.score.bias)
