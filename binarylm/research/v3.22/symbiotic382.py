@@ -18,7 +18,7 @@ def _odds(law):
 
 class RelationalFusion(nn.Module):
     def __init__(self, candidate_sources, width=192, embedding=24,
-                 fast_decay=0.80, slow_decay=0.98, pair_rank=32):
+                 fast_decay=0.80, slow_decay=0.98):
         super().__init__()
         if candidate_sources < 2 or width < 64 or width % 4:
             raise ValueError("invalid relational fusion dimensions")
