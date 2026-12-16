@@ -112,6 +112,7 @@ def adapted_parent366(a):
 @torch.no_grad()
 def verify366(model,x):
     """gpu377.verify logic: laws-based causality/split/norm + generation freeze."""
+    flags = snapshot_runtime_flags(model)
     model.generated=False;model.mode="calibrated_large"
     p,state=model(x,None);laws={k:v.clone() for k,v in model.last_laws.items()}
     alt=x.clone();alt[:,64:]^=1;model(alt,None);other=dict(model.last_laws)
@@ -127,7 +128,7 @@ def verify366(model,x):
         _,generated_state=model(x,state)
         assert state_equal(protected,generated_state[0][-1]),"prequential router state changed during generation"
     finally:
-        model.generated=False
+        restore_runtime_flags(flags)
     return checks
 
 
