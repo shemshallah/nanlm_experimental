@@ -123,10 +123,13 @@ def verify366(model,x):
         norm=float((v.exp().sum(-1)-1).abs().max())) for k,v in laws.items()}
     assert all(v["causal"]<5e-5 and v["split"]<5e-4 and v["norm"]<5e-5 for v in checks.values()),checks
     protected=clone_state(state[0][-1])
+    sidecar_protected=clone_state(state[1]) if isinstance(state,(tuple,list)) and len(state)>1 else None
     model.generated=True
     try:
         _,generated_state=model(x,state)
         assert state_equal(protected,generated_state[0][-1]),"prequential router state changed during generation"
+        if sidecar_protected is not None:
+            assert state_equal(sidecar_protected,generated_state[1]),"outer sidecar reliability changed during generation"
     finally:
         restore_runtime_flags(flags)
     return checks
@@ -166,6 +169,7 @@ def generate_incumbent(model,prompt,seed,length=32):
     x=torch.tensor(np.unpackbits(np.frombuffer(prompt.encode(),np.uint8)),dtype=torch.long)[None]
     for i in range(0,x.shape[1],256):_,state=model(x[:,i:i+256],state)
     protected=clone_state(state[0][-1])
+    sidecar_protected=clone_state(state[1])
     rng=torch.Generator().manual_seed(seed);bits=[];model.generated=True
     try:
         for _ in range(length):
@@ -177,6 +181,7 @@ def generate_incumbent(model,prompt,seed,length=32):
             lp,state=model(block,state)
             assert float((lp[0]-torch.stack(laws)).abs().max())<5e-4
         assert state_equal(protected,state[0][-1]),"prequential router state changed during generation"
+        assert state_equal(sidecar_protected,state[1]),"outer sidecar reliability changed during generation"
     finally:
         restore_runtime_flags(flags)
     raw=np.packbits(np.asarray(bits,np.uint8)).tobytes()
