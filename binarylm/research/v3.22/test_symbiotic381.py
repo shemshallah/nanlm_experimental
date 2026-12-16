@@ -36,11 +36,13 @@ def test_multiview_signed_head_can_correct_in_both_directions():
     support = torch.ones(b, t, n)
     model = MultiViewFusion(n)
     with torch.no_grad():
-        model.signed.bias[1] = 1.0
-        model.signed.bias[2] = -1.0
-    _, _, _, coeff = model(anchor, candidates, support, return_diagnostics=True)
-    assert torch.all(coeff[..., 1] > 0)
-    assert torch.all(coeff[..., 2] < 0)
+        model.signed.bias[0] = 1.0
+    _, _, _, positive = model(anchor, candidates, support, return_diagnostics=True)
+    assert torch.all(positive[..., 1:] > 0)
+    with torch.no_grad():
+        model.signed.bias[0] = -1.0
+    _, _, _, negative = model(anchor, candidates, support, return_diagnostics=True)
+    assert torch.all(negative[..., 1:] < 0)
 
 
 def test_multiview_teacher_distillation_has_finite_gradients():
