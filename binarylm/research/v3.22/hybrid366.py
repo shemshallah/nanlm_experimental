@@ -245,6 +245,8 @@ def main():
     p.add_argument("--stateful-steps", type=int, default=1200)
     p.add_argument("--residual-steps", type=int, default=900)
     p.add_argument("--shell-steps", type=int, default=1200)
+    p.add_argument("--shell-offset", type=int, default=CAL_OFFSET + CAL_BITS)
+    p.add_argument("--shell-bits", type=int, default=1048576)
     a = p.parse_args()
     if a.device == "cuda":
         assert torch.cuda.is_available()
@@ -258,6 +260,9 @@ def main():
     assert operator_check() and router_check() and robust_check()
     transport_check(); symbiotic370_check(); symbiotic371_check(); symbiotic_check(); residual_check(); shell_check()
     assert sha(a.train) == TRAIN and sha(a.valid) == WIKI_VALID and sha(a.legacy_train) == LEGACY_TRAIN
+    assert a.shell_offset >= CAL_OFFSET + CAL_BITS, "shell calibration must not reuse upstream fusion calibration bytes"
+    assert a.shell_offset % 8 == 0 and a.shell_bits % 8 == 0 and a.shell_bits > 128
+    assert a.shell_offset + a.shell_bits <= Path(a.train).stat().st_size * 8
     torch.set_num_threads(a.threads)
 
     verification = verify_checkpoint(a.parent, EXPECTED_WEIGHTS, EXPECTED_PARENT)
@@ -376,16 +381,26 @@ def main():
     candidate = ShellSymbioticPredictor(model378)
     assert candidate.anchor_mode == "symbiotic378"
     candidate.fusion.eval()
-    # Calibration contract (prefix-only): index ends at cal-span start (lo),
-    # so every indexed byte is historical for the calibration stream.
+    # Independent calibration block: this span is not reused to fit any
+    # upstream v3.77/v3.78 fusion. Its index is a strict raw-corpus prefix
+    # ending exactly at shell_offset.
+    shell_bits = torch.tensor(span(a.train, a.shell_offset, a.shell_bits),
+                              dtype=torch.long)[None]
+    shell_lo = a.shell_offset // 8
     _raw_full = np.memmap(a.train, mode="r", dtype=np.uint8)
-    prefix_transport = Transport(np.asarray(_raw_full[:lo]).copy())
+    prefix_transport = Transport(np.asarray(_raw_full[:shell_lo]).copy())
     del _raw_full
-    cal_view = HybridParallelDisjointTransportView(prefix_transport, before_start=None, seed_history=True)
+    cal_view = HybridParallelDisjointTransportView(
+        prefix_transport, before_start=None, seed_history=True
+    )
     assert cal_view.preserves_incumbent is True
     integrated.transport = cal_view
-    rows = collect_shell_calibration(candidate, stateful_bits, a.chunk, index_is_strict_prefix=True)
-    print("SHELL_CALIBRATION_PREFIX_COLLECT_PASS", flush=True)
+    rows = collect_shell_calibration(
+        candidate, shell_bits, a.chunk, index_is_strict_prefix=True
+    )
+    print("SHELL_CALIBRATION_INDEPENDENT_PREFIX_PASS",
+          json.dumps({"offset_bits": a.shell_offset, "length_bits": a.shell_bits}),
+          flush=True)
     integrated.transport = legacy_transport
     # Evaluation view: parallel over the incumbent compressed index; legacy
     # features byte-for-byte, all indexed bytes historical for external panels.
@@ -443,6 +458,8 @@ def main():
         "generation_incumbent": incumbent_gen,
         "generation_candidate": candidate_gen,
         "shell_steps": a.shell_steps,
+        "shell_calibration_offset_bits": a.shell_offset,
+        "shell_calibration_length_bits": a.shell_bits,
         "probe_diagnostics": {"post_panel_max_diff": post_panel_diff,
                               "restore_max_diff": restore_diff},
         "fusion_fingerprint_unchanged": True,
