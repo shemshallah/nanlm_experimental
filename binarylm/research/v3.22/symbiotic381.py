@@ -304,9 +304,12 @@ def fit_multiview(rows, steps=1200, lr=0.0005, seed=38101,
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     generator = torch.Generator().manual_seed(seed + 1)
     total = anchor.shape[1]
+    train_total = int(total * 0.8)
+    if train_total <= unroll + warmup or total - train_total <= 128:
+        raise ValueError("multi-view calibration needs 80/20 train/holdout spans")
     first_nll = last_nll = last_kl = None
     for step in range(steps):
-        start = int(torch.randint(0, total - unroll, (1,), generator=generator))
+        start = int(torch.randint(0, train_total - unroll, (1,), generator=generator))
         warm_start = max(0, start - warmup)
         state = None
         if start > warm_start:
@@ -340,15 +343,18 @@ def fit_multiview(rows, steps=1200, lr=0.0005, seed=38101,
     model.eval().requires_grad_(False)
     trained_parameters = torch.cat([p.detach().reshape(-1) for p in model.parameters()])
     parameter_delta = float(torch.linalg.vector_norm(trained_parameters - initial_parameters))
-    probe_length = min(8192, total)
+    holdout_anchor = anchor[:, train_total:]
+    holdout_candidates = candidates[:, train_total:]
+    holdout_support = support[:, train_total:]
+    holdout_targets = targets[:, train_total:]
+    probe_length = holdout_anchor.shape[1]
     with torch.no_grad():
         probe, _, attention, coefficients = model(
-            anchor[:, :probe_length], candidates[:, :probe_length],
-            support[:, :probe_length], targets[:, :probe_length],
-            state=None, trusted=True, return_diagnostics=True
+            holdout_anchor, holdout_candidates, holdout_support,
+            holdout_targets, state=None, trusted=True, return_diagnostics=True
         )
-        anchor_probe = anchor[:, :probe_length]
-        y_probe = targets[:, :probe_length].long()
+        anchor_probe = holdout_anchor
+        y_probe = holdout_targets.long()
         anchor_nll = F.nll_loss(anchor_probe.reshape(-1, 2), y_probe.reshape(-1))
         fitted_nll = F.nll_loss(probe.reshape(-1, 2), y_probe.reshape(-1))
         entropy = -(attention.clamp_min(1e-8) * attention.clamp_min(1e-8).log()).sum(-1)
@@ -360,6 +366,8 @@ def fit_multiview(rows, steps=1200, lr=0.0005, seed=38101,
         "last_sample_teacher_kl": last_kl,
         "parameter_delta_l2": parameter_delta,
         "probe_bits": int(probe_length),
+        "training_bits": int(train_total),
+        "holdout_fraction": float(probe_length / total),
         "probe_anchor_nll": float(anchor_nll),
         "probe_fitted_nll": float(fitted_nll),
         "probe_gain_bpb": float((anchor_nll - fitted_nll) * (8.0 / 0.6931471805599453)),
