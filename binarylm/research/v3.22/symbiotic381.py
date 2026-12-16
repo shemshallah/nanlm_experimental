@@ -298,10 +298,12 @@ def fit_multiview(rows, steps=2400, lr=0.0005, seed=38101,
         raise ValueError("need one contiguous calibration sequence longer than unroll")
     torch.manual_seed(seed)
     model = MultiViewFusion(candidates.shape[-2]).to(device).train()
+    initial_parameters = torch.cat([p.detach().reshape(-1).clone() for p in model.parameters()])
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     generator = torch.Generator().manual_seed(seed + 1)
     total = anchor.shape[1]
-    for _ in range(steps):
+    first_nll = last_nll = last_kl = None
+    for step in range(steps):
         start = int(torch.randint(0, total - unroll, (1,), generator=generator))
         warm_start = max(0, start - warmup)
         state = None
@@ -326,11 +328,44 @@ def fit_multiview(rows, steps=2400, lr=0.0005, seed=38101,
         kl = (teacher * (teacher.clamp_min(1e-8).log()
                          - attention.clamp_min(1e-8).log())).sum(-1).mean()
         loss = nll + teacher_weight * kl
+        if first_nll is None:
+            first_nll = float(nll.detach())
+        last_nll, last_kl = float(nll.detach()), float(kl.detach())
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
     model.eval().requires_grad_(False)
+    trained_parameters = torch.cat([p.detach().reshape(-1) for p in model.parameters()])
+    parameter_delta = float(torch.linalg.vector_norm(trained_parameters - initial_parameters))
+    probe_length = min(8192, total)
+    with torch.no_grad():
+        probe, _, attention, coefficients = model(
+            anchor[:, :probe_length], candidates[:, :probe_length],
+            support[:, :probe_length], targets[:, :probe_length],
+            state=None, trusted=True, return_diagnostics=True
+        )
+        anchor_probe = anchor[:, :probe_length]
+        y_probe = targets[:, :probe_length].long()
+        anchor_nll = F.nll_loss(anchor_probe.reshape(-1, 2), y_probe.reshape(-1))
+        fitted_nll = F.nll_loss(probe.reshape(-1, 2), y_probe.reshape(-1))
+        entropy = -(attention.clamp_min(1e-8) * attention.clamp_min(1e-8).log()).sum(-1)
+        correction = _odds(probe) - _odds(anchor_probe)
+    model.fit_summary = {
+        "steps": int(steps),
+        "first_sample_nll": first_nll,
+        "last_sample_nll": last_nll,
+        "last_sample_teacher_kl": last_kl,
+        "parameter_delta_l2": parameter_delta,
+        "probe_bits": int(probe_length),
+        "probe_anchor_nll": float(anchor_nll),
+        "probe_fitted_nll": float(fitted_nll),
+        "probe_gain_bpb": float((anchor_nll - fitted_nll) * (8.0 / 0.6931471805599453)),
+        "mean_abs_correction_logit": float(correction.abs().mean()),
+        "max_abs_correction_logit": float(correction.abs().max()),
+        "mean_attention_entropy": float(entropy.mean()),
+        "mean_abs_signed_coefficient": float(coefficients.abs().mean()),
+    }
     return model.cpu()
 
 
