@@ -19,5 +19,6 @@ def test_pair_scale_learns_without_breaking_identity():
     assert torch.isfinite(torch.tensor(list(model.fit_summary.values()), dtype=torch.float32)).all()
     assert model.fit_summary["holdout_bits"] >= 128
     assert torch.isfinite(model.pair_scale)
+    assert float(model.pair_scale.detach().abs()) > 0.0, "pairwise intervention scale did not learn"
     assert torch.isfinite(model.score.weight).all()
     assert torch.isfinite(model.coefficient.weight).all()
