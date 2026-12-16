@@ -7,6 +7,17 @@ def test_relational_operator_contracts():
     operator_check()
 
 
+def test_requested_capacity_and_depth():
+    model = RelationalFusion(candidate_sources=8)
+    assert model.input[0].out_features == 192
+    assert model.embedding.embedding_dim == 24
+    context_linears = [m for m in model.context if isinstance(m, torch.nn.Linear)]
+    pair_linears = [m for m in model.pair if isinstance(m, torch.nn.Linear)]
+    assert [m.out_features for m in context_linears] == [192, 192, 192]
+    assert [m.out_features for m in pair_linears] == [32, 16, 1]
+    assert model.cross.num_heads == 4
+
+
 def test_pair_scale_learns_without_breaking_identity():
     torch.manual_seed(38211)
     b, t, n = 1, 1024, 8
