@@ -556,7 +556,7 @@ def main():
                         "delta_bpb": cand - incumbent,
                         "transport365_incumbent": inc_t, "transport365_candidate": cand_t}
     report = {
-        "runner": "hybrid366", "version": "3.81-multiview366",
+        "runner": "hybrid366", "version": "3.82-relational366",
         "checkpoint_verification": verification,
         "incumbent_reproduction_target_transport365_wiki_clean": INCUMBENT_TRANSPORT365_WIKI_CLEAN,
         "incumbent_panels_stateful377": results,
