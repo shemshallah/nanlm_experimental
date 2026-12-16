@@ -40,6 +40,7 @@ from symbiotic378 import ResidualTransportPredictor, collect_residual_calibratio
 from symbiotic379 import ShellSymbioticFusion, ShellSymbioticPredictor, collect_shell_calibration, fit_shell_fusion, operator_check as shell_check
 from symbiotic380 import SignedShellPredictor, fit_signed_shell, operator_check as signed_shell_check
 from symbiotic381 import MultiViewPredictor, collect_multiview_calibration, fit_multiview, multiview_oracle_diagnostics, operator_check as multiview_check
+from symbiotic382 import RelationalPredictor, fit_relational, operator_check as relational_check
 from transport365 import Transport, Integrated, collect, fit as fit_transport, BASE, self_test as transport_check, HybridParallelDisjointTransportView
 from train343 import PARENT, WIKI_VALID
 from train337_wide import rawbits
@@ -305,7 +306,7 @@ def main():
         torch.cuda.reset_peak_memory_stats()
     start = time.monotonic()
     assert operator_check() and router_check() and robust_check()
-    transport_check(); symbiotic370_check(); symbiotic371_check(); symbiotic_check(); residual_check(); shell_check(); signed_shell_check(); multiview_check()
+    transport_check(); symbiotic370_check(); symbiotic371_check(); symbiotic_check(); residual_check(); shell_check(); signed_shell_check(); multiview_check(); relational_check()
     assert sha(a.train) == TRAIN and sha(a.valid) == WIKI_VALID and sha(a.legacy_train) == LEGACY_TRAIN
     assert a.shell_offset >= CAL_OFFSET + CAL_BITS, "shell calibration must not reuse upstream fusion calibration bytes"
     assert a.shell_offset % 8 == 0 and a.shell_bits % 8 == 0 and a.shell_bits > 128
@@ -503,6 +504,18 @@ def main():
         k: evaluate(candidate381, data, a.chunk, a.eval_bits, noisy, external)
         for k, data, noisy, external in panels
     }
+
+    # v3.82 relational controller: cross-expert attention plus vectorized
+    # pairwise interaction correction, trained on the exact same causal rows.
+    candidate382 = RelationalPredictor(model378)
+    fusion382 = fit_relational(
+        rows381, steps=a.multiview_steps, device="cuda" if a.device == "cuda" else "cpu"
+    )
+    candidate382.fusion = fusion382
+    candidate382_results = {
+        k: evaluate(candidate382, data, a.chunk, a.eval_bits, noisy, external)
+        for k, data, noisy, external in panels
+    }
     model378.mode = "symbiotic378"; model378(probe, None)
     post_panel_diff = {k: float((v - model378.last_laws[k]).abs().max()) for k, v in incumbent_probe.items()}
     print("POST_PANEL_PROBE_DIFF", post_panel_diff, flush=True)
@@ -515,9 +528,12 @@ def main():
                             for prompt, seed in prompts[:a.samples]]
         candidate381_gen = [generate_candidate(candidate381, prompt, seed)
                             for prompt, seed in prompts[:a.samples]]
+        candidate382_gen = [generate_candidate(candidate382, prompt, seed)
+                            for prompt, seed in prompts[:a.samples]]
     else:
         candidate380_gen = []
         candidate381_gen = []
+        candidate382_gen = []
 
     integrated.transport = legacy_transport
     model378.mode = "symbiotic378"; model378(probe, None)
@@ -546,11 +562,13 @@ def main():
         "candidate_panels_symbiotic379": candidate_results,
         "candidate_panels_symbiotic380": candidate380_results,
         "candidate_panels_symbiotic381": candidate381_results,
+        "candidate_panels_symbiotic382": candidate382_results,
         "candidate_vs_anchor_deltas": deltas,
         "generation_incumbent": incumbent_gen,
         "generation_candidate_symbiotic379": candidate_gen,
         "generation_candidate_symbiotic380": candidate380_gen,
         "generation_candidate_symbiotic381": candidate381_gen,
+        "generation_candidate_symbiotic382": candidate382_gen,
         "shell_steps": a.shell_steps,
         "multiview_steps": a.multiview_steps,
         "multiview_expert_names": list(expert_names381),
@@ -584,9 +602,18 @@ def main():
     }
     report["symbiotic381_deltas_vs_anchor"] = deltas381
     Path(a.out).write_text(json.dumps(report, indent=2, allow_nan=False))
+    deltas382 = {
+        name: float(candidate382_results[name]["metrics"]["symbiotic382"]["bits_per_8bits"]
+                    - results378[name]["metrics"]["symbiotic378"]["bits_per_8bits"])
+        for name in results378
+    }
+    report["symbiotic382_deltas_vs_anchor"] = deltas382
+    report["relational_fit_summary"] = candidate382.fusion.fit_summary
+    Path(a.out).write_text(json.dumps(report, indent=2, allow_nan=False))
     print("DONE", json.dumps({"symbiotic379_deltas": deltas,
                               "symbiotic380_deltas": deltas380,
                               "symbiotic381_deltas": deltas381,
+                              "symbiotic382_deltas": deltas382,
                               "transport365_wiki_clean": deltas["wiki_valid_clean"]["transport365_incumbent"]}), flush=True)
 
 
