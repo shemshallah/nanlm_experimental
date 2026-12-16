@@ -192,10 +192,16 @@ def fit_relational(rows, steps=1600, lr=0.00035, seed=38201,
     model.eval().requires_grad_(False)
     fitted = torch.cat([p.detach().reshape(-1) for p in model.parameters()])
     hold = slice(train_n, anchor.shape[1])
+    # Chronological holdout inherits only the prequential reliability state
+    # accumulated on the preceding training prefix; never reset at the split.
     with torch.no_grad():
+        _, hold_state = model(
+            anchor[:, :train_n], candidates[:, :train_n], support[:, :train_n],
+            targets[:, :train_n], state=None, trusted=True
+        )
         pred, _, attn, coeff, pairs = model(
             anchor[:, hold], candidates[:, hold], support[:, hold], targets[:, hold],
-            return_diagnostics=True)
+            state=hold_state, trusted=True, return_diagnostics=True)
         y = targets[:, hold].long()
         a_nll = F.nll_loss(anchor[:, hold].reshape(-1,2), y.reshape(-1))
         f_nll = F.nll_loss(pred.reshape(-1,2), y.reshape(-1))
