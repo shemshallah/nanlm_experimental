@@ -15,6 +15,7 @@ from numba import njit
 
 BASE=('native','adaptive','contextual5','calibrated_small','calibrated_large','global3','contextual3')
 NEX=3
+DISJOINT_CANDIDATE_BUDGET=16384
 
 INDEX_DTYPE = np.dtype([("key", np.uint64), ("pos", np.uint32)])
 
@@ -93,6 +94,76 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
     return laws,support
 
 @njit(cache=True)
+def retrieve_disjoint(raw,keys,pos,hist,used,before):
+    """Past-only 8-byte discovery with disjoint shells and independent neighborhoods.
+
+    The transport prior is uniform: global unigram/bigram tables are deliberately
+    not consulted because they contain future-corpus counts during training.
+    Each 4096-byte temporal bucket contributes at most one past occurrence,
+    chosen by its longest verified suffix.
+    """
+    parent=np.full(256,1.0/256.0,np.float64)
+    laws=np.empty((3,256),np.float64)
+    support=np.zeros(3,np.float64)
+    for tier in range(3):
+        laws[tier]=parent
+    if used<8:
+        return laws,support
+    key=np.uint64(0)
+    for j in range(8):
+        key|=np.uint64(hist[used-1-j])<<np.uint64(56-8*j)
+    lo,hi=interval(keys,key,8)
+    counts=np.zeros((3,256),np.float64)
+    current_bucket=-1
+    best_tier=-1
+    best_byte=0
+    # Bound worst-case repetitive-key work. Records are sorted by (key,pos),
+    # so deterministic rank-stratified sampling spans the full historical
+    # occurrence range while preserving chronological order. Below the cap,
+    # this is exactly the original exhaustive scan.
+    # Causal eligibility MUST precede the cap. Because positions are sorted
+    # within each key bucket, binary-search the first occurrence at/after the
+    # query boundary, then stratify only over the eligible historical prefix.
+    # Otherwise future entries can consume the sampling budget and erase
+    # useful past evidence on repeated keys.
+    eligible_count=np.searchsorted(pos[lo:hi],before-8,'left')
+    sampled_count=min(eligible_count,DISJOINT_CANDIDATE_BUDGET)
+    for j in range(sampled_count):
+        rank=(j*eligible_count)//sampled_count
+        at=int(pos[lo+rank])+8
+        if at>=before:
+            continue
+        extra=0
+        limit=min(8,used-8,at-8)
+        while extra<limit and hist[used-9-extra]==raw[at-9-extra]:
+            extra+=1
+        tier=0
+        if extra>=8:
+            tier=2
+        elif extra>=4:
+            tier=1
+        bucket=at//4096
+        if bucket!=current_bucket:
+            if best_tier>=0:
+                counts[best_tier,best_byte]+=1.0
+            current_bucket=bucket
+            best_tier=tier
+            best_byte=raw[at]
+        elif tier>best_tier:
+            best_tier=tier
+            best_byte=raw[at]
+    if best_tier>=0:
+        counts[best_tier,best_byte]+=1.0
+    for tier in range(3):
+        total=counts[tier].sum()
+        support[tier]=total
+        if total>0.0:
+            parent=(counts[tier]+6.0*parent)/(total+6.0)
+        laws[tier]=parent
+    return laws,support
+
+
+@njit(cache=True)
 def scan(x,raw,keys,pos,dense,one,zero,old):
     hist,used,phase,prefix,dist,support=old
     hist=hist.copy();dist=dist.copy();support=support.copy()
@@ -112,6 +183,36 @@ def scan(x,raw,keys,pos,dense,one,zero,old):
             else:hist[used]=prefix;used+=1
             phase=prefix=0
     return f,(hist,used,phase,prefix,dist,support)
+
+
+@njit(cache=True)
+def scan_disjoint(x,raw,keys,pos,old,before_start):
+    hist,used,phase,prefix,dist,support,clock=old
+    hist=hist.copy();dist=dist.copy();support=support.copy()
+    f=np.empty((len(x),3,3),np.float32)
+    for t in range(len(x)):
+        if phase==0:
+            dist,support=retrieve_disjoint(
+                raw,keys,pos,hist,used,before_start+clock
+            )
+        width=1<<(8-phase);lo=prefix*width;mid=lo+width//2;hi=lo+width
+        for e in range(3):
+            a=dist[e,lo:mid].sum();b=dist[e,mid:hi].sum()
+            q=min(1-1e-7,max(1e-7,b/(a+b)))
+            f[t,e,0]=math.log(q/(1-q))
+            f[t,e,1]=math.log1p(support[e])/16.
+            f[t,e,2]=math.log(max(a+b,1e-20))/16.
+        prefix=2*prefix+int(x[t]);phase+=1
+        if phase==8:
+            if used==64:
+                for j in range(63):hist[j]=hist[j+1]
+                hist[63]=prefix
+            else:
+                hist[used]=prefix;used+=1
+            phase=prefix=0
+            clock+=1
+    return f,(hist,used,phase,prefix,dist,support,clock)
+
 
 class Transport:
     """Stable-order sorted transport index with persistent read-only mmap cache."""
@@ -167,8 +268,149 @@ class Transport:
         if state is None:
             state=tuple((np.zeros(64,np.uint8),0,0,0,np.full((3,256),1/256.),np.zeros(3)) for _ in range(len(x)))
         rows=[scan(b,self.raw,self.keys,self.pos,self.dense,self.one,self.zero,s)
-              for b,s in zip(x.contiguous().numpy(),state)]
+              for b,s in zip(x.detach().to("cpu").contiguous().numpy(),state)]
         return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
+
+    def read_disjoint(self,x,state=None,before=None,seed_history=False):
+        """Read repaired byte laws with a strict per-stream-position past cutoff.
+
+        before gives the byte boundary at the start of each stream. A
+        checkpointed byte clock advances it across calls/chunks. If omitted,
+        all indexed corpus bytes are treated as historical (validation mode).
+        seed_history optionally initializes a new training stream from its
+        preceding 64 raw bytes; validation streams should leave it false.
+        """
+        if before is None:
+            before=np.full(len(x),len(self.raw),dtype=np.int64)
+        before=np.asarray(before,dtype=np.int64)
+        if before.shape!=(len(x),) or np.any(before<0):
+            raise ValueError("before must provide one nonnegative byte boundary per batch item")
+        if state is None:
+            initial=[]
+            for offset in before:
+                hist=np.zeros(64,np.uint8);used=0
+                if seed_history:
+                    end=min(int(offset),len(self.raw))
+                    seed=np.asarray(self.raw[max(0,end-64):end],dtype=np.uint8)
+                    used=len(seed);hist[:used]=seed
+                initial.append((hist,used,0,0,np.full((3,256),1/256.),np.zeros(3),0))
+            state=tuple(initial)
+        rows=[scan_disjoint(b,self.raw,self.keys,self.pos,s,int(o))
+              for b,s,o in zip(x.detach().to("cpu").contiguous().numpy(),state,before)]
+        return torch.from_numpy(np.stack([v[0] for v in rows])),tuple(v[1] for v in rows)
+
+class DisjointTransportView:
+    """Read-only view selecting disjoint-shell laws over an existing index."""
+    def __init__(self, transport):
+        self.base=transport
+    def __getattr__(self,name):
+        return getattr(self.base,name)
+    def read(self,x,state=None,before=None,seed_history=False):
+        return self.base.read_disjoint(x,state,before=before,seed_history=seed_history)
+
+
+class HybridDisjointTransportView:
+    """Diagnostic pooled adapter; changes the incumbent Fusion input law.
+
+    Keep legacy short/mid evidence lanes byte-for-byte unchanged. Replace only
+    the legacy long lane with a support-weighted pool of repaired disjoint
+    8-11, 12-15, and 16-byte shells. The returned [B,T,3,3] feature tensor
+    retains the original Fusion input shape but not its learned distribution.
+    """
+    preserves_incumbent = False
+    def __init__(self, transport):
+        self.base = transport
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def read(self, x, state=None, before=None, seed_history=False):
+        if state is None:
+            legacy_state = repaired_state = None
+        else:
+            if not isinstance(state, (tuple, list)) or len(state) != 2:
+                raise ValueError("hybrid transport state must contain legacy and repaired states")
+            legacy_state, repaired_state = state
+
+        legacy, next_legacy = self.base.read(x, legacy_state)
+        repaired, next_repaired = self.base.read_disjoint(
+            x, repaired_state, before=before, seed_history=seed_history
+        )
+        # Expose all three repaired shells to the next symbiotic controller;
+        # never force them through the legacy single-lane pooling adapter.
+        self.last_legacy_features = legacy
+        self.last_repaired_features = repaired
+        # The repaired feature's support channel is log1p(count)/16.
+        support = torch.expm1((repaired[..., 1] * 16.0).clamp(0.0, 20.0))
+        total = support.sum(-1)
+        weights = support / total.unsqueeze(-1).clamp_min(1e-12)
+        pooled_odds = (weights * repaired[..., 0]).sum(-1)
+        has_repaired_evidence = total > 0.0
+
+        # Preserve the old short and mid lanes exactly. Only the long lane is
+        # replaced; when repaired evidence is absent, fall back to the exact
+        # legacy long lane so the incumbent remains a safe cold-start path.
+        features = legacy.clone()
+        features[..., 2, 0] = torch.where(
+            has_repaired_evidence, pooled_odds, legacy[..., 2, 0]
+        )
+        features[..., 2, 1] = torch.where(
+            has_repaired_evidence, torch.log1p(total) / 16.0, legacy[..., 2, 1]
+        )
+        # Lane 2 feature 2 is the normalized law mass and remains the legacy
+        # value (normally zero), preserving its original calibration meaning.
+        return features, (next_legacy, next_repaired)
+
+
+class HybridParallelDisjointTransportView:
+    """Parallel repaired retrieval that leaves incumbent Fusion inputs untouched.
+
+    The original Transport.read result is returned byte-for-byte. Repaired
+    shells are exposed separately for an outer symbiotic sidecar; they never
+    replace or pool into any legacy lane.
+    """
+    preserves_incumbent = True
+    def __init__(self, transport, before_start=None, seed_history=None,
+                 positions_are_source_offsets=False):
+        self.base = transport
+        self.before_start = None if before_start is None else int(before_start)
+        self.positions_are_source_offsets = bool(positions_are_source_offsets)
+        if self.before_start is not None and not self.positions_are_source_offsets:
+            raise ValueError(
+                "before_start is a source-corpus offset; set "
+                "positions_are_source_offsets=True only when index positions "
+                "preserve those coordinates (never for concatenated/compressed indexes)"
+            )
+        self.seed_history = (
+            self.before_start is not None if seed_history is None else bool(seed_history)
+        )
+        if self.before_start is not None and self.before_start < 0:
+            raise ValueError("before_start must be a nonnegative raw-byte offset")
+        self.last_legacy_features = None
+        self.last_repaired_features = None
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def read(self, x, state=None, before=None, seed_history=None):
+        if state is None:
+            legacy_state = repaired_state = None
+        else:
+            if not isinstance(state, (tuple, list)) or len(state) != 2:
+                raise ValueError("parallel transport state must contain legacy and repaired states")
+            legacy_state, repaired_state = state
+        if before is None and self.before_start is not None:
+            before = np.full(len(x), self.before_start, dtype=np.int64)
+        if seed_history is None:
+            seed_history = self.seed_history
+        legacy, next_legacy = self.base.read(x, legacy_state)
+        repaired, next_repaired = self.base.read_disjoint(
+            x, repaired_state, before=before, seed_history=seed_history
+        )
+        self.last_legacy_features = legacy
+        self.last_repaired_features = repaired
+        return legacy, (next_legacy, next_repaired)
+
 
 class Fusion(nn.Module):
     def __init__(self):
@@ -195,6 +437,9 @@ class Integrated(nn.Module):
         _,q=self.base(x,None if s is None else s[:-1]);f,t=self.transport.read(x,None if s is None else s[-1])
         # Prediction-time retrieval support/coverage features for outer arbitration.
         self.last_transport_features=f
+        self.last_legacy_transport_features=getattr(self.transport,"last_legacy_features",f)
+        self.last_repaired_transport_features=getattr(self.transport,"last_repaired_features",None)
+        self.last_transport_parallel_safe=bool(getattr(self.transport,"preserves_incumbent",True))
         base=torch.stack([self.base.last_laws[k] for k in BASE],-2)
         device=next(self.fusion.parameters()).device
         lp=self.fusion(base.to(device),f.to(device)).cpu()
@@ -234,6 +479,46 @@ def self_test():
         assert not first.cache_hit and second.cache_hit
         cached_law,_=second.read(x)
         assert torch.equal(f,cached_law)
+    fd,sd=t.read_disjoint(x)
+    fa,sa=t.read_disjoint(x[:,:117])
+    fb,sb=t.read_disjoint(x[:,117:],sa)
+    assert torch.equal(fd,torch.cat((fa,fb),1))
+    assert torch.isfinite(fd).all()
+    hist=np.zeros(64,np.uint8);hist[:64]=raw[:64]
+    laws,support=retrieve_disjoint(t.raw,t.keys,t.pos,hist,64,64)
+    assert np.isfinite(laws).all() and np.allclose(laws.sum(-1),1.0,atol=1e-10)
+    assert np.isfinite(support).all()
+    assert support.sum() > 0
+    # Future corpus mutations must not affect a query at byte boundary 64.
+    future_changed=raw.copy();future_changed[64:]^=np.uint8(0xA5)
+    future_index=Transport(future_changed)
+    future_laws,future_support=retrieve_disjoint(
+        future_index.raw,future_index.keys,future_index.pos,hist,64,64
+    )
+    assert np.allclose(laws,future_laws,atol=1e-12)
+    assert np.array_equal(support,future_support)
+    # Per-stream cutoff and byte clock must survive arbitrary chunk splits.
+    cut_x=torch.tensor(np.unpackbits(raw[64:76])[None, :],dtype=torch.long)
+    cut_full,cut_state=t.read_disjoint(cut_x,before=[64],seed_history=True)
+    cut_left,cut_mid=t.read_disjoint(cut_x[:,:53],before=[64],seed_history=True)
+    cut_right,cut_end=t.read_disjoint(cut_x[:,53:],cut_mid,before=[64])
+    assert torch.equal(cut_full,torch.cat((cut_left,cut_right),1))
+    assert cut_end[0][-1]==12
+    # Mutating every indexed byte at/after the final query boundary cannot
+    # change any prediction made strictly before that boundary.
+    cutoff_changed=raw.copy();cutoff_changed[76:]^=np.uint8(0x5A)
+    cutoff_index=Transport(cutoff_changed)
+    cutoff_law,_=cutoff_index.read_disjoint(cut_x,before=[64],seed_history=True)
+    assert torch.equal(cut_full,cutoff_law)
+    # At most one exact 8-byte occurrence per 4096-byte neighborhood.
+    assert support.sum() <= len(raw)//4096 + 1
+    altered=x.clone();altered[:,213:]^=1
+    assert torch.equal(fd[:,:214],t.read_disjoint(altered)[0][:,:214])
+    assert torch.isfinite(fd).all()
+    assert len(sd)==1
+    view=DisjointTransportView(t)
+    assert torch.equal(view.read(x)[0],fd)
+    print("TRANSPORT365_DISJOINT_SHELL_PASS",flush=True)
     p=torch.tensor(rng.uniform(.1,.9,(1,x.shape[1],len(BASE))),dtype=torch.float32)
     base=torch.stack((torch.log1p(-p),p.log()),-1);m=fit([(base,f,x)],'cpu')
     lp=m(base,f);assert torch.isfinite(lp).all() and (lp.exp().sum(-1)-1).abs().max()<1e-6

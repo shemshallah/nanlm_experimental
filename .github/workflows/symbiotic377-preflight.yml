@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - "research/nanlm-symbiotic377-stateful"
+      - "research/transport-only-repaired"
     paths:
       - "binarylm/research/v3.22/**"
       - ".github/workflows/symbiotic377-preflight.yml"
@@ -14,6 +15,10 @@ on:
       - "binarylm/research/v3.22/symbiotic377.py"
       - "binarylm/research/v3.22/symbiotic378.py"
       - "binarylm/research/v3.22/transport365.py"
+      - "binarylm/research/v3.22/transport_fusion.py"
+      - "binarylm/research/v3.22/test_transport_only.py"
+      - "binarylm/research/v3.22/benchmark_transport_only.py"
+      - "binarylm/research/v3.22/run_transport_only_arms.sh"
       - "binarylm/research/v3.22/transport_horizons379.py"
       - "binarylm/research/v3.22/consolidated_handoff365.py"
       - "binarylm/research/v3.22/gpu377.py"
@@ -22,6 +27,16 @@ on:
       - "binarylm/research/v3.22/evaluate_horizons379.py"
       - "binarylm/research/v3.22/consolidated_handoff365.py"
       - "binarylm/research/v3.22/evaluate_consolidated365.py"
+      - "binarylm/research/v3.22/hybrid_transport_swap.py"
+      - "binarylm/research/v3.22/test_hybrid_transport_swap.py"
+      - "binarylm/research/v3.22/symbiotic379.py"
+      - "binarylm/research/v3.22/test_symbiotic379.py"
+      - "binarylm/research/v3.22/symbiotic380.py"
+      - "binarylm/research/v3.22/test_symbiotic380.py"
+      - "binarylm/research/v3.22/symbiotic381.py"
+      - "binarylm/research/v3.22/test_symbiotic381.py"
+      - "binarylm/research/v3.22/symbiotic382.py"
+      - "binarylm/research/v3.22/test_symbiotic382.py"
       - ".github/workflows/symbiotic377-preflight.yml"
   workflow_dispatch:
 
@@ -37,9 +52,9 @@ jobs:
       - name: Install CPU PyTorch
         run: python -m pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
       - name: Install numerical CPU dependencies
-        run: python -m pip install --no-cache-dir numpy numba
+        run: python -m pip install --no-cache-dir numpy numba pytest
       - name: Compile all research modules
-        run: python -m py_compile binarylm/research/v3.22/symbiotic370.py binarylm/research/v3.22/symbiotic371.py binarylm/research/v3.22/symbiotic377.py binarylm/research/v3.22/symbiotic378.py binarylm/research/v3.22/transport365.py binarylm/research/v3.22/transport_horizons379.py binarylm/research/v3.22/gpu377.py binarylm/research/v3.22/consolidated_handoff365.py binarylm/research/v3.22/evaluate_consolidated365.py
+        run: python -m py_compile binarylm/research/v3.22/symbiotic370.py binarylm/research/v3.22/symbiotic371.py binarylm/research/v3.22/symbiotic377.py binarylm/research/v3.22/symbiotic378.py binarylm/research/v3.22/transport365.py binarylm/research/v3.22/transport_fusion.py binarylm/research/v3.22/train342_native.py binarylm/research/v3.22/benchmark_transport_only.py binarylm/research/v3.22/transport_horizons379.py binarylm/research/v3.22/gpu377.py binarylm/research/v3.22/consolidated_handoff365.py binarylm/research/v3.22/evaluate_consolidated365.py binarylm/research/v3.22/hybrid_transport_swap.py binarylm/research/v3.22/test_hybrid_transport_swap.py binarylm/research/v3.22/symbiotic379.py binarylm/research/v3.22/test_symbiotic379.py binarylm/research/v3.22/symbiotic380.py binarylm/research/v3.22/test_symbiotic380.py binarylm/research/v3.22/symbiotic381.py binarylm/research/v3.22/test_symbiotic381.py binarylm/research/v3.22/symbiotic382.py binarylm/research/v3.22/test_symbiotic382.py binarylm/research/v3.22/hybrid366.py
       - name: Verify native trainer curriculum schedule
         env:
           PYTHONPATH: binarylm/research/v3.22
@@ -58,10 +73,88 @@ jobs:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/symbiotic378.py
 
+      - name: Run v3.79 shell-resolved symbiotic fusion checks
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python binarylm/research/v3.22/symbiotic379.py
+
+      - name: Test v3.79 seven-source calibration, causality, and device selection
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python -m pytest binarylm/research/v3.22/test_symbiotic379.py -q
+
+      - name: Smoke-test matched consol366c hybrid runner CLI
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python binarylm/research/v3.22/hybrid366.py --help
+
+      - name: Run v3.80 signed shell residual arbitration checks
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python binarylm/research/v3.22/symbiotic380.py
+
+      - name: Test v3.80 signed shell identity, causality, and coefficient freedom
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python -m pytest binarylm/research/v3.22/test_symbiotic380.py -q
+
+      - name: Run v3.81 full-stack multi-view arbitration checks
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python binarylm/research/v3.22/symbiotic381.py
+
+      - name: Test v3.81 full-stack source retention and calibration gradients
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python -m pytest binarylm/research/v3.22/test_symbiotic381.py -q
+
+      - name: Run v3.82 relational attention and pair-interaction checks
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python binarylm/research/v3.22/symbiotic382.py
+
+      - name: Test v3.82 pairwise calibration and finite optimization
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python -m pytest binarylm/research/v3.22/test_symbiotic382.py -q
+
       - name: Run transport365 retrieval and cache self-test
         env:
           PYTHONPATH: binarylm/research/v3.22
         run: python binarylm/research/v3.22/transport365.py
+
+      - name: Run transport-only regression tests
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python -m pytest binarylm/research/v3.22/test_transport_only.py -q
+
+      - name: Test frozen incumbent Fusion compatibility with repaired transport swap
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python -m pytest binarylm/research/v3.22/test_hybrid_transport_swap.py -q
+
+      - name: Smoke-test transport-only trainer CLI
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: python binarylm/research/v3.22/train342_native.py --help
+
+      - name: Check matched transport-arm runner syntax
+        run: bash -n binarylm/research/v3.22/run_transport_only_arms.sh
+
+      - name: Benchmark standard and repaired transport on CPU
+        env:
+          PYTHONPATH: binarylm/research/v3.22
+        run: |
+          python - <<'PY'
+          import numpy as np
+          from pathlib import Path
+          raw = np.tile(np.arange(256, dtype=np.uint8), 4096)
+          Path("/tmp/transport-only.raw").write_bytes(raw.tobytes())
+          PY
+          python binarylm/research/v3.22/benchmark_transport_only.py \
+            --raw /tmp/transport-only.raw --start-byte 65536 --bytes 16384 \
+            --chunk-bytes 4096 --warmups 1 --repeats 3 \
+            --cache /tmp/transport-only-cache
 
       - name: Run genuine multi-horizon transport and curriculum self-test
         env:

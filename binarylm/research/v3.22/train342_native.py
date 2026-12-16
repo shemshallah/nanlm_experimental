@@ -16,10 +16,19 @@ def sha(path):
 
 def cpu(x):
     if torch.is_tensor(x):return x.detach().cpu()
+    if isinstance(x,np.ndarray):return torch.from_numpy(x.copy())
     if isinstance(x,dict):return {k:cpu(v) for k,v in x.items()}
     if isinstance(x,tuple):return tuple(cpu(v) for v in x)
     if isinstance(x,list):return [cpu(v) for v in x]
     return x
+
+def numpy_state(x):
+    if torch.is_tensor(x):return x.detach().cpu().numpy().copy()
+    if isinstance(x,dict):return {k:numpy_state(v) for k,v in x.items()}
+    if isinstance(x,tuple):return tuple(numpy_state(v) for v in x)
+    if isinstance(x,list):return [numpy_state(v) for v in x]
+    return x
+
 
 def dense_bf16(model):
     # Precision islands: only nn.Linear operations use autocast. All
@@ -62,11 +71,14 @@ def verify(model,b):
     return n.cpu(),result
 
 @torch.no_grad()
-def evaluate(model,stream,device):
-    model.eval();s=None;loss=hits=bits=0
+def evaluate(model,stream,device,transport=None,transport_fusion=None):
+    model.eval();s=None;transport_state=None;loss=hits=bits=0
     for i in range(stream.steps):
         b=stream.block(i,device)
         n,s,*_=model(b,s)
+        if transport is not None and transport_fusion is not None:
+            features,transport_state=transport.read(b,transport_state)
+            n,_=transport_fusion(n,features.to(device))
         loss+=float(-n.gather(-1,b[...,None]).sum()/math.log(2))
         hits+=int((n.argmax(-1)==b).sum());bits+=b.numel()
     return dict(bits=bits,bits_per_bit=loss/bits,bits_per_byte=8*loss/bits,accuracy=hits/bits)
@@ -112,8 +124,14 @@ def main():
     p.add_argument("--eval-steps",type=int,default=64)
     p.add_argument("--save-every",type=int,default=1024)
     p.add_argument("--threads",type=int,default=4);p.add_argument("--episodic-curriculum",action="store_true")
+    p.add_argument("--transport-original",action="store_true",
+                   help="Train legacy full-index transport retrieval (noncausal reference)")
+    p.add_argument("--transport-repair",action="store_true",
+                   help="Train repaired strict-past disjoint 8-12-16 byte transport")
+    p.add_argument("--transport-cache",help="Optional persistent transport index cache directory")
     p.add_argument("--seed",type=int,default=34101)
     a=p.parse_args()
+    assert not(a.transport_original and a.transport_repair), "choose one transport law per run"
     assert not(a.parent and a.resume)
     assert a.steps>0 and a.batch>0 and a.chunk>=64 and a.chunk%8==0 and a.save_every>0 and a.eval_steps>0 and a.start_byte>=0
     torch.set_num_threads(a.threads);torch.manual_seed(a.seed)
@@ -131,11 +149,27 @@ def main():
               steps=a.steps,batch=a.batch,chunk=a.chunk,offsets=stream.offsets,
               precision=a.precision,device=a.device,seed=a.seed,backend=a.backend,recompute_ff=a.recompute_ff)
     if a.episodic_curriculum:meta["episodic_curriculum"]=True
+    if a.transport_original:meta["transport_law"]="legacy-full-index-v1"
+    if a.transport_repair:meta["transport_law"]="disjoint-8-12-16-past-only-v2"
+    if a.transport_original or a.transport_repair:meta["transport_raw_sha256"]=th
     model=NaNGenesis(a.scale);payload=None
     if a.parent or a.resume:
         payload=torch.load(a.resume or a.parent,map_location="cpu",weights_only=True)
         model.load_state_dict(payload.get("weights",payload.get("state_dict")),strict=True)
         assert payload["metadata"]["scale"]==a.scale
+    transport=None;transport_view=None;transport_fusion=None;transport_state=None
+    if a.transport_original or a.transport_repair:
+        from transport365 import Transport,DisjointTransportView
+        from transport_fusion import TransportByteFusion
+        transport=Transport(stream.data,cache_dir=a.transport_cache,cache_key=th)
+        transport_view=DisjointTransportView(transport) if a.transport_repair else transport
+        saved_rng=torch.get_rng_state()
+        transport_fusion=TransportByteFusion().to(device)
+        torch.set_rng_state(saved_rng)
+        if payload is not None and "transport_byte_fusion" in payload:
+            transport_fusion.load_state_dict(payload["transport_byte_fusion"],strict=True)
+        elif a.resume:
+            raise ValueError("resume checkpoint lacks transport fusion state")
     # Actual full-scale CPU FP32 reference, not a reduced surrogate.
     probe=stream.block(0,torch.device("cpu"))[:1,:64]
     ref,reference=verify(model,probe)
@@ -151,14 +185,25 @@ def main():
     # Test actual requested batch size and chunk length after transfer.
     _,batch_checks=verify(model,stream.block(0,device))
     opt=torch.optim.AdamW(model.parameters(),lr=.0003,foreach=False)
+    if transport_fusion is not None and a.resume:
+        opt.add_param_group(dict(params=list(transport_fusion.parameters()),lr=.0003))
+    if payload is not None and "optimizer" in payload:
+        opt.load_state_dict(payload["optimizer"])
+        if a.parent and transport_fusion is not None:
+            opt.add_param_group(dict(params=list(transport_fusion.parameters()),lr=.0003))
+    elif transport_fusion is not None:
+        opt.add_param_group(dict(params=list(transport_fusion.parameters()),lr=.0003))
     state=None;cursor=0;history=[];parent_bits=0;curriculum_counts={"full":0,"retrieval_suppressed":0,"semantic_ablation":0}
     if payload is not None:
-        if "optimizer" in payload:opt.load_state_dict(payload["optimizer"])
         pm=payload["metadata"]
         parent_bits=int(pm.get("cumulative_training_bits",pm.get("training_bits",0)+pm.get("parent",{}).get("training_bits",0)))
         if a.resume:
             assert pm==meta
             state=payload["state"];cursor=payload["step"];history=payload["history"]
+            if transport_fusion is not None:
+                transport_state=payload.get("transport_state")
+                if transport_state is None:raise ValueError("resume checkpoint lacks transport state")
+                transport_state=numpy_state(transport_state)
             parent_bits=payload["parent_bits"]
             def move(v):
                 if torch.is_tensor(v):return v.to(device)
@@ -169,13 +214,15 @@ def main():
             state=move(state);torch.set_rng_state(payload["rng"])
             if device.type=="cuda":torch.cuda.set_rng_state_all(payload["cuda_rng"])
         del payload
-    before=evaluate(model,valid,device)
+    before=evaluate(model,valid,device,transport_view,transport_fusion)
     model.train();sync(device);start=time.monotonic();start_cursor=cursor
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
     def checkpoint():
         path=Path(a.checkpoint);path.parent.mkdir(parents=True,exist_ok=True)
         tmp=path.with_suffix(".tmp")
         torch.save(dict(weights=cpu(model.state_dict()),optimizer=cpu(opt.state_dict()),state=cpu(state),
+                        transport_state=cpu(transport_state),
+                        transport_byte_fusion=cpu(transport_fusion.state_dict()) if transport_fusion is not None else None,
                         metadata=meta,step=cursor,history=history,parent_bits=parent_bits,
                         rng=torch.get_rng_state(),cuda_rng=torch.cuda.get_rng_state_all() if device.type=="cuda" else []),tmp)
         os.replace(tmp,path)
@@ -190,26 +237,46 @@ def main():
             curriculum_mode="full"
         b=stream.block(cursor,device)
         n,state,e,k,_=model(b,state)
+        if transport_view is not None and transport_fusion is not None:
+            if a.transport_repair:
+                byte_offsets=np.asarray(stream.offsets,dtype=np.int64)+cursor*(a.chunk//8)
+                features,transport_state=transport_view.read(
+                    b,transport_state,before=byte_offsets,seed_history=True
+                )
+            else:
+                features,transport_state=transport_view.read(b,transport_state)
+            n,_=transport_fusion(n,features.to(device))
         nt=n.gather(-1,b[...,None]).mean()
         aux=e[1].gather(-1,b[:,None,:,None].expand(-1,e[1].shape[1],-1,-1)).mean()
         opt.zero_grad(set_to_none=True)
         (-2*nt-.25*aux).backward()
-        gn=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+        trainable=list(model.parameters())+(list(transport_fusion.parameters()) if transport_fusion is not None else [])
+        gn=torch.nn.utils.clip_grad_norm_(trainable,1.,error_if_nonfinite=True)
         opt.step();state=detach(state);cursor+=1
         history.append(float(-nt.detach()/math.log(2)))
-        if cursor%16==0:print("TRAIN",cursor,history[-1],float(gn),flush=True)
+        if cursor%16==0:
+            line=dict(step=cursor,bpb=history[-1],grad_norm=float(gn))
+            if transport_fusion is not None:
+                line["transport_gain"]=float((transport_fusion.max_gain*transport_fusion.gain_logit.tanh()).detach())
+                line["transport_shell_weights"]=transport_fusion.shell_logits.softmax(-1).detach().cpu().tolist()
+            print("TRAIN",json.dumps(line),flush=True)
         if cursor%a.save_every==0 or cursor==a.steps:checkpoint()
     sync(device);elapsed=time.monotonic()-start
     peak=torch.cuda.max_memory_allocated(device) if device.type=="cuda" else None
     model.episode_disabled=False
     model.episode_raw_only=False
-    after=evaluate(model,valid,device)
+    after=evaluate(model,valid,device,transport_view,transport_fusion)
     _,post=verify(model,probe.to(device))
     report=dict(args=vars(a),metadata=meta,parameters=PARAMETERS[a.scale],parent_bits=parent_bits,
+        transport=(dict(gain=float((transport_fusion.max_gain*transport_fusion.gain_logit.tanh()).detach()),
+            shell_weights=transport_fusion.shell_logits.softmax(-1).detach().cpu().tolist(),
+            cache_hit=bool(transport.cache_hit)) if transport_fusion is not None else None),
         lifetime_bits=parent_bits+cursor*a.batch*a.chunk,steps=cursor,
         cpu_reference=reference,fp32_device_checks=fp_checks,fp32_max_logp_delta=fp_delta,
         active_checks=active_checks,active_max_logp_delta=delta,batch_checks=batch_checks,
-        post_training=post,before=before,after=after,seconds=elapsed,
+        post_training=post,before=before,after=after,
+        loss_curve_bpb=[float(v*8.0) for v in history],
+        seconds=elapsed,
         bits_per_second=(cursor-start_cursor)*a.batch*a.chunk/max(elapsed,1e-9),
         cuda_peak_allocated_bytes=peak,episodic_curriculum_counts=curriculum_counts,
         torch_version=str(torch.__version__),
