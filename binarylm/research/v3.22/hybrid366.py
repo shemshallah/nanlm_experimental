@@ -293,7 +293,7 @@ def main():
     p.add_argument("--shell-steps", type=int, default=1200)
     p.add_argument("--shell-offset", type=int, default=CAL_OFFSET + CAL_BITS)
     p.add_argument("--shell-bits", type=int, default=1048576)
-    p.add_argument("--multiview-steps", type=int, default=2400)
+    p.add_argument("--multiview-steps", type=int, default=1200)
     a = p.parse_args()
     if a.device == "cuda":
         assert torch.cuda.is_available()
