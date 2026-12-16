@@ -286,8 +286,10 @@ def multiview_oracle_diagnostics(rows, expert_names):
     }
 
 
-def fit_multiview(rows, steps=2400, lr=0.0005, seed=38101,
+def fit_multiview(rows, steps=1200, lr=0.0005, seed=38101,
                   unroll=128, warmup=256, device="cpu", teacher_weight=0.025):
+    if steps <= 0 or unroll <= 0 or warmup < 0 or teacher_weight < 0:
+        raise ValueError("invalid multi-view optimization schedule")
     device = torch.device(device)
     anchor, candidates, support, targets = (v.to(device) for v in rows)
     if anchor.shape[:2] != targets.shape or candidates.shape[:2] != targets.shape:
