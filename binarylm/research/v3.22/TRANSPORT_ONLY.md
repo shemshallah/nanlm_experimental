@@ -106,3 +106,23 @@ outstanding.
 v3.79 requires training-only calibration and must be compared with the
 incumbent on all four clean/noisy WikiText/dev panels and generation. No
 hybrid BPB gain has yet been demonstrated.
+
+## v3.81 full-stack multi-view arbitration
+
+The v3.79/v3.80 outer controllers receive the final symbiotic anchor law plus transport candidates. That is a lossy interface: native, contextual, calibrated, robust, and earlier symbiotic expert laws have already been collapsed into the anchor. A transport correction cannot condition on relationships that are no longer visible.
+
+`symbiotic381.py` retains every named upstream law in `model378.last_laws` (except the selected `symbiotic378` anchor), then appends the three repaired disjoint-shell laws. A shared source encoder uses learned source embeddings, per-source signed coefficients, fast/slow global reliability, 256-context reliability, support, and attention. The anchor is included as an explicit zero-delta fallback. Correction heads are zero-initialized, so the original prediction is exact before fitting.
+
+Training adds a target-derived soft oracle teacher over the anchor and every candidate. The teacher is used only as a calibration loss after the prediction; it is never available at inference. This teaches the router which expert would have reduced loss at each position, while the primary objective remains binary NLL.
+
+The runner now collects v3.79 and v3.81 rows from the same independent prefix-only calibration interval and evaluates v3.79, v3.80, and v3.81 on the same four clean/noisy panels and generation prompts. The report includes:
+- Per-source oracle headroom, a non-deployable upper bound that distinguishes missing predictive information from a routing failure.
+- v3.81 parameter movement, calibration NLL change, mean correction size, attention entropy, and signed coefficient magnitude.
+- Per-panel BPB deltas and generation reliability-state checks.
+- Exact incumbent trunk/Fusion fingerprints and original transport365 law.
+
+The oracle upper bound is diagnostic only and must never be reported as model BPB or used for promotion. If oracle headroom is near zero, the current candidate set contains little conditional information beyond the anchor; the next experiment must improve the transport evidence itself or expose additional trunk state. If oracle headroom is substantial but v3.81 fails to realize it, the remaining problem is controller learning/generalization.
+
+Generation helpers snapshot and restore nested wrapper generated/mode flags. They also verify that the v3.78 residual, v3.71 router, and outer sidecar reliability states remain frozen during sampling. This prevents a candidate generation run from silently changing the state used by subsequent incumbent restoration probes.
+
+v3.81 is an experimental candidate only. The incumbent and original transport365 implementation remain unchanged. No promotion or merge is authorized by these additions.
