@@ -80,6 +80,22 @@ Sample at length 12 (trained at <= 3): question with 12-digit operands ->
 The interface representation, not parser capacity or module accuracy, decides length
 generalization: the raw pointer must shift with operand length, the anchored span does not.
 
+## Symbiotic 110M: groklm base + adapter + exact module
+
+Base `groklm-dense-bpe110m` (110.18M, frozen, RoPE) + reasoning adapter (0.577M
+trainable: 768->224 projection, one attention block, three anchored pointer
+queries) + exact CA (31k, pretrained 100% at 6 digits, frozen). Total 110.76M.
+Train operand length <= 3, evaluate 1-12:
+
+| arm | answer accuracy | pointer accuracy |
+|---|---|---|
+| hybrid (module) | 1.00 at len 1-7; 0.94/0.98/1.00/0.98/0.96 at 8-12 | 1.00 at every length |
+| LM-only (same adapter, direct head) | 0.18/0.14/0.20 then 0.00-0.02 | 1.00 |
+
+The anchored interface generalizes perfectly on real 110M representations (RoPE,
+no absolute positions), and the exact module converts that into near-perfect
+12-digit answers with 0.58M trainable parameters.
+
 ## Architecture directions from this
 
 1. Non-autonomous CA: per-iteration clock signal (~3k params) for phased
