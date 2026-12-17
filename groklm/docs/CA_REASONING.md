@@ -1,0 +1,90 @@
+# Neural CA reasoning core: findings
+
+A 1D neural cellular automaton (shared kernel-3 conv + position-wise MLP, iterated
+over positions, no positional embeddings) trained on digit-level algorithm traces.
+Parameter counts ~31k per task. All targets verified against Python arithmetic
+before launch; all runs reproduce with seeds 0 (train) / 1000*n (eval).
+
+## Results (exact-match, train -> test lengths)
+
+| task | train | test | result |
+|---|---|---|---|
+| add/sub | <= 6 digits | 1-24 digits | **1.00 at every length** (a few 0.98), 8 iterations |
+| mul1 (a x digit) local input | <= 6 | 1-12 | 1.00 to 7, 0.96@8, 0.82@9, 0.28@10, 0.10@11, 0.04@12 |
+| mul1, multiplier broadcast | <= 6 | 1-12 | **1.00 to 10**, 0.98@11, 0.96@12 |
+| compare (equal length, running decision) | <= 6 | 1-12 | 1.00 to 7, 0.98@8, 0.90@9, 0.86@10, 0.64@11, 0.60@12 |
+| compare, randomized training iterations | <= 6 | 1-12 | **1.00 to 11**, 0.98@12 (n+2); **1.00 to 12** (n+8) |
+| sort (2-digit values, compare-exchange) | m <= 5 | m = 3-8 | 1.00/0.96/0.96 at 3-5, 0.62/0.42/0.20 at 6-8 (2m passes) |
+| full mul (grade-school product) | 1-3 digits | 1-4 digits | exact=value 0.40/0.52/0.56/0.32; per-digit 0.79/0.83/0.88/0.74 |
+
+| sort, clock | m <= 5 | m = 3-8 | 1.00/1.00/0.90 at 3-5, 0.62/0.36/0.16 at 6-8 (2m) |
+| sort, clock + global registers | m <= 5 | m = 3-8 | 1.00 through 5, 0.94/0.60/0.12 at 6-8 (2m) |
+| mul, clock | 1-3 digits | 1-4 digits | exact 0.96/0.76/0.54/0.30 |
+| mul, clock + global registers | 1-3 digits | 1-4 digits | exact 0.30/0.88/0.86/0.26 |
+| sort, pointer/register machine (27,605 params) | m <= 5 | m = 3-8 | **1.00 at every m** |
+| mul, continuous register machine (46.5k) | 1-3 digits | 1-5 digits | 1.00/0.66/0.16/0.00/0.04 |
+| mul, digit register machine (68.6k) | 1-3 digits | 1-5 digits | 1.00/0.96/0.78/0.52/0.30 |
+| mul, digit register machine, trained <= 4 | 1-4 digits | 1-5 digits | 1.00/1.00/0.88/0.74/0.34 |
+| mul, digit register machine, straight-through digits | 1-3 digits | 1-5 digits | 1.00/0.98/0.76/0.50/0.32 |
+| mul, factored product register + clipped ST (87.7k) | 1-3 digits | 1-5 digits | **1.00/1.00/1.00/0.92/0.84** |
+| edit-distance DP, 2D CA (32.3k) | strings <= 6 | L = 2-12 | ans/table 1.00 at L2/4/6, 0.62/0.34 at L8, 0.46/0.34 at L10, 0.46/0.36 at L12 |
+| edit-distance DP, 2D CA, trained <= 10 | strings <= 10 | L = 2-12 | ans/table 1.00 at L2-8, 0.98/0.98 at L10, 0.96/0.84 at L12 |
+
+## Interpretation
+
+- **Scan/prefix class generalizes perfectly.** Carry and borrow chains compose:
+  8 local steps solve 24-digit addition, far beyond one-position-per-step
+  propagation, so the learned rule behaves like a parallel-prefix compose.
+- **Iteration count is part of the learned circuit, not a convergence knob.**
+  For add/sub, more test-time iterations hurt. For sorting, more passes help
+  marginally (2m > fixed 10) because sorted arrays are a fixed point.
+- **Routing is a separate bottleneck from computation.** Broadcasting the
+  single multiplier (a pure information-routing change) took mul1 from 0.28
+  to 1.00 at length 10.
+- **Iteration-count robustness is trainable.** Randomizing iterations during
+  training removed the compare scan's out-of-distribution depth failure
+  (0.64 -> 1.00 at length 11).
+- **Two classes resist pure local iteration:** permutation (sort) and bilinear
+  all-pairs (multiplication). Both need either a pass clock (to alternate
+  compare-exchange parities) or global mixing (to route pairs).
+- **A pointer/register recurrence solves the permutation class completely.**
+  27,605 params, selection-sort control with a learned comparator, min
+  register and used mask: 1.00 exact at every m = 3-8 after training on m <= 5.
+  The same budget as the CA, but the computation is a loop over elements
+  instead of a fixed-depth array pass. Length generalization follows from the
+  loop, not from the weights.
+
+- **Discrete registers beat continuous ones for exact arithmetic.** A 3-slot
+  digit register (carry = the register's own digits) lifted 5-digit
+  multiplication from 0.04 to 0.30 after training on <= 3 digits, and to
+  0.96/0.78 at 2/3 digits. Continuous accumulators drift; a wrong carry then
+  poisons every later column.
+
+## Symbiotic hybrid: semantic parser + exact module
+
+Word problems with distractor numbers; a ~0.5M-param looped parser points at operands
+and classifies the operation; a 31k-param CA (pretrained, frozen) computes exactly.
+Train operand length <= 3, evaluate 1-8 (answer accuracy):
+
+| interface | len 1-3 | len 4 | len 5-8 |
+|---|---|---|---|
+| raw position pointer | 1.00 | 0.12 | 0.00 |
+| anchored span ('has' / verb -> adjacent digits) | **1.00** | **1.00** | **1.00** |
+| LM-only, no module | 0.20/0.04/0.00 | 0.00 | 0.00 |
+
+The interface representation, not parser capacity or module accuracy, decides length
+generalization: the raw pointer must shift with operand length, the anchored span does not.
+
+## Architecture directions from this
+
+1. Non-autonomous CA: per-iteration clock signal (~3k params) for phased
+   algorithms (odd-even sort, long multiplication).
+2. Minimal global registers: one attention step per iteration (~16k params)
+   for routing-heavy tasks.
+3. State-first interface: emit machine actions, render text deterministically.
+4. Register machine with pointer + tape for length-general reasoning.
+
+## Reproduce
+
+Kernels `shem42/groklm-ca` (v2-v5) and `shem42/groklm-lenpos`; code dataset
+`shem42/groklm-bpe-code`; source `reasoning/suite.py` and `kaggle_ca/test.py`.
