@@ -43,3 +43,26 @@ the training eval windows at ctx 4096):
 Note the 0.003–0.004 bpb difference between training-eval windows and the
 262k-token bpb windows; always compare checkpoints under the same protocol.
 Future evals should print nats/token, bytes/token, and bpb together.
+
+## WikiText-103 raw bpb (`shem42/groklm-wikitext`)
+
+Official HF parquet validation/test split downloaded in-kernel, reconstructed
+text tokenized with the groklm BPE tokenizer. Non-overlapping ctx-2048 windows,
+every token after the first scored (`scored` tokens excludes the final partial
+tail window). `bpb = total_nats / ln2 / total_utf8_bytes_of_split_text`.
+
+| split | chars | UTF-8 bytes | tokens | bytes/tok | scored | nats/tok | bits/tok | **bpb** |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| valid | 1,142,150 | 1,144,248 | 256,096 | 4.4680 | 256,000 | 3.7161 | 5.3611 | **1.1994** |
+| test | 1,285,622 | 1,287,656 | 292,856 | 4.3969 | 290,816 | 3.6587 | 5.2785 | **1.1921** |
+
+(values shown for base EMA step 28,212; base best EMA step 28,000 is 1.2000
+valid / 1.1927 test). WikiText is out-of-domain for groklm (fineweb-edu
+training), and uses fewer bytes/token (4.40–4.47 vs 4.54), so its bpb is higher
+than FineWeb validation (1.038) for the same checkpoint.
+
+Interpretation: FineWeb-Edu held-out **1.04 bpb** is the in-domain base score;
+WikiText-103 raw is **1.19 bpb** (valid/test 1.199/1.192). OpenOrca SFT is not
+worth continuing for base LM quality: held-out OpenOrca val improved
+2.72 -> 2.54 but dense-reasoning exact accuracy was unchanged (2/220 vs 3/220)
+and FineWeb bpb degraded to 2.10 (best) / 2.66 (final).
