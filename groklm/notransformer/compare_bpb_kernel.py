@@ -16,10 +16,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from tokenizers import Tokenizer
 
-CTX = 512
+CTX = 384
 BS = 32
-STEPS = 4000
-EVAL_BATCHES = 12
+STEPS = 1000
+EVAL_BATCHES = 6
 
 CODE = None
 for root, dirs, files in os.walk('/kaggle/input'):
@@ -32,76 +32,109 @@ from lm_model import LMConfig, CausalLM
 
 
 # ---------------------------------------------------------------- hybrid model
-class CausalConv(nn.Module):
-    def __init__(self, d, kernel=3, dilation=1):
+class RoPE(nn.Module):
+    def __init__(self, head_dim, max_ctx):
         super().__init__()
-        self.kernel, self.dilation = kernel, dilation
-        self.conv = nn.Conv1d(d, d, kernel, dilation=dilation, groups=d)
-        self.point = nn.Conv1d(d, d, 1)
+        inv = 1.0 / (10000 ** (torch.arange(0, head_dim, 2).float() / head_dim))
+        f = torch.outer(torch.arange(max_ctx).float(), inv)
+        self.register_buffer('cos', f.cos())
+        self.register_buffer('sin', f.sin())
+
+    def forward(self, x):  # B,H,T,Dh
+        T = x.shape[-2]
+        c, s = self.cos[:T][None, None], self.sin[:T][None, None]
+        x1, x2 = x[..., 0::2], x[..., 1::2]
+        return torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2)
+
+
+class GatedLinearRec(nn.Module):
+    """h_t = a_t * h_{t-1} + b_t with a parallel prefix scan (inclusive)."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.ln = nn.LayerNorm(d)
+        self.inp = nn.Linear(d, 2 * d)
+        self.out = nn.Linear(d, d)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
 
     def forward(self, x):
-        y = x.transpose(1, 2)
-        y = F.pad(y, ((self.kernel - 1) * self.dilation, 0))
-        return self.point(self.conv(y)).transpose(1, 2)
+        a, b = self.inp(self.ln(x)).chunk(2, -1)
+        A, B = torch.sigmoid(a), b
+        off = 1
+        T = x.shape[1]
+        while off < T:
+            A2 = A[:, :-off] * A[:, off:]
+            B2 = B[:, off:] + A[:, off:] * B[:, :-off]
+            A = torch.cat([A[:, :off], A2], 1)
+            B = torch.cat([B[:, :off], B2], 1)
+            off *= 2
+        return x + self.out(B)
 
 
-class ConvBlock(nn.Module):
-    def __init__(self, d, kernel=3, dilation=1):
+class ConvGLU(nn.Module):
+    def __init__(self, d, kernel=4):
         super().__init__()
-        self.ln1 = nn.LayerNorm(d)
-        self.conv = CausalConv(d, kernel, dilation)
-        self.gate = nn.Linear(d, d)
-        self.ln2 = nn.LayerNorm(d)
-        self.mlp = nn.Sequential(nn.Linear(d, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
+        self.kernel = kernel
+        self.ln = nn.LayerNorm(d)
+        self.conv = nn.Conv1d(d, 2 * d, kernel, groups=d)
+        self.out = nn.Linear(d, d)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
 
     def forward(self, x):
-        y = self.ln1(x)
-        y = self.conv(y) * torch.sigmoid(self.gate(y))
-        x = x + y
-        return x + self.mlp(self.ln2(x))
+        y = self.ln(x).transpose(1, 2)
+        y = F.pad(y, (self.kernel - 1, 0))
+        y = self.conv(y).transpose(1, 2)
+        v, g = y.chunk(2, -1)
+        return x + self.out(v * torch.sigmoid(g))
 
 
 class AttnBlock(nn.Module):
-    def __init__(self, d, heads=4):
+    def __init__(self, d, heads, max_ctx):
         super().__init__()
+        self.h = heads
+        self.dh = d // heads
         self.ln1 = nn.LayerNorm(d)
-        self.attn = nn.MultiheadAttention(d, heads, batch_first=True)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.out = nn.Linear(d, d, bias=False)
+        self.rope = RoPE(self.dh, max_ctx)
         self.ln2 = nn.LayerNorm(d)
         self.mlp = nn.Sequential(nn.Linear(d, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
+        nn.init.zeros_(self.mlp[2].weight)
+        nn.init.zeros_(self.mlp[2].bias)
 
-    def forward(self, x, mask):
-        y = self.ln1(x)
-        a, _ = self.attn(y, y, y, attn_mask=mask, need_weights=False)
-        x = x + a
+    def forward(self, x):
+        B, T, _ = x.shape
+        q, k, v = self.qkv(self.ln1(x)).view(B, T, 3, self.h, self.dh).permute(2, 0, 3, 1, 4)
+        q, k = self.rope(q), self.rope(k)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        x = x + self.out(y.transpose(1, 2).reshape(B, T, -1))
         return x + self.mlp(self.ln2(x))
 
 
-def causal_mask(T, device):
-    return torch.triu(torch.full((T, T), float('-inf'), device=device), diagonal=1)
-
-
 class HybridLM(nn.Module):
-    def __init__(self, vocab, d=256, layers=6, heads=4, attn_every=3):
+    def __init__(self, vocab, d=288, layers=6, heads=6, max_ctx=384):
         super().__init__()
         self.emb = nn.Embedding(vocab, d)
-        blocks, dilation = [], 1
+        blocks = []
         for i in range(layers):
-            if attn_every and (i + 1) % attn_every == 0:
-                blocks.append(AttnBlock(d, heads))
+            kind = i % 3
+            if kind == 0:
+                blocks.append(GatedLinearRec(d))
+            elif kind == 1:
+                blocks.append(ConvGLU(d))
             else:
-                blocks.append(ConvBlock(d, kernel=3, dilation=dilation))
-                dilation = min(dilation * 2, 16)
+                blocks.append(AttnBlock(d, heads, max_ctx))
         self.blocks = nn.ModuleList(blocks)
         self.ln = nn.LayerNorm(d)
         self.head = nn.Linear(d, vocab, bias=False)
         self.head.weight = self.emb.weight
 
     def forward(self, idx):
-        T = idx.shape[1]
         x = self.emb(idx)
-        mask = causal_mask(T, idx.device)
         for b in self.blocks:
-            x = b(x, mask) if isinstance(b, AttnBlock) else b(x)
+            x = b(x)
         return self.head(self.ln(x))
 
 
@@ -137,15 +170,14 @@ def sample_windows(read, lo, hi, B, C, rng):
 
 
 @torch.no_grad()
-def eval_bpb(model, read, val_lo, val_hi, windows, bpt, dev):
+def eval_bpb(model, windows, bpt, dev):
     model.eval()
     tot, cnt = 0.0, 0
     for x, y in windows:
         x, y = x.to(dev), y.to(dev)
-        with torch.autocast('cuda', dtype=torch.float16, enabled=(dev == 'cuda')):
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=(dev == 'cuda')):
             logits = model(x)
-        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), y.reshape(-1),
-                              reduction='sum')
+        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), y.reshape(-1), reduction='sum')
         tot += float(loss)
         cnt += y.numel()
     model.train()
@@ -153,26 +185,30 @@ def eval_bpb(model, read, val_lo, val_hi, windows, bpt, dev):
     return nats, nats / math.log(2) / bpt
 
 
-def train_arm(name, model, read, train_hi, val_windows, bpt, dev, steps=STEPS, lr=3e-4):
+def train_arm(name, model, sample_fn, val_windows, bpt, dev, steps=STEPS, lr=3e-4):
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05)
     rng = np.random.default_rng(0)
     t0 = time.time()
     model.train()
     for step in range(steps):
-        x, y = sample_windows(read, 0, train_hi, BS, CTX, rng)
+        warm = min(1.0, (step + 1) / 200)
+        cos = 0.5 * (1 + math.cos(math.pi * step / steps))
+        for g in opt.param_groups:
+            g['lr'] = lr * warm * (0.1 + 0.9 * cos)
+        x, y = sample_fn(rng, BS, CTX)
         x, y = x.to(dev), y.to(dev)
-        with torch.autocast('cuda', dtype=torch.float16, enabled=(dev == 'cuda')):
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=(dev == 'cuda')):
             logits = model(x)
-        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), y.reshape(-1))
+        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), y.reshape(-1))
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         if step % 500 == 0:
-            nats, bpb = eval_bpb(model, read, 0, 0, val_windows, bpt, dev)
+            nats, bpb = eval_bpb(model, val_windows, bpt, dev)
             print(f'  {name} step {step} loss {float(loss.detach()):.4f} val {nats:.4f} bpb {bpb:.4f} '
                   f'{(time.time()-t0)/60:.1f}min', flush=True)
-    nats, bpb = eval_bpb(model, read, 0, 0, val_windows, bpt, dev)
+    nats, bpb = eval_bpb(model, val_windows, bpt, dev)
     npar = sum(p.numel() for p in model.parameters())
     print(f'RESULT {name} params={npar} steps={steps} tokens={steps*BS*CTX} '
           f'minutes={(time.time()-t0)/60:.1f} val_nats={nats:.4f} bpb={bpb:.4f}', flush=True)
@@ -193,6 +229,12 @@ def main():
     text = tok.decode(sample, skip_special_tokens=True)
     bpt = len(text.encode('utf-8')) / 100000
     print(f'bytes_per_token {bpt:.4f}', flush=True)
+    buf = read(0, 30_000_000)
+    def sample_buf(rng, B, C):
+        starts = rng.integers(0, len(buf) - C - 1, size=B)
+        x = np.stack([buf[s:s + C] for s in starts]).astype(np.int64)
+        y = np.stack([buf[s + 1:s + C + 1] for s in starts]).astype(np.int64)
+        return torch.from_numpy(x), torch.from_numpy(y)
     rng = np.random.default_rng(1234)
     val_lo = val_start + 20000
     val_hi = min(total, val_lo + 2000000)
@@ -204,15 +246,15 @@ def main():
                    max_ctx=CTX, pad_id=0, unk_id=1, bos_id=2, eos_id=3)
     tr = CausalLM(cfg).to(dev)
     print('transformer params', sum(p.numel() for p in tr.parameters()), flush=True)
-    bpb_tr = train_arm('transformer', tr, read, val_start - 8, val_windows, bpt, dev)
+    bpb_tr = train_arm('transformer', tr, sample_buf, val_windows, bpt, dev)
     del tr
     if dev == 'cuda':
         torch.cuda.empty_cache()
 
     torch.manual_seed(0)
-    hy = HybridLM(vocab, d=256, layers=6, heads=4, attn_every=3).to(dev)
+    hy = HybridLM(vocab, d=288, layers=6, heads=6, max_ctx=CTX).to(dev)
     print('hybrid params', sum(p.numel() for p in hy.parameters()), flush=True)
-    bpb_hy = train_arm('hybrid-conv+attn', hy, read, val_start - 8, val_windows, bpt, dev)
+    bpb_hy = train_arm('hybrid-conv+attn', hy, sample_buf, val_windows, bpt, dev)
     print(f'COMPARE transformer {bpb_tr:.4f} bpb vs hybrid {bpb_hy:.4f} bpb', flush=True)
     print('NOTRANSFORMER DONE', flush=True)
 
