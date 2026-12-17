@@ -131,6 +131,64 @@ and 4 jumped to ~1.00 across lengths (`depth 4 L12 0.85-1.00`), frontier shrank 
 [(3,12),(4,8),(4,12)] and then emptied.  SAMPLE depth 4 length 12:
 `... pred 110149966356 gold 110149966356`.
 
+## Learned monoid scan layer (Thread 1)
+
+A prefix-product scan (Hillis-Steele, log depth) over learned 4x4 monoid tables
+(one 260-parameter table per task) trains on 3 monoids at lengths 1-8, restarts
+on local optima, and evaluates to length 24:
+
+| monoid | L1 | L4 | L8 | L12 | L16 | L24 |
+|---|--:|--:|--:|--:|--:|--:|
+| xor | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| min | 1.00 | 0.86 | 0.92 | 0.92 | 0.95 | 0.97 |
+| max | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+
+Transfer to a 4th unseen monoid (add4): reinitialise only its 260-param table
+and adapt on lengths <= 8. Attempts 0-2 fell into local optima (0.4-0.6); attempt 3
+reached **1.00 at every length 1-24 after 200 adaptation steps** (loss 0.02,
+0.003 at step 800). The associative scan core is exact by construction; the only
+learned object per task is the monoid table.
+
+## N-best search with exact verifier (Thread 5)
+
+Subset-sum proposal policy (small transformer trained on m<=8 items), exact sum
+verifier, sample N masks from the policy and accept any verified candidate:
+
+| m | greedy | N=1 | N=4 | N=16 | N=64 | N=256 |
+|---|--:|--:|--:|--:|--:|--:|
+| 4 | 0.253 | 0.207 | 0.600 | 0.873 | 0.993 | 1.000 |
+| 6 | 0.027 | 0.087 | 0.280 | 0.747 | 0.993 | 1.000 |
+| 8 | 0.013 | 0.073 | 0.213 | 0.633 | 0.947 | 0.993 |
+| 10 | 0.013 | 0.060 | 0.153 | 0.573 | 0.953 | 1.000 |
+| 12 | 0.000 | 0.013 | 0.113 | 0.340 | 0.820 | 0.973 |
+| 14 | 0.000 | 0.020 | 0.060 | 0.180 | 0.560 | 0.820 |
+
+Accuracy is a clean function of inference compute N at fixed parameters.
+
+## Situation model + register file + self-play (Threads 2/4/7/8)
+
+Multi-entity transfer word problems (6 entity registers, up to 4 events,
+operands 1-12 digits, unique event verbs, initial/query entity + 3 pointers per
+event = 15 pointer queries). Frozen 110M groklm base + 0.580M adapter + 31k exact
+CA register updates (sender -= amount, receiver += amount); queried register is
+the answer. Total 110.80M. Static (depth<=2 len<=3, 5000 steps) vs self-play
+(4 frontier rounds x 1250 steps = same budget) on depth 1-4 x length 1-12 grid:
+
+| arm | shallow avg | depth 3-4 avg | all 32 cells |
+|---|--:|--:|--:|
+| static | 0.991 | 0.325 | 0.658 |
+| self-play | 0.991 | **0.984** | **0.987** |
+
+Self-play frontier: round 0 added 8 cells including three depth-3 cells; round 1
+depth-3 became 0.95-1.00 and frontier moved to 8 depth-4 cells; round 2 frontier
+shrank to [(4,12)]; round 3 frontier empty, depth-4 L12 0.90-1.00. Exact samples
+at depth 4, length 12: pred 351874270567 == gold, pred 100138177620 == gold.
+
+## BPB records
+
+See `BPB.md`: base EMA step 28,212 = **1.0379 bpb** (nats/tok 3.2673,
+4.5416 bytes/token); OpenOrca SFT best = 2.1006 bpb on FineWeb validation.
+
 ## Architecture directions from this
 
 1. Non-autonomous CA: per-iteration clock signal (~3k params) for phased
