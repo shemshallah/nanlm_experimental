@@ -1,15 +1,18 @@
-"""Symbiotic hybrid reasoning: semantic parser + exact CA module.
+"""Symbiotic hybrid reasoning, composed: parser + two exact CA calls.
 
-Encoder (small looped transformer) reads a word problem and must
-  1. point at the first digit of each operand (pointer attention),
-  2. decide the operation (add/sub),
-then the exact arithmetic CA computes the result digits, and the answer is
-read from the module. The ablation arm keeps the same encoder but predicts the
-answer digits directly with a linear head (no reasoning module).
+Word problem:  "<name> has A <item> and D <other> . gets B <item> more .
+                gives C <item> away . how many <item> remain ?"
 
-The comparison at longer operand lengths is the point: a parser generalizes
-(pointer to a number span is length-agnostic) and the CA is exact for any
-length, whereas a pure LM has to do the arithmetic in its weights.
+The parser points at three anchor verbs ('has', 'gets', 'gives'); the digits are
+read as the adjacent spans. The exact module then runs twice:
+    r1 = A + B,   answer = r1 - C
+so the second call consumes the first call's output digits.
+
+Ablation arm: same encoder, direct answer head (no module).
+
+Train on operands of length <= 3, evaluate to length 12. The anchors do not move
+with operand length, and the CA is exact for any length, so the composition is
+length-invariant by construction.
 """
 import os
 import sys
@@ -22,10 +25,10 @@ sys.path.insert(0, '/kaggle/input/datasets/shem42/groklm-bpe-code/reasoning')
 import suite
 
 LMAX = 12
-W = LMAX + 1  # CA width and answer slots
+W = LMAX + 1
 
-WORDS = ['<pad>', '<s>', '</s>', 'has', 'and', 'gets', 'more', 'gives', 'away', 'remain',
-         'how', 'many', 'Tom', 'Mia', 'Sam', 'stickers', 'marbles', 'coins', '?', '.', ',']
+WORDS = ['<pad>', '<s>', '</s>', 'has', 'gets', 'gives', 'more', 'away', 'remain',
+         'how', 'many', 'and', 'Tom', 'Mia', 'Sam', 'stickers', 'marbles', 'coins', '?', '.', ',']
 VOCAB = {w: i for i, w in enumerate(WORDS)}
 DIGIT0 = len(VOCAB)
 for d in range(10):
@@ -41,54 +44,48 @@ def make_example(rng, maxlen, force_len=None):
     other = rng.choice([x for x in ITEMS if x != item])
     la = force_len or rng.randint(1, maxlen)
     lb = force_len or rng.randint(1, maxlen)
+    lc = force_len or rng.randint(1, maxlen)
     a = rng.randint(10 ** (la - 1) if la > 1 else 0, 10 ** la - 1)
     b = rng.randint(10 ** (lb - 1) if lb > 1 else 0, 10 ** lb - 1)
-    op = rng.randint(0, 1)
-    if op == 1 and b > a:
-        a, b = b, a
+    c = rng.randint(10 ** (lc - 1) if lc > 1 else 0, 10 ** lc - 1)
+    c = min(c, a + b)
     distr = rng.randint(1, 99)
     toks = [name, 'has']
     ph = len(toks) - 1
-    pa = len(toks)
-    toks += list(str(a))
-    toks += [item, 'and'] + list(str(distr)) + [other, 'and']
-    pv = len(toks)
-    toks += ['gets'] if op == 0 else ['gives']
-    pb = len(toks)
-    if op == 0:
-        toks += list(str(b)) + [item, 'more', '.', 'how', 'many', item, '?']
-    else:
-        toks += list(str(b)) + [item, 'away', '.', 'how', 'many', item, 'remain', '?']
-    val = a + b if op == 0 else a - b
-    return toks, pa, pb, ph, pv, op, val, a, b
+    toks += list(str(a)) + [item, 'and'] + list(str(distr)) + [other, '.']
+    toks += ['gets']
+    pg = len(toks) - 1
+    toks += list(str(b)) + [item, 'more', '.']
+    toks += ['gives']
+    pv = len(toks) - 1
+    toks += list(str(c)) + [item, 'away', '.', 'how', 'many', item, 'remain', '?']
+    return toks, ph, pg, pv, a + b - c, a, b, c
 
 
 def make_batch(rng, bs, maxlen, dev, force_len=None):
-    rows, pas, pbs, phs, pvs, ops, tgts, av, bv = [], [], [], [], [], [], [], [], []
+    rows, phs, pgs, pvs, tgts, av, bv, cv = [], [], [], [], [], [], [], []
     for _ in range(bs):
-        toks, pa, pb, ph, pv, op, val, a, b = make_example(rng, maxlen, force_len)
+        toks, ph, pg, pv, val, a, b, c = make_example(rng, maxlen, force_len)
         ids = [VOCAB[t] for t in toks]
-        ds = [int(c) for c in str(val)][::-1]
+        ds = [int(ch) for ch in str(val)][::-1]
         ds += [0] * (W - len(ds))
         rows.append(ids)
-        pas.append(pa)
-        pbs.append(pb)
         phs.append(ph)
+        pgs.append(pg)
         pvs.append(pv)
-        ops.append(op)
         tgts.append(ds[:W])
         av.append(a)
         bv.append(b)
+        cv.append(c)
     T = max(len(r) for r in rows)
     idx = torch.zeros(bs, T, dtype=torch.long)
     isd = torch.zeros(bs, T, dtype=torch.bool)
     for i, r in enumerate(rows):
         idx[i, :len(r)] = torch.tensor(r)
         isd[i, :len(r)] = torch.tensor([t >= DIGIT0 for t in r])
-    return (idx.to(dev), isd.to(dev), torch.tensor(pas, device=dev), torch.tensor(pbs, device=dev),
-            torch.tensor(phs, device=dev), torch.tensor(pvs, device=dev),
-            torch.tensor(ops, device=dev), torch.tensor(tgts, device=dev),
-            torch.tensor(av, device=dev), torch.tensor(bv, device=dev))
+    return (idx.to(dev), isd.to(dev), torch.tensor(phs, device=dev), torch.tensor(pgs, device=dev),
+            torch.tensor(pvs, device=dev), torch.tensor(tgts, device=dev),
+            torch.tensor(av, device=dev), torch.tensor(bv, device=dev), torch.tensor(cv, device=dev))
 
 
 # ---------------------------------------------------------------- exact CA module
@@ -169,7 +166,7 @@ def extract_lsd(idx, p, isd, L):
     offs = torch.arange(L, device=idx.device)[None]
     pos = (p[:, None] + offs).clamp(max=idx.shape[1] - 1)
     m = isd.gather(1, pos)
-    cum = m.cumprod(1)  # 1 while still inside the contiguous digit span
+    cum = m.cumprod(1)
     length = cum.sum(1).clamp(min=1)
     src = (p[:, None] + (length[:, None] - 1 - offs)).clamp(min=0)
     tok = idx.gather(1, src)
@@ -182,11 +179,9 @@ class Hybrid(nn.Module):
         super().__init__()
         self.use_ca = use_ca
         self.enc = suite.LoopedLM(d=d, layers=layers, heads=heads)
-        self.q_a = nn.Parameter(torch.randn(d) * 0.02)
-        self.q_b = nn.Parameter(torch.randn(d) * 0.02)
         self.q_h = nn.Parameter(torch.randn(d) * 0.02)
+        self.q_g = nn.Parameter(torch.randn(d) * 0.02)
         self.q_v = nn.Parameter(torch.randn(d) * 0.02)
-        self.op_head = nn.Linear(d, 2)
         if use_ca:
             self.ca = ArithmeticCA()
         else:
@@ -203,26 +198,23 @@ class Hybrid(nn.Module):
 
     def forward(self, idx, isd):
         h = self.encode(idx)
-        sa = h @ self.q_a
-        sb = h @ self.q_b
         sh = h @ self.q_h
+        sg = h @ self.q_g
         sv = h @ self.q_v
         pooled = h.mean(1)
-        op_logits = self.op_head(pooled)
-        op = op_logits.argmax(-1)
         T = idx.shape[1]
         zero = torch.zeros(idx.shape[0], 1, dtype=torch.long, device=idx.device)
-        da = torch.cat([extract_lsd(idx, sa.argmax(-1), isd, LMAX), zero], 1)
-        db = torch.cat([extract_lsd(idx, sb.argmax(-1), isd, LMAX), zero], 1)
-        dh = torch.cat([extract_lsd(idx, (sh.argmax(-1) + 1).clamp(max=T - 1), isd, LMAX), zero], 1)
-        dv = torch.cat([extract_lsd(idx, (sv.argmax(-1) + 1).clamp(max=T - 1), isd, LMAX), zero], 1)
+        da = torch.cat([extract_lsd(idx, (sh.argmax(-1) + 1).clamp(max=T - 1), isd, LMAX), zero], 1)
+        db = torch.cat([extract_lsd(idx, (sg.argmax(-1) + 1).clamp(max=T - 1), isd, LMAX), zero], 1)
+        dc = torch.cat([extract_lsd(idx, (sv.argmax(-1) + 1).clamp(max=T - 1), isd, LMAX), zero], 1)
         if self.use_ca:
-            ans_raw = self.ca(da, db, op, LMAX + 4)
-            ans_anchor = self.ca(dh, dv, op, LMAX + 4)
+            op_add = torch.zeros(idx.shape[0], dtype=torch.long, device=idx.device)
+            op_sub = torch.ones(idx.shape[0], dtype=torch.long, device=idx.device)
+            r1 = self.ca(da, db, op_add, LMAX + 4)
+            ans = self.ca(r1.argmax(-1), dc, op_sub, LMAX + 4)
         else:
-            ans_raw = self.ans_head(pooled).reshape(-1, W, 10)
-            ans_anchor = ans_raw
-        return ans_raw, ans_anchor, sa, sb, sh, sv, op_logits
+            ans = self.ans_head(pooled).reshape(-1, W, 10)
+        return ans, sh, sg, sv
 
 
 def train(model, dev, steps=10000, bs=32, maxlen=3, log_every=1000):
@@ -230,15 +222,12 @@ def train(model, dev, steps=10000, bs=32, maxlen=3, log_every=1000):
     rng = random.Random(0)
     model.train()
     for step in range(steps):
-        idx, isd, pa, pb, ph, pv, op, tgt, _, _ = make_batch(rng, bs, maxlen, dev)
-        ans_raw, ans_anchor, sa, sb, sh, sv, op_logits = model(idx, isd)
-        loss = (F.cross_entropy(ans_raw.reshape(-1, 10), tgt.reshape(-1))
-                + F.cross_entropy(ans_anchor.reshape(-1, 10), tgt.reshape(-1))
-                + F.cross_entropy(sa, pa)
-                + F.cross_entropy(sb, pb)
+        idx, isd, ph, pg, pv, tgt, _, _, _ = make_batch(rng, bs, maxlen, dev)
+        ans, sh, sg, sv = model(idx, isd)
+        loss = (F.cross_entropy(ans.reshape(-1, 10), tgt.reshape(-1))
                 + F.cross_entropy(sh, ph)
-                + F.cross_entropy(sv, pv)
-                + F.cross_entropy(op_logits, op))
+                + F.cross_entropy(sg, pg)
+                + F.cross_entropy(sv, pv))
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -253,25 +242,19 @@ def evaluate(model, dev, maxl=LMAX, per=50, tag=''):
     parts = []
     for l in range(1, maxl + 1):
         rng = random.Random(1000 * l)
-        idx, isd, pa, pb, ph, pv, op, tgt, av, bv = make_batch(rng, per, 3, dev, force_len=l)
-        ans_raw, ans_anchor, sa, sb, sh, sv, op_logits = model(idx, isd)
-        gv = av + bv
-        gv = torch.where(op == 1, av - bv, gv)
-        vals = []
-        for ans in (ans_raw, ans_anchor):
-            pred = ans.argmax(-1)
-            num = (pred * (10 ** torch.arange(pred.shape[1], device=dev))).sum(1)
-            vals.append((num == gv).float().mean().item())
-        ptr_raw = ((sa.argmax(-1) == pa) & (sb.argmax(-1) == pb)).float().mean().item()
-        ptr_anchor = ((sh.argmax(-1) == ph) & (sv.argmax(-1) == pv)).float().mean().item()
-        opa = (op_logits.argmax(-1) == op).float().mean().item()
-        parts.append(f'{l}: raw {vals[0]:.2f}/{ptr_raw:.2f} anchor {vals[1]:.2f}/{ptr_anchor:.2f} op {opa:.2f}')
+        idx, isd, ph, pg, pv, tgt, av, bv, cv = make_batch(rng, per, 3, dev, force_len=l)
+        ans, sh, sg, sv = model(idx, isd)
+        pred = ans.argmax(-1)
+        num = (pred * (10 ** torch.arange(pred.shape[1], device=dev))).sum(1)
+        gv = av + bv - cv
+        acc = (num == gv).float().mean().item()
+        ptr = ((sh.argmax(-1) == ph) & (sg.argmax(-1) == pg) & (sv.argmax(-1) == pv)).float().mean().item()
+        parts.append(f'{l}:{acc:.2f}/{ptr:.2f}')
         if l in (3, 8, 12):
             inv = {i: w for w, i in VOCAB.items()}
             for bi in range(2):
                 toks = [inv[t] for t in idx[bi].tolist() if t != 0]
-                pred = ans_anchor[bi].argmax(-1)
-                pval = (pred * (10 ** torch.arange(pred.shape[1], device=dev))).sum().item()
+                pval = (pred[bi] * (10 ** torch.arange(pred.shape[1], device=dev))).sum().item()
                 print('SAMPLE', ' '.join(toks), '|| pred', pval, '|| gold', int(gv[bi]), flush=True)
     print(f'EVAL{tag} ans/ptr ' + ' '.join(parts), flush=True)
 
@@ -296,7 +279,7 @@ def main():
         del m
         if dev == 'cuda':
             torch.cuda.empty_cache()
-    print('HYBRID DONE', flush=True)
+    print('HYBRID2 DONE', flush=True)
 
 
 if __name__ == '__main__':

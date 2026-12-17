@@ -71,6 +71,7 @@ Train operand length <= 3, evaluate 1-8 (answer accuracy):
 | raw position pointer | 1.00 | 0.12 | 0.00 |
 | anchored span ('has' / verb -> adjacent digits) | **1.00** | **1.00** | **1.00** |
 | anchored span, 12-digit window | 1.00 at len 1-9 | 0.96 at 10 | 1.00 at 11, 0.94 at 12 |
+| anchored span, composed (two CA calls) | 1.00 at len 1-3 | 0.98 at 4-7 | 0.96-1.00 at 8-12 |
 | LM-only, no module | 0.20/0.04/0.00 | 0.00 | 0.00 |
 
 Sample at length 12 (trained at <= 3): question with 12-digit operands ->
