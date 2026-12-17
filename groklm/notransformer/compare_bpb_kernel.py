@@ -47,6 +47,21 @@ class RoPE(nn.Module):
         return torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2)
 
 
+class MLP(nn.Module):
+    """Residual channel mixer with zero-initialized output."""
+
+    def __init__(self, d, mult=2):
+        super().__init__()
+        self.ln = nn.LayerNorm(d)
+        self.fc1 = nn.Linear(d, mult * d)
+        self.fc2 = nn.Linear(mult * d, d)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, x):
+        return x + self.fc2(F.gelu(self.fc1(self.ln(x))))
+
+
 class GatedLinearRec(nn.Module):
     """h_t = a_t * h_{t-1} + b_t with a parallel prefix scan (inclusive)."""
 
@@ -57,6 +72,7 @@ class GatedLinearRec(nn.Module):
         self.out = nn.Linear(d, d)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
+        self.mlp = MLP(d)
 
     def forward(self, x):
         a, b = self.inp(self.ln(x)).chunk(2, -1)
@@ -69,7 +85,7 @@ class GatedLinearRec(nn.Module):
             A = torch.cat([A[:, :off], A2], 1)
             B = torch.cat([B[:, :off], B2], 1)
             off *= 2
-        return x + self.out(B)
+        return self.mlp(x + self.out(B))
 
 
 class ConvGLU(nn.Module):
@@ -81,13 +97,14 @@ class ConvGLU(nn.Module):
         self.out = nn.Linear(d, d)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
+        self.mlp = MLP(d)
 
     def forward(self, x):
         y = self.ln(x).transpose(1, 2)
         y = F.pad(y, (self.kernel - 1, 0))
         y = self.conv(y).transpose(1, 2)
         v, g = y.chunk(2, -1)
-        return x + self.out(v * torch.sigmoid(g))
+        return self.mlp(x + self.out(v * torch.sigmoid(g)))
 
 
 class AttnBlock(nn.Module):
@@ -99,10 +116,7 @@ class AttnBlock(nn.Module):
         self.qkv = nn.Linear(d, 3 * d, bias=False)
         self.out = nn.Linear(d, d, bias=False)
         self.rope = RoPE(self.dh, max_ctx)
-        self.ln2 = nn.LayerNorm(d)
-        self.mlp = nn.Sequential(nn.Linear(d, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
-        nn.init.zeros_(self.mlp[2].weight)
-        nn.init.zeros_(self.mlp[2].bias)
+        self.mlp = MLP(d)
 
     def forward(self, x):
         B, T, _ = x.shape
@@ -110,13 +124,14 @@ class AttnBlock(nn.Module):
         q, k = self.rope(q), self.rope(k)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         x = x + self.out(y.transpose(1, 2).reshape(B, T, -1))
-        return x + self.mlp(self.ln2(x))
+        return self.mlp(x)
 
 
 class HybridLM(nn.Module):
     def __init__(self, vocab, d=288, layers=6, heads=6, max_ctx=384):
         super().__init__()
         self.emb = nn.Embedding(vocab, d)
+        nn.init.normal_(self.emb.weight, std=0.02)
         blocks = []
         for i in range(layers):
             kind = i % 3
