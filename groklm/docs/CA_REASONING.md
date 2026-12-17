@@ -70,7 +70,11 @@ Train operand length <= 3, evaluate 1-8 (answer accuracy):
 |---|---|---|---|
 | raw position pointer | 1.00 | 0.12 | 0.00 |
 | anchored span ('has' / verb -> adjacent digits) | **1.00** | **1.00** | **1.00** |
+| anchored span, 12-digit window | 1.00 at len 1-9 | 0.96 at 10 | 1.00 at 11, 0.94 at 12 |
 | LM-only, no module | 0.20/0.04/0.00 | 0.00 | 0.00 |
+
+Sample at length 12 (trained at <= 3): question with 12-digit operands ->
+`pred 306596479516 || gold 306596479516`; the LM-only arm predicts `191`.
 
 The interface representation, not parser capacity or module accuracy, decides length
 generalization: the raw pointer must shift with operand length, the anchored span does not.
