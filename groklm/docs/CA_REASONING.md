@@ -96,6 +96,41 @@ The anchored interface generalizes perfectly on real 110M representations (RoPE,
 no absolute positions), and the exact module converts that into near-perfect
 12-digit answers with 0.58M trainable parameters.
 
+## Self-play curriculum (exact verifier as labeler)
+
+Compare CA (30.5k params), train lengths 1-12, static control 15k steps vs self-play
+6 rounds x 2.5k steps.  The model's own per-length accuracy defines the frontier
+(5-95% band); verified examples at frontier lengths are added each round.
+
+| arm | L10 | L11 | L12 |
+|---|---|---|---|
+| static control | 0.72 | 0.58 | 0.52 |
+| self-play | 1.00 | 0.98 | 1.00 |
+
+(Self-play trajectory: round 0 frontier [8,9,10,11,12]; round 1 frontier [12];
+round 2+ frontier empty, accuracy 1.00 at all lengths 1-12.)
+
+## Cohesive substrate: frozen groklm 110M + 0.58M adapter + exact CA
+
+Multi-step word problems: `has A ... <verb> B ...` with unique single-token verbs
+per event slot (4 add / 4 sub), depth 1-4, operand lengths 1-12.  Adapter predicts
+anchor pointers, add/sub op per event, and chain depth; exact CA composes the chain.
+Trainable 0.579M + 31k CA = 110.76M total.  Static arm trains depth<=2, len<=3 for
+6000 steps; self-play arm runs 5 frontier rounds x 1200 steps (same 6000 budget),
+expanding train cells from the model's own accuracy grid; LM-only arm uses a direct
+digit head (no module).
+
+| arm | depth 1-2 avg | depth 3-4 avg | all 32 grid cells |
+|---|---|---|---|
+| static | 0.994 | 0.009 | 0.502 |
+| self-play | 0.994 | 0.978 | 0.986 |
+| LM-only | 0.069 | 0.016 | 0.042 |
+
+Round-0 frontier added (3,2), (2,12), (3,1), (4,1); after 1200 more steps depth 3
+and 4 jumped to ~1.00 across lengths (`depth 4 L12 0.85-1.00`), frontier shrank to
+[(3,12),(4,8),(4,12)] and then emptied.  SAMPLE depth 4 length 12:
+`... pred 110149966356 gold 110149966356`.
+
 ## Architecture directions from this
 
 1. Non-autonomous CA: per-iteration clock signal (~3k params) for phased
