@@ -105,7 +105,7 @@ def candidate_bits(system, expert, segment):
             + system.wiki_delta(hidden.float())
         )
         prior_bits = byte_logits_to_conditional_bits(incumbent_byte_logits, target)
-        residual_bits = expert(hidden.float(), target)
+        residual_bits = expert(hidden.float(), target, prior_bits)
         out[8:] = (prior_bits + residual_bits).squeeze(0).cpu().numpy().reshape(-1)
     return out
 
