@@ -10,10 +10,11 @@ from sscf_unified import SSCFUnifiedSystem
 
 class SSCFUnifiedRecursive(SSCFUnifiedSystem):
     VERSION="recursive-v1"
-    def __init__(self,*args,iterations=2,lr=0.002,feedback=0.35,clip=0.35,**kwargs):
+    def __init__(self,*args,iterations=2,lr=0.002,feedback=0.35,clip=0.35,adaptive_stop=True,stop_tol=0.002,**kwargs):
         super().__init__(*args,**kwargs); self.iterations=int(iterations)
         if self.iterations not in (1,2,4): raise ValueError("iterations must be 1, 2, or 4")
-        self.lr=float(lr); self.feedback=float(feedback); self.clip=float(clip); self.reset_recursive()
+        self.lr=float(lr); self.feedback=float(feedback); self.clip=float(clip)
+        self.adaptive_stop=bool(adaptive_stop); self.stop_tol=float(stop_tol); self.reset_recursive()
     def reset_recursive(self):
         self._w=None; self._g=None
     def predict_bits(self,X,y,zbase,rawn=None,mask=None,ex=None,rss=None,
@@ -30,8 +31,9 @@ class SSCFUnifiedRecursive(SSCFUnifiedSystem):
             q=0.0
             drive=float(np.clip(Xf[t]@self._w,-2,2))
             for _ in range(self.iterations):
-                q=q+float(np.tanh(drive+self.feedback*q))*self.clip
-                q=float(np.clip(q,-self.clip,self.clip))
+                q_next=float(np.clip(q+float(np.tanh(drive+self.feedback*q))*self.clip,-self.clip,self.clip))
+                step=abs(q_next-q); q=q_next
+                if self.adaptive_stop and step<self.stop_tol: break
             out[t]=base[t]+q
             p=1/(1+math.exp(-float(np.clip(out[t],-30,30))))
             err=float(yy[t])-p
