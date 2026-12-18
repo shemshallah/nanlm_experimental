@@ -69,13 +69,15 @@ The prior-conditioned/trust-gated decoder is a new checkpoint format
 (`sscf-bitfirst-prior-gated-v2`); v1 checkpoints are intentionally rejected
 rather than silently loaded into a different architecture.
 
-Training also applies prior-shift augmentation to a minority of sequences:
+Training uses a paired clean/corrupted-prior objective. Every batch receives a clean supervised pass; a configurable minority of sequences also receives a perturbed-prior pass. The perturbed pass is scored against the exact perturbed prior supplied to the decoder (not the original clean prior), and a consistency penalty aligns the final clean and perturbed predictive distributions for the same next-byte event. This prevents the augmentation from degenerating into nuisance-input exposure without teaching prior recovery. The paired objective is implemented as clean BPB loss + 0.25 corrupted BPB loss + 0.05 smooth-L1 predictive consistency + a small residual penalty. Holdout selection remains clean-prior only.
+
+The corruption process perturbs a minority of sequences:
 the incumbent conditional logits are randomly temperature-scaled and
 Gaussian-perturbed while the true target bits remain unchanged. The model must
 learn to use its byte-derived context when the incumbent prior is miscalibrated,
 while fixed clean holdout selection and all reported evaluation use the
 unmodified incumbent prior. Defaults are 15% of sequences, logit noise 1.5,
-and a prior-temperature range of 0.5–1.5. These are configurable with
+and a prior-temperature range of 0.5–1.5. Corrupted priors are clamped to the decoder's supported [-8, 8] range. These are configurable with
 `--prior-corruption-prob` and `--prior-corruption-noise`.
 For true autoregressive sampling from a 256-way byte prior, use
 `BitFirstPredictiveExpert.generate_byte_from_byte_logits`; the older
