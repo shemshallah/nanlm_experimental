@@ -68,6 +68,15 @@ reports per-bit-position BPB for both the bit expert and the routed system.
 The prior-conditioned/trust-gated decoder is a new checkpoint format
 (`sscf-bitfirst-prior-gated-v2`); v1 checkpoints are intentionally rejected
 rather than silently loaded into a different architecture.
+
+Training also applies prior-shift augmentation to a minority of sequences:
+the incumbent conditional logits are randomly temperature-scaled and
+Gaussian-perturbed while the true target bits remain unchanged. The model must
+learn to use its byte-derived context when the incumbent prior is miscalibrated,
+while fixed clean holdout selection and all reported evaluation use the
+unmodified incumbent prior. Defaults are 15% of sequences, logit noise 1.5,
+and a prior-temperature range of 0.5–1.5. These are configurable with
+`--prior-corruption-prob` and `--prior-corruption-noise`.
 For true autoregressive sampling from a 256-way byte prior, use
 `BitFirstPredictiveExpert.generate_byte_from_byte_logits`; the older
 `generate_byte_from_context` API expects a fixed conditional-prior chain.
