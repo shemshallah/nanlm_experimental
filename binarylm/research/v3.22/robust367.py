@@ -13,6 +13,7 @@ import torch
 from numba import njit
 from extended363 import ExtendedEvidence
 from symbiotic368 import transport_integrity_bias
+from symbiotic370 import integrity_features
 
 
 @njit(cache=True)
@@ -191,6 +192,9 @@ class RobustEvidence(torch.nn.Module):
         self.generated = False
         self.last_laws = {}
         self.last_router = None
+        self.integrity_prior = None
+        self.last_integrity_bad_probability = None
+        self.integrity_enabled = True
 
     @torch.no_grad()
     def forward(self, x, s=None):
@@ -225,6 +229,20 @@ class RobustEvidence(torch.nn.Module):
             dynamic_bias = transport_integrity_bias(
                 transport_features, keys, strength=0.35
             )
+            # Learned v3.72-integrity prior: trained on clean and synthetic
+            # corrupted calibration spans, evaluated strictly pre-target.
+            integrity_prior = getattr(self, "integrity_prior", None)
+            required = ("native", "contextual3", "transport365")
+            if self.integrity_enabled and integrity_prior is not None and all(name in laws for name in required):
+                integrity_laws = torch.stack([laws[name] for name in required], dim=-2)
+                evidence = integrity_features(integrity_laws, transport_features)
+                learned_bias = integrity_prior(evidence)
+                if "transport365" in keys:
+                    idx = keys.index("transport365")
+                    dynamic_bias[..., idx] = dynamic_bias[..., idx] + learned_bias
+                self.last_integrity_bad_probability = integrity_prior.last_bad_probability
+            else:
+                self.last_integrity_bad_probability = None
         fused, next_router, diag = route(
             stacked, x, router_state, trusted=not self.generated,
             prior_logits=prior, dynamic_bias=dynamic_bias)
