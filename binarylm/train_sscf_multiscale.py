@@ -164,7 +164,7 @@ def main():
                 best_step = step
             payload = {
                 "format": MultiScalePredictiveExpert.FORMAT,
-                "model_config": {"input_dim": 608, "width": 192, "hidden": 192},
+                "model_config": {"input_dim": 608, "width": 384, "hidden": 384},
                 "model": {k: v.detach().cpu() for k, v in expert.state_dict().items()},
                 "best_model": best_model,
                 "best_step": best_step,
