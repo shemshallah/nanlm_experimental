@@ -145,7 +145,7 @@ class BitFirstPredictiveExpert(nn.Module):
                                    generator=None):
         """Sample MSB-first from an encoded context plus incumbent bit prior.
 
-        context is the final [B,H] state returned by encode_context(hidden).
+        context is the final row, encode_context(hidden)[0][:, -1, :].
         prior_bit_logits is the incumbent's exact [B,8] conditional-bit prior.
         """
         if context.ndim != 2 or context.shape[-1] != self.temporal_hidden:
