@@ -61,6 +61,7 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
     key=np.uint64(0)
     for j in range(min(8,used)):
         key|=np.uint64(hist[used-1-j])<<np.uint64(56-8*j)
+    long12_support=0.
     for n in range(3,min(8,used)+1):
         lo,hi=interval(keys,key,n);count=hi-lo
         if count:
@@ -69,12 +70,22 @@ def retrieve(raw,keys,pos,dense,one,zero,hist,used):
                 at=int(pos[lo+(j*count)//k])+8
                 weight=1.
                 if n==8:
+                    # The 8-byte bucket is reweighted by exact continuation
+                    # agreement over the preceding context. Four extra bytes
+                    # constitute a 12-byte match; longer agreement earns a
+                    # bounded bonus rather than allowing one match to dominate.
                     extra=0
                     while extra<min(56,used-8,at-8) and hist[used-9-extra]==raw[at-9-extra]:extra+=1
-                    weight=1.+min(32.,float(extra)*2.)
+                    if extra>=4:
+                        long12_support+=1.
+                        weight=1.+min(32.,float(extra)*2.)
+                        weight*=1.+min(3.,float(extra-4)*0.25)
+                    else:
+                        weight=0.25
                 c[raw[at]]+=weight
             p=(c+6*p)/(c.sum()+6)
         if n<=5:support[1]=count
+        elif n==8:support[2]=long12_support
         else:support[2]=count
         if n==5:laws[1]=p
     if used<5:laws[1]=p
