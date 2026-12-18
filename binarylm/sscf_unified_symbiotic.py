@@ -62,6 +62,14 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
         self._linear_trust = 0.25
         self._last_memory_delta = 0.0
         self._last_linear_delta = 0.0
+        self._diag_count = 0
+        self._diag_improved = 0
+        self._diag_linear_helped = 0
+        self._diag_memory_helped = 0
+        self._diag_boundaries = 0
+        self._diag_abs_correction = 0.0
+        self._diag_abs_linear = 0.0
+        self._diag_abs_memory = 0.0
 
     @staticmethod
     def _sigmoid(x):
@@ -160,6 +168,7 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
                 self._memory_trust *= self.state_decay
                 self._linear_trust *= self.state_decay
                 self._duration = 0
+                self._diag_boundaries += 1
 
             if self._w is None:
                 self._w = np.zeros(len(feat), np.float32)
@@ -207,6 +216,13 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
             loss_without_memory, _ = self._prob_loss(z + evidence_gate * uncertainty * linear_delta, target)
             linear_improvement = float(np.clip(loss_without_linear - loss1, -2.0, 2.0))
             memory_improvement = float(np.clip(loss_without_memory - loss1, -2.0, 2.0))
+            self._diag_count += 1
+            self._diag_improved += int(improvement > 0.0)
+            self._diag_linear_helped += int(linear_improvement > 0.0 and abs(linear_delta) > 1e-8)
+            self._diag_memory_helped += int(memory_improvement > 0.0 and abs(memory_delta) > 1e-8)
+            self._diag_abs_correction += abs(correction)
+            self._diag_abs_linear += abs(linear_delta)
+            self._diag_abs_memory += abs(memory_delta)
 
             # The shared innovation signal is decomposed into conditional marginal
             # contributions; each mechanism learns whether its addition helped.
@@ -260,6 +276,20 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
             self._duration += 1
             self._tick += 1
 
+        n = max(1, self._diag_count)
+        self.last_diagnostics = {
+            "bits": self._diag_count,
+            "correction_improved_fraction": self._diag_improved / n,
+            "linear_helped_fraction_when_active": self._diag_linear_helped / max(1, int(np.count_nonzero(np.abs(self._w) > 0))),
+            "memory_helped_fraction": self._diag_memory_helped / n,
+            "mean_abs_correction": self._diag_abs_correction / n,
+            "mean_abs_linear_proposal": self._diag_abs_linear / n,
+            "mean_abs_memory_proposal": self._diag_abs_memory / n,
+            "temporal_boundaries": self._diag_boundaries,
+            "memory_entries": int(len(self._keys)),
+            "linear_trust": float(self._linear_trust),
+            "memory_trust": float(self._memory_trust),
+        }
         return out
 
     def score_segment(self, *args, **kwargs):
