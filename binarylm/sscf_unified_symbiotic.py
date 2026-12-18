@@ -56,8 +56,10 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
         self._last_error = 0.0
         self._last_drift = 0.0
         self._prev_context = None
-        self._memory_trust = 0.0
-        self._linear_trust = 0.0
+        # Small nonzero priors avoid a deadlocked controller: zero trust would
+        # suppress proposals forever, leaving no counterfactual evidence to learn from.
+        self._memory_trust = 0.25
+        self._linear_trust = 0.25
         self._last_memory_delta = 0.0
         self._last_linear_delta = 0.0
 
@@ -214,6 +216,14 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
                 self._w += self.learning_rate * err * feat / (np.sqrt(self._g) + 1e-4)
                 np.clip(self._w, -1.5, 1.5, out=self._w)
 
+                # Credit the exact pre-update retrieval neighborhood before any
+                # capacity eviction or new write can shift memory indices.
+                if retrieval_weights is not None and len(self._memory_utility):
+                    n = min(len(retrieval_weights), len(self._memory_utility))
+                    self._memory_utility[:n] = np.clip(
+                        self._memory_utility[:n] * (1.0 + self.utility_rate * improvement *
+                                                    retrieval_weights[:n]), 0.02, 4.0)
+
                 # PEMA stores residuals of the emitted prediction, with regime context.
                 surprise = -math.log2(max(p1 if target > 0.5 else 1.0 - p1, 1e-9))
                 if surprise > 0.75 and abs(err) > 0.025:
@@ -227,12 +237,6 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
                     self._memory_age = np.concatenate((
                         self._memory_age, np.asarray([self._tick], np.int64)
                     ))[-self.memory_capacity:]
-
-                if retrieval_weights is not None and len(self._memory_utility):
-                    n = min(len(retrieval_weights), len(self._memory_utility))
-                    self._memory_utility[:n] = np.clip(
-                        self._memory_utility[:n] * (1.0 + self.utility_rate * improvement *
-                                                    retrieval_weights[:n]), 0.02, 4.0)
 
             # Shared lagged temporal statistics for the next bit.
             loss_bits = -math.log2(max(p1 if target > 0.5 else 1.0 - p1, 1e-9))
