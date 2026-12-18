@@ -8,7 +8,7 @@ The incumbent's bounded bit-level router has little remaining headroom for
 post-hoc residual corrections. This candidate instead learns a new predictive
 representation directly from the frozen trunk's 608-dimensional hidden stream.
 
-The adapter has three causal depthwise temporal scales (dilations 1, 2, 4),
+The adapter preserves the incumbent wiki expert as its anchor and learns only the additional byte-logit contribution. It has three causal depthwise temporal scales (dilations 1, 2, 4),
 feature-conditioned gates, learned scale fusion, a recurrent integrator, and a
 256-way next-byte head. It is trained with next-byte cross-entropy on
 Wiki-train only. The frozen 50M trunk and canonical SSCF checkpoint are not
