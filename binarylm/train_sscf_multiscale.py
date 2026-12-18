@@ -176,19 +176,6 @@ def main():
                 + system.wiki_delta(hidden.float())
             )
         base_bits = byte_logits_to_conditional_bits(incumbent_logits, y)
-        # Prior-shift augmentation: on a minority of sequences, perturb the
-        # incumbent conditional prior while keeping the true next bits fixed.
-        # The gated decoder must learn when its byte-context evidence can
-        # repair a degraded prior, rather than memorizing one calibration.
-        if a.prior_corruption_prob > 0.0:
-            corrupt = (torch.rand((base_bits.shape[0], 1, 1), device=base_bits.device)
-                       < a.prior_corruption_prob)
-            temperature = torch.empty((base_bits.shape[0], 1, 1), device=base_bits.device)
-            temperature.uniform_(0.5, 1.5)
-            noise = torch.randn_like(base_bits) * a.prior_corruption_noise
-            training_prior = torch.where(corrupt, base_bits * temperature + noise, base_bits)
-        else:
-            training_prior = base_bits
         # Clean path: the expert always learns the uncorrupted incumbent task.
         # Corrupted path: score against the *same corrupted prior it received*.
         # A paired consistency term teaches recovery instead of teaching the
