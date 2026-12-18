@@ -127,7 +127,7 @@ def test_exclusion_drops_every_intersecting_record_span():
 
 
 def test_evaluator_does_not_mutate_input_probability_array():
-    from binarylm.causal_residual_retrieval import evaluate_segment
+    evaluate_segment = retrieval.evaluate_segment
 
     train = np.array([10, 20, 30, 10, 20, 30], dtype=np.uint8)
     keys, counts = build_index(train, context_bytes=2, stride=1)
