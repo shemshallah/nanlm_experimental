@@ -199,7 +199,8 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
             loss0, p0 = self._prob_loss(z, target)
             loss1, p1 = self._prob_loss(emitted, target)
             improvement = float(np.clip(loss0 - loss1, -2.0, 2.0))
-            reward = math.tanh(improvement)
+            # Overall reward is retained as a diagnostic aggregate; individual
+            # gates below use their own counterfactual marginal contributions.
             # Counterfactual marginal credit prevents one helpful mechanism from
             # laundering another harmful mechanism's proposal.
             loss_without_linear, _ = self._prob_loss(z + evidence_gate * uncertainty * memory_delta, target)
@@ -212,10 +213,10 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
             linear_reward = math.tanh(linear_improvement)
             memory_reward = math.tanh(memory_improvement)
             self._linear_trust = float(np.clip(
-                0.985 * self._linear_trust + self.utility_rate * linear_reward *
+                0.9998 * self._linear_trust + self.utility_rate * linear_reward *
                 (1.0 if abs(linear_delta) > 1e-8 else 0.25), 0.02, 1.0))
             self._memory_trust = float(np.clip(
-                0.985 * self._memory_trust + self.utility_rate * memory_reward *
+                0.9998 * self._memory_trust + self.utility_rate * memory_reward *
                 (1.0 if abs(memory_delta) > 1e-8 else 0.25), 0.02, 1.0))
 
             if mask[t] >= self.min_evidence:
