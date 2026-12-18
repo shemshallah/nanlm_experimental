@@ -23,7 +23,7 @@ import numpy as np
 FORMAT = "nan-causal-byte-retrieval-v1"
 
 
-def _pack_contexts(data: np.ndarray, context_bytes: int, stride: int) -> np.ndarray:
+def _pack_contexts(data: np.ndarray, context_bytes: int, stride: int,\n                  exclude_ranges: tuple[tuple[int, int], ...] = ()) -> np.ndarray:
     x = np.asarray(data, dtype=np.uint8).reshape(-1)
     if not 1 <= context_bytes <= 6:
         raise ValueError("context_bytes must be in [1, 6]")
@@ -42,9 +42,9 @@ def _pack_contexts(data: np.ndarray, context_bytes: int, stride: int) -> np.ndar
     return packed
 
 
-def build_index(data: np.ndarray, context_bytes: int = 4, stride: int = 4) -> tuple[np.ndarray, np.ndarray]:
+def build_index(data: np.ndarray, context_bytes: int = 4, stride: int = 4,\n                exclude_ranges: tuple[tuple[int, int], ...] = ()) -> tuple[np.ndarray, np.ndarray]:
     """Build sorted exact (context,next_byte) counts from training bytes."""
-    packed = _pack_contexts(data, context_bytes, stride)
+    packed = _pack_contexts(data, context_bytes, stride, exclude_ranges)
     if packed.size == 0:
         raise ValueError("training data is too short for the requested context")
     keys, counts = np.unique(packed, return_counts=True)
@@ -53,7 +53,7 @@ def build_index(data: np.ndarray, context_bytes: int = 4, stride: int = 4) -> tu
     return keys.astype(np.uint64, copy=False), counts.astype(np.uint32, copy=False)
 
 
-def save_index(path: str | Path, keys: np.ndarray, counts: np.ndarray, *, context_bytes: int, stride: int, source_sha256: str) -> None:
+def save_index(path: str | Path, keys: np.ndarray, counts: np.ndarray, *, context_bytes: int, stride: int, source_sha256: str, exclude_ranges: tuple[tuple[int, int], ...] = ()) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, format=np.asarray(FORMAT), context_bytes=np.asarray(context_bytes, np.int32),
@@ -70,7 +70,7 @@ def load_index(path: str | Path) -> dict:
         if keys.ndim != 1 or counts.shape != keys.shape or (keys.size > 1 and np.any(keys[1:] <= keys[:-1])):
             raise ValueError("corrupt or unsorted retrieval index")
         return {"context_bytes": int(z["context_bytes"]), "stride": int(z["stride"]),
-                "source_sha256": str(z["source_sha256"].item()), "keys": keys, "counts": counts}
+                "source_sha256": str(z["source_sha256"].item()),\n                "exclude_ranges": z["exclude_ranges"].astype(np.int64, copy=True), "keys": keys, "counts": counts}
 
 
 def query_counts(index: dict, contexts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -147,7 +147,7 @@ def main() -> int:
     print(json.dumps({"format": FORMAT, "source_sha256": sha256_file(args.train),
                       "context_bytes": args.context_bytes, "stride": args.stride,
                       "records": int(counts.sum()), "unique_context_continuations": int(keys.size),
-                      "max_count": int(counts.max()), "output": str(args.out)}, indent=2))
+                      "max_count": int(counts.max()), "excluded_ranges": excluded, "output": str(args.out)}, indent=2))
     return 0
 
 
