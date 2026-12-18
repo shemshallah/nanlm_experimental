@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
+
 import numpy as np
 import pytest
 
-from binarylm.causal_residual_retrieval import (
-    build_index,
-    mix_with_incumbent,
-    query_counts,
-    retrieval_distribution,
-)
+# Load this standalone NumPy-only module by path. Importing it through the
+# binarylm package executes binarylm/__init__.py, which intentionally imports
+# the optional PyTorch model and is not a dependency of this retrieval module.
+_MODULE_PATH = Path(__file__).with_name("causal_residual_retrieval.py")
+_SPEC = importlib.util.spec_from_file_location("causal_residual_retrieval_tested", _MODULE_PATH)
+retrieval = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(retrieval)
+
+build_index = retrieval.build_index
+mix_with_incumbent = retrieval.mix_with_incumbent
+query_counts = retrieval.query_counts
+retrieval_distribution = retrieval.retrieval_distribution
 
 
 def test_exact_context_continuation_counts():
@@ -71,7 +80,7 @@ def test_excluded_holdout_interval_cannot_retrieve_itself():
 
 
 def test_segment_evaluator_reports_fixed_controls():
-    from binarylm.causal_residual_retrieval import evaluate_segment
+    evaluate_segment = retrieval.evaluate_segment
 
     train = np.array([10, 20, 30, 10, 20, 30, 10, 20, 30], dtype=np.uint8)
     keys, counts = build_index(train, context_bytes=2, stride=1)
@@ -87,7 +96,7 @@ def test_segment_evaluator_reports_fixed_controls():
 
 
 def test_exclusion_metadata_round_trips(tmp_path):
-    from binarylm.causal_residual_retrieval import load_index, save_index
+    load_index, save_index = retrieval.load_index, retrieval.save_index
 
     train = np.array([10, 20, 30, 10, 20, 31, 10, 20, 32], dtype=np.uint8)
     exclusions = ((0, 3), (6, 9))
@@ -104,7 +113,7 @@ def test_exclusion_metadata_round_trips(tmp_path):
 
 
 def test_exclusion_drops_every_intersecting_record_span():
-    from binarylm.causal_residual_retrieval import _pack_contexts
+    _pack_contexts = retrieval._pack_contexts
 
     train = np.arange(12, dtype=np.uint8)
     # c=3 gives record spans [0,4), [1,5), ... . Excluding [4,6)
