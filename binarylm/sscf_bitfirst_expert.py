@@ -48,7 +48,7 @@ def byte_logits_to_conditional_bits(byte_logits: torch.Tensor,
 class BitFirstPredictiveExpert(nn.Module):
     """Multi-scale byte-context encoder plus autoregressive eight-bit decoder."""
 
-    FORMAT = "sscf-bitfirst-predictor-v1"
+    FORMAT = "sscf-bitfirst-prior-gated-v2"
 
     def __init__(self, input_dim: int = 608, width: int = 384,
                  temporal_hidden: int = 384, bit_hidden: int = 256):
