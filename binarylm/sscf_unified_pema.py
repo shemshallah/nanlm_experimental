@@ -19,7 +19,7 @@ class SSCFUnifiedPEMA(SSCFUnifiedSystem):
         self.reset_pema()
 
     def reset_pema(self):
-        self._keys=np.zeros((0, self.m3_warm_w.size), np.float32)
+        self._keys=np.zeros((0, self.m3_warm_w.size+1), np.float32)
         self._residual=np.zeros(0,np.float32)
         self._utility=np.zeros(0,np.float32)
         self._age=np.zeros(0,np.int64)
@@ -38,16 +38,19 @@ class SSCFUnifiedPEMA(SSCFUnifiedSystem):
         out=np.empty_like(base)
         # This loop is intentionally prequential. Current target is never used to form current output.
         for t,(x,z,yt) in enumerate(zip(Xf,base,y)):
-            norm=float(np.linalg.norm(x))
-            key=x/(norm+1e-6)
-            correction=0.0
+            # Context key includes calibrated features and the incumbent logit.
+            ctx=np.concatenate((x,np.asarray([np.tanh(float(z))],np.float32)))
+            key=ctx/(float(np.linalg.norm(ctx))+1e-6)
+            correction=0.0; weights=None; sim=None
             if len(self._keys):
                 sim=self._keys @ key
                 age=np.maximum(0,self._tick-self._age)
-                logits=(sim-1.0)/max(self.temperature,1e-4) + np.log(np.maximum(self._utility,1e-4))
+                logits=((sim-1.0)/max(self.temperature,1e-4)
+                        +np.log(np.maximum(self._utility,1e-4))-0.03*np.log1p(age))
                 logits-=float(np.max(logits))
                 weights=np.exp(np.clip(logits,-30,0)); weights/=float(weights.sum()+1e-9)
-                correction=float(weights @ self._residual)
+                relevance=float(np.clip((float(np.max(sim))-0.15)/0.55,0.0,1.0))
+                correction=float(relevance*(weights @ self._residual))
                 correction=float(np.clip(self.gain*correction,-self.max_correction,self.max_correction))
             out[t]=float(np.clip(z+correction,-12,12))
             p=1.0/(1.0+math.exp(-float(np.clip(out[t],-30,30))))
@@ -59,11 +62,9 @@ class SSCFUnifiedPEMA(SSCFUnifiedSystem):
             l1=-math.log(max(py,1e-8))
             if len(self._utility):
                 self._utility*=self.utility_decay
-                if len(self._utility) and len(self._keys):
-                    sim=self._keys @ key
-                    j=int(np.argmax(sim))
-                    # Reward only if this event actually helped; penalize harmful retrievals.
-                    self._utility[j]=float(np.clip(self._utility[j]+0.04*(l0-l1),0.02,4.0))
+                if weights is not None:
+                    # Credit or penalize the retrieved neighborhood, weighted by actual use.
+                    self._utility=np.clip(self._utility+0.04*(l0-l1)*weights,0.02,4.0)
             if mask[t]>0.5 and surprise>=self.write_surprise:
                 residual=float(yt-p)
                 if abs(residual)>0.04:
