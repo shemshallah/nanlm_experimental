@@ -37,8 +37,6 @@ def evaluate_train_holdout(system, expert, data, start, end, batch, length, warm
     expert.eval()
     losses = []
     for _ in range(batches):
-        max_start = end - (length + warmup + 1)
-        offset = int(rng.integers(start, max(start + 1, max_start + 1)))
         offsets = rng.integers(start, max(start + 1, end - (length + warmup + 1) + 1), size=batch)
         seq = np.stack([
             np.asarray(data[int(o):int(o) + length + warmup + 1]) for o in offsets
@@ -99,6 +97,8 @@ def main():
     optimizer = torch.optim.AdamW(expert.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     step0 = 0
     best_val = float("inf")
+    best_model = None
+    best_step = -1
     if a.resume:
         saved = torch.load(a.resume, map_location=system.device, weights_only=False)
         if saved.get("format") != MultiScalePredictiveExpert.FORMAT:
@@ -110,6 +110,8 @@ def main():
             optimizer.load_state_dict(saved["optimizer"])
         step0 = int(saved.get("step", 0))
         best_val = float(saved.get("best_train_holdout_bpb", float("inf")))
+        best_model = saved.get("best_model")
+        best_step = int(saved.get("best_step", -1))
 
     rng = np.random.default_rng(a.seed + step0)
     expert.train()
@@ -143,12 +145,20 @@ def main():
                 system, expert, data, split, len(data), a.batch_size,
                 a.sequence_length, a.warmup, a.eval_batches, rng
             )
-            val_bpb = val_bpb
-            best_val = min(best_val, val_bpb)
+            improved = val_bpb < best_val
+            if improved:
+                best_val = val_bpb
+                best_model = {k: v.detach().cpu().clone() for k, v in expert.state_dict().items()}
+                best_step = step
+            else:
+                best_model = best_model
+                best_step = best_step
             payload = {
                 "format": MultiScalePredictiveExpert.FORMAT,
                 "model_config": {"input_dim": 608, "width": 192, "hidden": 192},
                 "model": {k: v.detach().cpu() for k, v in expert.state_dict().items()},
+                "best_model": best_model,
+                "best_step": best_step,
                 "optimizer": optimizer.state_dict(),
                 "step": step,
                 "best_train_holdout_bpb": best_val,
