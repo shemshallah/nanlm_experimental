@@ -156,8 +156,12 @@ def evaluate_segment(index: dict, segment: np.ndarray, base_probs: np.ndarray, *
 
     rng = np.random.default_rng(seed)
     perm = rng.permutation(len(targets))
-    shuffled = mix_with_incumbent(base, retrieved[perm], totals[perm],
-                                  strength=strength, count_scale=count_scale)
+    # Random-label control preserves each row's confidence/evidence but breaks
+    # the semantic mapping between retrieved byte IDs and target byte IDs.
+    label_perm = rng.permutation(256)
+    random_labels = retrieved[:, label_perm]
+    randomized = mix_with_incumbent(base, random_labels, totals,
+                                    strength=strength, count_scale=count_scale)
     wrong_counts, wrong_totals = query_counts(index, contexts[perm])
     wrong_retrieval = retrieval_distribution(wrong_counts, smoothing=smoothing)
     mismatched = mix_with_incumbent(base, wrong_retrieval, wrong_totals,
@@ -171,7 +175,7 @@ def evaluate_segment(index: dict, segment: np.ndarray, base_probs: np.ndarray, *
         "incumbent_bpb": loss(base),
         "retrieval_only_bpb": loss(retrieved),
         "mixed_bpb": loss(mixed),
-        "randomized_retrieval_mixed_bpb": loss(shuffled),
+        "randomized_retrieval_mixed_bpb": loss(randomized),
         "mismatched_context_mixed_bpb": loss(mismatched),
         "retrieval_coverage": float(np.mean(totals > 0)),
         "mean_matching_observations": float(totals.mean()),
