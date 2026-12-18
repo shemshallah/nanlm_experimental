@@ -3,7 +3,7 @@ name: SSCF multi-scale expert syntax
 on:
   push:
     paths:
-      - "binarylm/sscf_multiscale_expert.py"
+      - "binarylm/sscf_bitfirst_expert.py"
       - "binarylm/train_sscf_multiscale.py"
       - "binarylm/eval_sscf_multiscale.py"
       - "binarylm/test_sscf_multiscale_expert.py"
@@ -32,7 +32,7 @@ jobs:
         run: |
           python -m py_compile \
             binarylm/sscf_unified.py \
-            binarylm/sscf_multiscale_expert.py \
+            binarylm/sscf_bitfirst_expert.py \
             binarylm/train_sscf_multiscale.py \
             binarylm/eval_sscf_multiscale.py \
             binarylm/test_sscf_multiscale_expert.py
