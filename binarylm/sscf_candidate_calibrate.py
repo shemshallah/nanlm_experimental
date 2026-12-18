@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 ROOT=Path(__file__).resolve().parent
 if str(ROOT) not in sys.path: sys.path.insert(0,str(ROOT))
-from sscf_unified import build_standard_segments,bpb
+from sscf_unified import CAL_OFFSET,bpb
 
 SPECS={
  "pema":("sscf_unified_pema","SSCFUnifiedPEMA",{
@@ -19,7 +19,7 @@ SPECS={
  "geometry":("sscf_unified_geometry","SSCFUnifiedGeometry",{
    "lr":[0.001,0.004,0.01],"max_delta":[0.2,0.4,0.6]}),
  "recursive":("sscf_unified_recursive","SSCFUnifiedRecursive",{
-   "iterations":[1,2,4],"feedback":[0.15,0.35,0.55],"clip":[0.2,0.35]}),
+   "iterations":[1,2,4],"feedback":[0.15,0.35,0.55],"clip":[0.2,0.35],"adaptive_stop":[False,True],"stop_tol":[0.001,0.01]}),
  "conditional":("sscf_unified_conditional","SSCFUnifiedConditional",{
    "lr":[0.005,0.015,0.03],"prior_temp":[0.2,0.35,0.6],"max_logit_shift":[0.5,1.0,1.5]}),
 }
@@ -32,18 +32,21 @@ def main():
  ap.add_argument("--candidate",choices=tuple(SPECS),required=True)
  ap.add_argument("--checkpoint",required=True); ap.add_argument("--base-ckpt",required=True)
  ap.add_argument("--m2-data",required=True); ap.add_argument("--wiki-train",required=True)
- ap.add_argument("--wiki-valid",required=True); ap.add_argument("--dev-file",required=True)
  ap.add_argument("--device",default="auto"); ap.add_argument("--out",required=True)
  a=ap.parse_args()
  mod,cls,grid=SPECS[a.candidate]; Candidate=getattr(importlib.import_module(mod),cls)
  sysm=Candidate(a.checkpoint,base_checkpoint=a.base_ckpt,device=a.device,verbose=True)
- raw=build_standard_segments(a.wiki_train,a.wiki_valid,a.dev_file); Z=np.load(a.m2_data)
+ # Read only exact train-calibration slices. Validation/dev files are not opened.
+ mm=np.memmap(a.wiki_train,mode="r",dtype=np.uint8)
+ b0=CAL_OFFSET//8
+ train_calib=[np.asarray(mm[b0+j*2048:b0+(j+1)*2048]).copy() for j in range(4)]
+ Z=np.load(a.m2_data)
  keys=list(grid); configs=[dict(zip(keys,v)) for v in itertools.product(*(grid[k] for k in keys))]
  # Preload train-only feature segments and causal wiki logits once.
  data=[]
  for j in range(4):
   pref=f"train_calib__{j}"
-  seg=raw[pref]
+  seg=train_calib[j]
   data.append((np.asarray(Z[pref+"__X"],np.float32),np.asarray(Z[pref+"__rawn"],np.float32),
     np.asarray(Z[pref+"__y"],np.float32),np.asarray(Z[pref+"__zbase"],np.float32),
     np.asarray(Z[pref+"__ex"],np.float32) if pref+"__ex" in Z else None,
@@ -61,7 +64,7 @@ def main():
                   "train_calib_segments_bpb":[float(x) for x in scores]})
  results.sort(key=lambda x:x["train_calib_mean_bpb"])
  report={"candidate":a.candidate,"selection_data":"train_calib__0..3 only",
-         "validation_panels_read":False,"tested_configs":len(results),
+         "validation_or_dev_files_opened":False,"tested_configs":len(results),
          "best":results[0],"top5":results[:5]}
  Path(a.out).write_text(json.dumps(report,indent=2)+"\n")
  print(json.dumps(report,indent=2))
