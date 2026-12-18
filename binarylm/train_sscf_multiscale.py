@@ -8,7 +8,7 @@ Example:
     --out /path/sscf_multiscale.pt --steps 10000
 
 The final --holdout-bytes of Wiki-train are reserved for train-domain early
-stopping. Wiki-valid and Dev are never opened by this script.
+checkpoint selection. Wiki-valid and Dev are never opened by this script.
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def evaluate_train_holdout(system, expert, data, start, end, batch, length, warm
         loss = F.binary_cross_entropy_with_logits(
             bit_logits[:, warmup:, :], target_bits[:, warmup:, :]
         ) * (8.0 / math.log(2.0))
-        losses.append(float(loss.item()) / math.log(2.0))
+        losses.append(float(loss.item()))
     expert.train()
     return float(np.mean(losses))
 
