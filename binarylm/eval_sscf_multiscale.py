@@ -8,8 +8,83 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from sscf_unified import SSCFUnifiedSystem, bpb, build_standard_segments, _sha256_file
+from sscf_unified import (SSCFUnifiedSystem, bpb, build_standard_segments, _sha256_file,
+                         bayes_multiscale_predict, online_mix_adapt)
 from sscf_bitfirst_expert import BitFirstPredictiveExpert, byte_logits_to_conditional_bits
+
+
+def build_router_experts(system, X, y, zbase, rawn=None, ex=None, rss=None, wiki_bits=None):
+    """Reconstruct the incumbent's four expert streams without running its fixed router."""
+    Xf = system._feature_matrix(X, rawn)
+    y = np.ascontiguousarray(np.asarray(y, dtype=np.float32))
+    zbase = np.ascontiguousarray(np.asarray(zbase, dtype=np.float32))
+    if ex is not None and rss is not None:
+        mask = system.mask_from_evidence(ex, rss)
+    else:
+        mask = np.ones(len(y), dtype=np.float32)
+    z_static = (zbase + Xf @ system.m3_warm_w).astype(np.float32)
+    z_online = online_mix_adapt(Xf, y, zbase, mask, system.m3_warm_w,
+                                lr=system.online_lr)
+    streams = [z_static, z_online, zbase]
+    if wiki_bits is not None:
+        streams.append(np.ascontiguousarray(wiki_bits, dtype=np.float32))
+    return np.ascontiguousarray(np.stack(streams, axis=0), dtype=np.float32)
+
+
+def calibrated_candidate_route(system, expert_streams, y, wiki_log2_prior, alpha_scale):
+    """Candidate-specific Bayesian arbitration; all tuning is train-calibration-only."""
+    priors = list(system.priors[:3]) + [float(wiki_log2_prior)]
+    sub = tuple((float(a) * alpha_scale, float(g))
+                for a, g in system.sub_configs)
+    return bayes_multiscale_predict(
+        expert_streams, y, sub_configs=sub,
+        alpha_top=system.alpha_top * alpha_scale,
+        gamma_top=system.gamma_top,
+        priors=np.asarray(priors, dtype=np.float32),
+        priors_top=None,
+    )
+
+
+def calibrate_candidate_router(system, segments, Z, expert, device):
+    """Tune only the new expert's prior and update rate on reserved Wiki-train calibration blocks."""
+    prepared = []
+    for j in range(4):
+        pref = f"train_calib__{j}"
+        seg = segments[pref]
+        X = np.asarray(Z[pref + "__X"], dtype=np.float32)
+        rawn = np.asarray(Z[pref + "__rawn"], dtype=np.float32)
+        y = np.asarray(Z[pref + "__y"], dtype=np.float32)
+        zb = np.asarray(Z[pref + "__zbase"], dtype=np.float32)
+        ex = Z[pref + "__ex"] if pref + "__ex" in Z else None
+        rss = Z[pref + "__rss"] if pref + "__rss" in Z else None
+        bits = candidate_bits(system, expert, seg)
+        streams = build_router_experts(system, X, y, zb, rawn, ex, rss, bits)
+        prepared.append((streams, y))
+
+    # The incumbent prior is +0.5 log2 units. Sweep conservative and aggressive
+    # candidate trust plus adaptation rates; do not inspect Wiki-valid or Dev.
+    prior_grid = (-4.0, -2.0, -1.0, 0.0, 0.5, 1.0, 2.0)
+    alpha_grid = (0.5, 1.0, 2.0)
+    rows = []
+    for prior in prior_grid:
+        for alpha_scale in alpha_grid:
+            scores = [
+                bpb(calibrated_candidate_route(system, streams, y, prior, alpha_scale), y)
+                for streams, y in prepared
+            ]
+            rows.append({
+                "wiki_prior_log2": prior,
+                "alpha_scale": alpha_scale,
+                "calibration_bpb": float(np.mean(scores)),
+                "segment_bpb": [float(v) for v in scores],
+            })
+    best = min(rows, key=lambda r: r["calibration_bpb"])
+    return {
+        "protocol": "reserved_train_calibration_grid_v1",
+        "selected": best,
+        "grid": rows,
+        "warning": "Calibration selection is not an OOD guarantee; four-panel evaluation remains mandatory.",
+    }
 
 
 @torch.no_grad()
@@ -68,7 +143,11 @@ def main():
     segments = build_standard_segments(a.wiki_train, a.wiki_valid, a.dev_file)
     Z = np.load(a.m2_data)
     panels = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
+    route_calibration = calibrate_candidate_router(system, segments, Z, expert, system.device)
+    route_prior = route_calibration["selected"]["wiki_prior_log2"]
+    route_alpha_scale = route_calibration["selected"]["alpha_scale"]
     report = {
+        "router_calibration": route_calibration,
         "candidate": "byte_derived_autoregressive_bit_expert",
         "expert_train_step": int(saved.get("best_step", saved.get("step", -1))),
         "expert_train_holdout_bpb": float(saved.get("best_train_holdout_bpb", saved.get("latest_train_holdout_bpb", float("nan")))),
@@ -94,9 +173,9 @@ def main():
                 X, y, zb, rawn=rawn, ex=ex, rss=rss,
                 wiki_bits=incumbent_wiki, use_wiki_expert=True
             )
-            candidate = system.predict_bits(
-                X, y, zb, rawn=rawn, ex=ex, rss=rss,
-                wiki_bits=new_wiki, use_wiki_expert=True
+            expert_streams = build_router_experts(system, X, y, zb, rawn, ex, rss, new_wiki)
+            candidate = calibrated_candidate_route(
+                system, expert_streams, y, route_prior, route_alpha_scale
             )
             base_scores.append(bpb(baseline, y))
             candidate_scores.append(bpb(candidate, y))
