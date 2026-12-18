@@ -214,8 +214,8 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
             # gates below use their own counterfactual marginal contributions.
             # Counterfactual marginal credit prevents one helpful mechanism from
             # laundering another harmful mechanism's proposal.
-            loss_without_linear, _ = self._prob_loss(z + evidence_gate * uncertainty * memory_delta, target)
-            loss_without_memory, _ = self._prob_loss(z + evidence_gate * uncertainty * linear_delta, target)
+            loss_without_linear, _ = self._prob_loss(float(np.clip(z + evidence_gate * uncertainty * memory_delta, -12.0, 12.0)), target)
+            loss_without_memory, _ = self._prob_loss(float(np.clip(z + evidence_gate * uncertainty * linear_delta, -12.0, 12.0)), target)
             linear_improvement = float(np.clip(loss_without_linear - loss1, -2.0, 2.0))
             memory_improvement = float(np.clip(loss_without_memory - loss1, -2.0, 2.0))
             self._diag_count += 1
