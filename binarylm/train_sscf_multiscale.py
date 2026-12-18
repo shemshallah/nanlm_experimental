@@ -102,6 +102,7 @@ def main():
     expert = MultiScalePredictiveExpert().to(system.device)
     optimizer = torch.optim.AdamW(expert.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     step0 = 0
+    resume_rng_state = None
     best_val = float("inf")
     best_model = None
     best_step = -1
@@ -118,8 +119,11 @@ def main():
         best_val = float(saved.get("best_train_holdout_bpb", float("inf")))
         best_model = saved.get("best_model")
         best_step = int(saved.get("best_step", -1))
+        resume_rng_state = saved.get("rng_state")
 
     rng = np.random.default_rng(a.seed + step0)
+    if resume_rng_state is not None:
+        rng.bit_generator.state = resume_rng_state
     expert.train()
     for step in range(step0 + 1, step0 + a.steps + 1):
         starts = rng.integers(0, split - required, size=a.batch_size)
@@ -177,6 +181,7 @@ def main():
                 "train_bytes": int(len(data)),
                 "holdout_bytes": int(a.holdout_bytes),
                 "seed": int(a.seed),
+                "rng_state": rng.bit_generator.state,
             }
             Path(a.out).parent.mkdir(parents=True, exist_ok=True)
             torch.save(payload, a.out)
