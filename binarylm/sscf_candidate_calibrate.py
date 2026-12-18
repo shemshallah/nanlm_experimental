@@ -13,7 +13,7 @@ from sscf_unified import build_standard_segments,bpb
 
 SPECS={
  "pema":("sscf_unified_pema","SSCFUnifiedPEMA",{
-   "capacity":[96,192],"write_surprise":[0.55,0.9],"temperature":[0.12,0.24],"gain":[0.05,0.12]}),
+   "capacity":[96,192],"write_surprise":[0.55,0.9],"temperature":[0.12,0.24],"gain":[0.05,0.15,0.3]}),
  "ets":("sscr_unified_ets","SSCFUnifiedETS",{
    "min_duration":[8,32],"hazard_gain":[0.8,1.5],"surprise_gain":[0.5,1.0],"drift_gain":[0.3,0.8],"adapt_lr":[0.003,0.008]}),
  "geometry":("sscf_unified_geometry","SSCFUnifiedGeometry",{
