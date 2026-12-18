@@ -20,8 +20,9 @@ class SSCFUnifiedETS(SSCFUnifiedSystem):
         self.segment_decay=float(segment_decay); self.max_bias=float(max_bias)
         self.reset_ets()
     def reset_ets(self):
-        self._duration=0; self._bias=0.0; self._surprise_ema=0.0
+        self._duration=0; self._bias=0.0; self._surprise_ema=0.0; self._last_surprise=0.5
         self._surprise_var=0.05; self._prev_key=None; self._tick=0; self._hazard_mass=0.0
+        self._segment_w=None; self._segment_g=None
     @staticmethod
     def _sigmoid(x):
         return 1.0/(1.0+math.exp(-float(np.clip(x,-20,20))))
@@ -38,7 +39,7 @@ class SSCFUnifiedETS(SSCFUnifiedSystem):
             drift=0.0 if self._prev_key is None else max(0.0,1.0-float(key@self._prev_key))
             # Surprise statistic is lagged: no access to y[t] until after z[t] is emitted.
             std=math.sqrt(max(self._surprise_var,1e-4))
-            surprise_z=(self._surprise_ema-0.5)/std
+            surprise_z=(self._last_surprise-self._surprise_ema)/std
             hazard=self._sigmoid(-3.2+self.hazard_gain*(self._duration>=self.min_duration)+
                                  self.surprise_gain*surprise_z+self.drift_gain*drift)
             hazard=max(0.0,min(0.95,hazard))
@@ -46,15 +47,25 @@ class SSCFUnifiedETS(SSCFUnifiedSystem):
             self._hazard_mass += hazard
             if self._duration>=self.min_duration and self._hazard_mass>=1.0:
                 self._hazard_mass -= 1.0
-                self._bias*=self.segment_decay; self._duration=0
-            out[t]=float(np.clip(z+self._bias,-12,12))
+                self._bias*=self.segment_decay
+                if self._segment_w is not None: self._segment_w*=self.segment_decay
+                self._duration=0
+            if self._segment_w is None:
+                self._segment_w=np.zeros_like(key); self._segment_g=np.ones_like(key)*0.1
+            local=float(np.clip(self._segment_w@key,-self.max_bias,self.max_bias))
+            out[t]=float(np.clip(z+self._bias+local,-12,12))
             p=1.0/(1.0+math.exp(-float(np.clip(out[t],-30,30))))
             py=p if yt>0.5 else 1-p
             surprise=-math.log2(max(py,1e-8))
             if mask[t]>0.5:
-                self._bias=float(np.clip(self._bias+self.adapt_lr*(float(yt)-p),-self.max_bias,self.max_bias))
+                err=float(yt)-p
+                self._bias=float(np.clip(self._bias+self.adapt_lr*err,-self.max_bias,self.max_bias))
+                self._segment_g+=key*key
+                self._segment_w+=self.adapt_lr*err*key/np.sqrt(self._segment_g)
+                self._segment_w=np.clip(self._segment_w,-self.max_bias,self.max_bias)
             delta=surprise-self._surprise_ema
             self._surprise_ema=0.97*self._surprise_ema+0.03*surprise
             self._surprise_var=0.97*self._surprise_var+0.03*delta*delta
+            self._last_surprise=surprise
             self._prev_key=key.copy(); self._duration+=1; self._tick+=1
         return out
