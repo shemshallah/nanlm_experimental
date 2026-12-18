@@ -32,9 +32,15 @@ class ByteRetrievalAdapter:
         if any(len(row) != width or any(v < 0 or v > 255 for v in row) for row in rows):
             raise ValueError("each context must contain context_bytes values in [0,255]")
         counts, totals = self.index.query(rows)
+        if len(counts) != len(rows) or len(totals) != len(rows):
+            raise ValueError("retrieval index returned a mismatched batch length")
         result = []
         for context, row, total in zip(rows, counts, totals):
+            if len(row) != 256:
+                raise ValueError("retrieval index rows must contain 256 byte counts")
             values = tuple(int(v) for v in row)
+            if any(v < 0 for v in values) or int(total) != sum(values):
+                raise ValueError("retrieval index returned invalid counts or totals")
             result.append(EvidenceBatch(
                 source_id=self.manifest.source.source_id,
                 split_id=self.manifest.source.split_id,
