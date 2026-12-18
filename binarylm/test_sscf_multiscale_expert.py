@@ -47,6 +47,20 @@ class BitFirstExpertTests(unittest.TestCase):
         ).squeeze(-1)
         self.assertTrue(torch.allclose(bit_logp, byte_logp, atol=2e-5, rtol=2e-5))
 
+
+    def test_generator_emits_a_byte_and_eight_conditional_logits(self):
+        hidden = torch.randn(2, 12, 608)
+        prior = torch.randn(2, 8)
+        with torch.no_grad():
+            context, _ = self.model.encode_context(hidden)
+            byte, logits = self.model.generate_byte_from_context(
+                context[:, -1, :], prior, temperature=1.0
+            )
+        self.assertEqual(tuple(byte.shape), (2,))
+        self.assertEqual(tuple(logits.shape), (2, 8))
+        self.assertTrue(((byte >= 0) & (byte <= 255)).all().item())
+        self.assertTrue(torch.isfinite(logits).all().item())
+
     def test_all_parameters_receive_finite_gradients(self):
         self.model.train()
         x = torch.randn(2, 16, 608)
