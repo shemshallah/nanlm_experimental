@@ -25,7 +25,7 @@ python binarylm/train_sscf_multiscale.py \\
   --steps 10000
 \`\`\`
 
-The last 2MB of Wiki-train are reserved for train-domain early stopping. No
+The last 2MB of Wiki-train are reserved for train-domain checkpoint selection. The trainer saves both the latest resumable state and the best selected weights. No
 Wiki-valid or Dev files are opened during training. Resume with \`--resume\`.
 
 ## Four-panel evaluation
