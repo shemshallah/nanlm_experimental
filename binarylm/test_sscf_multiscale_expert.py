@@ -33,6 +33,16 @@ class BitFirstExpertTests(unittest.TestCase):
             prior = torch.randn(2, 48, 8)\n            a = self.model(x, target, prior)\n            b = self.model(altered, target, prior)
         self.assertTrue(torch.equal(a[:, :cut, :], b[:, :cut, :]))
 
+    def test_residual_is_conditioned_on_incumbent_prior(self):
+        x = torch.randn(2, 19, 608)
+        target = torch.randint(0, 256, (2, 19))
+        prior_a = torch.zeros(2, 19, 8)
+        prior_b = torch.ones(2, 19, 8) * 3.0
+        with torch.no_grad():
+            a = self.model(x, target, prior_a)
+            b = self.model(x, target, prior_b)
+        self.assertFalse(torch.allclose(a, b))
+
     def test_byte_factorization_matches_joint_log_probability(self):
         logits = torch.randn(2, 9, 256, dtype=torch.float64)
         target = torch.randint(0, 256, (2, 9))
