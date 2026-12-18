@@ -154,3 +154,17 @@ def test_bit_level_evaluator_matches_causal_bit_interface():
     assert result["retrieval_only_bpb"] < result["incumbent_bpb"]
     assert set(("mixed_bpb", "randomized_retrieval_mixed_bpb",
                 "mismatched_context_mixed_bpb")).issubset(result)
+
+
+def test_bit_level_zero_strength_is_exact_incumbent_fallback():
+    train = np.array([10, 20, 30, 10, 20, 30, 10, 20, 30], dtype=np.uint8)
+    keys, counts = build_index(train, context_bytes=2, stride=1)
+    index = {"context_bytes": 2, "keys": keys, "counts": counts}
+    segment = np.array([10, 20, 30, 10, 20, 30], dtype=np.uint8)
+    logits = np.linspace(-2.0, 2.0, len(segment) * 8, dtype=np.float32).reshape(-1, 8)
+    result = retrieval.evaluate_segment_bits(index, segment, logits, strength=0.0)
+    targets = np.unpackbits(segment[2:, None], axis=1).astype(np.float64)
+    probs = 1.0 / (1.0 + np.exp(-logits[2:].astype(np.float64)))
+    expected = float((-(targets * np.log2(probs) +
+                        (1.0 - targets) * np.log2(1.0 - probs))).mean() * 8.0)
+    assert result["mixed_bpb"] == pytest.approx(expected, abs=1e-10)
