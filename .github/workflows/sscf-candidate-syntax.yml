@@ -29,4 +29,5 @@ jobs:
             binarylm/sscf_unified_geometry.py \
             binarylm/sscf_unified_recursive.py \
             binarylm/sscf_unified_conditional.py \
-            binarylm/sscf_candidate_eval.py
+            binarylm/sscf_candidate_eval.py \
+            binarylm/sscf_candidate_calibrate.py
