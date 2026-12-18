@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -66,6 +67,78 @@ def build_index(data: np.ndarray, context_bytes: int = 4, stride: int = 4,
     if int(counts.max()) > np.iinfo(np.uint32).max:
         raise OverflowError("a continuation count exceeds uint32")
     return keys.astype(np.uint64, copy=False), counts.astype(np.uint32, copy=False)
+
+
+
+def build_index_chunked(data: np.ndarray, context_bytes: int = 4, stride: int = 4,
+                        exclude_ranges=(), *, chunk_records: int = 1_000_000
+                        ) -> tuple[np.ndarray, np.ndarray]:
+    """Memory-bounded exact index construction using 256 first-byte partitions.
+
+    Only one input chunk and one partition are resident during aggregation.
+    Partition identity is the first context byte, so concatenating partitions
+    in byte order preserves the global uint64 key order without a final sort.
+    """
+    x = np.asarray(data, dtype=np.uint8).reshape(-1)
+    if not 1 <= context_bytes <= 6:
+        raise ValueError("context_bytes must be in [1, 6]")
+    if stride < 1 or chunk_records < 1:
+        raise ValueError("stride and chunk_records must be >= 1")
+    exclusions = _normalize_exclusions(exclude_ranges)
+    n = len(x) - context_bytes
+    if n <= 0:
+        raise ValueError("training data is too short for the context width")
+    for lo, hi in exclusions:
+        if hi > len(x):
+            raise ValueError("exclusion range extends beyond training data")
+
+    key_parts, count_parts = [], []
+    with tempfile.TemporaryDirectory(prefix="nan-causal-index-") as tmp:
+        root = Path(tmp)
+        paths = [root / f"p{i:03d}.bin" for i in range(256)]
+        # Chunk boundaries are expressed in record-index space, preserving
+        # exactly the same global stride phase as _pack_contexts.
+        for first in range(0, n, chunk_records):
+            last = min(n, first + chunk_records)
+            starts = np.arange(first, last, dtype=np.int64)
+            if stride != 1:
+                starts = starts[(starts % stride) == 0]
+            if exclusions:
+                keep = np.ones(starts.size, dtype=bool)
+                record_end = starts + context_bytes + 1
+                for lo, hi in exclusions:
+                    keep &= (starts >= hi) | (record_end <= lo)
+                starts = starts[keep]
+            if not starts.size:
+                continue
+            packed = np.zeros(starts.size, dtype=np.uint64)
+            for j in range(context_bytes):
+                packed = (packed << np.uint64(8)) | x[starts + j].astype(np.uint64)
+            packed = (packed << np.uint64(8)) | x[starts + context_bytes].astype(np.uint64)
+            partition = (packed >> np.uint64(8 * context_bytes)).astype(np.uint8)
+            for bucket in np.unique(partition):
+                selected = packed[partition == bucket]
+                with paths[int(bucket)].open("ab") as stream:
+                    selected.tofile(stream)
+
+        for path in paths:
+            if not path.exists():
+                continue
+            records = np.fromfile(path, dtype=np.uint64)
+            if not records.size:
+                continue
+            keys, counts = np.unique(records, return_counts=True)
+            if int(counts.max()) > np.iinfo(np.uint32).max:
+                raise OverflowError("a continuation count exceeds uint32")
+            key_parts.append(keys.astype(np.uint64, copy=False))
+            count_parts.append(counts.astype(np.uint32, copy=False))
+
+    if not key_parts:
+        raise ValueError("no training records remain after context/exclusion filtering")
+    # The first context byte is the most-significant byte of every packed key;
+    # partitions are visited in ascending order and are therefore disjoint and
+    # globally sorted when concatenated.
+    return np.concatenate(key_parts), np.concatenate(count_parts)
 
 
 def save_index(path: str | Path, keys: np.ndarray, counts: np.ndarray, *,
@@ -232,6 +305,8 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--context-bytes", type=int, default=4)
     ap.add_argument("--stride", type=int, default=4)
+    ap.add_argument("--chunk-records", type=int, default=1_000_000,
+                    help="maximum record positions per indexing chunk")
     ap.add_argument("--exclude-range", action="append", default=[],
                     metavar="START:END", help="exclude any record intersecting this byte interval")
     args = ap.parse_args()
@@ -244,7 +319,8 @@ def main() -> int:
         exclusions.append((lo, hi))
     exclusions = _normalize_exclusions(exclusions)
     data = np.memmap(args.train, mode="r", dtype=np.uint8)
-    keys, counts = build_index(data, args.context_bytes, args.stride, exclusions)
+    keys, counts = build_index_chunked(data, args.context_bytes, args.stride, exclusions,
+                                       chunk_records=args.chunk_records)
     digest = sha256_file(args.train)
     save_index(args.out, keys, counts, context_bytes=args.context_bytes,
                stride=args.stride, source_sha256=digest, exclude_ranges=exclusions)
