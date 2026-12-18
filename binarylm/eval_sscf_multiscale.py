@@ -8,33 +8,31 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from sscf_unified import (
-    SSCFUnifiedSystem, bpb, build_standard_segments,
-    bit_logits_from_byte_logits, _sha256_file,
-)
-from sscf_multiscale_expert import MultiScalePredictiveExpert
+from sscf_unified import SSCFUnifiedSystem, bpb, build_standard_segments, _sha256_file
+from sscf_bitfirst_expert import BitFirstPredictiveExpert, byte_logits_to_conditional_bits
 
 
 @torch.no_grad()
 def candidate_bits(system, expert, segment):
     seg = np.asarray(segment, dtype=np.uint8).reshape(-1)
-    out = np.zeros((len(seg), 256), dtype=np.float32)
+    out = np.zeros(len(seg) * 8, dtype=np.float32)
     if len(seg) > 1:
         x = torch.from_numpy(seg[:-1].astype(np.int64))[None].to(system.device)
+        target = torch.from_numpy(seg[1:].astype(np.int64))[None].to(system.device)
         if system.device.type == "cuda":
             with torch.amp.autocast("cuda", dtype=torch.float16):
                 base_logits, hidden, _ = system.base.forward_hidden(x)
         else:
             base_logits, hidden, _ = system.base.forward_hidden(x)
-        incumbent = (
+        incumbent_byte_logits = (
             base_logits.float()
             + system.wiki_shared(hidden.float())
             + system.wiki_delta(hidden.float())
         )
-        delta = expert(hidden.float())
-        out[:-1] = (incumbent + delta).squeeze(0).cpu().numpy()
-    return bit_logits_from_byte_logits(out, seg)
-
+        prior_bits = byte_logits_to_conditional_bits(incumbent_byte_logits, target)
+        residual_bits = expert(hidden.float(), target)
+        out[8:] = (prior_bits + residual_bits).squeeze(0).cpu().numpy().reshape(-1)
+    return out
 
 def main():
     ap = argparse.ArgumentParser()
@@ -53,7 +51,7 @@ def main():
                                device=a.device, verbose=True)
     saved = torch.load(a.expert_ckpt, map_location=system.device, weights_only=False)
     actual_sha = _sha256_file(a.base_ckpt)
-    if saved.get("format") != MultiScalePredictiveExpert.FORMAT:
+    if saved.get("format") != BitFirstPredictiveExpert.FORMAT:
         raise ValueError("expert checkpoint format mismatch")
     if saved.get("base_sha256") != actual_sha:
         raise ValueError("expert checkpoint frozen-trunk fingerprint mismatch")
@@ -65,7 +63,7 @@ def main():
     Z = np.load(a.m2_data)
     panels = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
     report = {
-        "candidate": "multiscale_predictive_byte_expert",
+        "candidate": "byte_derived_autoregressive_bit_expert",
         "expert_train_step": int(saved.get("best_step", saved.get("step", -1))),
         "expert_train_holdout_bpb": float(saved.get("best_train_holdout_bpb", saved.get("latest_train_holdout_bpb", float("nan")))),
         "base_sha256": actual_sha,
@@ -101,9 +99,9 @@ def main():
             "baseline_bpb": float(np.mean(base_scores)),
             "candidate_bpb": float(np.mean(candidate_scores)),
             "delta_bpb": float(np.mean(candidate_scores) - np.mean(base_scores)),
-            "incumbent_byte_expert_bpb": float(np.mean(base_byte_scores)),
-            "candidate_byte_expert_bpb": float(np.mean(candidate_byte_scores)),
-            "candidate_byte_delta_bpb": float(np.mean(candidate_byte_scores) - np.mean(base_byte_scores)),
+            "incumbent_bit_expert_bpb": float(np.mean(base_byte_scores)),
+            "candidate_bit_expert_bpb": float(np.mean(candidate_byte_scores)),
+            "candidate_bit_delta_bpb": float(np.mean(candidate_byte_scores) - np.mean(base_byte_scores)),
             "segments_baseline": base_scores,
             "segments_candidate": candidate_scores,
         }
