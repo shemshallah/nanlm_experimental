@@ -1,0 +1,32 @@
+name: SSCF candidate syntax
+
+on:
+  push:
+    paths:
+      - "binarylm/sscf_unified*.py"
+      - "binarylm/sscr_unified_ets.py"
+      - ".github/workflows/sscf-candidate-syntax.yml"
+  pull_request:
+    paths:
+      - "binarylm/sscf_unified*.py"
+      - "binarylm/sscr_unified_ets.py"
+      - ".github/workflows/sscf-candidate-syntax.yml"
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile candidate modules without importing heavyweight runtime
+        run: |
+          python -m py_compile \
+            binarylm/sscf_unified.py \
+            binarylm/sscf_unified_pema.py \
+            binarylm/sscr_unified_ets.py \
+            binarylm/sscf_unified_geometry.py \
+            binarylm/sscf_unified_recursive.py \
+            binarylm/sscf_unified_conditional.py \
+            binarylm/sscf_candidate_eval.py
