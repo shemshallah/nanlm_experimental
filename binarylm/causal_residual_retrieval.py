@@ -125,6 +125,63 @@ def mix_with_incumbent(base: np.ndarray, retrieved: np.ndarray, totals: np.ndarr
     return out.astype(np.float32)
 
 
+
+def evaluate_segment(index: dict, segment: np.ndarray, base_probs: np.ndarray, *,
+                    strength: float = 1.0, count_scale: float = 8.0,
+                    smoothing: float = 0.5, seed: int = 0) -> dict:
+    """Score aligned incumbent probabilities against causal retrieval controls.
+
+    base_probs[t] must be the incumbent's 256-way distribution for segment[t],
+    produced without seeing segment[t]. The first context_bytes positions are
+    omitted because they do not have a complete in-segment retrieval context.
+    """
+    y = np.asarray(segment, dtype=np.uint8).reshape(-1)
+    p_all = np.asarray(base_probs, dtype=np.float64)
+    cbytes = int(index["context_bytes"])
+    if p_all.shape != (y.size, 256):
+        raise ValueError("base_probs must have shape [len(segment),256]")
+    if y.size <= cbytes:
+        raise ValueError("segment is too short for the retrieval context")
+    if not np.all(np.isfinite(p_all)) or np.any(p_all < 0):
+        raise ValueError("base probabilities must be finite and nonnegative")
+    p_all = p_all / np.maximum(p_all.sum(axis=1, keepdims=True), 1e-30)
+    windows = np.lib.stride_tricks.sliding_window_view(y, cbytes + 1)
+    contexts = windows[:, :cbytes]
+    targets = y[cbytes:]
+    base = p_all[cbytes:]
+    counts, totals = query_counts(index, contexts)
+    retrieved = retrieval_distribution(counts, smoothing=smoothing)
+    mixed = mix_with_incumbent(base, retrieved, totals, strength=strength,
+                               count_scale=count_scale)
+
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(len(targets))
+    shuffled = mix_with_incumbent(base, retrieved[perm], totals[perm],
+                                  strength=strength, count_scale=count_scale)
+    wrong_counts, wrong_totals = query_counts(index, contexts[perm])
+    wrong_retrieval = retrieval_distribution(wrong_counts, smoothing=smoothing)
+    mismatched = mix_with_incumbent(base, wrong_retrieval, wrong_totals,
+                                    strength=strength, count_scale=count_scale)
+
+    def loss(probs: np.ndarray) -> float:
+        return float(-np.log2(np.maximum(probs[np.arange(len(targets)), targets], 1e-30)).mean())
+
+    return {
+        "n_bytes": int(len(targets)),
+        "incumbent_bpb": loss(base),
+        "retrieval_only_bpb": loss(retrieved),
+        "mixed_bpb": loss(mixed),
+        "randomized_retrieval_mixed_bpb": loss(shuffled),
+        "mismatched_context_mixed_bpb": loss(mismatched),
+        "retrieval_coverage": float(np.mean(totals > 0)),
+        "mean_matching_observations": float(totals.mean()),
+        "median_matching_observations": float(np.median(totals)),
+        "strength": float(strength),
+        "count_scale": float(count_scale),
+        "smoothing": float(smoothing),
+    }
+
+
 def sha256_file(path: str | Path) -> str:
     h = hashlib.sha256()
     with Path(path).open("rb") as f:
