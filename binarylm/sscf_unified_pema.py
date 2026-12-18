@@ -42,7 +42,7 @@ class SSCFUnifiedPEMA(SSCFUnifiedSystem):
             ctx=np.concatenate((x,np.asarray([np.tanh(float(z))],np.float32)))
             key=ctx/(float(np.linalg.norm(ctx))+1e-6)
             correction=0.0; weights=None; sim=None
-            if len(self._keys):
+            if len(self._keys) and mask[t]>0.5:
                 sim=self._keys @ key
                 age=np.maximum(0,self._tick-self._age)
                 logits=((sim-1.0)/max(self.temperature,1e-4)
