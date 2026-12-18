@@ -66,7 +66,7 @@ class SSCFUnifiedPEMA(SSCFUnifiedSystem):
                     # Credit or penalize the retrieved neighborhood, weighted by actual use.
                     self._utility=np.clip(self._utility+0.04*(l0-l1)*weights,0.02,4.0)
             if mask[t]>0.5 and surprise>=self.write_surprise:
-                residual=float(yt-p)
+                residual=float(np.clip((yt-p)/(p*(1.0-p)+0.05),-4.0,4.0))
                 if abs(residual)>0.04:
                     self._keys=np.concatenate((self._keys,key[None]),axis=0)[-self.capacity:]
                     self._residual=np.concatenate((self._residual,np.asarray([residual],np.float32)))[-self.capacity:]
