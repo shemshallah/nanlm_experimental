@@ -21,7 +21,7 @@ class SSCFUnifiedETS(SSCFUnifiedSystem):
         self.reset_ets()
     def reset_ets(self):
         self._duration=0; self._bias=0.0; self._surprise_ema=0.0
-        self._surprise_var=0.05; self._prev_key=None; self._tick=0
+        self._surprise_var=0.05; self._prev_key=None; self._tick=0; self._hazard_mass=0.0
     @staticmethod
     def _sigmoid(x):
         return 1.0/(1.0+math.exp(-float(np.clip(x,-20,20))))
@@ -43,7 +43,9 @@ class SSCFUnifiedETS(SSCFUnifiedSystem):
                                  self.surprise_gain*surprise_z+self.drift_gain*drift)
             hazard=max(0.0,min(0.95,hazard))
             if self._duration>=self.max_duration: hazard=1.0
-            if self._duration>=self.min_duration and np.random.random()<hazard:
+            self._hazard_mass += hazard
+            if self._duration>=self.min_duration and self._hazard_mass>=1.0:
+                self._hazard_mass -= 1.0
                 self._bias*=self.segment_decay; self._duration=0
             out[t]=float(np.clip(z+self._bias,-12,12))
             p=1.0/(1.0+math.exp(-float(np.clip(out[t],-30,30))))
