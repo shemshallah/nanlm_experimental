@@ -137,3 +137,20 @@ def test_evaluator_does_not_mutate_input_probability_array():
     before = base.copy()
     evaluate_segment(index, segment, base)
     np.testing.assert_array_equal(base, before)
+
+
+def test_bit_level_evaluator_matches_causal_bit_interface():
+    train = np.array([10, 20, 30, 10, 20, 30, 10, 20, 30], dtype=np.uint8)
+    keys, counts = build_index(train, context_bytes=2, stride=1)
+    index = {"context_bytes": 2, "keys": keys, "counts": counts}
+    segment = np.array([10, 20, 30, 10, 20, 30], dtype=np.uint8)
+    # Uniform incumbent conditional-bit probabilities.
+    base_logits = np.zeros((len(segment), 8), dtype=np.float32)
+    result = retrieval.evaluate_segment_bits(index, segment, base_logits,
+                                             strength=0.5, count_scale=1.0)
+    assert result["n_bytes"] == len(segment) - 2
+    assert result["scoring"] == "causal_conditional_bits"
+    assert result["retrieval_coverage"] == 1.0
+    assert result["retrieval_only_bpb"] < result["incumbent_bpb"]
+    assert set(("mixed_bpb", "randomized_retrieval_mixed_bpb",
+                "mismatched_context_mixed_bpb")).issubset(result)
