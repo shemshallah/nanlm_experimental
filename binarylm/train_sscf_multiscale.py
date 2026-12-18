@@ -45,8 +45,14 @@ def evaluate_train_holdout(system, expert, data, start, end, batch, length, warm
         y = torch.from_numpy(seq[:, 1:].astype(np.int64)).to(system.device)
         with autocast_context(system.device):
             base_logits, hidden, _ = system.base.forward_hidden(x)
+        with torch.no_grad():
+            incumbent_logits = (
+                base_logits.float()
+                + system.wiki_shared(hidden.float())
+                + system.wiki_delta(hidden.float())
+            )
         delta = expert(hidden.float())
-        logits = base_logits.float() + delta
+        logits = incumbent_logits + delta
         loss = F.cross_entropy(
             logits[:, warmup:, :].reshape(-1, 256),
             y[:, warmup:].reshape(-1),
@@ -128,8 +134,14 @@ def main():
         with torch.no_grad():
             with autocast_context(system.device):
                 base_logits, hidden, _ = system.base.forward_hidden(x)
+        with torch.no_grad():
+            incumbent_logits = (
+                base_logits.float()
+                + system.wiki_shared(hidden.float())
+                + system.wiki_delta(hidden.float())
+            )
         delta = expert(hidden.float())
-        logits = base_logits.float() + delta
+        logits = incumbent_logits + delta
         ce = F.cross_entropy(
             logits[:, a.warmup:, :].reshape(-1, 256),
             y[:, a.warmup:].reshape(-1),
@@ -150,9 +162,6 @@ def main():
                 best_val = val_bpb
                 best_model = {k: v.detach().cpu().clone() for k, v in expert.state_dict().items()}
                 best_step = step
-            else:
-                best_model = best_model
-                best_step = best_step
             payload = {
                 "format": MultiScalePredictiveExpert.FORMAT,
                 "model_config": {"input_dim": 608, "width": 192, "hidden": 192},
