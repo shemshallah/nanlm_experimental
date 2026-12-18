@@ -19,7 +19,7 @@ class BitFirstExpertTests(unittest.TestCase):
     def test_output_is_eight_conditional_bit_logits(self):
         x = torch.randn(2, 37, 608)
         target = torch.randint(0, 256, (2, 37))
-        y = self.model(x, target)
+        prior = torch.randn(2, 37, 8)\n        y = self.model(x, target, prior)
         self.assertEqual(tuple(y.shape), (2, 37, 8))
         self.assertTrue(torch.isfinite(y).all().item())
 
@@ -30,8 +30,7 @@ class BitFirstExpertTests(unittest.TestCase):
         cut = 23
         altered[:, cut:, :] += torch.randn_like(altered[:, cut:, :]) * 4.0
         with torch.no_grad():
-            a = self.model(x, target)
-            b = self.model(altered, target)
+            prior = torch.randn(2, 48, 8)\n            a = self.model(x, target, prior)\n            b = self.model(altered, target, prior)
         self.assertTrue(torch.equal(a[:, :cut, :], b[:, :cut, :]))
 
     def test_byte_factorization_matches_joint_log_probability(self):
@@ -95,7 +94,7 @@ class BitFirstExpertTests(unittest.TestCase):
         self.model.train()
         x = torch.randn(2, 16, 608)
         target = torch.randint(0, 256, (2, 16))
-        loss = self.model(x, target).square().mean()
+        prior = torch.randn(2, 16, 8)\n        loss = self.model(x, target, prior).square().mean()
         loss.backward()
         missing = [n for n, p in self.model.named_parameters() if p.grad is None]
         bad = [n for n, p in self.model.named_parameters()
