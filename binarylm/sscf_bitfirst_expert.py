@@ -146,7 +146,10 @@ class BitFirstPredictiveExpert(nn.Module):
         """Sample MSB-first from an encoded context plus incumbent bit prior.
 
         context is the final row, encode_context(hidden)[0][:, -1, :].
-        prior_bit_logits is the incumbent's exact [B,8] conditional-bit prior.
+        prior_bit_logits is the [B,8] conditional prior for a fixed prefix chain;
+        for sampling directly from a 256-way byte distribution use
+        generate_byte_from_byte_logits, which conditions each prior bit on the
+        actually sampled prefix.
         """
         if context.ndim != 2 or context.shape[-1] != self.temporal_hidden:
             raise ValueError("context must have shape [B,temporal_hidden]")
@@ -171,5 +174,54 @@ class BitFirstPredictiveExpert(nn.Module):
             bit = torch.bernoulli(torch.sigmoid(logit / temperature),
                                   generator=generator).long()
             byte = (byte << 1) | bit
+            previous = bit
+        return byte, torch.stack(emitted_logits, dim=-1)
+
+    @torch.no_grad()
+    def generate_byte_from_byte_logits(self, context: torch.Tensor,
+                                       byte_logits: torch.Tensor,
+                                       temperature: float = 1.0,
+                                       generator=None):
+        """Sample MSB-first from an encoded context plus a 256-way byte prior.
+
+        At bit k the prior distribution is restricted to bytes matching the
+        prefix sampled so far, so the sampled byte follows the exact byte prior
+        combined with the learned bit residual. Returns (byte, emitted_logits).
+        """
+        if context.ndim != 2 or context.shape[-1] != self.temporal_hidden:
+            raise ValueError("context must have shape [B,temporal_hidden]")
+        if byte_logits.shape != (context.shape[0], 256):
+            raise ValueError("byte_logits must have shape [B,256]")
+        if temperature <= 0:
+            raise ValueError("temperature must be positive")
+        probs = torch.softmax(byte_logits.float(), dim=-1)
+        state = torch.tanh(self.initial_state(context))
+        previous = torch.full((context.shape[0],), 2,
+                              device=context.device, dtype=torch.long)
+        prefix = torch.zeros(context.shape[0], device=context.device, dtype=torch.long)
+        byte = torch.zeros(context.shape[0], device=context.device, dtype=torch.long)
+        emitted_logits = []
+        gain = F.softplus(self.raw_gain).clamp(max=1.5)
+        for k in range(8):
+            width = 1 << (8 - k)
+            half = width >> 1
+            offsets = torch.arange(half, device=context.device, dtype=torch.long)
+            lo = prefix[:, None] * width + offsets[None, :]
+            hi = lo + half
+            p0 = probs.gather(1, lo).sum(dim=-1)
+            p1_mass = probs.gather(1, hi).sum(dim=-1)
+            p1 = ((p1_mass + 1e-9) / (p0 + p1_mass + 2e-9)).clamp(1e-7, 1.0 - 1e-7)
+            prior_logit = (torch.log(p1) - torch.log1p(-p1)).clamp(-8.0, 8.0)
+            pos = torch.full_like(previous, k)
+            inp = torch.cat([context, self.position(pos),
+                             self.previous_bit(previous)], dim=-1)
+            state = self.bit_cell(inp, state)
+            residual = self.bit_head(self.bit_norm(state)).squeeze(-1) * gain
+            logit = prior_logit + residual
+            emitted_logits.append(logit)
+            bit = torch.bernoulli(torch.sigmoid(logit / temperature),
+                                  generator=generator).long()
+            byte = (byte << 1) | bit
+            prefix = (prefix << 1) | bit
             previous = bit
         return byte, torch.stack(emitted_logits, dim=-1)

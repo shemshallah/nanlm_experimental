@@ -61,6 +61,36 @@ class BitFirstExpertTests(unittest.TestCase):
         self.assertTrue(((byte >= 0) & (byte <= 255)).all().item())
         self.assertTrue(torch.isfinite(logits).all().item())
 
+    def test_byte_logits_generator_conditions_on_sampled_prefix(self):
+        tiny = BitFirstPredictiveExpert(input_dim=8, width=8, temporal_hidden=8, bit_hidden=8).eval()
+        with torch.no_grad():
+            tiny.bit_head.weight.zero_()
+            tiny.bit_head.bias.zero_()
+            hidden = torch.zeros(32, 1, 8)
+            context, _ = tiny.encode_context(hidden)
+            context = context[:, -1, :]
+            logits = torch.randn(32, 256)
+            generator = torch.Generator().manual_seed(5)
+            byte, emitted = tiny.generate_byte_from_byte_logits(
+                context, logits, temperature=1.0, generator=generator
+            )
+            probs = torch.softmax(logits.float(), dim=-1)
+            for i in range(32):
+                prefix = 0
+                value = int(byte[i])
+                for k in range(8):
+                    width = 1 << (8 - k)
+                    half = width >> 1
+                    lo = prefix * width
+                    p0 = probs[i, lo:lo + half].sum()
+                    p1_mass = probs[i, lo + half:lo + width].sum()
+                    p1 = ((p1_mass + 1e-9) / (p0 + p1_mass + 2e-9)).clamp(1e-7, 1.0 - 1e-7)
+                    expected = (torch.log(p1) - torch.log1p(-p1)).clamp(-8.0, 8.0)
+                    self.assertTrue(torch.allclose(emitted[i, k], expected, atol=1e-5))
+                    prefix = (prefix << 1) | ((value >> (7 - k)) & 1)
+        self.assertEqual(tuple(byte.shape), (32,))
+        self.assertEqual(tuple(emitted.shape), (32, 8))
+
     def test_all_parameters_receive_finite_gradients(self):
         self.model.train()
         x = torch.randn(2, 16, 608)

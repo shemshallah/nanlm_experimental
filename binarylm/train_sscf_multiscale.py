@@ -7,8 +7,11 @@ Example:
     --wiki-train /path/wiki.train.raw \
     --out /path/sscf_multiscale.pt --steps 10000
 
-The final --holdout-bytes of Wiki-train are reserved for train-domain early
-checkpoint selection. Wiki-valid and Dev are never opened by this script.
+The final --holdout-bytes of Wiki-train are reserved for fixed-window,
+train-domain early checkpoint selection. Wiki-valid and Dev are never opened
+by this script. The canonical calibration span is excluded from training
+windows. The training holdout is fixed across evaluations so checkpoint
+selection compares identical windows step to step.
 """
 from __future__ import annotations
 
@@ -32,12 +35,19 @@ def autocast_context(device):
     return nullcontext()
 
 
+def fixed_holdout_windows(start, end, batch, length, warmup, batches):
+    """Deterministic windows inside the Wiki-train holdout for selection."""
+    max_start = max(start + 1, end - (length + warmup + 1) + 1)
+    count = int(batch) * int(batches)
+    offsets = np.linspace(start, max_start - 1, count, dtype=np.int64)
+    return [offsets[i:i + batch] for i in range(0, count, batch)]
+
+
 @torch.no_grad()
-def evaluate_train_holdout(system, expert, data, start, end, batch, length, warmup, batches, rng):
+def evaluate_train_holdout(system, expert, data, window_batches, length, warmup):
     expert.eval()
-    losses = []
-    for _ in range(batches):
-        offsets = rng.integers(start, max(start + 1, end - (length + warmup + 1) + 1), size=batch)
+    base_losses, cand_losses = [], []
+    for offsets in window_batches:
         seq = np.stack([
             np.asarray(data[int(o):int(o) + length + warmup + 1]) for o in offsets
         ])
@@ -45,22 +55,28 @@ def evaluate_train_holdout(system, expert, data, start, end, batch, length, warm
         y = torch.from_numpy(seq[:, 1:].astype(np.int64)).to(system.device)
         with autocast_context(system.device):
             base_logits, hidden, _ = system.base.forward_hidden(x)
-        with torch.no_grad():
-            incumbent_logits = (
-                base_logits.float()
-                + system.wiki_shared(hidden.float())
-                + system.wiki_delta(hidden.float())
-            )
+        hidden = hidden.float()
+        incumbent_logits = (
+            base_logits.float()
+            + system.wiki_shared(hidden)
+            + system.wiki_delta(hidden)
+        )
         base_bits = byte_logits_to_conditional_bits(incumbent_logits, y)
-        delta = expert(hidden.float(), y)
-        bit_logits = base_bits + delta
+        delta = expert(hidden, y)
         target_bits = ((y.unsqueeze(-1) >> torch.arange(7, -1, -1, device=y.device)) & 1).float()
-        loss = F.binary_cross_entropy_with_logits(
-            bit_logits[:, warmup:, :], target_bits[:, warmup:, :]
-        ) * (8.0 / math.log(2.0))
-        losses.append(float(loss.item()))
+        base_ce = F.binary_cross_entropy_with_logits(
+            base_bits[:, warmup:, :], target_bits[:, warmup:, :]
+        )
+        cand_ce = F.binary_cross_entropy_with_logits(
+            (base_bits + delta)[:, warmup:, :], target_bits[:, warmup:, :]
+        )
+        scale = 8.0 / math.log(2.0)
+        base_losses.append(float(base_ce.item()) * scale)
+        cand_losses.append(float(cand_ce.item()) * scale)
     expert.train()
-    return float(np.mean(losses))
+    base_bpb = float(np.mean(base_losses))
+    cand_bpb = float(np.mean(cand_losses))
+    return base_bpb, cand_bpb, base_bpb - cand_bpb
 
 
 def main():
@@ -99,6 +115,11 @@ def main():
     required = a.sequence_length + a.warmup + 2
     if split <= required or a.holdout_bytes <= required:
         raise ValueError("Wiki-train file is too small for the requested train/holdout split")
+    # Keep the four canonical calibration blocks out of random training windows.
+    cal_lo, cal_hi = 17_500_000, 17_508_192
+    val_windows = fixed_holdout_windows(
+        split, len(data), a.batch_size, a.sequence_length, a.warmup, a.eval_batches
+    )
 
     expert = BitFirstPredictiveExpert().to(system.device)
     optimizer = torch.optim.AdamW(expert.parameters(), lr=a.lr, weight_decay=a.weight_decay)
@@ -117,9 +138,10 @@ def main():
         if "optimizer" in saved:
             optimizer.load_state_dict(saved["optimizer"])
         step0 = int(saved.get("step", 0))
-        best_val = float(saved.get("best_train_holdout_bpb", float("inf")))
-        best_model = saved.get("best_model")
-        best_step = int(saved.get("best_step", -1))
+        # Re-select best state on the fixed holdout after a protocol change or resume.
+        best_val = float("inf")
+        best_model = None
+        best_step = -1
         resume_rng_state = saved.get("rng_state")
 
     rng = np.random.default_rng(a.seed + step0)
@@ -128,6 +150,10 @@ def main():
     expert.train()
     for step in range(step0 + 1, step0 + a.steps + 1):
         starts = rng.integers(0, split - required, size=a.batch_size)
+        bad = (starts < cal_hi) & (starts + required > cal_lo)
+        while bad.any():
+            starts[bad] = rng.integers(0, split - required, size=int(bad.sum()))
+            bad = (starts < cal_hi) & (starts + required > cal_lo)
         seq = np.stack([
             np.asarray(data[int(s):int(s) + a.sequence_length + a.warmup + 1])
             for s in starts
@@ -159,9 +185,8 @@ def main():
         optimizer.step()
 
         if step % a.eval_every == 0 or step == step0 + a.steps:
-            val_bpb = evaluate_train_holdout(
-                system, expert, data, split, len(data), a.batch_size,
-                a.sequence_length, a.warmup, a.eval_batches, rng
+            base_bpb, val_bpb, holdout_gain = evaluate_train_holdout(
+                system, expert, data, val_windows, a.sequence_length, a.warmup
             )
             improved = val_bpb < best_val
             if improved:
@@ -176,8 +201,12 @@ def main():
                 "best_step": best_step,
                 "optimizer": optimizer.state_dict(),
                 "step": step,
+                "incumbent_train_holdout_bpb": base_bpb,
                 "best_train_holdout_bpb": best_val,
                 "latest_train_holdout_bpb": val_bpb,
+                "latest_holdout_gain_bpb": holdout_gain,
+                "validation_protocol": "fixed_holdout_windows_v1",
+                "calibration_span_excluded": [cal_lo, cal_hi],
                 "base_sha256": actual_sha,
                 "train_file": Path(a.wiki_train).name,
                 "train_bytes": int(len(data)),
@@ -188,7 +217,9 @@ def main():
             Path(a.out).parent.mkdir(parents=True, exist_ok=True)
             torch.save(payload, a.out)
             print(json.dumps({
-                "step": step, "train_holdout_bpb": round(val_bpb, 6),
+                "step": step, "incumbent_train_holdout_bpb": round(base_bpb, 6),
+                "train_holdout_bpb": round(val_bpb, 6),
+                "holdout_gain_bpb": round(holdout_gain, 6),
                 "best_train_holdout_bpb": round(best_val, 6),
                 "gain": float(torch.nn.functional.softplus(expert.raw_gain).item()),
                 "saved": a.out,

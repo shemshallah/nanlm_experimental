@@ -37,9 +37,11 @@ python binarylm/train_sscf_multiscale.py \\
   --steps 10000
 \`\`\`
 
-The last 2MB of Wiki-train are reserved for train-domain checkpoint selection.
-The trainer saves latest resumable state and best selected weights. Wiki-valid
-and Dev are never opened during training.
+The last 2MB of Wiki-train are reserved for fixed-window, train-domain
+checkpoint selection; the same windows are evaluated at every step and report
+both incumbent and candidate holdout BPB. The canonical calibration span is
+excluded from random training windows. Wiki-valid and Dev are never opened by
+the trainer.
 
 ## Four-panel evaluation
 
@@ -56,6 +58,10 @@ python binarylm/eval_sscf_multiscale.py \\
 \`\`\`
 
 The evaluator scores the candidate directly as a stream of conditional bit
-logits and compares it against the unchanged incumbent on all four panels.
+logits, compares it against the unchanged incumbent on all four panels, and
+reports per-bit-position BPB for both the bit expert and the routed system.
+For true autoregressive sampling from a 256-way byte prior, use
+`BitFirstPredictiveExpert.generate_byte_from_byte_logits`; the older
+`generate_byte_from_context` API expects a fixed conditional-prior chain.
 Promotion still requires Wiki-clean below 1.10 BPB, no regressions on the
 other panels, repeated windows/seeds, and generation-quality checks.

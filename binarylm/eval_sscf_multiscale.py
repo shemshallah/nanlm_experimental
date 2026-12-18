@@ -34,6 +34,12 @@ def candidate_bits(system, expert, segment):
         out[8:] = (prior_bits + residual_bits).squeeze(0).cpu().numpy().reshape(-1)
     return out
 
+def per_bit_position_bpb(logits, y):
+    p = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+    loss = -(y * np.log2(np.maximum(p, 1e-12)) +
+             (1.0 - y) * np.log2(np.maximum(1.0 - p, 1e-12)))
+    return loss.reshape(-1, 8).mean(axis=0)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", required=True)
@@ -72,6 +78,7 @@ def main():
     for panel in panels:
         base_scores, candidate_scores = [], []
         base_byte_scores, candidate_byte_scores = [], []
+        inc_pp, cand_pp, base_pp, cand_route_pp = [], [], [], []
         for j in (0, 1):
             pref = f"{panel}__{j}"
             seg = segments[pref]
@@ -95,6 +102,14 @@ def main():
             candidate_scores.append(bpb(candidate, y))
             base_byte_scores.append(bpb(incumbent_wiki, y))
             candidate_byte_scores.append(bpb(new_wiki, y))
+            inc_pp.append(per_bit_position_bpb(incumbent_wiki, y))
+            cand_pp.append(per_bit_position_bpb(new_wiki, y))
+            base_pp.append(per_bit_position_bpb(baseline, y))
+            cand_route_pp.append(per_bit_position_bpb(candidate, y))
+        inc_pp = np.mean(inc_pp, axis=0)
+        cand_pp = np.mean(cand_pp, axis=0)
+        base_pp = np.mean(base_pp, axis=0)
+        cand_route_pp = np.mean(cand_route_pp, axis=0)
         report["panels"][panel] = {
             "baseline_bpb": float(np.mean(base_scores)),
             "candidate_bpb": float(np.mean(candidate_scores)),
@@ -104,6 +119,14 @@ def main():
             "candidate_bit_delta_bpb": float(np.mean(candidate_byte_scores) - np.mean(base_byte_scores)),
             "segments_baseline": base_scores,
             "segments_candidate": candidate_scores,
+            "per_bit_position": {
+                "incumbent_bit_expert_bpb": [float(x) for x in inc_pp],
+                "candidate_bit_expert_bpb": [float(x) for x in cand_pp],
+                "bit_expert_delta_bpb": [float(x) for x in (cand_pp - inc_pp)],
+                "router_baseline_bpb": [float(x) for x in base_pp],
+                "router_candidate_bpb": [float(x) for x in cand_route_pp],
+                "router_delta_bpb": [float(x) for x in (cand_route_pp - base_pp)],
+            },
         }
     report["promotion_gate"] = all(
         report["panels"][p]["delta_bpb"] <= 0.0 for p in panels
