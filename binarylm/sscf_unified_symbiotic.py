@@ -66,6 +66,8 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
         self._diag_improved = 0
         self._diag_linear_helped = 0
         self._diag_memory_helped = 0
+        self._diag_linear_active = 0
+        self._diag_memory_active = 0
         self._diag_boundaries = 0
         self._diag_abs_correction = 0.0
         self._diag_abs_linear = 0.0
@@ -218,6 +220,8 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
             memory_improvement = float(np.clip(loss_without_memory - loss1, -2.0, 2.0))
             self._diag_count += 1
             self._diag_improved += int(improvement > 0.0)
+            self._diag_linear_active += int(abs(linear_delta) > 1e-8)
+            self._diag_memory_active += int(abs(memory_delta) > 1e-8)
             self._diag_linear_helped += int(linear_improvement > 0.0 and abs(linear_delta) > 1e-8)
             self._diag_memory_helped += int(memory_improvement > 0.0 and abs(memory_delta) > 1e-8)
             self._diag_abs_correction += abs(correction)
@@ -280,8 +284,8 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
         self.last_diagnostics = {
             "bits": self._diag_count,
             "correction_improved_fraction": self._diag_improved / n,
-            "linear_helped_fraction_when_active": self._diag_linear_helped / max(1, int(np.count_nonzero(np.abs(self._w) > 0))),
-            "memory_helped_fraction": self._diag_memory_helped / n,
+            "linear_helped_fraction_when_active": self._diag_linear_helped / max(1, self._diag_linear_active),
+            "memory_helped_fraction_when_active": self._diag_memory_helped / max(1, self._diag_memory_active),
             "mean_abs_correction": self._diag_abs_correction / n,
             "mean_abs_linear_proposal": self._diag_abs_linear / n,
             "mean_abs_memory_proposal": self._diag_abs_memory / n,
