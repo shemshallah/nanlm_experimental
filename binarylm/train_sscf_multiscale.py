@@ -39,7 +39,10 @@ def evaluate_train_holdout(system, expert, data, start, end, batch, length, warm
     for _ in range(batches):
         max_start = end - (length + warmup + 1)
         offset = int(rng.integers(start, max(start + 1, max_start + 1)))
-        seq = np.stack([np.asarray(data[offset:offset + length + warmup + 1]) for _ in range(batch)])
+        offsets = rng.integers(start, max(start + 1, end - (length + warmup + 1) + 1), size=batch)
+        seq = np.stack([
+            np.asarray(data[int(o):int(o) + length + warmup + 1]) for o in offsets
+        ])
         x = torch.from_numpy(seq[:, :-1].astype(np.int64)).to(system.device)
         y = torch.from_numpy(seq[:, 1:].astype(np.int64)).to(system.device)
         with autocast_context(system.device):
@@ -136,11 +139,11 @@ def main():
         optimizer.step()
 
         if step % a.eval_every == 0 or step == step0 + a.steps:
-            val_bits = evaluate_train_holdout(
+            val_bpb = evaluate_train_holdout(
                 system, expert, data, split, len(data), a.batch_size,
                 a.sequence_length, a.warmup, a.eval_batches, rng
             )
-            val_bpb = val_bits * 8.0
+            val_bpb = val_bpb
             best_val = min(best_val, val_bpb)
             payload = {
                 "format": MultiScalePredictiveExpert.FORMAT,
