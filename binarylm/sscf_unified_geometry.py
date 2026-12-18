@@ -30,7 +30,7 @@ class SSCFUnifiedGeometry(SSCFUnifiedSystem):
                    wiki_bits=wiki_bits,use_wiki_expert=use_wiki_expert),np.float32)
         zstatic=np.asarray(zbase,np.float32)+Xf@self.m3_warm_w
         zonline=online_mix_adapt(Xf,yy,np.asarray(zbase,np.float32),
-                 np.ones(len(yy),np.float32) if mask is None else np.asarray(mask,np.float32),
+                 (self.mask_from_evidence(ex,rss) if ex is not None and rss is not None else np.ones(len(yy),np.float32)) if mask is None else np.asarray(mask,np.float32),
                  self.m3_warm_w,lr=self.online_lr)
         experts=[zstatic,zonline,np.asarray(zbase,np.float32)]
         if use_wiki_expert and wiki_bits is not None: experts.append(np.asarray(wiki_bits,np.float32))
