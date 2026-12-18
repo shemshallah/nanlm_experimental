@@ -1,4 +1,4 @@
-"""Train SSCF's multi-scale byte predictor on Wiki-train only.
+"""Train SSCF's byte-derived autoregressive bit predictor on Wiki-train only.
 
 Example:
   python binarylm/train_sscf_multiscale.py \
@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from sscf_unified import SSCFUnifiedSystem, _sha256_file
-from sscf_multiscale_expert import MultiScalePredictiveExpert
+from sscf_bitfirst_expert import BitFirstPredictiveExpert, byte_logits_to_conditional_bits
 
 
 def autocast_context(device):
@@ -51,12 +51,13 @@ def evaluate_train_holdout(system, expert, data, start, end, batch, length, warm
                 + system.wiki_shared(hidden.float())
                 + system.wiki_delta(hidden.float())
             )
-        delta = expert(hidden.float())
-        logits = incumbent_logits + delta
-        loss = F.cross_entropy(
-            logits[:, warmup:, :].reshape(-1, 256),
-            y[:, warmup:].reshape(-1),
-        )
+        base_bits = byte_logits_to_conditional_bits(incumbent_logits, y)
+        delta = expert(hidden.float(), y)
+        bit_logits = base_bits + delta
+        target_bits = ((y.unsqueeze(-1) >> torch.arange(7, -1, -1, device=y.device)) & 1).float()
+        loss = F.binary_cross_entropy_with_logits(
+            bit_logits[:, warmup:, :], target_bits[:, warmup:, :]
+        ) * (8.0 / math.log(2.0))
         losses.append(float(loss.item()) / math.log(2.0))
     expert.train()
     return float(np.mean(losses))
@@ -99,7 +100,7 @@ def main():
     if split <= required or a.holdout_bytes <= required:
         raise ValueError("Wiki-train file is too small for the requested train/holdout split")
 
-    expert = MultiScalePredictiveExpert().to(system.device)
+    expert = BitFirstPredictiveExpert().to(system.device)
     optimizer = torch.optim.AdamW(expert.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     step0 = 0
     resume_rng_state = None
@@ -108,7 +109,7 @@ def main():
     best_step = -1
     if a.resume:
         saved = torch.load(a.resume, map_location=system.device, weights_only=False)
-        if saved.get("format") != MultiScalePredictiveExpert.FORMAT:
+        if saved.get("format") != BitFirstPredictiveExpert.FORMAT:
             raise ValueError("resume checkpoint format mismatch")
         if saved.get("base_sha256") != actual_sha:
             raise ValueError("resume checkpoint belongs to a different frozen trunk")
@@ -144,12 +145,13 @@ def main():
                 + system.wiki_shared(hidden.float())
                 + system.wiki_delta(hidden.float())
             )
-        delta = expert(hidden.float())
-        logits = incumbent_logits + delta
-        ce = F.cross_entropy(
-            logits[:, a.warmup:, :].reshape(-1, 256),
-            y[:, a.warmup:].reshape(-1),
-        )
+        base_bits = byte_logits_to_conditional_bits(incumbent_logits, y)
+        delta = expert(hidden.float(), y)
+        bit_logits = base_bits + delta
+        target_bits = ((y.unsqueeze(-1) >> torch.arange(7, -1, -1, device=y.device)) & 1).float()
+        ce = F.binary_cross_entropy_with_logits(
+            bit_logits[:, a.warmup:, :], target_bits[:, a.warmup:, :]
+        ) * (8.0 / math.log(2.0))
         penalty = delta[:, a.warmup:, :].square().mean()
         loss = ce + 1e-5 * penalty
         loss.backward()
@@ -167,8 +169,8 @@ def main():
                 best_model = {k: v.detach().cpu().clone() for k, v in expert.state_dict().items()}
                 best_step = step
             payload = {
-                "format": MultiScalePredictiveExpert.FORMAT,
-                "model_config": {"input_dim": 608, "width": 384, "hidden": 384},
+                "format": BitFirstPredictiveExpert.FORMAT,
+                "model_config": {"input_dim": 608, "width": 384, "temporal_hidden": 384, "bit_hidden": 256},
                 "model": {k: v.detach().cpu() for k, v in expert.state_dict().items()},
                 "best_model": best_model,
                 "best_step": best_step,
