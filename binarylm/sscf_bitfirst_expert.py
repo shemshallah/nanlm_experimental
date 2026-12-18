@@ -85,11 +85,17 @@ class BitFirstPredictiveExpert(nn.Module):
         self.position = nn.Embedding(8, 24)
         self.previous_bit = nn.Embedding(3, 24)  # 2 is BOS
         self.initial_state = nn.Linear(self.temporal_hidden, self.bit_hidden)
-        self.bit_cell = nn.GRUCell(self.temporal_hidden + 48, self.bit_hidden)
+        # The decoder sees the incumbent conditional prior and its confidence at
+        # every bit. It predicts an innovation and a learned trust gate, rather
+        # than emitting a context-only correction that the router must calibrate.
+        self.bit_cell = nn.GRUCell(self.temporal_hidden + 50, self.bit_hidden)
         self.bit_norm = nn.LayerNorm(self.bit_hidden)
         self.bit_head = nn.Linear(self.bit_hidden, 1)
+        self.trust_head = nn.Linear(self.bit_hidden, 1)
         nn.init.normal_(self.bit_head.weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.bit_head.bias)
+        nn.init.zeros_(self.trust_head.weight)
+        nn.init.constant_(self.trust_head.bias, 1.5)
         self.raw_gain = nn.Parameter(torch.tensor(-1.0))
 
     def encode_context(self, hidden: torch.Tensor):
@@ -111,11 +117,17 @@ class BitFirstPredictiveExpert(nn.Module):
         return self.context_norm(temporal), byte_state
 
     def forward(self, hidden: torch.Tensor, target_bytes: torch.Tensor,
+                prior_bit_logits: torch.Tensor | None = None,
                 return_state: bool = False):
         if target_bytes.shape != hidden.shape[:2]:
             raise ValueError("target_bytes must align with hidden byte positions")
         context, byte_state = self.encode_context(hidden)
         b, t, _ = context.shape
+        if prior_bit_logits is None:
+            prior_bit_logits = context.new_zeros((b, t, 8))
+        if prior_bit_logits.shape != (b, t, 8):
+            raise ValueError("prior_bit_logits must have shape [B,T,8]")
+        prior_bit_logits = prior_bit_logits.float().clamp(-8.0, 8.0)
         state = torch.tanh(self.initial_state(context)).reshape(b * t, self.bit_hidden)
         flat_context = context.reshape(b * t, self.temporal_hidden)
         target = target_bytes.long().reshape(b * t)
@@ -123,12 +135,16 @@ class BitFirstPredictiveExpert(nn.Module):
         logits = []
         for k in range(8):
             pos = torch.full_like(target, k)
+            prior_k = prior_bit_logits[:, :, k].reshape(b * t, 1)
             decoder_input = torch.cat([
-                flat_context, self.position(pos), self.previous_bit(previous)
+                flat_context, self.position(pos), self.previous_bit(previous),
+                prior_k, prior_k.abs()
             ], dim=-1)
             state = self.bit_cell(decoder_input, state)
-            logit = self.bit_head(self.bit_norm(state)).squeeze(-1)
-            logits.append(logit.reshape(b, t))
+            hbit = self.bit_norm(state)
+            innovation = self.bit_head(hbit).squeeze(-1)
+            trust = torch.sigmoid(self.trust_head(hbit).squeeze(-1))
+            logits.append((innovation * trust).reshape(b, t))
             # The current target bit is supplied only as the prefix for the
             # next bit; no current/future bit leaks into its own prediction.
             previous = (target >> (7 - k)) & 1
@@ -165,10 +181,14 @@ class BitFirstPredictiveExpert(nn.Module):
         gain = F.softplus(self.raw_gain).clamp(max=1.5)
         for k in range(8):
             pos = torch.full_like(previous, k)
+            prior_k = prior_bit_logits[:, k].clamp(-8.0, 8.0)
             inp = torch.cat([context, self.position(pos),
-                             self.previous_bit(previous)], dim=-1)
+                             self.previous_bit(previous), prior_k[:, None],
+                             prior_k.abs()[:, None]], dim=-1)
             state = self.bit_cell(inp, state)
-            residual = self.bit_head(self.bit_norm(state)).squeeze(-1) * gain
+            hbit = self.bit_norm(state)
+            residual = (self.bit_head(hbit).squeeze(-1) *
+                        torch.sigmoid(self.trust_head(hbit).squeeze(-1)) * gain)
             logit = prior_bit_logits[:, k] + residual
             emitted_logits.append(logit)
             bit = torch.bernoulli(torch.sigmoid(logit / temperature),
@@ -214,9 +234,12 @@ class BitFirstPredictiveExpert(nn.Module):
             prior_logit = (torch.log(p1) - torch.log1p(-p1)).clamp(-8.0, 8.0)
             pos = torch.full_like(previous, k)
             inp = torch.cat([context, self.position(pos),
-                             self.previous_bit(previous)], dim=-1)
+                             self.previous_bit(previous), prior_logit[:, None],
+                             prior_logit.abs()[:, None]], dim=-1)
             state = self.bit_cell(inp, state)
-            residual = self.bit_head(self.bit_norm(state)).squeeze(-1) * gain
+            hbit = self.bit_norm(state)
+            residual = (self.bit_head(hbit).squeeze(-1) *
+                        torch.sigmoid(self.trust_head(hbit).squeeze(-1)) * gain)
             logit = prior_logit + residual
             emitted_logits.append(logit)
             bit = torch.bernoulli(torch.sigmoid(logit / temperature),
