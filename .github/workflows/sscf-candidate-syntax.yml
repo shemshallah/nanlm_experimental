@@ -5,6 +5,7 @@ on:
     paths:
       - "binarylm/sscf_unified*.py"
       - "binarylm/sscr_unified_ets.py"
+      - "binarylm/sscf_unified_symbiotic.py"
       - ".github/workflows/sscf-candidate-syntax.yml"
   pull_request:
     paths:
@@ -29,5 +30,6 @@ jobs:
             binarylm/sscf_unified_geometry.py \
             binarylm/sscf_unified_recursive.py \
             binarylm/sscf_unified_conditional.py \
+            binarylm/sscf_unified_symbiotic.py \
             binarylm/sscf_candidate_eval.py \
             binarylm/sscf_candidate_calibrate.py
