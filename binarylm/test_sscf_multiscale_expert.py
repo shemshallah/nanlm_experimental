@@ -37,6 +37,19 @@ class BitFirstExpertTests(unittest.TestCase):
             b = self.model(altered, target, prior)
         self.assertTrue(torch.equal(a[:, :cut, :], b[:, :cut, :]))
 
+    def test_future_bits_within_byte_cannot_change_earlier_bit_logits(self):
+        x = torch.randn(2, 11, 608)
+        target = torch.randint(0, 256, (2, 11))
+        prior = torch.randn(2, 11, 8)
+        changed = target.clone()
+        bit_position = 3
+        changed ^= (1 << (7 - bit_position))
+        with torch.no_grad():
+            a = self.model(x, target, prior)
+            b = self.model(x, changed, prior)
+        self.assertTrue(torch.equal(a[..., :bit_position + 1],
+                                    b[..., :bit_position + 1]))
+
     def test_residual_is_conditioned_on_incumbent_prior(self):
         x = torch.randn(2, 19, 608)
         target = torch.randint(0, 256, (2, 19))
