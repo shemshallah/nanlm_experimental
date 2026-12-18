@@ -25,6 +25,23 @@ class BitFirstExpertTests(unittest.TestCase):
         self.assertEqual(tuple(y.shape), (2, 37, 8))
         self.assertTrue(torch.isfinite(y).all().item())
 
+    def test_trust_diagnostics_are_bit_resolved_and_match_output(self):
+        x = torch.randn(2, 13, 608)
+        target = torch.randint(0, 256, (2, 13))
+        prior = torch.randn(2, 13, 8)
+        with torch.no_grad():
+            output, diagnostics = self.model(
+                x, target, prior, return_diagnostics=True
+            )
+        self.assertEqual(tuple(diagnostics["trust"].shape), (2, 13, 8))
+        self.assertEqual(tuple(diagnostics["innovation"].shape), (2, 13, 8))
+        self.assertEqual(tuple(diagnostics["gated_innovation"].shape), (2, 13, 8))
+        self.assertTrue(((diagnostics["trust"] >= 0) &
+                         (diagnostics["trust"] <= 1)).all().item())
+        self.assertTrue(torch.allclose(
+            output, diagnostics["gated_innovation"], atol=1e-6, rtol=1e-6
+        ))
+
     def test_future_context_cannot_change_past_bit_logits(self):
         x = torch.randn(2, 48, 608)
         target = torch.randint(0, 256, (2, 48))
