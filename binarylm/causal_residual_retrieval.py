@@ -165,7 +165,7 @@ def evaluate_segment(index: dict, segment: np.ndarray, base_probs: np.ndarray, *
     positions are omitted because their full query context is not in-segment.
     """
     y = np.asarray(segment, dtype=np.uint8).reshape(-1)
-    p_all = np.asarray(base_probs, dtype=np.float64)
+    p_all = np.asarray(base_probs, dtype=np.float64).copy()
     cbytes = int(index["context_bytes"])
     if p_all.shape != (y.size, 256):
         raise ValueError("base_probs must have shape [len(segment),256]")
