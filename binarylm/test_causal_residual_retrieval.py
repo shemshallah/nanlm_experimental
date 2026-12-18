@@ -68,3 +68,19 @@ def test_excluded_holdout_interval_cannot_retrieve_itself():
     assert got[0, 30] == 1
     assert got[0, 31] == 1
     assert totals.tolist() == [2]
+
+
+def test_segment_evaluator_reports_fixed_controls():
+    from binarylm.causal_residual_retrieval import evaluate_segment
+
+    train = np.array([10, 20, 30, 10, 20, 30, 10, 20, 30], dtype=np.uint8)
+    keys, counts = build_index(train, context_bytes=2, stride=1)
+    index = {"context_bytes": 2, "keys": keys, "counts": counts}
+    segment = np.array([10, 20, 30, 10, 20, 30], dtype=np.uint8)
+    base = np.full((len(segment), 256), 1 / 256, dtype=np.float32)
+    result = evaluate_segment(index, segment, base, strength=0.5, count_scale=1.0)
+    assert result["n_bytes"] == len(segment) - 2
+    assert result["retrieval_coverage"] == 1.0
+    assert result["retrieval_only_bpb"] < result["incumbent_bpb"]
+    assert set(("mixed_bpb", "randomized_retrieval_mixed_bpb",
+                "mismatched_context_mixed_bpb")).issubset(result)
