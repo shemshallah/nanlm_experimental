@@ -25,7 +25,8 @@ import torch
 import torch.nn.functional as F
 
 from sscf_unified import SSCFUnifiedSystem, _sha256_file
-from sscf_bitfirst_expert import BitFirstPredictiveExpert, byte_logits_to_conditional_bits
+from sscf_bitfirst_expert import (BitFirstPredictiveExpert, byte_logits_to_conditional_bits,
+                                  combine_prior_and_innovation)
 
 
 def autocast_context(device):
@@ -64,11 +65,12 @@ def evaluate_train_holdout(system, expert, data, window_batches, length, warmup)
         base_bits = byte_logits_to_conditional_bits(incumbent_logits, y)
         delta = expert(hidden, y, base_bits)
         target_bits = ((y.unsqueeze(-1) >> torch.arange(7, -1, -1, device=y.device)) & 1).float()
+        clean_logits = combine_prior_and_innovation(base_bits, delta)
         base_ce = F.binary_cross_entropy_with_logits(
             base_bits[:, warmup:, :], target_bits[:, warmup:, :]
         )
         cand_ce = F.binary_cross_entropy_with_logits(
-            (base_bits + delta)[:, warmup:, :], target_bits[:, warmup:, :]
+            clean_logits[:, warmup:, :], target_bits[:, warmup:, :]
         )
         scale = 8.0 / math.log(2.0)
         base_losses.append(float(base_ce.item()) * scale)
@@ -187,14 +189,47 @@ def main():
             training_prior = torch.where(corrupt, base_bits * temperature + noise, base_bits)
         else:
             training_prior = base_bits
-        delta = expert(hidden.float(), y, training_prior)
-        bit_logits = base_bits + delta
+        # Clean path: the expert always learns the uncorrupted incumbent task.
+        # Corrupted path: score against the *same corrupted prior it received*.
+        # A paired consistency term teaches recovery instead of teaching the
+        # decoder to ignore prior inputs or relying on the evaluator to restore them.
+        delta_clean = expert(hidden.float(), y, base_bits)
+        clean_logits = combine_prior_and_innovation(base_bits, delta_clean)
         target_bits = ((y.unsqueeze(-1) >> torch.arange(7, -1, -1, device=y.device)) & 1).float()
-        ce = F.binary_cross_entropy_with_logits(
-            bit_logits[:, a.warmup:, :], target_bits[:, a.warmup:, :]
-        ) * (8.0 / math.log(2.0))
-        penalty = delta[:, a.warmup:, :].square().mean()
-        loss = ce + 1e-5 * penalty
+        clean_ce = F.binary_cross_entropy_with_logits(
+            clean_logits[:, a.warmup:, :], target_bits[:, a.warmup:, :]
+        )
+        corrupt_mask = (torch.rand((base_bits.shape[0],), device=base_bits.device)
+                        < a.prior_corruption_prob)
+        corrupt_ce = clean_ce.new_zeros(())
+        consistency = clean_ce.new_zeros(())
+        corruption_rate = float(corrupt_mask.float().mean().item())
+        if corrupt_mask.any():
+            temperature = torch.empty((int(corrupt_mask.sum()), 1, 1),
+                                      device=base_bits.device).uniform_(0.5, 1.5)
+            noise = torch.randn_like(base_bits[corrupt_mask]) * a.prior_corruption_noise
+            corrupted_prior = base_bits[corrupt_mask] * temperature + noise
+            delta_corrupt = expert(hidden.float()[corrupt_mask], y[corrupt_mask],
+                                   corrupted_prior)
+            corrupted_logits = combine_prior_and_innovation(corrupted_prior, delta_corrupt)
+            corrupt_ce = F.binary_cross_entropy_with_logits(
+                corrupted_logits[:, a.warmup:, :],
+                target_bits[corrupt_mask, a.warmup:, :]
+            )
+            # Clean and perturbed views describe the same next-byte event.
+            # Match their final predictive distributions while both remain
+            # supervised by the true bits.
+            consistency = F.smooth_l1_loss(
+                corrupted_logits[:, a.warmup:, :],
+                clean_logits[corrupt_mask, a.warmup:, :].detach()
+            )
+        scale = 8.0 / math.log(2.0)
+        clean_bpb_loss = clean_ce * scale
+        corrupt_bpb_loss = corrupt_ce * scale
+        penalty = delta_clean[:, a.warmup:, :].square().mean()
+        if corrupt_mask.any():
+            penalty = penalty + delta_corrupt[:, a.warmup:, :].square().mean()
+        loss = clean_bpb_loss + 0.25 * corrupt_bpb_loss + 0.05 * consistency + 1e-5 * penalty
         loss.backward()
         torch.nn.utils.clip_grad_norm_(expert.parameters(), 1.0)
         optimizer.step()
@@ -221,7 +256,9 @@ def main():
                 "latest_train_holdout_bpb": val_bpb,
                 "latest_holdout_gain_bpb": holdout_gain,
                 "validation_protocol": "fixed_holdout_windows_v1",
+                "training_objective": "clean_plus_corrupt_supervision_consistency_v2",
                 "prior_shift_augmentation": {
+                    "objective": "paired_clean_corrupt_supervision_plus_prediction_consistency_v2",
                     "sequence_probability": float(a.prior_corruption_prob),
                     "gaussian_logit_noise": float(a.prior_corruption_noise),
                     "temperature_range": [0.5, 1.5],
@@ -242,6 +279,7 @@ def main():
                 "holdout_gain_bpb": round(holdout_gain, 6),
                 "best_train_holdout_bpb": round(best_val, 6),
                 "gain": float(torch.nn.functional.softplus(expert.raw_gain).item()),
+                "last_corruption_rate": corruption_rate,
                 "saved": a.out,
             }), flush=True)
     print("TRAINING_COMPLETE", flush=True)
