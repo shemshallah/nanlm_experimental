@@ -65,6 +65,8 @@ def main():
         cand_logits=system.predict_bits(X,y,zb,**kwargs)
         b0=bpb(base_logits,y); b1=bpb(cand_logits,y)
         report["segments"][pref]={"baseline_bpb":b0,"candidate_bpb":b1,"delta_bpb":b1-b0}
+        if args.candidate == "symbiotic":
+            report["segments"][pref]["controller_diagnostics"] = getattr(system,"last_diagnostics",{})
         deltas=report["panels"].setdefault(pref.rsplit("__",1)[0],{"baseline":[],"candidate":[]})
         deltas["baseline"].append(b0); deltas["candidate"].append(b1)
     for name,v in report["panels"].items():
