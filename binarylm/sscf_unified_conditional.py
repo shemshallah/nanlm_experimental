@@ -43,7 +43,7 @@ class SSCFUnifiedConditional(SSCFUnifiedSystem):
             adjust=np.clip(self._reliability[:,regime],-self.max_logit_shift,self.max_logit_shift)
             ww=np.exp(np.clip(lw+adjust/max(self.prior_temp,1e-4),-20,20)); ww/=ww.sum()
             pm=float(np.clip(ww@p,1e-7,1-1e-7))
-            out[t]=math.log(pm/(1-pm))
+            out[t]=float(base[t]+np.clip(math.log(pm/(1-pm))-float(base[t]),-self.max_logit_shift,self.max_logit_shift))
             yt=float(yy[t]); losses=np.where(yt>.5,-np.log(np.maximum(p,1e-7)),-np.log(np.maximum(1-p,1e-7)))
             # Update only the regime observed at t, after emitting the prediction.
             self._reliability[:,regime]=(1-self.lr)*self._reliability[:,regime]+self.lr*(float(np.mean(losses))-losses)
