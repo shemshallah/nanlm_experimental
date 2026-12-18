@@ -26,8 +26,13 @@ def candidate_bits(system, expert, segment):
                 base_logits, hidden, _ = system.base.forward_hidden(x)
         else:
             base_logits, hidden, _ = system.base.forward_hidden(x)
+        incumbent = (
+            base_logits.float()
+            + system.wiki_shared(hidden.float())
+            + system.wiki_delta(hidden.float())
+        )
         delta = expert(hidden.float())
-        out[:-1] = (base_logits.float() + delta).squeeze(0).cpu().numpy()
+        out[:-1] = (incumbent + delta).squeeze(0).cpu().numpy()
     return bit_logits_from_byte_logits(out, seg)
 
 
