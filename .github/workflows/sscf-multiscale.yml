@@ -28,4 +28,5 @@ jobs:
             binarylm/sscf_unified.py \
             binarylm/sscf_multiscale_expert.py \
             binarylm/train_sscf_multiscale.py \
-            binarylm/eval_sscf_multiscale.py
+            binarylm/eval_sscf_multiscale.py \
+            binarylm/test_sscf_multiscale_expert.py
