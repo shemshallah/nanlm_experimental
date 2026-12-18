@@ -168,3 +168,29 @@ def test_bit_level_zero_strength_is_exact_incumbent_fallback():
     expected = float((-(targets * np.log2(probs) +
                         (1.0 - targets) * np.log2(1.0 - probs))).mean() * 8.0)
     assert result["mixed_bpb"] == pytest.approx(expected, abs=1e-10)
+
+
+
+def test_chunked_index_exactly_matches_in_memory_with_stride_and_exclusions():
+    train = np.random.default_rng(19).integers(0, 256, size=4097, dtype=np.uint8)
+    exclusions = ((101, 177), (1000, 1133), (3000, 3011))
+    for stride in (1, 3, 8):
+        expected_keys, expected_counts = build_index(
+            train, context_bytes=4, stride=stride, exclude_ranges=exclusions
+        )
+        got_keys, got_counts = retrieval.build_index_chunked(
+            train, context_bytes=4, stride=stride, exclude_ranges=exclusions,
+            chunk_records=127,
+        )
+        np.testing.assert_array_equal(got_keys, expected_keys)
+        np.testing.assert_array_equal(got_counts, expected_counts)
+
+
+def test_chunked_index_handles_empty_partitions_and_short_final_chunk():
+    train = np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], dtype=np.uint8)
+    expected = build_index(train, context_bytes=2, stride=2)
+    got = retrieval.build_index_chunked(
+        train, context_bytes=2, stride=2, chunk_records=3
+    )
+    np.testing.assert_array_equal(got[0], expected[0])
+    np.testing.assert_array_equal(got[1], expected[1])
