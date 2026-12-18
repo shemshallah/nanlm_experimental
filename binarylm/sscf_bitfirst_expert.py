@@ -45,6 +45,14 @@ def byte_logits_to_conditional_bits(byte_logits: torch.Tensor,
     return torch.stack(outputs, dim=-1).clamp(-8.0, 8.0)
 
 
+def combine_prior_and_innovation(prior_logits: torch.Tensor,
+                                 innovation_logits: torch.Tensor) -> torch.Tensor:
+    """Compose a conditional-bit prior with its learned logit innovation."""
+    if prior_logits.shape != innovation_logits.shape:
+        raise ValueError("prior and innovation tensors must have identical shapes")
+    return prior_logits.float() + innovation_logits.float()
+
+
 class BitFirstPredictiveExpert(nn.Module):
     """Multi-scale byte-context encoder plus autoregressive eight-bit decoder."""
 
