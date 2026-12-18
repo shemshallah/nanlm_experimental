@@ -10,7 +10,7 @@ on:
       - ".github/workflows/sscf-multiscale.yml"
   pull_request:
     paths:
-      - "binarylm/sscf_multiscale_expert.py"
+      - "binarylm/sscf_bitfirst_expert.py"
       - "binarylm/train_sscf_multiscale.py"
       - "binarylm/eval_sscf_multiscale.py"
       - "binarylm/test_sscf_multiscale_expert.py"
