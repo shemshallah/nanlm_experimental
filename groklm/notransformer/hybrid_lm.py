@@ -18,7 +18,7 @@ from tokenizers import Tokenizer
 
 CTX = 512
 BS = 16
-STEPS = 1200
+STEPS = 800
 EVAL_BATCHES = 6
 
 CODE = None
@@ -361,6 +361,23 @@ def train_arm(name, model, sample_fn, val_windows, bpt, dev, steps=STEPS, lr=3e-
     return bpb
 
 
+@torch.no_grad()
+def eval_ctx(model, read, val_lo, val_hi, ctx, bs, nbatches, bpt, dev):
+    model.eval()
+    rng = np.random.default_rng(99)
+    tot, cnt = 0.0, 0
+    for _ in range(nbatches):
+        x, y = sample_windows(read, val_lo, val_hi, bs, ctx, rng)
+        x, y = x.to(dev), y.to(dev)
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=(dev == 'cuda')):
+            logits = model(x)
+        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), y.reshape(-1), reduction='sum')
+        tot += float(loss); cnt += y.numel()
+    model.train()
+    nats = tot / cnt
+    return nats, nats / math.log(2) / bpt
+
+
 def main():
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     print('device', dev, flush=True)
@@ -388,11 +405,18 @@ def main():
 
     vocab = len(tok.get_vocab())
     torch.manual_seed(0)
-    hy = HybridLM(vocab, d=896, layers=15, heads=14, max_ctx=CTX,
+    hy = HybridLM(vocab, d=896, layers=15, heads=14, max_ctx=4096,
                   pattern=['R', 'C', 'A'] * 5).to(dev)
     print('hybrid params', sum(p.numel() for p in hy.parameters()), flush=True)
     bpb_hy = train_arm('hybrid-RCARCA', hy, sample_buf, val_windows, bpt, dev)
     print(f'RESULT hybrid bpb {bpb_hy:.4f}', flush=True)
+    torch.save({'model': {k: v.cpu() for k, v in hy.state_dict().items()},
+                'pattern': ['R', 'C', 'A'] * 5, 'd': 896, 'layers': 15, 'heads': 14},
+               os.path.join('/kaggle/working', 'hybrid134m.pt'))
+    print('saved hybrid134m.pt', flush=True)
+    for cctx, cbs, nb in ((512, 16, 4), (1024, 8, 4), (2048, 2, 4)):
+        nats, b = eval_ctx(hy, read, val_lo, val_hi, cctx, cbs, nb, bpt, dev)
+        print(f'CTXCHECK ctx={cctx} bs={cbs} nats={nats:.4f} bpb={b:.4f}', flush=True)
     print('NOTRANSFORMER DONE', flush=True)
 
 
