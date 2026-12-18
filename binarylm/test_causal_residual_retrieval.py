@@ -56,3 +56,15 @@ def test_rejects_invalid_context_width():
     index = {"context_bytes": 3, "keys": keys, "counts": counts}
     with pytest.raises(ValueError):
         query_counts(index, np.zeros((2, 2), dtype=np.uint8))
+
+
+def test_excluded_holdout_interval_cannot_retrieve_itself():
+    train = np.array([10, 20, 30, 10, 20, 30, 10, 20, 31], dtype=np.uint8)
+    # Exclude the first occurrence, including its continuation byte. The second
+    # and third records remain, so 10,20 -> 30 is counted only once.
+    keys, counts = build_index(train, context_bytes=2, stride=1, exclude_ranges=((0, 3),))
+    index = {"context_bytes": 2, "keys": keys, "counts": counts}
+    got, totals = query_counts(index, np.array([[10, 20]], dtype=np.uint8))
+    assert got[0, 30] == 1
+    assert got[0, 31] == 1
+    assert totals.tolist() == [2]
