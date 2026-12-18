@@ -281,6 +281,8 @@ def evaluate_segment_bits(index: dict, segment: np.ndarray, base_bit_logits: np.
     if not np.all(np.isfinite(z)):
         raise ValueError("base bit logits must be finite")
     cbytes = int(index["context_bytes"])
+    if strength < 0 or count_scale <= 0:
+        raise ValueError("strength must be >= 0 and count_scale must be > 0")
     if y.size <= cbytes:
         raise ValueError("segment is too short for the retrieval context")
 
