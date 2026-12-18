@@ -126,7 +126,8 @@ class BitFirstPredictiveExpert(nn.Module):
 
     def forward(self, hidden: torch.Tensor, target_bytes: torch.Tensor,
                 prior_bit_logits: torch.Tensor | None = None,
-                return_state: bool = False):
+                return_state: bool = False,
+                return_diagnostics: bool = False):
         if target_bytes.shape != hidden.shape[:2]:
             raise ValueError("target_bytes must align with hidden byte positions")
         context, byte_state = self.encode_context(hidden)
@@ -141,6 +142,8 @@ class BitFirstPredictiveExpert(nn.Module):
         target = target_bytes.long().reshape(b * t)
         previous = torch.full_like(target, 2)
         logits = []
+        innovations = []
+        trusts = []
         for k in range(8):
             pos = torch.full_like(target, k)
             prior_k = prior_bit_logits[:, :, k].reshape(b * t, 1)
@@ -152,12 +155,20 @@ class BitFirstPredictiveExpert(nn.Module):
             hbit = self.bit_norm(state)
             innovation = self.bit_head(hbit).squeeze(-1)
             trust = torch.sigmoid(self.trust_head(hbit).squeeze(-1))
+            innovations.append(innovation.reshape(b, t))
+            trusts.append(trust.reshape(b, t))
             logits.append((innovation * trust).reshape(b, t))
             # The current target bit is supplied only as the prefix for the
             # next bit; no current/future bit leaks into its own prediction.
             previous = (target >> (7 - k)) & 1
         delta = torch.stack(logits, dim=-1)
         delta = delta * F.softplus(self.raw_gain).clamp(max=1.5)
+        if return_diagnostics:
+            return delta, {
+                "trust": torch.stack(trusts, dim=-1),
+                "innovation": torch.stack(innovations, dim=-1),
+                "gated_innovation": torch.stack(logits, dim=-1) * F.softplus(self.raw_gain).clamp(max=1.5),
+            }
         if return_state:
             return delta, byte_state
         return delta
