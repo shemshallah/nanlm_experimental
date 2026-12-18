@@ -1,0 +1,113 @@
+"""Matched four-panel evaluation of the trainable SSCF multi-scale byte expert."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from sscf_unified import (
+    SSCFUnifiedSystem, bpb, build_standard_segments,
+    bit_logits_from_byte_logits, _sha256_file,
+)
+from sscf_multiscale_expert import MultiScalePredictiveExpert
+
+
+@torch.no_grad()
+def candidate_bits(system, expert, segment):
+    seg = np.asarray(segment, dtype=np.uint8).reshape(-1)
+    out = np.zeros((len(seg), 256), dtype=np.float32)
+    if len(seg) > 1:
+        x = torch.from_numpy(seg[:-1].astype(np.int64))[None].to(system.device)
+        if system.device.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                base_logits, hidden, _ = system.base.forward_hidden(x)
+        else:
+            base_logits, hidden, _ = system.base.forward_hidden(x)
+        delta = expert(hidden.float())
+        out[:-1] = (base_logits.float() + delta).squeeze(0).cpu().numpy()
+    return bit_logits_from_byte_logits(out, seg)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--base-ckpt", required=True)
+    ap.add_argument("--expert-ckpt", required=True)
+    ap.add_argument("--m2-data", required=True)
+    ap.add_argument("--wiki-train", required=True)
+    ap.add_argument("--wiki-valid", required=True)
+    ap.add_argument("--dev-file", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--device", default="auto")
+    a = ap.parse_args()
+
+    system = SSCFUnifiedSystem(a.checkpoint, base_checkpoint=a.base_ckpt,
+                               device=a.device, verbose=True)
+    saved = torch.load(a.expert_ckpt, map_location=system.device, weights_only=False)
+    actual_sha = _sha256_file(a.base_ckpt)
+    if saved.get("format") != MultiScalePredictiveExpert.FORMAT:
+        raise ValueError("expert checkpoint format mismatch")
+    if saved.get("base_sha256") != actual_sha:
+        raise ValueError("expert checkpoint frozen-trunk fingerprint mismatch")
+    expert = MultiScalePredictiveExpert(**saved.get("model_config", {})).to(system.device)
+    expert.load_state_dict(saved["model"], strict=True)
+    expert.eval()
+
+    segments = build_standard_segments(a.wiki_train, a.wiki_valid, a.dev_file)
+    Z = np.load(a.m2_data)
+    panels = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
+    report = {
+        "candidate": "multiscale_predictive_byte_expert",
+        "expert_train_step": int(saved.get("step", -1)),
+        "expert_train_holdout_bpb": float(saved.get("latest_train_holdout_bpb", float("nan"))),
+        "base_sha256": actual_sha,
+        "panels": {},
+    }
+    for panel in panels:
+        base_scores, candidate_scores = [], []
+        base_byte_scores, candidate_byte_scores = [], []
+        for j in (0, 1):
+            pref = f"{panel}__{j}"
+            seg = segments[pref]
+            X = np.asarray(Z[pref + "__X"], dtype=np.float32)
+            rawn = np.asarray(Z[pref + "__rawn"], dtype=np.float32)
+            y = np.asarray(Z[pref + "__y"], dtype=np.float32)
+            zb = np.asarray(Z[pref + "__zbase"], dtype=np.float32)
+            ex = Z[pref + "__ex"] if pref + "__ex" in Z else None
+            rss = Z[pref + "__rss"] if pref + "__rss" in Z else None
+            incumbent_wiki = system.wiki_bit_logits_from_segment(seg)
+            new_wiki = candidate_bits(system, expert, seg)
+            baseline = system.predict_bits(
+                X, y, zb, rawn=rawn, ex=ex, rss=rss,
+                wiki_bits=incumbent_wiki, use_wiki_expert=True
+            )
+            candidate = system.predict_bits(
+                X, y, zb, rawn=rawn, ex=ex, rss=rss,
+                wiki_bits=new_wiki, use_wiki_expert=True
+            )
+            base_scores.append(bpb(baseline, y))
+            candidate_scores.append(bpb(candidate, y))
+            base_byte_scores.append(bpb(incumbent_wiki, y))
+            candidate_byte_scores.append(bpb(new_wiki, y))
+        report["panels"][panel] = {
+            "baseline_bpb": float(np.mean(base_scores)),
+            "candidate_bpb": float(np.mean(candidate_scores)),
+            "delta_bpb": float(np.mean(candidate_scores) - np.mean(base_scores)),
+            "incumbent_byte_expert_bpb": float(np.mean(base_byte_scores)),
+            "candidate_byte_expert_bpb": float(np.mean(candidate_byte_scores)),
+            "candidate_byte_delta_bpb": float(np.mean(candidate_byte_scores) - np.mean(base_byte_scores)),
+            "segments_baseline": base_scores,
+            "segments_candidate": candidate_scores,
+        }
+    report["promotion_gate"] = all(
+        report["panels"][p]["delta_bpb"] <= 0.0 for p in panels
+    ) and report["panels"]["wiki_valid_clean"]["candidate_bpb"] < 1.10
+    Path(a.out).write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()
