@@ -189,6 +189,27 @@ at depth 4, length 12: pred 351874270567 == gold, pred 100138177620 == gold.
 See `BPB.md`: base EMA step 28,212 = **1.0379 bpb** (nats/tok 3.2673,
 4.5416 bytes/token); OpenOrca SFT best = 2.1006 bpb on FineWeb validation.
 
+## Non-transformer branch (hybrid conv/linear-attention LM)
+
+Unified single-file hybrid: gated linear recurrence (GLR) + causal conv GLU + RoPE
+attention, pattern RCARCA, SwiGLU MLPs, QK-norm. BPE corpus, ctx 384/512, held-out
+bpb on identical windows.
+
+| experiment | result |
+|---|---|
+| 12.3M tokens, 12.78M params | hybrid **1.8505** vs transformer 1.8954 |
+| 36.9M tokens | hybrid **1.5926** vs transformer 1.6446 (gap -0.045..-0.053 at every 500-step checkpoint) |
+| attribution 600 steps (R/C/A only/mix) | R 1.9595, C 1.9961, A 2.0743, mix 1.9748 |
+| pattern search | RCARCA **1.8505** < RACARC 1.8619 < ARCRAC 1.8942 |
+| sliding window 64/128/256 | 1.9710 / 1.9727 / 1.9741 (full attention 1.9748) |
+| GLA matrix-state memory | 1.8666 (no better than GLR) |
+| delta-rule memory (chunked WY, verified) | 1.8442 |
+| GLR + SwiGLU/QK-norm | **1.8327** (best 12M screen) |
+
+The edge over the transformer is small but stable across checkpoints; the largest
+single architectural win was the SwiGLU/QK-norm block, not the memory type. A 134M
+d=896/15-layer run at groklm scale is in progress.
+
 ## Architecture directions from this
 
 1. Non-autonomous CA: per-iteration clock signal (~3k params) for phased
