@@ -195,7 +195,7 @@ def main():
             temperature = torch.empty((int(corrupt_mask.sum()), 1, 1),
                                       device=base_bits.device).uniform_(0.5, 1.5)
             noise = torch.randn_like(base_bits[corrupt_mask]) * a.prior_corruption_noise
-            corrupted_prior = base_bits[corrupt_mask] * temperature + noise
+            corrupted_prior = (base_bits[corrupt_mask] * temperature + noise).clamp(-8.0, 8.0)
             delta_corrupt = expert(hidden.float()[corrupt_mask], y[corrupt_mask],
                                    corrupted_prior)
             corrupted_logits = combine_prior_and_innovation(corrupted_prior, delta_corrupt)
