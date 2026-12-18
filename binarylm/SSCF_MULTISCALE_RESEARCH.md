@@ -18,8 +18,13 @@ The learned expert receives the frozen trunk's 608-D byte-context stream.
 Three causal temporal scales (dilations 1, 2, 4), context-conditioned scale
 arbitration and a recurrent byte-context integrator create a predictive state.
 A second autoregressive decoder emits one bit logit at a time, MSB to LSB,
-conditioning each bit on the already observed prefix of that byte. It adds
-residuals to the incumbent's exact conditional-bit prior.
+conditioning each bit on the already observed prefix of that byte. Crucially,
+it also receives the incumbent conditional-bit prior and its magnitude at each
+position. It predicts a per-bit innovation and a learned per-bit trust gate;
+the gated innovation is added to the incumbent prior. This lets the predictor
+condition its correction on both byte-derived context and the incumbent's own
+uncertainty, instead of forcing a downstream router to infer trust from raw
+expert logits.
 
 Training uses bitwise Bernoulli likelihood, reported in bits per byte (BPB).
 The target byte is used only to teacher-force *earlier* bits when scoring later
@@ -60,6 +65,9 @@ python binarylm/eval_sscf_multiscale.py \\
 The evaluator scores the candidate directly as a stream of conditional bit
 logits, compares it against the unchanged incumbent on all four panels, and
 reports per-bit-position BPB for both the bit expert and the routed system.
+The prior-conditioned/trust-gated decoder is a new checkpoint format
+(`sscf-bitfirst-prior-gated-v2`); v1 checkpoints are intentionally rejected
+rather than silently loaded into a different architecture.
 For true autoregressive sampling from a 256-way byte prior, use
 `BitFirstPredictiveExpert.generate_byte_from_byte_logits`; the older
 `generate_byte_from_context` API expects a fixed conditional-prior chain.
