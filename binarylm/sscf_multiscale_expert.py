@@ -22,7 +22,7 @@ class MultiScalePredictiveExpert(nn.Module):
 
     FORMAT = "sscf-multiscale-predictor-v1"
 
-    def __init__(self, input_dim: int = 608, width: int = 192, hidden: int = 192):
+    def __init__(self, input_dim: int = 608, width: int = 384, hidden: int = 384):
         super().__init__()
         self.input_dim = int(input_dim)
         self.width = int(width)
@@ -43,7 +43,10 @@ class MultiScalePredictiveExpert(nn.Module):
         self.gates = nn.ModuleList([
             nn.Linear(self.width, self.width) for _ in dilations
         ])
-        self.scale_logits = nn.Parameter(torch.zeros(len(dilations)))
+        self.scale_controller = nn.Linear(self.width, len(dilations))
+        nn.init.zeros_(self.scale_controller.weight)
+        nn.init.zeros_(self.scale_controller.bias)
+        self.scale_bias = nn.Parameter(torch.zeros(len(dilations)))
         self.fusion_norm = nn.LayerNorm(self.width)
         self.integrator = nn.GRU(self.width, self.hidden, batch_first=True)
         self.output_norm = nn.LayerNorm(self.hidden)
@@ -65,10 +68,9 @@ class MultiScalePredictiveExpert(nn.Module):
             c = conv(F.pad(xt, (left, 0))).transpose(1, 2)
             c = proj(F.gelu(c))
             branches.append(h + torch.sigmoid(gate(h)) * c)
-        weights = torch.softmax(self.scale_logits, dim=0)
-        fused = torch.zeros_like(h)
-        for weight, branch in zip(weights, branches):
-            fused = fused + weight * branch
+        weights = torch.softmax(self.scale_controller(h) + self.scale_bias, dim=-1)
+        stacked = torch.stack(branches, dim=2)
+        fused = (stacked * weights.unsqueeze(-1)).sum(dim=2)
         fused = self.fusion_norm(fused)
         integrated, new_state = self.integrator(fused, state)
         delta = self.byte_head(self.output_norm(integrated))
