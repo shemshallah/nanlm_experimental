@@ -48,7 +48,9 @@ class SSCFUnifiedETS(SSCFUnifiedSystem):
             if self._duration>=self.min_duration and self._hazard_mass>=1.0:
                 self._hazard_mass -= 1.0
                 self._bias*=self.segment_decay
-                if self._segment_w is not None: self._segment_w*=self.segment_decay
+                if self._segment_w is not None:
+                    self._segment_w*=self.segment_decay
+                    self._segment_g.fill(0.1)
                 self._duration=0
             if self._segment_w is None:
                 self._segment_w=np.zeros_like(key); self._segment_g=np.ones_like(key)*0.1
