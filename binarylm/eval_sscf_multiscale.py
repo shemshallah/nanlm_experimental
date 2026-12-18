@@ -10,7 +10,8 @@ import torch
 
 from sscf_unified import (SSCFUnifiedSystem, bpb, build_standard_segments, _sha256_file,
                          bayes_multiscale_predict, online_mix_adapt)
-from sscf_bitfirst_expert import BitFirstPredictiveExpert, byte_logits_to_conditional_bits
+from sscf_bitfirst_expert import (BitFirstPredictiveExpert, byte_logits_to_conditional_bits,
+                                  combine_prior_and_innovation)
 
 
 def build_router_experts(system, X, y, zbase, rawn=None, ex=None, rss=None, wiki_bits=None):
@@ -106,7 +107,7 @@ def candidate_bits(system, expert, segment):
         )
         prior_bits = byte_logits_to_conditional_bits(incumbent_byte_logits, target)
         residual_bits = expert(hidden.float(), target, prior_bits)
-        out[8:] = (prior_bits + residual_bits).squeeze(0).cpu().numpy().reshape(-1)
+        out[8:] = combine_prior_and_innovation(prior_bits, residual_bits).squeeze(0).cpu().numpy().reshape(-1)
     return out
 
 def per_bit_position_bpb(logits, y):
