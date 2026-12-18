@@ -22,9 +22,13 @@ SPECS={
    "iterations":[1,2,4],"feedback":[0.15,0.35,0.55],"clip":[0.2,0.35],"adaptive_stop":[False,True],"stop_tol":[0.001,0.01]}),
  "conditional":("sscf_unified_conditional","SSCFUnifiedConditional",{
    "lr":[0.005,0.015,0.03],"prior_temp":[0.2,0.35,0.6],"max_logit_shift":[0.5,1.0,1.5]}),
+ "symbiotic":("sscf_unified_symbiotic","SSCFUnifiedSymbiotic",{
+   "memory_capacity":[128,192],"memory_temperature":[0.16,0.24],
+   "memory_gain":[0.05,0.10],"linear_gain":[0.04,0.08],
+   "hazard_gain":[0.7,1.2],"learning_rate":[0.001,0.003]}),
 }
 def reset(obj):
- for n in ("reset_pema","reset_ets","reset_geometry","reset_recursive","reset_conditional"):
+ for n in ("reset_pema","reset_ets","reset_geometry","reset_recursive","reset_conditional","reset_symbiotic"):
   fn=getattr(obj,n,None)
   if fn: fn(); return
 def main():
