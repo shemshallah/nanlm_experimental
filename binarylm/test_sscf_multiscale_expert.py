@@ -8,6 +8,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sscf_bitfirst_expert import (
     BitFirstPredictiveExpert, byte_logits_to_conditional_bits,
+    combine_prior_and_innovation,
 )
 
 
@@ -45,6 +46,14 @@ class BitFirstExpertTests(unittest.TestCase):
             a = self.model(x, target, prior_a)
             b = self.model(x, target, prior_b)
         self.assertFalse(torch.allclose(a, b))
+
+    def test_corrupted_prior_is_the_prediction_anchor(self):
+        clean = torch.zeros(2, 3, 8)
+        corrupted = torch.full((2, 3, 8), 2.0)
+        innovation = torch.full((2, 3, 8), -0.25)
+        composed = combine_prior_and_innovation(corrupted, innovation)
+        self.assertTrue(torch.equal(composed, torch.full_like(clean, 1.75)))
+        self.assertFalse(torch.equal(composed, combine_prior_and_innovation(clean, innovation)))
 
     def test_byte_factorization_matches_joint_log_probability(self):
         logits = torch.randn(2, 9, 256, dtype=torch.float64)
