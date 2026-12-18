@@ -31,7 +31,7 @@ class SSCFUnifiedConditional(SSCFUnifiedSystem):
         if self._reliability is None: self._reliability=np.zeros((E,3),np.float32)
         out=np.empty_like(base)
         # Keep a separate causal expert log-weight process, with reliability conditioned on recent error.
-        lw=np.asarray(self.priors[:E],np.float64)
+        lw=np.asarray(self.priors[:E],np.float64)*math.log(2.0)
         if len(lw)!=E: lw=np.zeros(E,np.float64)
         lw-=np.max(lw)
         for t in range(T):
