@@ -23,11 +23,12 @@ CANDIDATES={
  "geometry":("sscf_unified_geometry","SSCFUnifiedGeometry"),
  "recursive":("sscf_unified_recursive","SSCFUnifiedRecursive"),
  "conditional":("sscf_unified_conditional","SSCFUnifiedConditional"),
+ "symbiotic":("sscf_unified_symbiotic","SSCFUnifiedSymbiotic"),
 }
 PANELS=("wiki_valid_clean","wiki_valid_noise","dev_clean","dev_noise")
 
 def reset_candidate(obj):
-    for name in ("reset_pema","reset_ets","reset_geometry","reset_recursive","reset_conditional"):
+    for name in ("reset_pema","reset_ets","reset_geometry","reset_recursive","reset_conditional","reset_symbiotic"):
         fn=getattr(obj,name,None)
         if fn: fn(); return
 
