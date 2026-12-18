@@ -89,7 +89,7 @@ def calibrate_candidate_router(system, segments, Z, expert, device):
 
 
 @torch.no_grad()
-def candidate_bits(system, expert, segment):
+def candidate_bits(system, expert, segment, return_diagnostics=False):
     seg = np.asarray(segment, dtype=np.uint8).reshape(-1)
     out = np.zeros(len(seg) * 8, dtype=np.float32)
     if len(seg) > 1:
@@ -106,9 +106,21 @@ def candidate_bits(system, expert, segment):
             + system.wiki_delta(hidden.float())
         )
         prior_bits = byte_logits_to_conditional_bits(incumbent_byte_logits, target)
-        residual_bits = expert(hidden.float(), target, prior_bits)
+        if return_diagnostics:
+            residual_bits, diagnostics = expert(
+                hidden.float(), target, prior_bits, return_diagnostics=True
+            )
+            diagnostic_arrays = {
+                key: value.squeeze(0).float().cpu().numpy()
+                for key, value in diagnostics.items()
+            }
+        else:
+            residual_bits = expert(hidden.float(), target, prior_bits)
+            diagnostic_arrays = None
         out[8:] = combine_prior_and_innovation(prior_bits, residual_bits).squeeze(0).cpu().numpy().reshape(-1)
-    return out
+    else:
+        diagnostic_arrays = None
+    return (out, diagnostic_arrays) if return_diagnostics else out
 
 def per_bit_position_bpb(logits, y):
     p = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
@@ -169,7 +181,7 @@ def main():
             ex = Z[pref + "__ex"] if pref + "__ex" in Z else None
             rss = Z[pref + "__rss"] if pref + "__rss" in Z else None
             incumbent_wiki = system.wiki_bit_logits_from_segment(seg)
-            new_wiki = candidate_bits(system, expert, seg)
+            new_wiki, expert_diag = candidate_bits(system, expert, seg, return_diagnostics=True)
             baseline = system.predict_bits(
                 X, y, zb, rawn=rawn, ex=ex, rss=rss,
                 wiki_bits=incumbent_wiki, use_wiki_expert=True
@@ -184,13 +196,26 @@ def main():
             candidate_byte_scores.append(bpb(new_wiki, y))
             inc_pp.append(per_bit_position_bpb(incumbent_wiki, y))
             cand_pp.append(per_bit_position_bpb(new_wiki, y))
+            if expert_diag is not None:
+                gate = expert_diag["trust"]
+                innovation = expert_diag["innovation"]
+                gated = expert_diag["gated_innovation"]
+                if "expert_gate_by_bit" not in report["panels"].setdefault(panel, {}):
+                    report["panels"][panel]["expert_gate_by_bit"] = []
+                    report["panels"][panel]["expert_abs_innovation_by_bit"] = []
+                    report["panels"][panel]["expert_abs_gated_innovation_by_bit"] = []
+                report["panels"][panel]["expert_gate_by_bit"].append(gate.mean(axis=0).tolist())
+                report["panels"][panel]["expert_abs_innovation_by_bit"].append(np.abs(innovation).mean(axis=0).tolist())
+                report["panels"][panel]["expert_abs_gated_innovation_by_bit"].append(np.abs(gated).mean(axis=0).tolist())
             base_pp.append(per_bit_position_bpb(baseline, y))
             cand_route_pp.append(per_bit_position_bpb(candidate, y))
         inc_pp = np.mean(inc_pp, axis=0)
         cand_pp = np.mean(cand_pp, axis=0)
         base_pp = np.mean(base_pp, axis=0)
         cand_route_pp = np.mean(cand_route_pp, axis=0)
+        gate_stats = report["panels"].get(panel, {})
         report["panels"][panel] = {
+            **{k: v for k, v in gate_stats.items() if k.startswith("expert_")},
             "baseline_bpb": float(np.mean(base_scores)),
             "candidate_bpb": float(np.mean(candidate_scores)),
             "delta_bpb": float(np.mean(candidate_scores) - np.mean(base_scores)),
@@ -208,6 +233,12 @@ def main():
                 "router_delta_bpb": [float(x) for x in (cand_route_pp - base_pp)],
             },
         }
+        for key in ("expert_gate_by_bit", "expert_abs_innovation_by_bit",
+                    "expert_abs_gated_innovation_by_bit"):
+            if key in report["panels"][panel]:
+                report["panels"][panel][key] = np.mean(
+                    report["panels"][panel][key], axis=0
+                ).tolist()
     report["promotion_gate"] = all(
         report["panels"][p]["delta_bpb"] <= 0.0 for p in panels
     ) and report["panels"]["wiki_valid_clean"]["candidate_bpb"] < 1.10
