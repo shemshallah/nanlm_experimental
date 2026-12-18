@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from binarylm.causal_residual_retrieval import (
+    build_index,
+    mix_with_incumbent,
+    query_counts,
+    retrieval_distribution,
+)
+
+
+def test_exact_context_continuation_counts():
+    # 10 20 -> 30 occurs twice; 10 20 -> 31 occurs once.
+    train = np.array([0x10, 0x20, 0x30, 0x10, 0x20, 0x30,
+                      0x10, 0x20, 0x31], dtype=np.uint8)
+    keys, counts = build_index(train, context_bytes=2, stride=1)
+    index = {"context_bytes": 2, "keys": keys, "counts": counts}
+    got, totals = query_counts(index, np.array([[0x10, 0x20], [0x20, 0x30]], dtype=np.uint8))
+    assert got[0, 0x30] == 2
+    assert got[0, 0x31] == 1
+    assert totals.tolist() == [3, 2]
+
+
+def test_unknown_context_returns_zero_evidence():
+    train = np.array([1, 2, 3, 4, 5, 6], dtype=np.uint8)
+    keys, counts = build_index(train, context_bytes=2, stride=1)
+    index = {"context_bytes": 2, "keys": keys, "counts": counts}
+    got, totals = query_counts(index, np.array([[200, 201]], dtype=np.uint8))
+    assert not got.any()
+    assert totals.tolist() == [0]
+
+
+def test_no_evidence_is_exact_incumbent_fallback():
+    base = np.full((2, 256), 1 / 256, dtype=np.float32)
+    retrieved = np.zeros_like(base)
+    out = mix_with_incumbent(base, retrieved, np.zeros(2, dtype=np.uint32))
+    np.testing.assert_array_equal(out, base)
+
+
+def test_retrieval_mixture_is_normalized_and_conservative():
+    base = np.full((1, 256), 1 / 256, dtype=np.float32)
+    counts = np.zeros((1, 256), dtype=np.float32)
+    counts[0, 7] = 10
+    q = retrieval_distribution(counts)
+    out = mix_with_incumbent(base, q, np.array([10]), strength=0.5, count_scale=10)
+    assert np.isclose(out.sum(), 1.0)
+    assert out[0, 7] > base[0, 7]
+    assert out[0, 7] < q[0, 7]
+
+
+def test_rejects_invalid_context_width():
+    train = np.arange(20, dtype=np.uint8)
+    keys, counts = build_index(train, context_bytes=3, stride=1)
+    index = {"context_bytes": 3, "keys": keys, "counts": counts}
+    with pytest.raises(ValueError):
+        query_counts(index, np.zeros((2, 2), dtype=np.uint8))
