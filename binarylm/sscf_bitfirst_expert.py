@@ -92,13 +92,9 @@ class BitFirstPredictiveExpert(nn.Module):
         nn.init.zeros_(self.bit_head.bias)
         self.raw_gain = nn.Parameter(torch.tensor(-1.0))
 
-    def forward(self, hidden: torch.Tensor, target_bytes: torch.Tensor,
-                return_state: bool = False):
+    def encode_context(self, hidden: torch.Tensor):
         if hidden.ndim != 3 or hidden.shape[-1] != self.input_dim:
             raise ValueError(f"expected [B,T,{self.input_dim}] hidden stream")
-        if target_bytes.shape != hidden.shape[:2]:
-            raise ValueError("target_bytes must align with hidden byte positions")
-
         h = F.gelu(self.input_norm(self.input_proj(hidden.float())))
         xt = h.transpose(1, 2)
         branches = []
@@ -106,38 +102,36 @@ class BitFirstPredictiveExpert(nn.Module):
             self.dilations, self.temporal_convs,
             self.temporal_proj, self.temporal_gate
         ):
-            left = d * 2
-            z = conv(F.pad(xt, (left, 0))).transpose(1, 2)
+            z = conv(F.pad(xt, (d * 2, 0))).transpose(1, 2)
             z = proj(z)
             branches.append(h + torch.sigmoid(gate(h)) * z)
-
         weights = torch.softmax(self.scale_router(h), dim=-1)
-        multi = torch.stack(branches, dim=2)
-        fused = (multi * weights.unsqueeze(-1)).sum(dim=2)
+        fused = (torch.stack(branches, dim=2) * weights.unsqueeze(-1)).sum(dim=2)
         temporal, byte_state = self.byte_integrator(self.temporal_norm(fused))
-        context = self.context_norm(temporal)
+        return self.context_norm(temporal), byte_state
 
+    def forward(self, hidden: torch.Tensor, target_bytes: torch.Tensor,
+                return_state: bool = False):
+        if target_bytes.shape != hidden.shape[:2]:
+            raise ValueError("target_bytes must align with hidden byte positions")
+        context, byte_state = self.encode_context(hidden)
         b, t, _ = context.shape
         state = torch.tanh(self.initial_state(context)).reshape(b * t, self.bit_hidden)
         flat_context = context.reshape(b * t, self.temporal_hidden)
         target = target_bytes.long().reshape(b * t)
-        bos = torch.full_like(target, 2)
-        previous = bos
+        previous = torch.full_like(target, 2)
         logits = []
         for k in range(8):
             pos = torch.full_like(target, k)
             decoder_input = torch.cat([
-                flat_context,
-                self.position(pos),
-                self.previous_bit(previous),
+                flat_context, self.position(pos), self.previous_bit(previous)
             ], dim=-1)
             state = self.bit_cell(decoder_input, state)
             logit = self.bit_head(self.bit_norm(state)).squeeze(-1)
             logits.append(logit.reshape(b, t))
-            # Teacher-forced prefix is valid: bit k is scored conditioned only
-            # on bits 0..k-1 of the same byte. The current bit is fed next step.
+            # The current target bit is supplied only as the prefix for the
+            # next bit; no current/future bit leaks into its own prediction.
             previous = (target >> (7 - k)) & 1
-
         delta = torch.stack(logits, dim=-1)
         delta = delta * F.softplus(self.raw_gain).clamp(max=1.5)
         if return_state:
@@ -145,36 +139,37 @@ class BitFirstPredictiveExpert(nn.Module):
         return delta
 
     @torch.no_grad()
-    def generate_byte(self, context: torch.Tensor, generator=None):
-        """Autoregressively sample one byte from a single [B,1,D] context."""
-        if context.ndim != 3 or context.shape[1] != 1:
-            raise ValueError("generate_byte expects [B,1,D] context")
-        # Reuse the context encoder, then sample the decoder's eight bits.
-        h = F.gelu(self.input_norm(self.input_proj(context.float())))
-        xt = h.transpose(1, 2)
-        branches = []
-        for d, conv, proj, gate in zip(
-            self.dilations, self.temporal_convs,
-            self.temporal_proj, self.temporal_gate
-        ):
-            branches.append(h + torch.sigmoid(gate(h)) *
-                            proj(conv(F.pad(xt, (d * 2, 0))).transpose(1, 2)))
-        weights = torch.softmax(self.scale_router(h), dim=-1)
-        fused = (torch.stack(branches, dim=2) * weights.unsqueeze(-1)).sum(dim=2)
-        # One-step integrator with zero initial recurrent state.
-        temporal, _ = self.byte_integrator(self.temporal_norm(fused))
-        ctx = self.context_norm(temporal[:, 0])
-        state = torch.tanh(self.initial_state(ctx))
-        previous = torch.full((ctx.shape[0],), 2, device=ctx.device, dtype=torch.long)
-        byte = torch.zeros(ctx.shape[0], device=ctx.device, dtype=torch.long)
+    def generate_byte_from_context(self, context: torch.Tensor,
+                                   prior_bit_logits: torch.Tensor,
+                                   temperature: float = 1.0,
+                                   generator=None):
+        """Sample MSB-first from an encoded context plus incumbent bit prior.
+
+        context is the final [B,H] state returned by encode_context(hidden).
+        prior_bit_logits is the incumbent's exact [B,8] conditional-bit prior.
+        """
+        if context.ndim != 2 or context.shape[-1] != self.temporal_hidden:
+            raise ValueError("context must have shape [B,temporal_hidden]")
+        if prior_bit_logits.shape != (context.shape[0], 8):
+            raise ValueError("prior_bit_logits must have shape [B,8]")
+        if temperature <= 0:
+            raise ValueError("temperature must be positive")
+        state = torch.tanh(self.initial_state(context))
+        previous = torch.full((context.shape[0],), 2,
+                               device=context.device, dtype=torch.long)
+        byte = torch.zeros(context.shape[0], device=context.device, dtype=torch.long)
+        emitted_logits = []
+        gain = F.softplus(self.raw_gain).clamp(max=1.5)
         for k in range(8):
             pos = torch.full_like(previous, k)
-            inp = torch.cat([ctx, self.position(pos), self.previous_bit(previous)], -1)
+            inp = torch.cat([context, self.position(pos),
+                             self.previous_bit(previous)], dim=-1)
             state = self.bit_cell(inp, state)
-            # Residual logits are returned to be combined with byte-prior
-            # logits by the caller; sampling here is the learned expert alone.
-            p = torch.sigmoid(self.bit_head(self.bit_norm(state)).squeeze(-1))
-            bit = torch.bernoulli(p, generator=generator).long()
+            residual = self.bit_head(self.bit_norm(state)).squeeze(-1) * gain
+            logit = prior_bit_logits[:, k] + residual
+            emitted_logits.append(logit)
+            bit = torch.bernoulli(torch.sigmoid(logit / temperature),
+                                  generator=generator).long()
             byte = (byte << 1) | bit
             previous = bit
-        return byte
+        return byte, torch.stack(emitted_logits, dim=-1)
