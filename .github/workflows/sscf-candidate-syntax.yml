@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Compile every candidate, calibration harness and evaluator without importing heavyweight runtime
+      - name: Final syntax sweep: candidate modules, calibration harness and paired evaluator
         run: |
           python -m py_compile \
             binarylm/sscf_unified.py \
