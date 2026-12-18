@@ -36,10 +36,12 @@ def byte_logits_to_conditional_bits(byte_logits: torch.Tensor,
         value_prefix = values >> prefix_shift if k else torch.zeros_like(values)
         prefix_match = value_prefix.view(1, 1, 256) == target_prefix.unsqueeze(-1)
         bit_values = ((values >> (7 - k)) & 1).view(1, 1, 256)
-        p1 = (probs * prefix_match * bit_values).sum(dim=-1)
-        p0 = (probs * prefix_match * (1 - bit_values)).sum(dim=-1)
-        logit = torch.log(p1.clamp_min(eps)) - torch.log(p0.clamp_min(eps))
-        outputs.append(logit.clamp(-12.0, 12.0))
+        p1_mass = (probs * prefix_match * bit_values).sum(dim=-1)
+        p0_mass = (probs * prefix_match * (1 - bit_values)).sum(dim=-1)
+        p1 = (p1_mass + 1e-9) / (p0_mass + p1_mass + 2e-9)
+        p1 = p1.clamp(1e-7, 1.0 - 1e-7)
+        logit = torch.log(p1) - torch.log1p(-p1)
+        outputs.append(logit.clamp(-8.0, 8.0))
     return torch.stack(outputs, dim=-1).clamp(-8.0, 8.0)
 
 
