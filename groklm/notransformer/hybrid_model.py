@@ -110,17 +110,76 @@ class AttnBlock(nn.Module):
         return self.mlp(x)
 
 
+def chunk_gla(q, k, v, alpha, chunk=64):
+    """Chunked gated linear attention: S_t = a_t S_{t-1} + k_t v_t^T, o_t = q_t^T S_t.
+
+    q,k: (B,H,T,D); v: (B,H,T,Dv); alpha: (B,H,T) in (0,1). Returns o: (B,H,T,Dv).
+    """
+    B, H, T, D = q.shape
+    Dv = v.shape[-1]
+    s = torch.cumsum(torch.log(alpha.clamp(min=1e-4)), dim=-1)  # B,H,T
+    S = torch.zeros(B, H, D, Dv, device=q.device, dtype=q.dtype)
+    out = torch.empty(B, H, T, Dv, device=q.device, dtype=q.dtype)
+    for t0 in range(0, T, chunk):
+        t1 = min(T, t0 + chunk)
+        qc, kc, vc = q[:, :, t0:t1], k[:, :, t0:t1], v[:, :, t0:t1]
+        sc = s[:, :, t0:t1]
+        s_prev = s[:, :, t0 - 1:t0] if t0 > 0 else torch.zeros_like(sc[:, :, :1])
+        r = sc - s_prev  # relative cumulative log decay inside the chunk
+        att = torch.matmul(qc, kc.transpose(-1, -2))  # B,H,C,C
+        causal = torch.tril(torch.ones(t1 - t0, t1 - t0, dtype=torch.bool, device=q.device))
+        expo = r[:, :, :, None] - r[:, :, None, :]  # B,H,C,C (t,u)
+        expo = expo.masked_fill(~causal, float('-inf'))
+        rel = torch.exp(expo)
+        o_intra = torch.matmul(att * rel, vc)
+        er = torch.exp(r)  # B,H,C
+        o_inter = torch.matmul(er[:, :, :, None] * qc, S)
+        out[:, :, t0:t1] = o_intra + o_inter
+        w = torch.exp(r[:, :, -1:] - r)  # B,H,C
+        S = torch.exp(r[:, :, -1:])[:, :, :, None] * S + torch.matmul(
+            (kc * w[:, :, :, None]).transpose(-1, -2), vc)
+    return out
+
+
+class GatedLinearAttention(nn.Module):
+    """Frontier-style linear attention: matrix state per head, data-dependent decay."""
+
+    def __init__(self, d, heads=8, chunk=64):
+        super().__init__()
+        self.h, self.dh, self.chunk = heads, d // heads, chunk
+        self.ln = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.decay = nn.Linear(d, heads)
+        self.out = nn.Linear(d, d)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+        self.mlp = MLP(d)
+
+    def forward(self, x):
+        B, T, _ = x.shape
+        y = self.ln(x)
+        q, k, v = self.qkv(y).view(B, T, 3, self.h, self.dh).permute(2, 0, 3, 1, 4)
+        q = q * (self.dh ** -0.5)
+        alpha = torch.sigmoid(self.decay(y)).transpose(1, 2)  # B,H,T
+        o = chunk_gla(q, k, v, alpha, self.chunk)
+        o = o.transpose(1, 2).reshape(B, T, -1)
+        return self.mlp(x + self.out(o))
+
+
 class HybridLM(nn.Module):
-    def __init__(self, vocab, d=288, layers=6, heads=6, max_ctx=384):
+    def __init__(self, vocab, d=288, layers=6, heads=6, max_ctx=384, pattern=None):
         super().__init__()
         self.emb = nn.Embedding(vocab, d)
         nn.init.normal_(self.emb.weight, std=0.02)
+        if pattern is None:
+            pattern = [('R', 'C', 'A')[i % 3] for i in range(layers)]
         blocks = []
-        for i in range(layers):
-            kind = i % 3
-            if kind == 0:
+        for kind in pattern[:layers]:
+            if kind == 'R':
                 blocks.append(GatedLinearRec(d))
-            elif kind == 1:
+            elif kind == 'L':
+                blocks.append(GatedLinearAttention(d, heads=max(1, d // 48)))
+            elif kind == 'C':
                 blocks.append(ConvGLU(d))
             else:
                 blocks.append(AttnBlock(d, heads, max_ctx))
