@@ -220,7 +220,6 @@ def main():
                 report["panels"][panel]["expert_gate_by_bit"].append(gate.mean(axis=0).tolist())
                 report["panels"][panel]["expert_abs_innovation_by_bit"].append(np.abs(innovation).mean(axis=0).tolist())
                 report["panels"][panel]["expert_abs_gated_innovation_by_bit"].append(np.abs(gated).mean(axis=0).tolist())
-                target_bits = np.asarray(y, dtype=np.float32).reshape(-1, 8)
                 context_only = per_bit_position_bpb(
                     expert_diag["context_only_logits"].reshape(-1), y
                 )
