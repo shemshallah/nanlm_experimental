@@ -200,13 +200,22 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
             loss1, p1 = self._prob_loss(emitted, target)
             improvement = float(np.clip(loss0 - loss1, -2.0, 2.0))
             reward = math.tanh(improvement)
+            # Counterfactual marginal credit prevents one helpful mechanism from
+            # laundering another harmful mechanism's proposal.
+            loss_without_linear, _ = self._prob_loss(z + evidence_gate * uncertainty * memory_delta, target)
+            loss_without_memory, _ = self._prob_loss(z + evidence_gate * uncertainty * linear_delta, target)
+            linear_improvement = float(np.clip(loss_without_linear - loss1, -2.0, 2.0))
+            memory_improvement = float(np.clip(loss_without_memory - loss1, -2.0, 2.0))
 
-            # One shared reward stream credits or penalizes all active mechanisms.
+            # The shared innovation signal is decomposed into conditional marginal
+            # contributions; each mechanism learns whether its addition helped.
+            linear_reward = math.tanh(linear_improvement)
+            memory_reward = math.tanh(memory_improvement)
             self._linear_trust = float(np.clip(
-                0.985 * self._linear_trust + self.utility_rate * reward *
+                0.985 * self._linear_trust + self.utility_rate * linear_reward *
                 (1.0 if abs(linear_delta) > 1e-8 else 0.25), 0.02, 1.0))
             self._memory_trust = float(np.clip(
-                0.985 * self._memory_trust + self.utility_rate * reward *
+                0.985 * self._memory_trust + self.utility_rate * memory_reward *
                 (1.0 if abs(memory_delta) > 1e-8 else 0.25), 0.02, 1.0))
 
             if mask[t] >= self.min_evidence:
@@ -221,7 +230,7 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
                 if retrieval_weights is not None and len(self._memory_utility):
                     n = min(len(retrieval_weights), len(self._memory_utility))
                     self._memory_utility[:n] = np.clip(
-                        self._memory_utility[:n] * (1.0 + self.utility_rate * improvement *
+                        self._memory_utility[:n] * (1.0 + self.utility_rate * memory_improvement *
                                                     retrieval_weights[:n]), 0.02, 4.0)
 
                 # PEMA stores residuals of the emitted prediction, with regime context.
@@ -232,7 +241,7 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
                     self._residuals = np.concatenate((self._residuals, np.asarray([residual], np.float32)))[-self.memory_capacity:]
                     self._memory_utility = np.concatenate((
                         self._memory_utility,
-                        np.asarray([max(0.05, 0.5 + max(0.0, improvement))], np.float32)
+                        np.asarray([max(0.05, 0.5 + max(0.0, memory_improvement))], np.float32)
                     ))[-self.memory_capacity:]
                     self._memory_age = np.concatenate((
                         self._memory_age, np.asarray([self._tick], np.int64)
