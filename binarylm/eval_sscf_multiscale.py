@@ -53,7 +53,7 @@ def main():
     if saved.get("base_sha256") != actual_sha:
         raise ValueError("expert checkpoint frozen-trunk fingerprint mismatch")
     expert = MultiScalePredictiveExpert(**saved.get("model_config", {})).to(system.device)
-    expert.load_state_dict(saved["model"], strict=True)
+    expert.load_state_dict(saved.get("best_model") or saved["model"], strict=True)
     expert.eval()
 
     segments = build_standard_segments(a.wiki_train, a.wiki_valid, a.dev_file)
@@ -61,8 +61,8 @@ def main():
     panels = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
     report = {
         "candidate": "multiscale_predictive_byte_expert",
-        "expert_train_step": int(saved.get("step", -1)),
-        "expert_train_holdout_bpb": float(saved.get("latest_train_holdout_bpb", float("nan"))),
+        "expert_train_step": int(saved.get("best_step", saved.get("step", -1))),
+        "expert_train_holdout_bpb": float(saved.get("best_train_holdout_bpb", saved.get("latest_train_holdout_bpb", float("nan")))),
         "base_sha256": actual_sha,
         "panels": {},
     }
