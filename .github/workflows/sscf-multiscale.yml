@@ -1,0 +1,39 @@
+name: SSCF multi-scale expert syntax
+
+on:
+  push:
+    paths:
+      - "binarylm/sscf_bitfirst_expert.py"
+      - "binarylm/train_sscf_multiscale.py"
+      - "binarylm/eval_sscf_multiscale.py"
+      - "binarylm/test_sscf_multiscale_expert.py"
+      - ".github/workflows/sscf-multiscale.yml"
+  pull_request:
+    paths:
+      - "binarylm/sscf_bitfirst_expert.py"
+      - "binarylm/train_sscf_multiscale.py"
+      - "binarylm/eval_sscf_multiscale.py"
+      - "binarylm/test_sscf_multiscale_expert.py"
+      - ".github/workflows/sscf-multiscale.yml"
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Compile canonical and multi-scale candidate
+        run: |
+          python -m py_compile \
+            binarylm/sscf_unified.py \
+            binarylm/sscf_bitfirst_expert.py \
+            binarylm/train_sscf_multiscale.py \
+            binarylm/eval_sscf_multiscale.py \
+            binarylm/test_sscf_multiscale_expert.py
+          python binarylm/test_sscf_multiscale_expert.py
