@@ -84,3 +84,47 @@ def test_segment_evaluator_reports_fixed_controls():
     assert result["retrieval_only_bpb"] < result["incumbent_bpb"]
     assert set(("mixed_bpb", "randomized_retrieval_mixed_bpb",
                 "mismatched_context_mixed_bpb")).issubset(result)
+
+
+def test_exclusion_metadata_round_trips(tmp_path):
+    from binarylm.causal_residual_retrieval import load_index, save_index
+
+    train = np.array([10, 20, 30, 10, 20, 31, 10, 20, 32], dtype=np.uint8)
+    exclusions = ((0, 3), (6, 9))
+    keys, counts = build_index(train, context_bytes=2, stride=1,
+                               exclude_ranges=exclusions)
+    path = tmp_path / "index.npz"
+    save_index(path, keys, counts, context_bytes=2, stride=1,
+               source_sha256="test-sha", exclude_ranges=exclusions)
+    loaded = load_index(path)
+    assert loaded["source_sha256"] == "test-sha"
+    assert loaded["exclude_ranges"].tolist() == [[0, 3], [6, 9]]
+    np.testing.assert_array_equal(loaded["keys"], keys)
+    np.testing.assert_array_equal(loaded["counts"], counts)
+
+
+def test_exclusion_drops_every_intersecting_record_span():
+    from binarylm.causal_residual_retrieval import _pack_contexts
+
+    train = np.arange(12, dtype=np.uint8)
+    # c=3 gives record spans [0,4), [1,5), ... . Excluding [4,6)
+    # must drop starts 1 through 5, not just starts whose target is inside.
+    packed = _pack_contexts(train, context_bytes=3, stride=1,
+                            exclude_ranges=((4, 6),))
+    # Kept starts are 0 and 6..8; verify count and first/last packed values.
+    assert len(packed) == 4
+    assert packed[0] == 0x00010203
+    assert packed[-1] == 0x08090A0B
+
+
+def test_evaluator_does_not_mutate_input_probability_array():
+    from binarylm.causal_residual_retrieval import evaluate_segment
+
+    train = np.array([10, 20, 30, 10, 20, 30], dtype=np.uint8)
+    keys, counts = build_index(train, context_bytes=2, stride=1)
+    index = {"context_bytes": 2, "keys": keys, "counts": counts}
+    segment = np.array([10, 20, 30, 10], dtype=np.uint8)
+    base = np.full((len(segment), 256), 1 / 256, dtype=np.float64)
+    before = base.copy()
+    evaluate_segment(index, segment, base)
+    np.testing.assert_array_equal(base, before)
