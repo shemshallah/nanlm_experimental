@@ -62,7 +62,7 @@ def evaluate_train_holdout(system, expert, data, window_batches, length, warmup)
             + system.wiki_delta(hidden)
         )
         base_bits = byte_logits_to_conditional_bits(incumbent_logits, y)
-        delta = expert(hidden, y)
+        delta = expert(hidden, y, base_bits)
         target_bits = ((y.unsqueeze(-1) >> torch.arange(7, -1, -1, device=y.device)) & 1).float()
         base_ce = F.binary_cross_entropy_with_logits(
             base_bits[:, warmup:, :], target_bits[:, warmup:, :]
@@ -172,7 +172,7 @@ def main():
                 + system.wiki_delta(hidden.float())
             )
         base_bits = byte_logits_to_conditional_bits(incumbent_logits, y)
-        delta = expert(hidden.float(), y)
+        delta = expert(hidden.float(), y, base_bits)
         bit_logits = base_bits + delta
         target_bits = ((y.unsqueeze(-1) >> torch.arange(7, -1, -1, device=y.device)) & 1).float()
         ce = F.binary_cross_entropy_with_logits(
