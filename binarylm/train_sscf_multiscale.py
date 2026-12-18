@@ -96,6 +96,8 @@ def main():
     ap.add_argument("--eval-batches", type=int, default=12)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--prior-corruption-prob", type=float, default=0.15)
+    ap.add_argument("--prior-corruption-noise", type=float, default=1.5)
     ap.add_argument("--seed", type=int, default=73421)
     a = ap.parse_args()
 
@@ -172,7 +174,20 @@ def main():
                 + system.wiki_delta(hidden.float())
             )
         base_bits = byte_logits_to_conditional_bits(incumbent_logits, y)
-        delta = expert(hidden.float(), y, base_bits)
+        # Prior-shift augmentation: on a minority of sequences, perturb the
+        # incumbent conditional prior while keeping the true next bits fixed.
+        # The gated decoder must learn when its byte-context evidence can
+        # repair a degraded prior, rather than memorizing one calibration.
+        if a.prior_corruption_prob > 0.0:
+            corrupt = (torch.rand((base_bits.shape[0], 1, 1), device=base_bits.device)
+                       < a.prior_corruption_prob)
+            temperature = torch.empty((base_bits.shape[0], 1, 1), device=base_bits.device)
+            temperature.uniform_(0.5, 1.5)
+            noise = torch.randn_like(base_bits) * a.prior_corruption_noise
+            training_prior = torch.where(corrupt, base_bits * temperature + noise, base_bits)
+        else:
+            training_prior = base_bits
+        delta = expert(hidden.float(), y, training_prior)
         bit_logits = base_bits + delta
         target_bits = ((y.unsqueeze(-1) >> torch.arange(7, -1, -1, device=y.device)) & 1).float()
         ce = F.binary_cross_entropy_with_logits(
@@ -206,6 +221,11 @@ def main():
                 "latest_train_holdout_bpb": val_bpb,
                 "latest_holdout_gain_bpb": holdout_gain,
                 "validation_protocol": "fixed_holdout_windows_v1",
+                "prior_shift_augmentation": {
+                    "sequence_probability": float(a.prior_corruption_prob),
+                    "gaussian_logit_noise": float(a.prior_corruption_noise),
+                    "temperature_range": [0.5, 1.5],
+                },
                 "calibration_span_excluded": [cal_lo, cal_hi],
                 "base_sha256": actual_sha,
                 "train_file": Path(a.wiki_train).name,
