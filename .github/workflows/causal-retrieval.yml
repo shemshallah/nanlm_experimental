@@ -1,0 +1,20 @@
+name: causal-retrieval
+on:
+  push:
+    branches: [research/causal-residual-retrieval]
+  pull_request:
+    branches: [master]
+    paths:
+      - "binarylm/causal_residual_retrieval.py"
+      - "binarylm/test_causal_residual_retrieval.py"
+      - ".github/workflows/causal-retrieval.yml"
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --upgrade pip numpy pytest
+      - run: PYTHONPATH=. pytest -q binarylm/test_causal_residual_retrieval.py
