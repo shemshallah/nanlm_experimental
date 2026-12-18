@@ -12,7 +12,7 @@ This candidate responds to the first sidecar evaluation: isolated PEMA/ETS/geome
 - **Expert geometry:** reconstructs the incumbent's static, online, base, and optional Wiki expert streams. Their disagreement/spread become controller context rather than a second independent expert mixture.
 - **PEMA memory:** bounded event keys and residuals use compact context projections, incumbent confidence, and expert disagreement. Retrieved residuals are proposals, not unconditional corrections.
 - **ETS temporal governor:** lagged surprise and context drift produce a deterministic hazard accumulator. Boundaries consolidate/decay the linear learner, memory utility, and reliability gates together.
-- **Shared reliability:** linear and memory proposals receive credit or penalty from the same post-prediction log-loss improvement signal.
+- **Shared reliability:** linear and memory proposals receive counterfactual marginal credit or penalty from the same post-prediction log-loss stream, preventing one helpful proposal from masking another harmful one.
 - **Bounded controller:** correction magnitude is clipped; evidence mask and disagreement/drift uncertainty gate suppress unsupported changes.
 - **Prequential update:** current target is read only after the current corrected logit has been emitted.
 
