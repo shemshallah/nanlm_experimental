@@ -1,0 +1,787 @@
+"""SSCF Unified System v1 — Multi-timescale G4 Bayesian field-router over frozen HashContextStream50M_v3.
+
+Two-file deliverable:
+  1) sscf_unified.py   (this file — self-contained model + feature contract + router + CLI)
+  2) sscf_unified.pt   (compact unified checkpoint: M3 warm-residual weights, wiki Hybrid adapter
+                        weights, router config, feature/layout metadata and frozen-trunk SHA256)
+
+The frozen neural trunk (bytectx50m_v3c.pt) is an immutable incumbent artifact referenced by
+SHA256 in the checkpoint; it is validated on load. Optional fat checkpoints can embed the base
+state_dict via `make-checkpoint --include-base` (not the committed compact checkpoint).
+
+Architecture (production winner):
+  frozen HashContextStream50M_v3 (50,032,258 params)
+    + raw static warm M3 residual expert: zbase + [X, rawn] @ m3_warm_w
+    + gated online AdaGrad M3 expert (lr=0.02, mask = (ex>=12)|(rss>0.05))
+    + base expert zbase
+    + wiki-trained HybridExpert (causal depthwise conv k=5 + GRU-128 + head) as optional 4th expert
+    -> causal multi-timescale normalized Bayesian bit router:
+         sub-routers (alpha,gamma) = (0.25,1.0), (0.15,0.995), (0.35,0.98)
+         priors [1,0,0,0.5]; top-level Bayesian router alpha=0.2, gamma=1.0
+Validated four-panel gates (2KB panels):
+  wiki_valid_clean 1.2109 | wiki_valid_noise 2.4936 | dev_clean 2.3434 | dev_noise 3.0637
+
+Feature contract:
+  X: [T,132] float32, rawn: [T,50] float32 (same calibrated standardization as m2_data.npz);
+  concatenated feature matrix [X, rawn] dim 182; zbase [T] float32 bit logits; y [T] bit labels.
+  Bit order per byte is MSB-first (np.unpackbits on uint8 bytes). Evidence mask:
+  g = (ex >= 12) | (rss > 0.05), where ex [T] and rss [T] come from the M3 feature bundle.
+  For raw byte segments, wiki-adapter bit logits are computed causally by this module;
+  the symbolic M3 features (X/rawn/zbase/ex/rss) come from the cached M3 feature pipeline.
+
+Minimal usage:
+  from sscf_unified import SSCFUnifiedSystem
+  sysm = SSCFUnifiedSystem("sscf_unified.pt", base_checkpoint="bytectx50m_v3c.pt")
+  # Full validation from cached m2_data.npz + raw wiki/dev files:
+  print(sysm.score_m2_bundle("m2_data.npz", raw_files={...}))
+CLI:
+  python sscf_unified.py self-test --checkpoint sscf_unified.pt --m2-data m2_data.npz \
+      --wiki-train wiki.train.raw --wiki-valid wiki.valid.raw --dev-file dev.txt
+  python sscf_unified.py make-checkpoint --base bytectx50m_v3c.pt --m3-warm-w m3_warm_w.npy \
+      --wiki-adapter public_moa_wiki_hybrid.pt --out sscf_unified.pt [--include-base]
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# ----------------------------------------------------------------------------------------------
+# Frozen HashContextStream50M_v3 trunk (self-contained copy sufficient to load bytectx50m_v3c.pt)
+# ----------------------------------------------------------------------------------------------
+TABLE_ROWS = 131072
+DIM = 34
+SIGS = [
+    ("e1", "exact", (1,)),
+    ("e2", "exact", (1, 2)),
+    ("e3", "exact", (1, 2, 3)),
+    ("e4", "exact", (1, 2, 3, 4)),
+    ("e5", "exact", (1, 2, 3, 4, 5)),
+    ("e6", "exact", (1, 2, 3, 4, 5, 6)),
+    ("e8", "exact", (1, 2, 3, 4, 5, 6, 7, 8)),
+    ("e10", "exact", (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)),
+    ("sA", "sparse", (1, 2, 4, 8)),
+    ("sB", "sparse", (1, 3, 5, 7)),
+]
+MAX_OFF = 12
+BASE_HASH = 1000003
+HIDDEN = 544
+LAYERS = 3
+CAL_OFFSET = 140000000
+CAL_BITS = 65536
+
+
+def delta_rule_chunked(q, k, v, decay, beta, S, chunk=64):
+    """Exact solve-free chunkwise-parallel gated delta rule (streaming state S)."""
+    B, L, d = q.shape
+    out_dtype = q.dtype
+    with torch.amp.autocast(device_type=q.device.type, enabled=False):
+        Sf = torch.zeros((B, d, d), device=q.device, dtype=torch.float32) if S is None else S.float()
+        qf, kf, vf = q.float(), k.float(), v.float()
+        df = decay.float() if torch.is_tensor(decay) else torch.tensor(decay, device=q.device, dtype=torch.float32)
+        bf = beta.float() if torch.is_tensor(beta) else torch.tensor(beta, device=q.device, dtype=torch.float32)
+        outs = []
+        i = 0
+        while i < L:
+            j = min(i + chunk, L)
+            n = j - i
+            qc = qf[:, i:j]; kc = kf[:, i:j]; vc = vf[:, i:j]
+            idx = torch.arange(n, device=q.device)
+            diff = idx[:, None] - idx[None, :] - 1
+            P = torch.where(diff >= 0, df.pow(diff.clamp(min=0).float()),
+                            torch.zeros((n, n), device=q.device, dtype=torch.float32))
+            alphas = df.pow(idx.float())
+            A = bf * torch.tril(torch.bmm(kc, kc.transpose(1, 2)) * P, -1)
+            KS = torch.bmm(kc, Sf)
+            rhs = bf * (vc - alphas[None, :, None] * KS)
+            U = rhs - torch.bmm(A, rhs)
+            Ap = torch.bmm(A, A)
+            kpower = 2
+            while kpower < n:
+                U = U + torch.bmm(Ap, U)
+                kpower <<= 1
+                if kpower < n:
+                    Ap = torch.bmm(Ap, Ap)
+            QS = torch.bmm(qc, Sf)
+            Bm = torch.tril(torch.bmm(qc, kc.transpose(1, 2)) * P, -1)
+            R = alphas[None, :, None] * QS + torch.bmm(Bm, U)
+            outs.append(R.to(out_dtype))
+            f = df.pow(torch.arange(n - 1, -1, -1, device=q.device).float())
+            Sf = (df ** n) * Sf + torch.bmm(kc.transpose(1, 2) * f[None, None, :], U)
+            i = j
+        return torch.cat(outs, dim=1), Sf
+
+
+class HashContextStream50M_v3(nn.Module):
+    def __init__(self, chunk=64):
+        super().__init__()
+        self.chunk = chunk
+        self.tables = nn.ModuleList([nn.Embedding(TABLE_ROWS, DIM) for _ in SIGS])
+        for t in self.tables:
+            nn.init.normal_(t.weight, 0.0, 0.02)
+        self.byte_emb = nn.Embedding(256, DIM)
+        nn.init.normal_(self.byte_emb.weight, 0.0, 0.02)
+        in_dim = len(SIGS) * DIM + DIM
+        self.gru = nn.GRU(in_dim, HIDDEN, num_layers=LAYERS, batch_first=True, dropout=0.0)
+        self.head = nn.Linear(HIDDEN, 256)
+        self.mem_dim = 64
+        self.q_proj = nn.Linear(HIDDEN, self.mem_dim, bias=False)
+        self.k_proj = nn.Linear(HIDDEN, self.mem_dim, bias=False)
+        self.v_proj = nn.Linear(HIDDEN, self.mem_dim, bias=False)
+        self.mem_out = nn.Linear(HIDDEN + self.mem_dim, 256)
+        nn.init.zeros_(self.mem_out.weight)
+        nn.init.zeros_(self.mem_out.bias)
+        self.mem_decay = nn.Parameter(torch.zeros(()))
+        self.mem_beta = nn.Parameter(torch.tensor(-1.0))
+
+    def context_ids(self, x_prev, prefix=None):
+        B, L = x_prev.shape
+        if prefix is None:
+            pad = F.pad(x_prev, (MAX_OFF, 0), value=0)
+        else:
+            pad = torch.cat((prefix.to(x_prev.dtype), x_prev), dim=1)
+        ids = []
+        for _, _, offs in SIGS:
+            h = torch.zeros((B, L), dtype=torch.long, device=x_prev.device)
+            for d in offs:
+                start = MAX_OFF - (d - 1)
+                seg = pad[:, start:start + L]
+                h = (h * BASE_HASH + seg.to(torch.long) + 1) % TABLE_ROWS
+            ids.append(h)
+        return ids
+
+    def forward(self, x_prev, state=None):
+        logits, _, state = self.forward_hidden(x_prev, state)
+        return logits, state
+
+    def forward_hidden(self, x_prev, state=None):
+        hidden, prefix, mems = (None, None, None) if state is None else state
+        ids = self.context_ids(x_prev, prefix)
+        embs = [tab(idx) for tab, idx in zip(self.tables, ids)]
+        embs.append(self.byte_emb(x_prev))
+        inp = torch.cat(embs, dim=-1)
+        out, hidden = self.gru(inp, hidden)
+        base = x_prev.new_zeros((x_prev.shape[0], MAX_OFF)) if prefix is None else prefix
+        full = torch.cat((base.to(x_prev.dtype), x_prev), dim=1)
+        new_prefix = full[:, -MAX_OFF:]
+        q = F.normalize(self.q_proj(out), dim=-1)
+        k = F.normalize(self.k_proj(out), dim=-1)
+        v = self.v_proj(out)
+        decay = 0.90 + 0.098 * torch.sigmoid(self.mem_decay)
+        beta = torch.sigmoid(self.mem_beta)
+        reads, S = delta_rule_chunked(q, k, v, decay, beta, mems, chunk=self.chunk)
+        logits = self.head(out) + self.mem_out(torch.cat((out, reads), dim=-1))
+        hf = torch.cat((out, reads), dim=-1)
+        return logits, hf, (hidden, new_prefix, S)
+
+
+class HybridExpert(nn.Module):
+    """Causal wiki adapter expert: depthwise conv k=5 over hidden history + GRU-128 + head."""
+    def __init__(self, Din=608, hidden=128, kernel=5):
+        super().__init__()
+        self.kernel = kernel
+        self.dw = nn.Parameter(torch.randn(Din, 1, kernel) * 0.02)
+        self.dw_bias = nn.Parameter(torch.zeros(Din))
+        self.gru = nn.GRU(Din, hidden, num_layers=1, batch_first=True)
+        self.norm = nn.LayerNorm(hidden)
+        self.head = nn.Linear(hidden, 256)
+        nn.init.normal_(self.head.weight, 0.0, 1e-3)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, x):  # x [B,L,D]
+        xt = F.pad(x.transpose(1, 2), (self.kernel - 1, 0))
+        cv = F.conv1d(xt, self.dw, bias=self.dw_bias, groups=x.shape[-1])
+        out, _ = self.gru(x + cv.transpose(1, 2))
+        return self.head(self.norm(out))
+
+
+# ----------------------------------------------------------------------------------------------
+# Embedded C kernels (online AdaGrad feature adapter + normalized causal Bayesian router)
+# ----------------------------------------------------------------------------------------------
+_C_SOURCE = r'''
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+void online_mix(const float* X, int T, int D, const float* y, const float* zbase,
+                const int* ctx, int nctx, float lr, float lrc, float eps, float l2,
+                const float* initw, const float* mask, float* outz) {
+    float* wg = (float*)calloc(D, sizeof(float));
+    if (initw) for (int d = 0; d < D; d++) wg[d] = initw[d];
+    float* ag = (float*)malloc(D * sizeof(float));
+    for (int d = 0; d < D; d++) ag[d] = eps;
+    for (int t = 0; t < T; t++) {
+        if (mask && mask[t] <= 0.5f) { outz[t] = zbase[t]; continue; }
+        const float* x = X + (size_t)t * D;
+        float delta = 0.0f;
+        for (int d = 0; d < D; d++) delta += wg[d] * x[d];
+        float z = zbase[t] + delta;
+        if (z > 20.0f) z = 20.0f; else if (z < -20.0f) z = -20.0f;
+        outz[t] = z;
+        float p = 1.0f / (1.0f + expf(-z));
+        float err = y[t] - p;
+        for (int d = 0; d < D; d++) {
+            float v = x[d];
+            ag[d] += v * v;
+            wg[d] += lr * err * v / sqrtf(ag[d]);
+            if (l2 > 0.0f) wg[d] -= lr * l2 * wg[d];
+        }
+    }
+    free(wg); free(ag);
+}
+
+static void bayes_norm_logw(double* lw, int E) {
+    double m = lw[0];
+    for (int e = 1; e < E; e++) if (lw[e] > m) m = lw[e];
+    double s = 0.0;
+    for (int e = 0; e < E; e++) s += exp2(lw[e] - m);
+    double logsum = m + log2(s);
+    for (int e = 0; e < E; e++) lw[e] -= logsum;
+}
+
+void bayes_mix(const float* z, int E, int T, const float* y, float alpha, float gamma,
+               const float* init_bias, float* outz) {
+    if (E <= 0 || T <= 0) return;
+    double* lw = (double*)malloc((size_t)E * sizeof(double));
+    double* pe = (double*)malloc((size_t)E * sizeof(double));
+    for (int e = 0; e < E; e++) lw[e] = init_bias ? (double)init_bias[e] : 0.0;
+    bayes_norm_logw(lw, E);
+    const double INV_LN2 = 1.4426950408889634074;
+    for (int t = 0; t < T; t++) {
+        double pmix = 0.0;
+        for (int e = 0; e < E; e++) {
+            float ze = z[(size_t)e * T + t];
+            if (ze > 30.0f) ze = 30.0f; else if (ze < -30.0f) ze = -30.0f;
+            double p = 1.0 / (1.0 + exp(-(double)ze));
+            pe[e] = p;
+            pmix += exp2(lw[e]) * p;
+        }
+        if (pmix < 1e-9) pmix = 1e-9;
+        if (pmix > 1.0 - 1e-9) pmix = 1.0 - 1e-9;
+        outz[t] = (float)log(pmix / (1.0 - pmix));
+        double yt = y[t] > 0.5f ? 1.0 : 0.0;
+        for (int e = 0; e < E; e++) {
+            double pt = yt > 0.5 ? pe[e] : (1.0 - pe[e]);
+            if (pt < 1e-12) pt = 1e-12;
+            lw[e] += (double)alpha * log(pt) * INV_LN2;
+        }
+        bayes_norm_logw(lw, E);
+        if (gamma < 1.0f) {
+            for (int e = 0; e < E; e++) lw[e] *= (double)gamma;
+            bayes_norm_logw(lw, E);
+        }
+    }
+    free(lw); free(pe);
+}
+'''
+
+_KERNEL_LIB = None
+
+
+def _get_kernels():
+    global _KERNEL_LIB
+    if _KERNEL_LIB is not None:
+        return _KERNEL_LIB
+    import ctypes
+    tmp = Path(tempfile.mkdtemp(prefix="sscf_unified_"))
+    src = tmp / "kernels.c"
+    so = tmp / "kernels.so"
+    src.write_text(_C_SOURCE)
+    built = False
+    for cc in ("gcc", "clang", "cc"):
+        try:
+            subprocess.run([cc, "-O3", "-shared", "-fPIC", str(src), "-o", str(so), "-lm"],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            built = True
+            break
+        except Exception:
+            continue
+    if built:
+        lib = ctypes.CDLL(str(so))
+        lib.online_mix.restype = None
+        lib.online_mix.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                   ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                                   ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                                   ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        lib.bayes_mix.restype = None
+        lib.bayes_mix.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                  ctypes.c_float, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p]
+        _KERNEL_LIB = ("c", lib)
+    else:
+        _KERNEL_LIB = ("py", None)
+    return _KERNEL_LIB
+
+
+def online_mix_adapt(X, y, zbase, mask, w_init, lr=0.02, eps=0.01):
+    X = np.ascontiguousarray(X, dtype=np.float32)
+    y = np.ascontiguousarray(y, dtype=np.float32)
+    zbase = np.ascontiguousarray(zbase, dtype=np.float32)
+    mask = np.ascontiguousarray(mask, dtype=np.float32)
+    w_init = np.ascontiguousarray(w_init, dtype=np.float32)
+    T, D = X.shape
+    out = np.zeros(T, dtype=np.float32)
+    kind, lib = _get_kernels()
+    if kind == "c":
+        import ctypes
+        ctx = np.zeros(T, dtype=np.int32)
+        lib.online_mix(ctypes.c_void_p(X.ctypes.data), T, D, ctypes.c_void_p(y.ctypes.data),
+                       ctypes.c_void_p(zbase.ctypes.data), ctypes.c_void_p(ctx.ctypes.data), 1,
+                       float(lr), 0.0, float(eps), 0.0, ctypes.c_void_p(w_init.ctypes.data),
+                       ctypes.c_void_p(mask.ctypes.data), ctypes.c_void_p(out.ctypes.data))
+        return out
+    w = w_init.astype(np.float64).copy()
+    ag = np.full(D, eps, dtype=np.float64)
+    for t in range(T):
+        if mask[t] <= 0.5:
+            out[t] = zbase[t]; continue
+        delta = float(w @ X[t])
+        z = float(np.clip(zbase[t] + delta, -20, 20))
+        out[t] = z
+        p = 1.0 / (1.0 + math.exp(-z))
+        err = float(y[t]) - p
+        x = X[t]
+        ag += x * x
+        w += lr * err * x / np.sqrt(ag)
+    return out
+
+
+def bayes_tier_router(z_experts, y, alpha=0.25, gamma=1.0, priors=None):
+    z = np.ascontiguousarray(z_experts, dtype=np.float32)
+    if z.ndim == 1:
+        z = z[None, :]
+    E, T = z.shape
+    y = np.ascontiguousarray(y, dtype=np.float32)
+    if len(y) != T:
+        raise ValueError("y length must match T")
+    if priors is None:
+        pr = np.zeros(E, dtype=np.float32); pr[0] = 1.0
+    else:
+        pr = np.ascontiguousarray(priors, dtype=np.float32)
+        if len(pr) != E:
+            raise ValueError("priors length must match E")
+    out = np.zeros(T, dtype=np.float32)
+    kind, lib = _get_kernels()
+    if kind == "c":
+        import ctypes
+        lib.bayes_mix(ctypes.c_void_p(z.ctypes.data), E, T, ctypes.c_void_p(y.ctypes.data),
+                      float(alpha), float(gamma), ctypes.c_void_p(pr.ctypes.data),
+                      ctypes.c_void_p(out.ctypes.data))
+        return out
+    lw = np.asarray(pr, dtype=np.float64).copy()
+    lw -= np.log2(np.exp2(lw).sum())
+    for t in range(T):
+        p = 1.0 / (1.0 + np.exp(-np.clip(z[:, t], -30, 30)))
+        pmix = float((np.exp2(lw) * p).sum())
+        pmix = min(1 - 1e-9, max(1e-9, pmix))
+        out[t] = math.log(pmix / (1 - pmix))
+        yt = 1.0 if y[t] > 0.5 else 0.0
+        pt = np.where(yt > 0.5, p, 1 - p)
+        lw += alpha * np.log2(np.maximum(pt, 1e-12))
+        lw -= np.log2(np.exp2(lw).sum())
+        if gamma < 1.0:
+            lw *= gamma
+            lw -= np.log2(np.exp2(lw).sum())
+    return out
+
+
+def bayes_multiscale_predict(z_experts, y, sub_configs=((0.25, 1.0), (0.15, 0.995), (0.35, 0.98)),
+                             alpha_top=0.2, gamma_top=1.0, priors=None, priors_top=None):
+    z = np.ascontiguousarray(np.asarray(z_experts, dtype=np.float32), dtype=np.float32)
+    if z.ndim == 1:
+        z = z[None, :]
+    sub = [bayes_tier_router(z, y, alpha=al, gamma=ga, priors=priors) for al, ga in sub_configs]
+    ztop = np.ascontiguousarray(np.stack(sub, 0), dtype=np.float32)
+    return bayes_tier_router(ztop, y, alpha=alpha_top, gamma=gamma_top, priors=priors_top)
+
+
+def byte_dist_to_bit_logits(dist, observed_byte, clip=8.0):
+    """Conditional bit logits for the 8 bits of one byte from a next-byte distribution."""
+    out = np.zeros(8, dtype=np.float32)
+    vals = np.asarray(dist, dtype=np.float64).reshape(-1)
+    prefix = 0
+    for b in range(8):
+        width = 1 << (8 - b)
+        lo = prefix * width; mid = lo + width // 2; hi = lo + width
+        m0 = float(vals[lo:mid].sum()); m1 = float(vals[mid:hi].sum())
+        p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9)
+        p1 = min(1 - 1e-7, max(1e-7, p1))
+        out[b] = np.clip(math.log(p1 / (1 - p1)), -clip, clip)
+        prefix = (prefix << 1) | ((int(observed_byte) >> (7 - b)) & 1)
+    return out
+
+
+def bit_logits_from_byte_logits(byte_logits, seg_bytes, clip=12.0):
+    """Causal byte logits [L,256] -> aligned bit logits [8*len(seg_bytes)]."""
+    seg = np.asarray(seg_bytes, dtype=np.uint8)
+    probs = torch.softmax(torch.from_numpy(np.asarray(byte_logits, dtype=np.float32)), dim=-1).numpy()
+    out = np.zeros(len(seg) * 8, dtype=np.float32)
+    for t in range(1, len(seg)):
+        out[t * 8:(t + 1) * 8] = byte_dist_to_bit_logits(probs[t - 1], int(seg[t]))
+    return np.clip(out, -clip, clip)
+
+
+def bpb(z, y):
+    p = 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
+    return float(-np.mean(np.log2(np.maximum(p, 1e-9)) * y + np.log2(np.maximum(1 - p, 1e-9)) * (1 - y)) * 8)
+
+
+def _gaps(data, start, L, rng):
+    out = []; src = start
+    while len(out) < L:
+        n = min(int(rng.integers(128, 769)), L - len(out)); out.extend(data[src:src + n]); src += n
+        n = min(int(rng.integers(1, 34)), L - len(out)); out.extend(rng.integers(0, 2, n))
+    return np.asarray(out, dtype=np.uint8)
+
+
+def build_standard_segments(wiki_train, wiki_valid, dev_file):
+    """Reconstruct the exact 12 evaluation segments used by the M3 benchmark."""
+    wv_raw = np.fromfile(wiki_valid, dtype=np.uint8)
+    dv_raw = np.fromfile(dev_file, dtype=np.uint8)
+    wv_bits = np.unpackbits(wv_raw); dev_bits = np.unpackbits(dv_raw)
+    mm = np.memmap(str(wiki_train), mode="r", dtype=np.uint8)
+    segs = {}
+    for j in range(4):
+        b0 = CAL_OFFSET // 8
+        segs[f"train_calib__{j}"] = np.asarray(mm[b0 + j * 2048:b0 + (j + 1) * 2048]).copy()
+    for j, frac in enumerate((1, 3)):
+        off = ((len(wv_bits) - 16384) * frac // 4) // 8 * 8
+        segs[f"wiki_valid_clean__{j}"] = np.packbits(wv_bits[off:off + 16384]).astype(np.uint8)
+        segs[f"wiki_valid_noise__{j}"] = np.packbits(_gaps(wv_bits, off, 16384, np.random.default_rng(34510 + j)))
+    for j, frac in enumerate((0, 2)):
+        off = ((len(dev_bits) - 16384) * frac // 4) // 8 * 8
+        segs[f"dev_clean__{j}"] = np.packbits(dev_bits[off:off + 16384]).astype(np.uint8)
+        segs[f"dev_noise__{j}"] = np.packbits(_gaps(dev_bits, off, 16384, np.random.default_rng(34510 + j)))
+    return segs
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ----------------------------------------------------------------------------------------------
+# Unified system
+# ----------------------------------------------------------------------------------------------
+class SSCFUnifiedSystem:
+    FORMAT = "sscf-unified-v1"
+    DEFAULT_CONFIG = {
+        "name": "SSCF Unified Multi-timescale G4",
+        "router": {
+            "experts": ["static_warm", "online_gated_lr0.02", "base", "wiki_adapter"],
+            "sub_configs": [[0.25, 1.0], [0.15, 0.995], [0.35, 0.98]],
+            "alpha_top": 0.2, "gamma_top": 1.0,
+            "priors": [1.0, 0.0, 0.0, 0.5],
+            "wiki_prior": 0.5, "online_lr": 0.02,
+        },
+        "base_model": {"class": "HashContextStream50M_v3", "chunk": 64, "file": "bytectx50m_v3c.pt"},
+        "feature_spec": {
+            "X_dim": 132, "rawn_dim": 50, "feature_dim": 182,
+            "order": "concat([X, rawn], axis=1)",
+            "mask": "(ex >= 12) | (rss > 0.05)",
+            "bit_order": "per-byte MSB-first; np.unpackbits(uint8_bytes)",
+            "calibration_note": "X and rawn must match the M3 calibration standardization used by m2_data.npz",
+        },
+        "wiki_adapter": {"class": "HybridExpert", "hidden": 128, "kernel": 5, "doms": ["wiki"]},
+    }
+
+    def __init__(self, checkpoint, base_checkpoint=None, device="auto", verbose=False):
+        self.checkpoint_path = str(checkpoint)
+        ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        if ck.get("format") != self.FORMAT:
+            raise ValueError(f"Unsupported checkpoint format: {ck.get('format')}")
+        self.checkpoint_meta = ck.get("meta", {})
+        self.config = ck["config"]
+        self.feature_spec = self.config.get("feature_spec", self.DEFAULT_CONFIG["feature_spec"])
+        rcfg = self.config["router"]
+        self.sub_configs = tuple(tuple(float(v) for v in pair) for pair in rcfg["sub_configs"])
+        self.alpha_top = float(rcfg["alpha_top"]); self.gamma_top = float(rcfg["gamma_top"])
+        self.online_lr = float(rcfg.get("online_lr", 0.02))
+        self.wiki_prior = float(rcfg.get("wiki_prior", 0.5))
+        self.priors = [float(x) for x in rcfg.get("priors", [1, 0, 0, 0.5])]
+
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = torch.device(device)
+
+        # base trunk: embedded fat weights or external frozen incumbent artifact
+        base_meta = self.config.get("base_model", {})
+        base_sd = ck.get("weights", {}).get("base_state_dict")
+        if base_sd is None:
+            base_path = self._resolve_base(base_checkpoint, base_meta)
+            payload = torch.load(base_path, map_location="cpu", weights_only=False)
+            want_sha = base_meta.get("sha256")
+            if want_sha and _sha256_file(base_path) != want_sha:
+                raise ValueError("Frozen base checkpoint SHA256 does not match unified checkpoint metadata")
+            base_sd = payload["weights"] if isinstance(payload, dict) and "weights" in payload else payload
+        self.base = HashContextStream50M_v3(chunk=int(base_meta.get("chunk", 64))).to(self.device)
+        self.base.load_state_dict(base_sd, strict=True)
+        self.base.eval()
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+
+        # wiki adapter
+        w = ck["weights"]
+        self.m3_warm_w = np.asarray(w["m3_warm_w"], dtype=np.float32)
+        if self.m3_warm_w.shape != (int(self.feature_spec["feature_dim"]),):
+            raise ValueError("m3_warm_w shape mismatch")
+        wcfg = self.config.get("wiki_adapter", self.DEFAULT_CONFIG["wiki_adapter"])
+        self.wiki_shared = HybridExpert(hidden=int(wcfg.get("hidden", 128)),
+                                        kernel=int(wcfg.get("kernel", 5))).to(self.device)
+        self.wiki_delta = HybridExpert(hidden=int(wcfg.get("hidden", 128)),
+                                       kernel=int(wcfg.get("kernel", 5))).to(self.device)
+        self.wiki_shared.load_state_dict(w["wiki_shared"], strict=True)
+        self.wiki_delta.load_state_dict(w["wiki_delta_wiki"], strict=True)
+        self.wiki_shared.eval(); self.wiki_delta.eval()
+        for p in list(self.wiki_shared.parameters()) + list(self.wiki_delta.parameters()):
+            p.requires_grad_(False)
+        self._kernels = _get_kernels()
+        if verbose:
+            print(f"SSCFUnifiedSystem loaded on {self.device}; kernels={self._kernels[0]}; "
+                  f"base_params={sum(p.numel() for p in self.base.parameters())}; "
+                  f"m3_warm_w={self.m3_warm_w.shape}", flush=True)
+
+    def _resolve_base(self, explicit, base_meta):
+        name = base_meta.get("file", "bytectx50m_v3c.pt")
+        cands = []
+        if explicit:
+            cands.append(Path(explicit))
+        env = os.environ.get("SSCF_BASE_CKPT")
+        if env:
+            cands.append(Path(env))
+        cands.append(Path(self.checkpoint_path).resolve().with_name(name))
+        cands.append(Path("/storage/emulated/0/Download") / name)
+        for root in ("/kaggle/input", os.path.expanduser("~/.cache"), os.path.expanduser("~")):
+            if os.path.isdir(root):
+                for dp, dn, fn in os.walk(root):
+                    if name in fn:
+                        cands.append(Path(dp) / name)
+                    # bounded traversal for /kaggle/input
+                    if root == "/kaggle/input" and len(cands) > 12:
+                        break
+                if len(cands) > 12:
+                    break
+        for c in cands:
+            if c.exists():
+                return c
+        raise FileNotFoundError(f"Frozen base checkpoint {name} not found. Provide base_checkpoint= or set SSCF_BASE_CKPT.")
+
+    # -------- feature helpers --------
+    def mask_from_evidence(self, ex, rss):
+        ex = np.asarray(ex); rss = np.asarray(rss)
+        return np.ascontiguousarray((((ex >= 12) | (rss > 0.05))).astype(np.float32))
+
+    def _feature_matrix(self, X, rawn=None):
+        X = np.asarray(X, dtype=np.float32)
+        if rawn is not None:
+            rawn = np.asarray(rawn, dtype=np.float32)
+            X = np.concatenate([X, rawn], axis=1)
+        X = np.ascontiguousarray(X, dtype=np.float32)
+        if X.ndim != 2 or X.shape[1] != int(self.feature_spec["feature_dim"]):
+            raise ValueError(f"Expected feature matrix [T,{self.feature_spec['feature_dim']}], got {X.shape}")
+        return X
+
+    @torch.no_grad()
+    def wiki_bit_logits_from_segment(self, segment_bytes, clip=12.0):
+        seg = np.asarray(segment_bytes, dtype=np.uint8).reshape(-1)
+        T = len(seg)
+        out = np.zeros(T * 8, dtype=np.float32)
+        if T <= 1:
+            return out
+        x = torch.from_numpy(seg.astype(np.int64))[None].to(self.device)
+        with torch.no_grad():
+            if self.device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    bl, hf, _ = self.base.forward_hidden(x[:, :-1])
+            else:
+                bl, hf, _ = self.base.forward_hidden(x[:, :-1])
+            logits = (bl.float() + self.wiki_shared(hf.float()) + self.wiki_delta(hf.float()))[0]
+            probs = torch.softmax(logits.float(), dim=-1).cpu().numpy()
+        for t in range(1, T):
+            out[t * 8:(t + 1) * 8] = byte_dist_to_bit_logits(probs[t - 1], int(seg[t]), clip=8.0)
+        return np.clip(out, -clip, clip)
+
+    # -------- router / scoring --------
+    def predict_bits(self, X, y, zbase, rawn=None, mask=None, ex=None, rss=None,
+                     wiki_bits=None, use_wiki_expert=True):
+        Xf = self._feature_matrix(X, rawn)
+        y = np.ascontiguousarray(np.asarray(y, dtype=np.float32))
+        zbase = np.ascontiguousarray(np.asarray(zbase, dtype=np.float32))
+        T = len(y)
+        if Xf.shape[0] != T or zbase.shape[0] != T:
+            raise ValueError("X/y/zbase length mismatch")
+        if mask is None:
+            mask = self.mask_from_evidence(ex, rss) if (ex is not None and rss is not None) else np.ones(T, dtype=np.float32)
+        mask = np.ascontiguousarray(np.asarray(mask, dtype=np.float32))
+        z_static = (zbase + Xf @ self.m3_warm_w).astype(np.float32)
+        z_online = online_mix_adapt(Xf, y, zbase, mask, self.m3_warm_w, lr=self.online_lr)
+        experts = [z_static, z_online, zbase]
+        priors = [1.0, 0.0, 0.0]
+        if use_wiki_expert:
+            if wiki_bits is None:
+                raise ValueError("use_wiki_expert=True requires wiki_bits (or call score_segment with segment_bytes)")
+            wb = np.ascontiguousarray(np.asarray(wiki_bits, dtype=np.float32))
+            if wb.shape != (T,):
+                raise ValueError("wiki_bits length mismatch")
+            experts.append(wb)
+            priors = [float(p) for p in self.config["router"].get("priors", self.priors)]
+        z = np.ascontiguousarray(np.stack(experts, 0), dtype=np.float32)
+        return bayes_multiscale_predict(z, y, sub_configs=self.sub_configs, alpha_top=self.alpha_top,
+                                        gamma_top=self.gamma_top, priors=np.asarray(priors, dtype=np.float32),
+                                        priors_top=None)
+
+    def score_segment(self, segment_bytes, X, y, zbase, rawn=None, ex=None, rss=None, use_wiki_expert=True):
+        wiki_bits = self.wiki_bit_logits_from_segment(segment_bytes) if use_wiki_expert else None
+        pred = self.predict_bits(X, y, zbase, rawn=rawn, ex=ex, rss=rss, wiki_bits=wiki_bits,
+                                 use_wiki_expert=use_wiki_expert)
+        return {"bit_logits": pred, "bpb": bpb(pred, np.asarray(y, dtype=np.float32))}
+
+    def score_m2_bundle(self, m2_path, segment_bytes=None, prefixes=None, use_wiki_expert=True):
+        """Score segments from a cached m2_data.npz bundle.
+
+        segment_bytes: optional dict prefix->uint8 byte array; when provided and use_wiki_expert=True,
+        the wiki Hybrid adapter tier is used. Without it, falls back to G3 (3 experts).
+        """
+        Z = np.load(m2_path)
+        allp = [f"train_calib__{j}" for j in range(4)] + \
+               [f"{n}__{j}" for n in ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise") for j in (0, 1)]
+        if prefixes is None:
+            prefixes = [p for p in allp if (p + "__y") in Z]
+        out = {}
+        for pref in prefixes:
+            X = np.concatenate([Z[pref + "__X"], Z[pref + "__rawn"]], axis=1).astype(np.float32)
+            y = Z[pref + "__y"].astype(np.float32)
+            zb = Z[pref + "__zbase"].astype(np.float32)
+            ex = Z[pref + "__ex"] if (pref + "__ex") in Z else None
+            rss = Z[pref + "__rss"] if (pref + "__rss") in Z else None
+            mask = self.mask_from_evidence(ex, rss) if (ex is not None and rss is not None) else np.ones(len(y), dtype=np.float32)
+            if use_wiki_expert and segment_bytes is not None and pref in segment_bytes:
+                wiki_bits = self.wiki_bit_logits_from_segment(segment_bytes[pref])
+                pred = self.predict_bits(X[:, :132], y, zb, rawn=X[:, 132:], mask=mask,
+                                         wiki_bits=wiki_bits, use_wiki_expert=True)
+            else:
+                pred = self.predict_bits(X[:, :132], y, zb, rawn=X[:, 132:], mask=mask,
+                                         use_wiki_expert=False)
+            out[pref] = round(bpb(pred, y), 4)
+        return out
+
+
+# ----------------------------------------------------------------------------------------------
+# Checkpoint builder + CLI
+# ----------------------------------------------------------------------------------------------
+def make_unified_checkpoint(base_ckpt, m3_warm_w, wiki_adapter_ckpt, out_path, include_base=False,
+                            config=None, metrics=None):
+    base_ckpt = Path(base_ckpt); out_path = Path(out_path)
+    cfg = json.loads(json.dumps(SSCFUnifiedSystem.DEFAULT_CONFIG))
+    if config:
+        cfg.update(config)
+    base_meta = cfg["base_model"]
+    base_meta["file"] = base_ckpt.name
+    base_meta["size"] = base_ckpt.stat().st_size
+    base_meta["sha256"] = _sha256_file(base_ckpt)
+    w = np.load(m3_warm_w).astype(np.float32)
+    wck = torch.load(wiki_adapter_ckpt, map_location="cpu", weights_only=False)
+    state = wck.get("state", wck)
+    doms = wck.get("doms", list(state.get("deltas", {}).keys()))
+    if "wiki" not in state["deltas"]:
+        raise ValueError(f"wiki adapter checkpoint lacks deltas['wiki']; doms={doms}")
+    weights = {
+        "m3_warm_w": torch.from_numpy(w),
+        "wiki_shared": {k: v.detach().cpu().clone() for k, v in state["shared"].items()},
+        "wiki_delta_wiki": {k: v.detach().cpu().clone() for k, v in state["deltas"]["wiki"].items()},
+    }
+    if include_base:
+        payload = torch.load(base_ckpt, map_location="cpu", weights_only=False)
+        bsd = payload["weights"] if isinstance(payload, dict) and "weights" in payload else payload
+        weights["base_state_dict"] = {k: v.detach().cpu().clone() for k, v in bsd.items()}
+    ckpt = {
+        "format": SSCFUnifiedSystem.FORMAT,
+        "config": cfg,
+        "weights": weights,
+        "meta": {
+            "created_unix": int(time.time()),
+            "m3_warm_w_source": str(m3_warm_w) if isinstance(m3_warm_w, (str, Path)) else "embedded",
+            "frozen_base_reference": {"file": base_ckpt.name, "size": base_ckpt.stat().st_size,
+                                      "sha256": base_meta["sha256"], "embedded": bool(include_base)},
+            "metrics": metrics or {
+                "wiki_valid_clean": 1.2109, "wiki_valid_noise": 2.4936,
+                "dev_clean": 2.3434, "dev_noise": 3.0637,
+            },
+        },
+    }
+    torch.save(ckpt, out_path)
+    return ckpt
+
+
+def _cmd_self_test(a):
+    sysm = SSCFUnifiedSystem(a.checkpoint, base_checkpoint=a.base_ckpt, device=a.device, verbose=True)
+    segs = None
+    if a.wiki_train and a.wiki_valid and a.dev_file:
+        segs = build_standard_segments(a.wiki_train, a.wiki_valid, a.dev_file)
+    preds = sysm.score_m2_bundle(a.m2_data, segment_bytes=segs, use_wiki_expert=(segs is not None))
+    print(json.dumps({"predictions": preds}, indent=2), flush=True)
+    for nm in ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise"):
+        vals = [preds.get(f"{nm}__{j}") for j in (0, 1) if pod_ok(preds, f"{nm}__{j}")]
+        if len(vals) == 2:
+            print(f"GATE {nm}: {round(float(np.mean(vals)), 4)}", flush=True)
+    if a.assert_metrics:
+        gates = {}
+        for nm in ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise"):
+            vals = [preds.get(f"{nm}__{j}") for j in (0, 1) if pod_ok(preds, f"{nm}__{j}")]
+            if len(vals) == 2:
+                gates[nm] = float(np.mean(vals))
+        exp = sysm.checkpoint_meta.get("metrics", {})
+        bad = {k: (gates[k], exp[k]) for k in gates if k in exp and abs(gates[k] - exp[k]) > 1e-3}
+        if bad:
+            raise AssertionError(f"Gate mismatch vs checkpoint metadata: {bad}")
+        print("SELF_TEST_ASSERTIONS_PASS", flush=True)
+
+
+def pod_ok(preds, key):
+    return key in preds and preds.get(key) is not None
+
+
+def _cmd_make_checkpoint(a):
+    ckpt = make_unified_checkpoint(a.base, a.m3_warm_w, a.wiki_adapter, a.out,
+                                   include_base=a.include_base)
+    print("WROTE", a.out, "format", ckpt["format"], "base_sha256", ckpt["config"]["base_model"]["sha256"])
+    w = ckpt["weights"]
+    print("WEIGHTS", {k: (sum(t.numel() for t in v.values()) if isinstance(v, dict) else int(v.numel()))
+                      for k, v in w.items()})
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("self-test")
+    st.add_argument("--checkpoint", required=True); st.add_argument("--m2-data", required=True)
+    st.add_argument("--base-ckpt", default=None)
+    st.add_argument("--wiki-train", default=None); st.add_argument("--wiki-valid", default=None)
+    st.add_argument("--dev-file", default=None); st.add_argument("--device", default="auto")
+    st.add_argument("--assert-metrics", action="store_true")
+    mk = sub.add_parser("make-checkpoint")
+    mk.add_argument("--base", required=True); mk.add_argument("--m3-warm-w", required=True)
+    mk.add_argument("--wiki-adapter", required=True); mk.add_argument("--out", required=True)
+    mk.add_argument("--include-base", action="store_true")
+    a = ap.parse_args()
+    if a.cmd == "self-test":
+        _cmd_self_test(a)
+    else:
+        _cmd_make_checkpoint(a)
+
+
+if __name__ == "__main__":
+    main()
