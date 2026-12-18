@@ -28,7 +28,7 @@ class SSCFUnifiedConditional(SSCFUnifiedSystem):
         experts=[zstatic,zonline,zb]
         if use_wiki_expert and wiki_bits is not None: experts.append(np.asarray(wiki_bits,np.float32))
         Z=np.stack(experts); E,T=Z.shape
-        if self._reliability is None: self._reliability=np.zeros(E,np.float32)
+        if self._reliability is None: self._reliability=np.zeros((E,3),np.float32)
         out=np.empty_like(base)
         # Keep a separate causal expert log-weight process, with reliability conditioned on recent error.
         lw=np.asarray(self.priors[:E],np.float64)
@@ -38,13 +38,13 @@ class SSCFUnifiedConditional(SSCFUnifiedSystem):
             p=1/(1+np.exp(-np.clip(Z[:,t],-20,20)))
             # Expert disagreement determines how strongly reliability should matter.
             disagreement=float(np.std(p))
-            centered=np.log(np.maximum(p,1e-7)/np.maximum(1-p,1e-7))
-            adjust=np.clip(self._reliability,-self.max_logit_shift,self.max_logit_shift)
+            # Three learned disagreement regimes: experts agree, moderately diverge, strongly diverge.
+            regime=min(2,int(disagreement*6.0))
+            adjust=np.clip(self._reliability[:,regime],-self.max_logit_shift,self.max_logit_shift)
             ww=np.exp(np.clip(lw+adjust/max(self.prior_temp,1e-4),-20,20)); ww/=ww.sum()
             pm=float(np.clip(ww@p,1e-7,1-1e-7))
             out[t]=math.log(pm/(1-pm))
             yt=float(yy[t]); losses=np.where(yt>.5,-np.log(np.maximum(p,1e-7)),-np.log(np.maximum(1-p,1e-7)))
-            self._reliability=(1-self.lr)*self._reliability+self.lr*(float(np.mean(losses))-losses)
-            lw+=0.02*(np.log(np.maximum(1-losses/(1+losses),1e-6)))
-            lw-=np.max(lw)
+            # Update only the regime observed at t, after emitting the prediction.
+            self._reliability[:,regime]=(1-self.lr)*self._reliability[:,regime]+self.lr*(float(np.mean(losses))-losses)
         return out
