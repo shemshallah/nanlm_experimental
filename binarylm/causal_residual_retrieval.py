@@ -260,3 +260,80 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def evaluate_segment_bits(index: dict, segment: np.ndarray, base_bit_logits: np.ndarray, *,
+                          strength: float = 1.0, count_scale: float = 8.0,
+                          smoothing: float = 0.5, seed: int = 0) -> dict:
+    """Evaluate retrieval against SSCF's causal conditional-bit predictions.
+
+    base_bit_logits[t,b] predicts bit b of segment[t] using only its causal
+    prefix. Unlike a 256-way byte softmax, these predictions are available on
+    the observed prefix path, so the comparison is made by mixing conditional
+    Bernoulli probabilities at each bit and scoring the exact bit sequence.
+    """
+    y = np.asarray(segment, dtype=np.uint8).reshape(-1)
+    z = np.asarray(base_bit_logits, dtype=np.float64)
+    if z.shape == (y.size * 8,):
+        z = z.reshape(y.size, 8)
+    if z.shape != (y.size, 8):
+        raise ValueError("base_bit_logits must have shape [len(segment),8] or [len(segment)*8]")
+    if not np.all(np.isfinite(z)):
+        raise ValueError("base bit logits must be finite")
+    cbytes = int(index["context_bytes"])
+    if y.size <= cbytes:
+        raise ValueError("segment is too short for the retrieval context")
+
+    windows = np.lib.stride_tricks.sliding_window_view(y, cbytes + 1)
+    contexts, targets = windows[:, :cbytes], y[cbytes:]
+    base_z = z[cbytes:]
+    base_p = 1.0 / (1.0 + np.exp(-np.clip(base_z, -30, 30)))
+    counts, totals = query_counts(index, contexts)
+    retrieved = retrieval_distribution(counts, smoothing=smoothing)
+
+    def conditional_path(byte_dist, target_bytes):
+        out = np.empty((len(target_bytes), 8), dtype=np.float64)
+        for i, (dist, target) in enumerate(zip(byte_dist, target_bytes)):
+            prefix = 0
+            for bit in range(8):
+                width = 1 << (7 - bit)
+                lo = prefix * (width << 1)
+                mid = lo + width
+                m0 = float(dist[lo:mid].sum())
+                m1 = float(dist[mid:lo + (width << 1)].sum())
+                out[i, bit] = (m1 + 1e-12) / (m0 + m1 + 2e-12)
+                prefix = (prefix << 1) | ((int(target) >> (7 - bit)) & 1)
+        return out
+
+    retrieval_p = conditional_path(retrieved, targets)
+    w = np.clip(strength * totals.astype(np.float64) /
+                (totals.astype(np.float64) + count_scale), 0.0, 1.0)[:, None]
+    mixed_p = (1.0 - w) * base_p + w * retrieval_p
+
+    rng = np.random.default_rng(seed)
+    randomized = conditional_path(retrieved[:, rng.permutation(256)], targets)
+    wrong_contexts = contexts[rng.permutation(len(contexts))]
+    wrong_counts, _ = query_counts(index, wrong_contexts)
+    wrong_retrieval = retrieval_distribution(wrong_counts, smoothing=smoothing)
+    mismatched = conditional_path(wrong_retrieval, targets)
+
+    bits = np.unpackbits(targets[:, None], axis=1).astype(np.float64)
+    def bpb(probs):
+        probs = np.clip(probs, 1e-12, 1.0 - 1e-12)
+        nll = -(bits * np.log2(probs) + (1.0 - bits) * np.log2(1.0 - probs))
+        return float(nll.mean() * 8.0)
+
+    return {
+        "n_bytes": int(len(targets)),
+        "incumbent_bpb": bpb(base_p),
+        "retrieval_only_bpb": bpb(retrieval_p),
+        "mixed_bpb": bpb(mixed_p),
+        "randomized_retrieval_mixed_bpb": bpb((1.0 - w) * base_p + w * randomized),
+        "mismatched_context_mixed_bpb": bpb((1.0 - w) * base_p + w * mismatched),
+        "retrieval_coverage": float(np.mean(totals > 0)),
+        "mean_matching_observations": float(totals.mean()),
+        "median_matching_observations": float(np.median(totals)),
+        "strength": float(strength), "count_scale": float(count_scale),
+        "smoothing": float(smoothing),
+        "scoring": "causal_conditional_bits",
+    }
