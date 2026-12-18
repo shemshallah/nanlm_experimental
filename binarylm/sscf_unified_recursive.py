@@ -22,6 +22,7 @@ class SSCFUnifiedRecursive(SSCFUnifiedSystem):
         base=np.asarray(super().predict_bits(X,yy,zbase,rawn=rawn,mask=mask,ex=ex,rss=rss,
                    wiki_bits=wiki_bits,use_wiki_expert=use_wiki_expert),np.float32)
         D=Xf.shape[1]
+        update_mask=(self.mask_from_evidence(ex,rss) if mask is None and ex is not None and rss is not None else (np.ones(len(yy),np.float32) if mask is None else np.asarray(mask,np.float32)))
         if self._w is None: self._w=np.zeros(D,np.float32); self._g=np.ones(D,np.float32)*0.1
         out=np.empty_like(base); state=0.0
         for t in range(len(base)):
@@ -34,6 +35,7 @@ class SSCFUnifiedRecursive(SSCFUnifiedSystem):
             out[t]=base[t]+q
             p=1/(1+math.exp(-float(np.clip(out[t],-30,30))))
             err=float(yy[t])-p
-            self._g=0.999*self._g+0.001*(Xf[t]*Xf[t])
-            self._w+=self.lr*err*Xf[t]/(np.sqrt(self._g)+1e-4)
+            if update_mask[t]>0.5:
+                self._g=0.999*self._g+0.001*(Xf[t]*Xf[t])
+                self._w+=self.lr*err*Xf[t]/(np.sqrt(self._g)+1e-4)
         return out
