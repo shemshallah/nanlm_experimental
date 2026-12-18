@@ -55,7 +55,7 @@ def main():
         raise ValueError("expert checkpoint format mismatch")
     if saved.get("base_sha256") != actual_sha:
         raise ValueError("expert checkpoint frozen-trunk fingerprint mismatch")
-    expert = MultiScalePredictiveExpert(**saved.get("model_config", {})).to(system.device)
+    expert = BitFirstPredictiveExpert(**saved.get("model_config", {})).to(system.device)
     expert.load_state_dict(saved.get("best_model") or saved["model"], strict=True)
     expert.eval()
 
