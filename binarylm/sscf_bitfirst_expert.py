@@ -40,7 +40,7 @@ def byte_logits_to_conditional_bits(byte_logits: torch.Tensor,
         p0 = (probs * prefix_match * (1 - bit_values)).sum(dim=-1)
         logit = torch.log(p1.clamp_min(eps)) - torch.log(p0.clamp_min(eps))
         outputs.append(logit.clamp(-12.0, 12.0))
-    return torch.stack(outputs, dim=-1)
+    return torch.stack(outputs, dim=-1).clamp(-8.0, 8.0)
 
 
 class BitFirstPredictiveExpert(nn.Module):
