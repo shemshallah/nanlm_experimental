@@ -204,10 +204,10 @@ class SSCFUnifiedSymbiotic(SSCFUnifiedSystem):
             # One shared reward stream credits or penalizes all active mechanisms.
             self._linear_trust = float(np.clip(
                 0.985 * self._linear_trust + self.utility_rate * reward *
-                (1.0 if abs(linear_delta) > 1e-8 else 0.25), -1.0, 1.0))
+                (1.0 if abs(linear_delta) > 1e-8 else 0.25), 0.02, 1.0))
             self._memory_trust = float(np.clip(
                 0.985 * self._memory_trust + self.utility_rate * reward *
-                (1.0 if abs(memory_delta) > 1e-8 else 0.25), -1.0, 1.0))
+                (1.0 if abs(memory_delta) > 1e-8 else 0.25), 0.02, 1.0))
 
             if mask[t] >= self.min_evidence:
                 # Online residual learner: updates only after the emitted prediction.
