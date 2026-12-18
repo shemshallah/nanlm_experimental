@@ -107,13 +107,26 @@ def candidate_bits(system, expert, segment, return_diagnostics=False):
         )
         prior_bits = byte_logits_to_conditional_bits(incumbent_byte_logits, target)
         if return_diagnostics:
+            h = hidden.float()
             residual_bits, diagnostics = expert(
-                hidden.float(), target, prior_bits, return_diagnostics=True
+                h, target, prior_bits, return_diagnostics=True
             )
+            # Counterfactual ablations separate context evidence from prior
+            # recalibration. They are diagnostics only, not candidate scores.
+            context_only = expert(h, target, torch.zeros_like(prior_bits))
+            prior_only = expert(torch.zeros_like(h), target, prior_bits)
             diagnostic_arrays = {
                 key: value.squeeze(0).float().cpu().numpy()
                 for key, value in diagnostics.items()
             }
+            diagnostic_arrays["context_only_logits"] = (
+                combine_prior_and_innovation(torch.zeros_like(prior_bits), context_only)
+                .squeeze(0).float().cpu().numpy()
+            )
+            diagnostic_arrays["prior_only_logits"] = (
+                combine_prior_and_innovation(prior_bits, prior_only)
+                .squeeze(0).float().cpu().numpy()
+            )
         else:
             residual_bits = expert(hidden.float(), target, prior_bits)
             diagnostic_arrays = None
@@ -207,6 +220,15 @@ def main():
                 report["panels"][panel]["expert_gate_by_bit"].append(gate.mean(axis=0).tolist())
                 report["panels"][panel]["expert_abs_innovation_by_bit"].append(np.abs(innovation).mean(axis=0).tolist())
                 report["panels"][panel]["expert_abs_gated_innovation_by_bit"].append(np.abs(gated).mean(axis=0).tolist())
+                target_bits = np.asarray(y, dtype=np.float32).reshape(-1, 8)
+                context_only = per_bit_position_bpb(
+                    expert_diag["context_only_logits"].reshape(-1), y
+                )
+                prior_only = per_bit_position_bpb(
+                    expert_diag["prior_only_logits"].reshape(-1), y
+                )
+                report["panels"][panel].setdefault("context_only_bpb_by_bit", []).append(context_only.tolist())
+                report["panels"][panel].setdefault("prior_only_bpb_by_bit", []).append(prior_only.tolist())
             base_pp.append(per_bit_position_bpb(baseline, y))
             cand_route_pp.append(per_bit_position_bpb(candidate, y))
         inc_pp = np.mean(inc_pp, axis=0)
@@ -234,7 +256,8 @@ def main():
             },
         }
         for key in ("expert_gate_by_bit", "expert_abs_innovation_by_bit",
-                    "expert_abs_gated_innovation_by_bit"):
+                    "expert_abs_gated_innovation_by_bit",
+                    "context_only_bpb_by_bit", "prior_only_bpb_by_bit"):
             if key in report["panels"][panel]:
                 report["panels"][panel][key] = np.mean(
                     report["panels"][panel][key], axis=0
