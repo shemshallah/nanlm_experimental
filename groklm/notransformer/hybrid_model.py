@@ -31,18 +31,25 @@ class RoPE(nn.Module):
 
 
 class MLP(nn.Module):
-    """Residual channel mixer with zero-initialized output."""
+    """Residual channel mixer (SwiGLU or GELU) with zero-initialized output."""
 
-    def __init__(self, d, mult=2):
+    def __init__(self, d, mult=2, swiglu=True):
         super().__init__()
         self.ln = nn.LayerNorm(d)
-        self.fc1 = nn.Linear(d, mult * d)
+        self.swiglu = swiglu
+        self.fc1 = nn.Linear(d, (2 if swiglu else 1) * mult * d)
         self.fc2 = nn.Linear(mult * d, d)
         nn.init.zeros_(self.fc2.weight)
         nn.init.zeros_(self.fc2.bias)
 
     def forward(self, x):
-        return x + self.fc2(F.gelu(self.fc1(self.ln(x))))
+        y = self.ln(x)
+        if self.swiglu:
+            v, g = self.fc1(y).chunk(2, -1)
+            y = F.silu(g) * v
+        else:
+            y = F.gelu(self.fc1(y))
+        return x + self.fc2(y)
 
 
 class GatedLinearRec(nn.Module):
@@ -91,21 +98,32 @@ class ConvGLU(nn.Module):
 
 
 class AttnBlock(nn.Module):
-    def __init__(self, d, heads, max_ctx):
+    def __init__(self, d, heads, max_ctx, window=0):
         super().__init__()
         self.h = heads
         self.dh = d // heads
+        self.window = window
         self.ln1 = nn.LayerNorm(d)
         self.qkv = nn.Linear(d, 3 * d, bias=False)
         self.out = nn.Linear(d, d, bias=False)
+        self.q_norm = nn.LayerNorm(self.dh)
+        self.k_norm = nn.LayerNorm(self.dh)
         self.rope = RoPE(self.dh, max_ctx)
         self.mlp = MLP(d)
 
     def forward(self, x):
         B, T, _ = x.shape
         q, k, v = self.qkv(self.ln1(x)).view(B, T, 3, self.h, self.dh).permute(2, 0, 3, 1, 4)
+        q, k = self.q_norm(q), self.k_norm(k)
         q, k = self.rope(q), self.rope(k)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        if self.window:
+            T = x.shape[1]
+            ones = torch.ones(T, T, dtype=torch.bool, device=x.device)
+            band = torch.tril(ones) & torch.triu(ones, diagonal=-(self.window - 1))
+            attn_mask = torch.zeros(T, T, device=x.device).masked_fill(~band, float('-inf'))
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        else:
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         x = x + self.out(y.transpose(1, 2).reshape(B, T, -1))
         return self.mlp(x)
 
@@ -166,8 +184,61 @@ class GatedLinearAttention(nn.Module):
         return self.mlp(x + self.out(o))
 
 
+def chunk_delta(q, k, v, beta, chunk=64):
+    """Chunked delta rule: S_t = S_{t-1} + beta_t (v_t - S_{t-1} k_t) k_t^T, o_t = S_t q_t.
+
+    q,k: (B,H,T,Dk); v: (B,H,T,Dv); beta: (B,H,T) in (0,1). S is (Dv x Dk).
+    Uses the WY representation: (I + tril(K K^T, -1) diag(beta)) W = V - K S_0^T.
+    """
+    B, H, T, Dk = q.shape
+    Dv = v.shape[-1]
+    S = torch.zeros(B, H, Dv, Dk, device=q.device, dtype=q.dtype)
+    out = torch.empty(B, H, T, Dv, device=q.device, dtype=q.dtype)
+    for t0 in range(0, T, chunk):
+        t1 = min(T, t0 + chunk)
+        Q, K, V, Bt = q[:, :, t0:t1], k[:, :, t0:t1], v[:, :, t0:t1], beta[:, :, t0:t1]
+        C = t1 - t0
+        KK = torch.matmul(K, K.transpose(-1, -2))
+        M = torch.tril(KK, diagonal=-1) * Bt[:, :, None, :]
+        eye = torch.eye(C, device=q.device, dtype=q.dtype).expand_as(M)
+        KS = torch.matmul(K, S.transpose(-1, -2))  # (S k_t)^T rows
+        W = torch.linalg.solve_triangular((eye + M).float(), (V - KS).float(),
+                                          upper=False).to(q.dtype)
+        U = Bt[:, :, :, None] * W
+        QS = torch.matmul(Q, S.transpose(-1, -2))
+        QK = torch.tril(torch.matmul(Q, K.transpose(-1, -2)))
+        out[:, :, t0:t1] = QS + torch.matmul(QK, U)
+        S = S + torch.matmul(U.transpose(-1, -2), K)
+    return out
+
+
+class DeltaRule(nn.Module):
+    """Error-correcting associative memory (delta rule) with matrix state per head."""
+
+    def __init__(self, d, heads=6, chunk=64):
+        super().__init__()
+        self.h, self.dh, self.chunk = heads, d // heads, chunk
+        self.ln = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.beta = nn.Linear(d, heads)
+        self.out = nn.Linear(d, d)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+        self.mlp = MLP(d)
+
+    def forward(self, x):
+        B, T, _ = x.shape
+        y = self.ln(x)
+        q, k, v = self.qkv(y).view(B, T, 3, self.h, self.dh).permute(2, 0, 3, 1, 4)
+        q = F.normalize(q, dim=-1) * (self.dh ** -0.5)
+        k = F.normalize(k, dim=-1)
+        beta = torch.sigmoid(self.beta(y)).transpose(1, 2)
+        o = chunk_delta(q, k, v, beta, self.chunk)
+        return self.mlp(x + self.out(o.transpose(1, 2).reshape(B, T, -1)))
+
+
 class HybridLM(nn.Module):
-    def __init__(self, vocab, d=288, layers=6, heads=6, max_ctx=384, pattern=None):
+    def __init__(self, vocab, d=288, layers=6, heads=6, max_ctx=384, pattern=None, window=0):
         super().__init__()
         self.emb = nn.Embedding(vocab, d)
         nn.init.normal_(self.emb.weight, std=0.02)
@@ -179,10 +250,12 @@ class HybridLM(nn.Module):
                 blocks.append(GatedLinearRec(d))
             elif kind == 'L':
                 blocks.append(GatedLinearAttention(d, heads=max(1, d // 48)))
+            elif kind == 'D':
+                blocks.append(DeltaRule(d, heads=max(1, d // 48)))
             elif kind == 'C':
                 blocks.append(ConvGLU(d))
             else:
-                blocks.append(AttnBlock(d, heads, max_ctx))
+                blocks.append(AttnBlock(d, heads, max_ctx, window=window))
         self.blocks = nn.ModuleList(blocks)
         self.ln = nn.LayerNorm(d)
         self.head = nn.Linear(d, vocab, bias=False)
