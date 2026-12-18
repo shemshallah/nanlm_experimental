@@ -248,8 +248,13 @@ def main():
         base_pp = np.mean(base_pp, axis=0)
         cand_route_pp = np.mean(cand_route_pp, axis=0)
         gate_stats = report["panels"].get(panel, {})
+        diagnostic_keys = (
+            "context_only_bpb_by_bit", "context_only_anchored_bpb_by_bit",
+            "prior_only_bpb_by_bit",
+        )
         report["panels"][panel] = {
-            **{k: v for k, v in gate_stats.items() if k.startswith("expert_")},
+            **{k: v for k, v in gate_stats.items()
+               if k.startswith("expert_") or k in diagnostic_keys},
             "baseline_bpb": float(np.mean(base_scores)),
             "candidate_bpb": float(np.mean(candidate_scores)),
             "delta_bpb": float(np.mean(candidate_scores) - np.mean(base_scores)),
