@@ -1,18 +1,30 @@
-# SSCF Multi-Scale Predictive Expert
+# SSCF Byte-Derived Bit-First Predictive Expert
 
 This is the sole replacement experiment after closing PR #13.
 
-## Hypothesis
+## Corrected hypothesis
 
-The incumbent's bounded bit-level router has little remaining headroom for
-post-hoc residual corrections. This candidate instead learns a new predictive
-representation directly from the frozen trunk's 608-dimensional hidden stream.
+The candidate is **bit-first at its prediction and loss interface**, not a
+256-way byte classifier. The frozen incumbent remains a byte-context model,
+but its 256-way distribution is factorized exactly into eight conditional
+Bernoulli probabilities using the observed MSB-first prefix:
 
-The adapter preserves the incumbent wiki expert as its anchor and learns only the additional byte-logit contribution. It has three causal depthwise temporal scales (dilations 1, 2, 4),
-feature-conditioned gates, learned scale fusion, a recurrent integrator, and a
-256-way next-byte head. It is trained with next-byte cross-entropy on
-Wiki-train only. The frozen 50M trunk and canonical SSCF checkpoint are not
-modified.
+\[
+P(b_7,\ldots,b_0\mid c)
+=\prod_{k=0}^{7}P(b_{7-k}\mid b_7,\ldots,b_{8-k},c).
+\]
+
+The learned expert receives the frozen trunk's 608-D byte-context stream.
+Three causal temporal scales (dilations 1, 2, 4), context-conditioned scale
+arbitration and a recurrent byte-context integrator create a predictive state.
+A second autoregressive decoder emits one bit logit at a time, MSB to LSB,
+conditioning each bit on the already observed prefix of that byte. It adds
+residuals to the incumbent's exact conditional-bit prior.
+
+Training uses bitwise Bernoulli likelihood, reported in bits per byte (BPB).
+The target byte is used only to teacher-force *earlier* bits when scoring later
+bits; no bit is conditioned on itself or a future bit. The frozen 50M trunk and
+canonical SSCF checkpoint are not modified.
 
 ## Train
 
@@ -21,12 +33,13 @@ python binarylm/train_sscf_multiscale.py \\
   --checkpoint binarylm/sscf_unified.pt \\
   --base-ckpt /path/bytectx50m_v3c.pt \\
   --wiki-train /path/wiki.train.raw \\
-  --out /path/sscf_multiscale.pt \\
+  --out /path/sscf_bitfirst.pt \\
   --steps 10000
 \`\`\`
 
-The last 2MB of Wiki-train are reserved for train-domain checkpoint selection. The trainer saves both the latest resumable state and the best selected weights. No
-Wiki-valid or Dev files are opened during training. Resume with \`--resume\`.
+The last 2MB of Wiki-train are reserved for train-domain checkpoint selection.
+The trainer saves latest resumable state and best selected weights. Wiki-valid
+and Dev are never opened during training.
 
 ## Four-panel evaluation
 
@@ -34,17 +47,15 @@ Wiki-valid or Dev files are opened during training. Resume with \`--resume\`.
 python binarylm/eval_sscf_multiscale.py \\
   --checkpoint binarylm/sscf_unified.pt \\
   --base-ckpt /path/bytectx50m_v3c.pt \\
-  --expert-ckpt /path/sscf_multiscale.pt \\
+  --expert-ckpt /path/sscf_bitfirst.pt \\
   --m2-data /path/m2_data.npz \\
   --wiki-train /path/wiki.train.raw \\
   --wiki-valid /path/wiki.valid.raw \\
   --dev-file /path/dev.txt \\
-  --out /path/sscf_multiscale_results.json
+  --out /path/sscf_bitfirst_results.json
 \`\`\`
 
-The evaluator compares the unchanged incumbent and the candidate using the
-same cached features, labels, frozen trunk, and four panels. It also reports
-the byte-expert-only scores so a weak router result can be distinguished from
-a weak learned representation. No promotion is allowed without all-panel
-non-regression, Wiki-clean below 1.10 BPB, repeated windows/seeds, and
-generation-quality checks.
+The evaluator scores the candidate directly as a stream of conditional bit
+logits and compares it against the unchanged incumbent on all four panels.
+Promotion still requires Wiki-clean below 1.10 BPB, no regressions on the
+other panels, repeated windows/seeds, and generation-quality checks.
