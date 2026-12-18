@@ -71,8 +71,12 @@ def main():
         v["candidate_mean"]=float(np.mean(v["candidate"]))
         v["delta_mean"]=v["candidate_mean"]-v["baseline_mean"]
         del v["baseline"]; del v["candidate"]
-    report["gate"]="PASS" if all(
+    report["wiki_clean_below_1_10"]=report["panels"]["wiki_valid_clean"]["candidate_mean"]<1.10
+    report["all_panel_non_regression"]=all(
       report["panels"][p]["delta_mean"]<=0.0 for p in PANELS
+    )
+    report["gate"]="PROMOTION_CANDIDATE" if (
+      report["wiki_clean_below_1_10"] and report["all_panel_non_regression"]
     ) else "REVIEW"
     payload=json.dumps(report,indent=2)
     print(payload)
