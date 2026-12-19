@@ -1,7 +1,7 @@
+from __future__ import annotations
+
 import test_adapter_bootstrap
 test_adapter_bootstrap.bootstrap()
-
-from __future__ import annotations
 
 import hashlib
 import importlib.util
