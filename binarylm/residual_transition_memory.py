@@ -85,28 +85,32 @@ def query_transition_memory(memory, contexts, targets, logits):
 
 def evaluate_transition_memory(memory, contexts, targets, logits, *,
                                strength=0.2, count_scale=64.0,
-                               max_correction=0.15, seed=0):
+                               max_correction=0.15, seed=0, include_controls=True):
     c, y, z = _validate(contexts, targets, logits, memory["context_bytes"])
     sums, abs_sums, counts = query_transition_memory(memory, c, y, z)
     corrected = correct_logits(z, sums, counts, strength=strength,
                                count_scale=count_scale, max_correction=max_correction)
-    rng = np.random.default_rng(seed)
-    signs = rng.choice(np.asarray([-1.0, 1.0]), size=sums.shape)
-    sign_control = correct_logits(z, signs * abs_sums, counts, strength=strength,
-                                  count_scale=count_scale, max_correction=max_correction)
-    if len(c) > 1:
-        perm = rng.permutation(len(c) - 1) + 1
-        wrong_c = c.copy()
-        wrong_c[1:] = c[perm]
-        wrong_sums, _, wrong_counts = query_transition_memory(memory, wrong_c, y, z)
-    else:
-        wrong_sums, wrong_counts = sums, counts
-    mismatch = correct_logits(z, wrong_sums, wrong_counts, strength=strength,
-                              count_scale=count_scale, max_correction=max_correction)
-    return {
+    result = {
         "incumbent_bpb": bit_bpb(z, y), "transition_bpb": bit_bpb(corrected, y),
-        "sign_destroyed_control_bpb": bit_bpb(sign_control, y),
-        "mismatched_context_control_bpb": bit_bpb(mismatch, y),
         "coverage": float(np.mean(counts[1:] > 0)) if len(y) > 1 else 0.0,
         "mean_support": float(counts.mean()), "corrected_logits": corrected,
     }
+    if include_controls:
+        rng = np.random.default_rng(seed)
+        signs = rng.choice(np.asarray([-1.0, 1.0]), size=sums.shape)
+        sign_control = correct_logits(z, signs * abs_sums, counts, strength=strength,
+                                      count_scale=count_scale, max_correction=max_correction)
+        if len(c) > 1:
+            perm = rng.permutation(len(c) - 1) + 1
+            wrong_c = c.copy()
+            wrong_c[1:] = c[perm]
+            wrong_sums, _, wrong_counts = query_transition_memory(memory, wrong_c, y, z)
+        else:
+            wrong_sums, wrong_counts = sums, counts
+        mismatch = correct_logits(z, wrong_sums, wrong_counts, strength=strength,
+                                  count_scale=count_scale, max_correction=max_correction)
+        result.update({
+            "sign_destroyed_control_bpb": bit_bpb(sign_control, y),
+            "mismatched_context_control_bpb": bit_bpb(mismatch, y),
+        })
+    return result
