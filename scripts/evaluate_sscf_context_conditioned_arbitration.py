@@ -151,16 +151,25 @@ def main():
     output = {}
     for vname, switches in variants.items():
         grid = []
+        score_cache = {}
         for e0, e1, shrink, dscale in itertools.product(eg, el, sg, dg):
             cfg = dict(eta_global=e0, eta_local=e1, shrinkage=shrink,
                        disagreement_scale=dscale,
                        incumbent_floor=args.incumbent_floor, **switches)
             if vname == "B_global_only":
                 cfg["eta_local"] = 0.0
-            if vname == "C_local_no_shrinkage":
+                cache_key = (e0,)
+            elif vname == "C_local_no_shrinkage":
                 cfg["shrinkage"] = 0.0
-            scores = [run_built(cal_built[n], cfg)["candidate_bpb"]
-                      for n in CAL_PREFIXES]
+                cache_key = (e0, e1, dscale)
+            else:
+                cache_key = (e0, e1, shrink, dscale)
+            if cache_key not in score_cache:
+                score_cache[cache_key] = [
+                    run_built(cal_built[n], cfg)["candidate_bpb"]
+                    for n in CAL_PREFIXES
+                ]
+            scores = score_cache[cache_key]
             grid.append((float(np.mean(scores)), cfg, scores))
         _, selected, selected_scores = min(grid, key=lambda x:(x[0],x[1]["eta_global"],
                                                                   x[1]["eta_local"],x[1]["shrinkage"],

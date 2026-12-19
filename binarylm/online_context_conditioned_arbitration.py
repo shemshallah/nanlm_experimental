@@ -70,7 +70,6 @@ def arbitrate_context_conditioned(built: dict, *, eta_global: float,
     global_logw = list(prior)
     local_logw = [list(prior) for _ in range(4)]
     local_counts = [0] * 4
-    P, L, bits = built["masked_P"], built["masked_L"], built["masked_bits"]
     n, T = built["masked_events"], built["T"]
     base_loss, base_mask_loss = built["base_loss"], built["base_mask_loss"]
     candidate_loss = 0.0
@@ -80,75 +79,141 @@ def arbitrate_context_conditioned(built: dict, *, eta_global: float,
     sum_weights = [0.0] * k
     global_sum = [0.0] * k
 
+    # Cache flattened event tuples, pre-target incumbent entropy, and clipped
+    # expert loss advantages on the built object. These depend only on the
+    # segment/protocol, never on the arbitration hyperparameters.
+    cache = built.get("_context_conditioned_cache")
+    if cache is None:
+        events = list(zip(*built["masked_P"], *built["masked_L"],
+                          built["masked_bits"]))
+        entropies = []
+        for ev in events:
+            p0 = min(1.0 - 1e-12, max(1e-12, float(ev[0])))
+            entropies.append(-(p0 * math.log2(p0) + (1.0 - p0) * math.log2(1.0 - p0)))
+        cache = {"events": events, "entropies": entropies, "adv": {}}
+        built["_context_conditioned_cache"] = cache
+    events = cache["events"]
+    entropies = cache["entropies"]
+    adv_key = round(float(loss_clip), 15)
+    advantages = cache["adv"].get(adv_key)
+    if advantages is None:
+        advantages = []
+        for ev in events:
+            inc_loss = ev[k]
+            row = []
+            for j in range(k):
+                dl = ev[k + j] - inc_loss
+                if dl > loss_clip:
+                    dl = loss_clip
+                elif dl < -loss_clip:
+                    dl = -loss_clip
+                row.append(dl)
+            advantages.append(tuple(row))
+        cache["adv"][adv_key] = advantages
+
+    one_minus_floor = 1.0 - incumbent_floor
+    log2 = math.log2
+    exp = math.exp
+
     for i in range(n):
-        gw = _softmax(global_logw)
-        event_probs = [row[i] for row in P]
-        state, entropy, disagreement = _state_id(event_probs, gw, disagreement_scale)
+        ev = events[i]
+        entropy = entropies[i]
+
+        m = max(global_logw)
+        ex = [exp(x - m) for x in global_logw]
+        s = sum(ex)
+        gw = [x / s for x in ex]
+
+        mean = 0.0
+        for j in range(k):
+            mean += gw[j] * ev[j]
+        disagreement = 0.0
+        for j in range(k):
+            delta_p = ev[j] - mean
+            disagreement += gw[j] * delta_p * delta_p
+        normalized = disagreement / disagreement_scale
+        d = 1.0 if normalized >= 1.0 else (0.0 if normalized <= 0.0 else normalized)
+        state = (2 if entropy >= 0.75 else 0) + (1 if d >= 0.25 else 0)
+
         if local_enabled:
-            lw = _softmax(local_logw[state])
+            lstate = local_logw[state]
+            lm = max(lstate)
+            lex = [exp(x - lm) for x in lstate]
+            ls = sum(lex)
+            lw = [x / ls for x in lex]
             if shrinkage == 0:
                 rho = 1.0
             else:
                 rho = local_counts[state] / (local_counts[state] + shrinkage)
-            mixed = [(1.0-rho)*a + rho*b for a, b in zip(gw, lw)]
+            weights = [one_minus_floor * ((1.0 - rho) * gw[j] + rho * lw[j])
+                       for j in range(k)]
         else:
             rho = 0.0
-            mixed = gw
-        weights = _with_floor(mixed, incumbent_floor)
-        pm = sum(w*p for w, p in zip(weights, (row[i] for row in P)))
-        b = bits[i]
-        candidate_loss += -math.log2(pm if b > 0.5 else 1.0-pm)
-        losses = [row[i] for row in L]
-        inc_loss = losses[0]
-        clipped = [max(-loss_clip, min(loss_clip, loss-inc_loss)) for loss in losses]
-        # Global updates on every masked event.
+            weights = [one_minus_floor * gw[j] for j in range(k)]
+        weights[0] += incumbent_floor
+
+        pm = 0.0
         for j in range(k):
-            global_logw[j] -= eta_global * clipped[j]
+            pm += weights[j] * ev[j]
+        bit = ev[2 * k]
+        cand_event = -log2(pm if bit > 0.5 else 1.0 - pm)
+        candidate_loss += cand_event
+
+        adv = advantages[i]
+        for j in range(k):
+            global_logw[j] -= eta_global * adv[j]
         shift = max(global_logw)
-        global_logw = [x-shift for x in global_logw]
-        # Local updates are state-specific and post-score.
+        for j in range(k):
+            global_logw[j] -= shift
+
         if local_enabled:
             rate = eta_local
             if disagreement_rate:
-                # More disagreement permits faster learning only when there is
-                # already local evidence; sparse states remain shrinkage-bound.
-                rate *= min(1.0, max(0.05, disagreement / disagreement_scale))
+                ratio = disagreement / disagreement_scale
+                if ratio < 0.05:
+                    ratio = 0.05
+                elif ratio > 1.0:
+                    ratio = 1.0
+                rate *= ratio
+            upd = local_logw[state]
             for j in range(k):
-                local_logw[state][j] -= rate * clipped[j]
-            shift = max(local_logw[state])
-            local_logw[state] = [x-shift for x in local_logw[state]]
+                upd[j] -= rate * adv[j]
+            shift = max(upd)
+            for j in range(k):
+                upd[j] -= shift
             local_counts[state] += 1
+
         state_counts[state] += 1
-        state_loss_deltas[state] += -math.log2(pm if b > 0.5 else 1.0-pm) - inc_loss
+        state_loss_deltas[state] += cand_event - ev[k]
         for j in range(k):
             sum_weights[j] += weights[j]
             global_sum[j] += gw[j]
         if record_trajectory and i % trajectory_stride == 0:
             trajectory.append({
-                "masked_event": i, "state": state, "state_count_before_update": local_counts[state] - (1 if local_enabled else 0),
+                "masked_event": i, "state": state,
+                "state_count_before_update": local_counts[state] - (1 if local_enabled else 0),
                 "shrinkage_fraction": float(rho), "entropy": float(entropy),
                 "disagreement": float(disagreement),
                 "weights": {names[j]: float(weights[j]) for j in range(k)},
             })
 
-    candidate_bpb = (base_loss-base_mask_loss+candidate_loss)/T
-    incumbent_bpb = base_loss/T
-    result = {
+    candidate_bpb = (base_loss - base_mask_loss + candidate_loss) / T
+    incumbent_bpb = base_loss / T
+    return {
         "incumbent_bpb": float(incumbent_bpb),
         "candidate_bpb": float(candidate_bpb),
-        "delta_bpb": float(candidate_bpb-incumbent_bpb),
+        "delta_bpb": float(candidate_bpb - incumbent_bpb),
         "eta_global": float(eta_global), "eta_local": float(eta_local),
         "incumbent_floor": float(incumbent_floor),
         "loss_clip": float(loss_clip), "shrinkage": float(shrinkage),
         "disagreement_rate": bool(disagreement_rate),
         "local_enabled": bool(local_enabled),
-        "state_counts": {str(i): int(v) for i,v in enumerate(state_counts)},
-        "state_delta_loss_bits": {str(i): float(v) for i,v in enumerate(state_loss_deltas)},
-        "mean_weights": {names[j]: float(sum_weights[j]/max(1,n)) for j in range(k)},
-        "mean_global_weights": {names[j]: float(global_sum[j]/max(1,n)) for j in range(k)},
+        "state_counts": {str(i): int(v) for i, v in enumerate(state_counts)},
+        "state_delta_loss_bits": {str(i): float(v) for i, v in enumerate(state_loss_deltas)},
+        "mean_weights": {names[j]: float(sum_weights[j] / max(1, n)) for j in range(k)},
+        "mean_global_weights": {names[j]: float(global_sum[j] / max(1, n)) for j in range(k)},
         "weight_trajectory": trajectory,
         "states": ["low_entropy_low_disagreement", "low_entropy_high_disagreement",
                    "high_entropy_low_disagreement", "high_entropy_high_disagreement"],
         "scoring": "all_bits_uncapped; masked_events_update_only",
     }
-    return result
