@@ -37,7 +37,10 @@ on:
       - "binarylm/online_residual_expert_arbitration.py"
       - "binarylm/online_context_conditioned_arbitration.py"
       - "binarylm/test_online_context_conditioned_arbitration.py"
-      - "scripts/evaluate_sscf_context_conditioned_arbitration.py scripts/evaluate_sscf_global_anchored_conditional.py"
+      - "scripts/evaluate_sscf_context_conditioned_arbitration.py"
+      - "scripts/evaluate_sscf_global_anchored_conditional.py"
+      - "binarylm/online_global_anchored_conditional.py"
+      - "binarylm/test_online_global_anchored_conditional.py"
       - "binarylm/test_online_residual_expert_arbitration.py"
       - "scripts/evaluate_sscf_online_residual_arbitration.py"
       - "binarylm/online_residual_memory.py"
@@ -64,6 +67,6 @@ jobs:
       - name: Install test dependency
         run: python -m pip install --upgrade numpy pytest
       - name: Compile entrypoints
-        run: python -m py_compile binarylm/temporal_residual_field.py binarylm/online_hierarchical_residual_memory.py scripts/evaluate_sscf_prequential_residual_memory.py scripts/check_online_exact_parity.py binarylm/online_residual_memory.py binarylm/online_residual_expert_arbitration.py binarylm/online_context_conditioned_arbitration.py binarylm/online_global_anchored_conditional.py scripts/evaluate_sscf_online_residual_arbitration.py scripts/evaluate_sscf_context_conditioned_arbitration.py
+        run: python -m py_compile binarylm/temporal_residual_field.py binarylm/online_hierarchical_residual_memory.py scripts/evaluate_sscf_prequential_residual_memory.py scripts/check_online_exact_parity.py binarylm/online_residual_memory.py binarylm/online_residual_expert_arbitration.py binarylm/online_context_conditioned_arbitration.py binarylm/online_global_anchored_conditional.py scripts/evaluate_sscf_online_residual_arbitration.py scripts/evaluate_sscf_context_conditioned_arbitration.py scripts/evaluate_sscf_global_anchored_conditional.py
       - name: Run adapter and residual-memory tests
         run: PYTHONPATH=. pytest -q binarylm/test_adapter_contracts.py binarylm/test_adapter_causal_index.py binarylm/test_sharded_byte_index.py binarylm/test_prequential_residual_memory.py binarylm/test_temporal_residual_field.py binarylm/test_online_hierarchical_residual_memory.py binarylm/test_online_residual_expert_arbitration.py binarylm/test_online_context_conditioned_arbitration.py binarylm/test_online_global_anchored_conditional.py
