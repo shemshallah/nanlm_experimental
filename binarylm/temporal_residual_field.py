@@ -82,8 +82,13 @@ def correct_temporal_logits(logits, residual_mean, support, coherence, *,
     if not 0 <= min_coherence <= 1:
         raise ValueError("min_coherence must be in [0,1]")
     gate = np.where(coherence >= min_coherence, coherence, 0.0)
+    # correct_logits accepts integer-style support and divides its input
+    # sum by max(n, 1). Temporal decay can make effective support fractional,
+    # so preserve the weighted mean explicitly while retaining fractional n
+    # for the confidence term n/(n+count_scale).
+    weighted_sum = residual_mean * np.maximum(support, 1.0)
     return correct_logits(
-        logits, residual_mean * support * gate, support,
+        logits, weighted_sum * gate, support,
         strength=strength, count_scale=count_scale,
         max_correction=max_correction,
     )
