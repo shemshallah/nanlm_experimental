@@ -11,6 +11,7 @@ on:
       - "binarylm/test_adapter_bootstrap.py"
       - "scripts/gpu_preflight_universal_adapter.py"
       - "scripts/build_sharded_causal_index.py"
+      - "scripts/evaluate_sscf_causal_adapter.py"
       - ".github/workflows/universal-adapter-contracts.yml"
   pull_request:
     paths:
