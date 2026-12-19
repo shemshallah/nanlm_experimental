@@ -120,7 +120,8 @@ def arbitrate_global_anchored_conditional(
         probs = [float(ev[j]) for j in range(k)]
         losses = [float(ev[k + j]) for j in range(k)]
         bit = float(ev[2 * k])
-        gw = _floor(_softmax(logw), incumbent_floor)
+        base_weights = _softmax(logw)
+        gw = _floor(base_weights, incumbent_floor)
         entropy, disagreement = _context_features(probs)
         kw = _kernel_weights(entropy, disagreement, centers, bandwidth)
 
@@ -135,7 +136,8 @@ def arbitrate_global_anchored_conditional(
                     # Center against global expert-relative advantage.
                     evidence = local_den / (local_den + shrinkage)
                     raw_correction[j] = -eta_conditional * evidence * (local_mean - global_mean[j])
-            corrected, trust_scale = _trust_region_correction(gw, raw_correction, max_l1, max_logit)
+            corrected, trust_scale = _trust_region_correction(
+                base_weights, raw_correction, max_l1 / (1.0 - incumbent_floor), max_logit)
             weights = _floor(corrected, incumbent_floor)
             correction_l1 = sum(abs(a - b) for a, b in zip(weights, gw))
         else:
