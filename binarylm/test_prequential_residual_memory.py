@@ -73,3 +73,14 @@ def test_controls_and_metrics_are_reported():
     assert set(("incumbent_bpb", "residual_memory_bpb",
                 "sign_destroyed_control_bpb", "mismatched_context_control_bpb",
                 "coverage", "mean_support", "support_bins")) <= set(result)
+
+
+def test_source_and_paired_derivative_are_excluded():
+    from binarylm.prequential_residual_memory import exclude_source_segments
+    candidates = ["wiki_valid_clean__0", "wiki_valid_noise__0",
+                  "wiki_valid_clean__1", "dev_clean__0"]
+    kept = exclude_source_segments(
+        candidates, "wiki_valid_clean__0", "wiki_valid_noise__0")
+    assert kept == ["wiki_valid_clean__1", "dev_clean__0"]
+    with pytest.raises(ValueError, match="absent"):
+        exclude_source_segments(candidates, "missing", "wiki_valid_noise__0")
