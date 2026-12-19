@@ -15,6 +15,7 @@ on:
       - "scripts/build_sharded_causal_index.py"
       - "scripts/evaluate_sscf_causal_adapter.py"
       - "scripts/build_prequential_residual_memory.py"
+      - "scripts/evaluate_sscf_prequential_residual_memory.py"
       - ".github/workflows/universal-adapter-contracts.yml"
   pull_request:
     paths:
