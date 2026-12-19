@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from binarylm.sscf_unified import SSCFUnifiedSystem, build_standard_segments
+from binarylm.sscf_unified import SSCFUnifiedSystem, build_standard_segments, bpb
 from binarylm.adapters.sharded_byte_index import ShardedCausalByteIndex
 from binarylm.causal_residual_retrieval import evaluate_segment_bits, sha256_file
 
@@ -105,10 +105,7 @@ def main() -> int:
             wiki_bits=wiki_bits, use_wiki_expert=True,
         )
         final_logits[prefix] = np.asarray(pred, dtype=np.float32).reshape(-1, 8)
-        baseline_bpb[prefix] = float(system.score_segment(
-            raw_bytes, X, y, zbase, rawn=rawn, ex=ex, rss=rss,
-            use_wiki_expert=True,
-        )["bpb"])
+        baseline_bpb[prefix] = float(bpb(pred, y))
 
     strengths = [float(x) for x in args.strength_grid.split(",")]
     scales = [float(x) for x in args.count_scale_grid.split(",")]
