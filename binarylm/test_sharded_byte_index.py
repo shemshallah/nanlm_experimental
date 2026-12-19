@@ -92,3 +92,23 @@ def test_sharded_index_can_be_used_through_universal_adapter(tmp_path):
     assert evidence[0].source_id == "fixture"
     assert evidence[0].memory_fingerprint == "sharded-fixture"
     assert evidence[0].total == sum(evidence[0].counts)
+
+def test_bit_evaluator_accepts_sharded_index_and_matches_reference(tmp_path):
+    from binarylm.causal_residual_retrieval import evaluate_segment_bits
+
+    data = np.tile(np.arange(64, dtype=np.uint8), 10)
+    source = tmp_path / "train.raw"
+    source.write_bytes(data.tobytes())
+    exclusions = ((100, 120),)
+    output = tmp_path / "adapter"
+    build_sharded_index(source, output, context_bytes=3, stride=1,
+                        exclude_ranges=exclusions, chunk_records=67)
+    sharded = ShardedCausalByteIndex(output)
+    keys, counts = build_index(data, context_bytes=3, stride=1,
+                               exclude_ranges=exclusions)
+    reference = {"context_bytes": 3, "keys": keys, "counts": counts}
+    segment = np.tile(np.arange(64, dtype=np.uint8), 2)
+    logits = np.zeros((len(segment), 8), dtype=np.float32)
+    a = evaluate_segment_bits(reference, segment, logits, strength=0.3, count_scale=4)
+    b = evaluate_segment_bits(sharded, segment, logits, strength=0.3, count_scale=4)
+    assert a == b
