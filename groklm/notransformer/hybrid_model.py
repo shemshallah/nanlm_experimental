@@ -237,6 +237,60 @@ class DeltaRule(nn.Module):
         return self.mlp(x + self.out(o.transpose(1, 2).reshape(B, T, -1)))
 
 
+def zeropower_via_newtonschulz5(G, steps=5):
+    a, b, c = 3.4445, -4.7750, 2.0315
+    X = G.float()
+    transposed = X.size(0) > X.size(1)
+    if transposed:
+        X = X.T
+    X = X / (X.norm() + 1e-7)
+    for _ in range(steps):
+        A = X @ X.T
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+    if transposed:
+        X = X.T
+    return X.to(G.dtype)
+
+
+class Muon(torch.optim.Optimizer):
+    """Momentum + Newton-Schulz orthogonalized updates for hidden matrices.
+
+    Default optimizer for hidden 2-D parameters; AdamW stays on embeddings,
+    the tied head, norms and biases (see build_optimizers).
+    """
+
+    def __init__(self, params, lr=0.02, momentum=0.95, nesterov=True, ns_steps=5):
+        super().__init__(params, defaults=dict(lr=lr, momentum=momentum,
+                                               nesterov=nesterov, ns_steps=ns_steps))
+
+    @torch.no_grad()
+    def step(self):
+        for group in self.param_groups:
+            lr, mu = group['lr'], group['momentum']
+            for p in group['params']:
+                if p.grad is None:
+                    continue
+                g = p.grad
+                state = self.state[p]
+                if len(state) == 0:
+                    state['momentum_buffer'] = torch.zeros_like(g)
+                buf = state['momentum_buffer']
+                buf.mul_(mu).add_(g)
+                upd = g.add(buf, alpha=mu) if group['nesterov'] else buf
+                upd = zeropower_via_newtonschulz5(upd, group['ns_steps'])
+                scale = max(1.0, p.size(0) / p.size(1)) ** 0.5
+                p.add_(upd, alpha=-lr * scale)
+
+
+def build_optimizers(model, muon_lr=0.02, aux_lr=3e-2, aux_wd=0.0):
+    """Default optimizer pair: Muon on hidden matrices, AdamW on the rest."""
+    hidden = [p for n, p in model.named_parameters() if p.ndim == 2 and 'emb' not in n]
+    aux = [p for n, p in model.named_parameters() if not (p.ndim == 2 and 'emb' not in n)]
+    return [Muon(hidden, lr=muon_lr),
+            torch.optim.AdamW(aux, lr=aux_lr, betas=(0.9, 0.95), weight_decay=aux_wd)]
+
+
 class HybridLM(nn.Module):
     def __init__(self, vocab, d=288, layers=6, heads=6, max_ctx=384, pattern=None, window=0):
         super().__init__()
