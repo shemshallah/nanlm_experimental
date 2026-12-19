@@ -5,7 +5,7 @@ import hashlib
 import numpy as np
 import pytest
 
-from binarylm.adapters.sharded_byte_index import (
+from binarylm.adapters.causal_index import make_byte_retrieval_adapter\nfrom binarylm.adapters.contracts import AdapterManifest, SourceManifest\nfrom binarylm.adapters.sharded_byte_index import (
     ShardedCausalByteIndex, build_sharded_index,
 )
 from binarylm.causal_residual_retrieval import build_index, query_counts
@@ -60,3 +60,30 @@ def test_sharded_index_overwrite_replaces_complete_generation(tmp_path):
     assert first["stride"] == 1
     assert second["stride"] == 2
     assert ShardedCausalByteIndex(output).manifest["stride"] == 2
+
+def test_sharded_index_can_be_used_through_universal_adapter(tmp_path):
+    data = np.tile(np.arange(64, dtype=np.uint8), 8)
+    source = tmp_path / "train.raw"
+    source.write_bytes(data.tobytes())
+    exclusions = ((80, 96),)
+    output = tmp_path / "adapter"
+    build_sharded_index(source, output, context_bytes=3, stride=1,
+                        exclude_ranges=exclusions, chunk_records=53)
+    index = ShardedCausalByteIndex(output)
+    manifest = AdapterManifest(
+        adapter_id="byte-exact", adapter_version="0.1.0", schema_version=1,
+        modality="byte", encoding="raw-uint8",
+        source=SourceManifest(
+            source_id="fixture", source_sha256=hashlib.sha256(data.tobytes()).hexdigest(),
+            split_id="train", split_start=0, split_end=len(data),
+            license="test-only", acquisition="synthetic fixture",
+        ),
+        memory_format="nan-causal-byte-shards-v1", preprocessing="identity",
+        code_revision="test", excluded_ranges=exclusions,
+    )
+    adapter = make_byte_retrieval_adapter(manifest, index, "sharded-fixture")
+    evidence = adapter.retrieve(((1, 2, 3), (9, 10, 11)))
+    assert len(evidence) == 2
+    assert evidence[0].source_id == "fixture"
+    assert evidence[0].memory_fingerprint == "sharded-fixture"
+    assert evidence[0].total == sum(evidence[0].counts)
