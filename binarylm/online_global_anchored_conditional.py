@@ -154,9 +154,9 @@ def arbitrate_global_anchored_conditional(
         global_n += 1.0
         for s, q in enumerate(kw):
             local_n[s] += q
+            state_mass[s] += q
             for j in range(1, k):
                 local_sum[s][j] += q * adv[j]
-                state_mass[s] += q
 
         for j in range(k):
             sum_weights[j] += weights[j]
