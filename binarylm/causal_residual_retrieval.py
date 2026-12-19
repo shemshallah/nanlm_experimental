@@ -356,17 +356,22 @@ def evaluate_segment_bits(index: dict, segment: np.ndarray, base_bit_logits: np.
         raise ValueError("base_bit_logits must have shape [len(segment),8] or [len(segment)*8]")
     if not np.all(np.isfinite(z)):
         raise ValueError("base bit logits must be finite")
-    cbytes = int(index["context_bytes"])
+    cbytes = int(index["context_bytes"] if isinstance(index, dict) else index.context_bytes)
     if strength < 0 or count_scale <= 0:
         raise ValueError("strength must be >= 0 and count_scale must be > 0")
     if y.size <= cbytes:
         raise ValueError("segment is too short for the retrieval context")
 
+    def query(ctx):
+        if isinstance(index, dict):
+            return query_counts(index, ctx)
+        return index.query(ctx)
+
     windows = np.lib.stride_tricks.sliding_window_view(y, cbytes + 1)
     contexts, targets = windows[:, :cbytes], y[cbytes:]
     base_z = z[cbytes:]
     base_p = 1.0 / (1.0 + np.exp(-np.clip(base_z, -30, 30)))
-    counts, totals = query_counts(index, contexts)
+    counts, totals = query(contexts)
     retrieved = retrieval_distribution(counts, smoothing=smoothing)
 
     def conditional_path(byte_dist, target_bytes):
@@ -391,7 +396,7 @@ def evaluate_segment_bits(index: dict, segment: np.ndarray, base_bit_logits: np.
     rng = np.random.default_rng(seed)
     randomized = conditional_path(retrieved[:, rng.permutation(256)], targets)
     wrong_contexts = contexts[rng.permutation(len(contexts))]
-    wrong_counts, _ = query_counts(index, wrong_contexts)
+    wrong_counts, _ = query(wrong_contexts)
     wrong_retrieval = retrieval_distribution(wrong_counts, smoothing=smoothing)
     mismatched = conditional_path(wrong_retrieval, targets)
 
