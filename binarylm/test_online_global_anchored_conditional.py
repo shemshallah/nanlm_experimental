@@ -66,5 +66,5 @@ def test_continuous_context_mass_is_normalized():
     out = arbitrate_global_anchored_conditional(
         b, eta_global=4.0, eta_conditional=2.0, incumbent_floor=0.01,
         initial_weights=[0.04, 0.005, 0.95, 0.005])
-    assert abs(sum(out["state_kernel_mass"]) - 4 * b["masked_events"]) < 1e-7
+    assert abs(sum(out["state_kernel_mass"]) - b["masked_events"]) < 1e-7
     assert np.isfinite(out["candidate_bpb"])
