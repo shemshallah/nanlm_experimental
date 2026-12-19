@@ -183,7 +183,7 @@ def main() -> int:
                 z2 = logits[name][2:].reshape(-1, 8)
                 scores.append(evaluate_transition_memory(
                     transition_memory, c2, y2, z2, strength=strength,
-                    count_scale=scale, seed=17,
+                    count_scale=scale, seed=17, include_controls=False,
                 )["transition_bpb"])
             transition_calibration.append({
                 "strength": strength, "count_scale": scale,
