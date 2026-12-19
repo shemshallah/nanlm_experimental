@@ -23,5 +23,5 @@ jobs:
           python-version: "3.11"
       - name: Install test dependency
         run: python -m pip install --upgrade pytest
-      - name: Run dependency-light adapter tests
-        run: PYTHONPATH=. pytest -q binarylm/test_adapter_contracts.py
+      - name: Run adapter contract and reference-parity tests
+        run: PYTHONPATH=. pytest -q binarylm/test_adapter_contracts.py binarylm/test_adapter_causal_index.py
