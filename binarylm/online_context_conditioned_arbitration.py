@@ -82,7 +82,7 @@ def arbitrate_context_conditioned(built: dict, *, eta_global: float,
 
     for i in range(n):
         gw = _softmax(global_logw)
-        state, entropy, disagreement = _state_id(P[0][i], gw, disagreement_scale)
+        event_probs = [row[i] for row in P]\n        state, entropy, disagreement = _state_id(event_probs, gw, disagreement_scale)
         if local_enabled:
             lw = _softmax(local_logw[state])
             if shrinkage == 0:
