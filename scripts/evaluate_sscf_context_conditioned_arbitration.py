@@ -18,7 +18,7 @@ from scripts.evaluate_sscf_online_residual_arbitration import (
     CAL_PREFIXES, PANELS, CLEAN_PANELS, NOISE_PANELS,
     load_logits_and_segments, evaluate_exact_stage,
 )
-from binarylm.online_residual_expert_arbitration import build_expert_predictions
+from binarylm.online_residual_expert_arbitration import (\n    build_expert_predictions, arbitrate_online_experts,\n)
 from binarylm.online_context_conditioned_arbitration import arbitrate_context_conditioned
 
 WIDTHS = (4, 2, 1)
@@ -102,6 +102,28 @@ def main():
         "D_shrinkage_no_disagreement_rate": dict(local_enabled=True, disagreement_rate=False),
         "E_full": dict(local_enabled=True, disagreement_rate=True),
     }
+    # Frozen passing global Hedge baseline, evaluated on the same segments.
+    frozen_cfg = {"eta": 16.0, "incumbent_floor": 0.01}
+    frozen_baseline = {}
+    for p in PANELS:
+        for j in (0, 1):
+            name = f"{p}__{j}"
+            built = build_expert_predictions(
+                np.asarray(segments[name], dtype=np.uint8).reshape(-1),
+                logits[name], masks[name], widths=WIDTHS, strength=0.2,
+                count_scale=64.0, max_correction=0.15,
+            )
+            frozen_baseline[name] = arbitrate_online_experts(
+                built, eta=frozen_cfg["eta"],
+                incumbent_floor=frozen_cfg["incumbent_floor"],
+                initial_weights=PRIOR, loss_clip=1.0,
+                record_trajectory=False, detailed=False,
+            )
+    frozen_panel_means = {
+        p: float(np.mean([frozen_baseline[f"{p}__{j}"]["candidate_bpb"] for j in (0, 1)]))
+        for p in PANELS
+    }
+
     output = {}
     for vname, switches in variants.items():
         grid = []
@@ -146,12 +168,15 @@ def main():
                       "vs_exact_bpb":cand-exact,"sign_control_bpb":s,
                       "mismatch_control_bpb":m,"beats_both_controls":cand<s and cand<m}
         controls=all(x["beats_both_controls"] for x in means.values())
-        clean=all(means[p]["candidate_bpb"]<exact_means[p]["exact_online_bpb"] for p in CLEAN_PANELS)
+        clean_exact=all(means[p]["candidate_bpb"]<exact_means[p]["exact_online_bpb"] for p in CLEAN_PANELS)
+        clean_frozen=all(means[p]["candidate_bpb"]<frozen_panel_means[p] for p in CLEAN_PANELS)
         noise=all(means[p]["delta_bpb"]<=0 for p in NOISE_PANELS)
         output[vname]={"selected":selected,"calibration_mean_bpb":float(np.mean(selected_scores)),
                        "calibration_grid_rows":len(grid),"panel_means":means,
-                       "controls_pass":controls,"beats_exact_both_clean":clean,
-                       "noise_non_regression":noise,"research_gate":bool(controls and clean and noise),
+                       "controls_pass":controls,"beats_exact_both_clean":clean_exact,
+                       "beats_frozen_hedge_both_clean":clean_frozen,
+                       "noise_non_regression":noise,
+                       "research_gate":bool(controls and clean_exact and clean_frozen and noise),
                        "segments":true,"sign_controls":sign,"mismatch_controls":mismatch}
 
     report={"status":"CONTEXT_CONDITIONED_ARBITRATION_EVALUATION",
@@ -160,7 +185,7 @@ def main():
             "exact_controls_pass":exact_controls,"exact_panel_means":exact_means,
             "calibration_segments":CAL_PREFIXES,"widths":list(WIDTHS),
             "prior":dict(zip(NAMES,PRIOR)),"loss_clip_update_only":1.0,
-            "variants":output,"elapsed_seconds":time.time()-started,
+            "frozen_global_hedge_config":frozen_cfg,"frozen_global_hedge_panel_means":frozen_panel_means,\n            "variants":output,"elapsed_seconds":time.time()-started,
             "warning":"This is research evaluation; no promotion without independent replication."}
     args.out.parent.mkdir(parents=True,exist_ok=True)
     args.out.write_text(json.dumps(report,indent=2)+"\\n")
