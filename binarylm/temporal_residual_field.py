@@ -1,0 +1,108 @@
+"""Temporal conditional-bit residual field.
+
+Stores residual sufficient statistics by causal state and chronological block.
+At query time it applies exponential recency weighting and a sign-coherence
+gate: persistent errors survive, alternating errors cancel, and stale regimes
+lose influence. This is an inference-time research component only.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from binarylm.prequential_residual_memory import _validate, _keys, correct_logits, bit_bpb
+
+FORMAT = "nan-temporal-bit-residual-v1"
+
+
+def build_temporal_residual_memory(contexts, targets, logits, *, block_size=256,
+                                   protocol, source_sha256, model_sha256):
+    if protocol not in {"prequential", "disjoint"}:
+        raise ValueError("protocol must be 'prequential' or 'disjoint'")
+    if not source_sha256 or not model_sha256:
+        raise ValueError("source_sha256 and model_sha256 are required")
+    if int(block_size) <= 0:
+        raise ValueError("block_size must be positive")
+    c, y, z = _validate(contexts, targets, logits)
+    p = 1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0)))
+    residual = np.unpackbits(y[:, None], axis=1).astype(np.float64) - p
+    keys = _keys(c, y).reshape(-1)
+    blocks = np.repeat(np.arange(len(y), dtype=np.int64) // int(block_size), 8)
+    r = residual.reshape(-1)
+    order = np.lexsort((blocks, keys))
+    sk, sb, sr = keys[order], blocks[order], r[order]
+    # Aggregate each (causal state, chronological block) independently.
+    starts = np.r_[0, np.flatnonzero((sk[1:] != sk[:-1]) | (sb[1:] != sb[:-1])) + 1]
+    unique_keys, unique_blocks = sk[starts], sb[starts]
+    sums = np.add.reduceat(sr, starts)
+    abs_sums = np.add.reduceat(np.abs(sr), starts)
+    counts = np.diff(np.r_[starts, len(sr)]).astype(np.uint32)
+    return {
+        "format": FORMAT, "context_bytes": int(c.shape[1]),
+        "keys": unique_keys.astype(np.uint64), "blocks": unique_blocks.astype(np.int32),
+        "residual_sum": sums, "abs_residual_sum": abs_sums, "counts": counts,
+        "latest_block": int(blocks.max(initial=0)), "block_size": int(block_size),
+        "protocol": protocol, "source_sha256": str(source_sha256),
+        "model_sha256": str(model_sha256), "records": int(len(y)),
+    }
+
+
+def query_temporal_residual_memory(memory, contexts, targets, *, decay_rate=0.35):
+    if decay_rate < 0:
+        raise ValueError("decay_rate must be nonnegative")
+    c, y, _ = _validate(contexts, targets, np.zeros((len(targets), 8)),
+                        memory["context_bytes"])
+    q = _keys(c, y).reshape(-1)
+    means = np.zeros(len(q), np.float64)
+    support = np.zeros(len(q), np.float64)
+    coherence = np.zeros(len(q), np.float64)
+    keys, blocks = memory["keys"], memory["blocks"]
+    for i, key in enumerate(q):
+        lo = np.searchsorted(keys, key, side="left")
+        hi = np.searchsorted(keys, key, side="right")
+        if lo == hi:
+            continue
+        age = memory["latest_block"] - blocks[lo:hi]
+        w = np.exp(-decay_rate * age)
+        s = memory["residual_sum"][lo:hi]
+        a = memory["abs_residual_sum"][lo:hi]
+        n = memory["counts"][lo:hi].astype(np.float64)
+        weighted_sum = float(np.sum(w * s))
+        weighted_abs = float(np.sum(w * a))
+        weighted_n = float(np.sum(w * n))
+        means[i] = weighted_sum / max(weighted_n, 1e-12)
+        support[i] = weighted_n
+        coherence[i] = abs(weighted_sum) / max(weighted_abs, 1e-12)
+    shape = (len(y), 8)
+    return means.reshape(shape), support.reshape(shape), coherence.reshape(shape)
+
+
+def correct_temporal_logits(logits, residual_mean, support, coherence, *,
+                            strength=1.0, count_scale=16.0,
+                            max_correction=0.15, min_coherence=0.15):
+    if not 0 <= min_coherence <= 1:
+        raise ValueError("min_coherence must be in [0,1]")
+    gate = np.where(coherence >= min_coherence, coherence, 0.0)
+    return correct_logits(
+        logits, residual_mean * support * gate, support,
+        strength=strength, count_scale=count_scale,
+        max_correction=max_correction,
+    )
+
+
+def evaluate_temporal_residual_memory(memory, contexts, targets, logits, *,
+                                      strength=1.0, count_scale=16.0,
+                                      decay_rate=0.35, min_coherence=0.15):
+    mean, support, coherence = query_temporal_residual_memory(
+        memory, contexts, targets, decay_rate=decay_rate)
+    corrected = correct_temporal_logits(
+        logits, mean, support, coherence, strength=strength,
+        count_scale=count_scale, min_coherence=min_coherence)
+    return {
+        "incumbent_bpb": bit_bpb(logits, targets),
+        "temporal_bpb": bit_bpb(corrected, targets),
+        "coverage": float(np.mean(support > 0)),
+        "mean_support": float(support.mean()),
+        "mean_coherence": float(coherence[support > 0].mean()) if np.any(support > 0) else 0.0,
+        "suppressed_fraction": float(np.mean((support > 0) & (coherence < min_coherence))),
+        "corrected_logits": corrected,
+    }
