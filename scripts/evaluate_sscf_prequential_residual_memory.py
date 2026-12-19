@@ -178,7 +178,8 @@ def main() -> int:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps({"selected_fusion": best, "promotion_gate": promotion_gate,\n                      "panel_means": panel_means, "segments": results,
+    print(json.dumps({"selected_fusion": best, "promotion_gate": promotion_gate,
+                      "panel_means": panel_means, "segments": results,
                       "out": str(args.out)}, indent=2), flush=True)
     return 0
 
