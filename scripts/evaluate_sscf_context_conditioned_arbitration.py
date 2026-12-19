@@ -18,7 +18,9 @@ from scripts.evaluate_sscf_online_residual_arbitration import (
     CAL_PREFIXES, PANELS, CLEAN_PANELS, NOISE_PANELS,
     load_logits_and_segments, evaluate_exact_stage,
 )
-from binarylm.online_residual_expert_arbitration import (\n    build_expert_predictions, arbitrate_online_experts,\n)
+from binarylm.online_residual_expert_arbitration import (
+    build_expert_predictions, arbitrate_online_experts,
+)
 from binarylm.online_context_conditioned_arbitration import arbitrate_context_conditioned
 
 WIDTHS = (4, 2, 1)
@@ -26,12 +28,7 @@ NAMES = ["incumbent", "w4", "w2", "w1"]
 PRIOR = [0.04, 0.005, 0.95, 0.005]
 
 
-def run_one(raw, logits, mask, *, control, seed, cfg, trajectory=False):
-    built = build_expert_predictions(
-        raw, logits, mask, widths=WIDTHS, strength=0.2,
-        count_scale=64.0, max_correction=0.15,
-        control=control, seed=seed,
-    )
+def run_built(built, cfg, *, trajectory=False):
     return arbitrate_context_conditioned(
         built, eta_global=cfg["eta_global"], eta_local=cfg["eta_local"],
         incumbent_floor=cfg["incumbent_floor"], loss_clip=1.0,
@@ -41,6 +38,15 @@ def run_one(raw, logits, mask, *, control, seed, cfg, trajectory=False):
         local_enabled=cfg["local_enabled"], initial_weights=PRIOR,
         record_trajectory=trajectory, trajectory_stride=256,
     )
+
+
+def run_one(raw, logits, mask, *, control, seed, cfg, trajectory=False):
+    built = build_expert_predictions(
+        raw, logits, mask, widths=WIDTHS, strength=0.2,
+        count_scale=64.0, max_correction=0.15,
+        control=control, seed=seed,
+    )
+    return run_built(built, cfg, trajectory=trajectory)
 
 
 def main():
@@ -85,7 +91,7 @@ def main():
         report = {"status":"EXACT_REFERENCE_GATE_FAILED", "max_abs_error":max_error,
                   "controls_pass":exact_controls, "arbitration_evaluated":False}
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2)+"\\n")
+        args.out.write_text(json.dumps(report, indent=2)+"\n")
         print(json.dumps(report, indent=2), flush=True)
         return 1
 
@@ -123,6 +129,24 @@ def main():
         p: float(np.mean([frozen_baseline[f"{p}__{j}"]["candidate_bpb"] for j in (0, 1)]))
         for p in PANELS
     }
+    # Specialist predictions are fixed per segment; reuse them across the
+    # train-only arbitration grid so only configuration selection is varied.
+    cal_built = {}
+    for n in CAL_PREFIXES:
+        raw = np.asarray(segments[n], dtype=np.uint8).reshape(-1)
+        cal_built[n] = build_expert_predictions(
+            raw, logits[n], masks[n], widths=WIDTHS, strength=0.2,
+            count_scale=64.0, max_correction=0.15,
+        )
+    true_built = {}
+    for panel in PANELS:
+        for j in (0, 1):
+            n = f"{panel}__{j}"
+            raw = np.asarray(segments[n], dtype=np.uint8).reshape(-1)
+            true_built[n] = build_expert_predictions(
+                raw, logits[n], masks[n], widths=WIDTHS, strength=0.2,
+                count_scale=64.0, max_correction=0.15,
+            )
 
     output = {}
     for vname, switches in variants.items():
@@ -135,9 +159,8 @@ def main():
                 cfg["eta_local"] = 0.0
             if vname == "C_local_no_shrinkage":
                 cfg["shrinkage"] = 0.0
-            scores = [run_one(np.asarray(segments[n], dtype=np.uint8).reshape(-1),
-                              logits[n], masks[n], control="none", seed=0,
-                              cfg=cfg)["candidate_bpb"] for n in CAL_PREFIXES]
+            scores = [run_built(cal_built[n], cfg)["candidate_bpb"]
+                      for n in CAL_PREFIXES]
             grid.append((float(np.mean(scores)), cfg, scores))
         _, selected, selected_scores = min(grid, key=lambda x:(x[0],x[1]["eta_global"],
                                                                   x[1]["eta_local"],x[1]["shrinkage"],
@@ -147,8 +170,7 @@ def main():
             for j in (0,1):
                 name=f"{panel}__{j}"
                 raw=np.asarray(segments[name],dtype=np.uint8).reshape(-1)
-                true[name]=run_one(raw,logits[name],masks[name],control="none",seed=0,
-                                   cfg=selected,trajectory=True)
+                true[name]=run_built(true_built[name], selected, trajectory=True)
                 sign_vals=[]; mismatch_vals=[]
                 for seed in seeds:
                     sign_vals.append(run_one(raw,logits[name],masks[name],control="sign",
@@ -185,10 +207,11 @@ def main():
             "exact_controls_pass":exact_controls,"exact_panel_means":exact_means,
             "calibration_segments":CAL_PREFIXES,"widths":list(WIDTHS),
             "prior":dict(zip(NAMES,PRIOR)),"loss_clip_update_only":1.0,
-            "frozen_global_hedge_config":frozen_cfg,"frozen_global_hedge_panel_means":frozen_panel_means,\n            "variants":output,"elapsed_seconds":time.time()-started,
+            "frozen_global_hedge_config":frozen_cfg,"frozen_global_hedge_panel_means":frozen_panel_means,
+            "variants":output,"elapsed_seconds":time.time()-started,
             "warning":"This is research evaluation; no promotion without independent replication."}
     args.out.parent.mkdir(parents=True,exist_ok=True)
-    args.out.write_text(json.dumps(report,indent=2)+"\\n")
+    args.out.write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps({"status":report["status"],"exact_gate":exact_gate,
                       "variants":{k:{"selected":v["selected"],"research_gate":v["research_gate"],
                                      "panel_means":v["panel_means"]} for k,v in output.items()},

@@ -27,11 +27,12 @@ def _built():
 
 
 def _run(built, **kwargs):
-    return arbitrate_context_conditioned(
-        built, eta_global=1.0, eta_local=2.0, incumbent_floor=0.01,
+    params = dict(
+        eta_global=1.0, eta_local=2.0, incumbent_floor=0.01,
         loss_clip=1.0, shrinkage=64.0, disagreement_scale=0.01,
-        **kwargs,
     )
+    params.update(kwargs)
+    return arbitrate_context_conditioned(built, **params)
 
 
 def test_context_conditioned_is_deterministic_and_reports_four_states():
