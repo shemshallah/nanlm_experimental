@@ -6,6 +6,10 @@ on:
     paths:
       - "binarylm/adapters/**"
       - "binarylm/test_adapter_contracts.py"
+      - "binarylm/test_adapter_causal_index.py"
+      - "binarylm/test_sharded_byte_index.py"
+      - "scripts/gpu_preflight_universal_adapter.py"
+      - "scripts/build_sharded_causal_index.py"
       - ".github/workflows/universal-adapter-contracts.yml"
   pull_request:
     paths:
