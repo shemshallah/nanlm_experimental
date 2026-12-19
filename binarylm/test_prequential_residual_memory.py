@@ -34,7 +34,7 @@ def test_residual_memory_roundtrip_and_sorted_keys(tmp_path):
 
 
 def test_zero_support_is_exact_identity():
-    z = np.zeros((3, 8), np.float32)
+    z = np.random.default_rng(3).normal(size=(3, 8)).astype(np.float32)
     out = correct_logits(z, np.zeros_like(z), np.zeros_like(z),
                          strength=2.0, count_scale=4)
     np.testing.assert_array_equal(out, z)
