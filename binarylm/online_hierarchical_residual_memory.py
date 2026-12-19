@@ -45,7 +45,7 @@ def evaluate_online_residual_memory(contexts, targets, logits, *,
                                     hierarchy_widths=(2,),
                                     strength=0.2, count_scale=64.0,
                                     min_support=2, min_coherence=0.15,
-                                    max_correction=0.15):
+                                    max_correction=0.15, control="none", seed=0):
     """Causal online evaluation; memory is reset at the start of this segment.
 
     hierarchy_widths is ordered most-specific to broadest. (2,) is the
@@ -65,7 +65,11 @@ def evaluate_online_residual_memory(contexts, targets, logits, *,
         raise ValueError("invalid coherence/correction bound")
 
     # state -> [signed residual sum, absolute residual sum, support]
+    if control not in {"none", "sign_destroyed", "context_mismatch"}:
+        raise ValueError("control must be none, sign_destroyed, or context_mismatch")
+    rng = np.random.default_rng(seed)
     memories = [dict() for _ in widths]
+    lookup_contexts = c if control != "context_mismatch" else c[rng.permutation(len(c))]
     corrected = z.copy()
     selected = np.full((len(y), 8), -1, dtype=np.int8)
     support_out = np.zeros((len(y), 8), dtype=np.uint32)
@@ -81,7 +85,7 @@ def evaluate_online_residual_memory(contexts, targets, logits, *,
             chosen = -1
             chosen_stats = None
             for level, width in enumerate(widths):
-                key = _state(c[i], bit, prefix, width)
+                key = _state(lookup_contexts[i], bit, prefix, width)
                 stats = memories[level].get(key)
                 if stats is None:
                     continue
@@ -105,6 +109,8 @@ def evaluate_online_residual_memory(contexts, targets, logits, *,
 
             # Strict prequential update: reveal this bit only after prediction.
             residual = float(target_bit - p0)
+            if control == "sign_destroyed":
+                residual = float(rng.choice((-1.0, 1.0)) * abs(residual))
             for level, width in enumerate(widths):
                 key = _state(c[i], bit, prefix, width)
                 stats = memories[level].get(key)
@@ -128,6 +134,7 @@ def evaluate_online_residual_memory(contexts, targets, logits, *,
             str(level): int(np.sum(selected == level)) for level in range(len(widths))
         },
         "uncovered_bits": int(np.sum(selected < 0)),
+        "control": control,
         "corrected_logits": corrected.astype(np.float32),
     }
     return result
