@@ -4,7 +4,7 @@ import numpy as np
 
 from binarylm.temporal_residual_field import (
     build_temporal_residual_memory, query_temporal_residual_memory,
-    correct_temporal_logits,
+    correct_temporal_logits, evaluate_temporal_residual_memory,
 )
 
 
@@ -75,3 +75,19 @@ def test_fractional_decay_support_preserves_weighted_residual_mean():
     # p'=0.5 + (0.25/1.25)*0.4 = 0.58
     expected = np.log(0.58 / 0.42)
     np.testing.assert_allclose(out[0, 0], expected, rtol=1e-6, atol=1e-6)
+
+def test_temporal_evaluator_reports_controls_and_calibration_can_skip_them():
+    c = np.zeros((12, 1), dtype=np.uint8)
+    y = np.array([0, 0, 128, 128] * 3, dtype=np.uint8)
+    z = np.zeros((12, 8), dtype=np.float32)
+    z[:, 0] = np.tile([2.0, 2.0, -2.0, -2.0], 3)
+    memory = build_temporal_residual_memory(
+        c, y, z, block_size=2, protocol="prequential",
+        source_sha256="s", model_sha256="m")
+    full = evaluate_temporal_residual_memory(memory, c, y, z)
+    light = evaluate_temporal_residual_memory(
+        memory, c, y, z, include_controls=False)
+    assert "sign_destroyed_control_bpb" in full
+    assert "mismatched_context_control_bpb" in full
+    assert "sign_destroyed_control_bpb" not in light
+    assert np.isfinite(full["temporal_bpb"])
