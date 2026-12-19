@@ -212,3 +212,14 @@ def sha256_file(path):
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def exclude_source_segments(segment_names, source_name, paired_source_name):
+    """Return evaluation names after removing a source and its paired derivative."""
+    names = list(segment_names)
+    if source_name == paired_source_name:
+        raise ValueError("source and paired derivative must be distinct")
+    if source_name not in names:
+        raise ValueError("memory source is absent from candidate segments")
+    excluded = {source_name, paired_source_name}
+    return [name for name in names if name not in excluded]
