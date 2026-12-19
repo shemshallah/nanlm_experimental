@@ -102,12 +102,12 @@ PYTHONPATH=. python scripts/evaluate_sscf_prequential_residual_memory.py \
 `wiki.valid.raw` file was genuinely excluded from the training history of the
 SSCF checkpoint and its adapters. The runner records hashes but cannot prove
 that historical fact. Verify the checkpoint's training manifest before
-accepting the result. The source window is never reused as an evaluation row.
+accepting the result. The source window and its paired noisy variant are both excluded from evaluation: the noisy variant is synthesized from the same underlying clean source bytes. The remaining paired clean/noisy windows are retained as distinct benchmark panels.
 
 ## Remaining limitation
 
 The repository now has the aggregation implementation, correctness tests, and
-an end-to-end SSCF evaluation runner. No GPU efficacy result has yet been run.
+an end-to-end SSCF evaluation runner. The runner also reports panel means and a fail-closed promotion gate: Wiki-clean below 1.10 BPB, no regression on any reported panel, and a win over both sign-destroyed and mismatched-context controls. The source window and its paired noisy derivative are excluded. No GPU efficacy result has yet been run.
 Do not interpret this as a promotion or as evidence that residual memory
 improves BPB. If validation-source disjointness cannot be established, the
 runner must not be used to make a scientific claim; the next alternative is
