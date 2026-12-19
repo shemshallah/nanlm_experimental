@@ -2,12 +2,16 @@ name: universal-adapter-contracts
 
 on:
   push:
-    branches: ["research/universal-corpus-adapters"]
+    branches: ["research/universal-corpus-adapters", "research/prequential-residual-memory"]
     paths:
       - "binarylm/adapters/**"
       - "binarylm/test_adapter_contracts.py"
+      - "binarylm/prequential_residual_memory.py"
+      - "binarylm/test_prequential_residual_memory.py"
       - "binarylm/test_adapter_causal_index.py"
       - "binarylm/test_sharded_byte_index.py"
+      - "binarylm/prequential_residual_memory.py"
+      - "binarylm/test_prequential_residual_memory.py"
       - "binarylm/test_adapter_bootstrap.py"
       - "scripts/gpu_preflight_universal_adapter.py"
       - "scripts/build_sharded_causal_index.py"
@@ -32,4 +36,4 @@ jobs:
       - name: Compile GPU entrypoints
         run: python -m py_compile scripts/build_sharded_causal_index.py scripts/gpu_preflight_universal_adapter.py scripts/evaluate_sscf_causal_adapter.py
       - name: Run adapter contract and reference-parity tests
-        run: PYTHONPATH=. pytest -q binarylm/test_adapter_contracts.py binarylm/test_adapter_causal_index.py binarylm/test_sharded_byte_index.py
+        run: PYTHONPATH=. pytest -q binarylm/test_adapter_contracts.py binarylm/test_adapter_causal_index.py binarylm/test_sharded_byte_index.py binarylm/test_prequential_residual_memory.py
