@@ -112,13 +112,21 @@ def build_sharded_index(data_path: str | Path, output_dir: str | Path, *,
             "total_records": total_records, "total_unique_pairs": total_unique,
             "shards": shard_meta,
         }
-        manifest_path = work / "manifest.json"
+        manifest_path = shard_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
-        # Publish a complete generation atomically; old output is preserved until now.
-        if destination.exists():
-            shutil.rmtree(destination)
-        os.replace(shard_dir, destination)
-        shutil.copy2(manifest_path, destination / "manifest.json")
+        # Publish a complete generation atomically and restore the previous one on failure.
+        backup = work / "previous-generation"
+        had_previous = destination.exists()
+        if had_previous:
+            os.replace(destination, backup)
+        try:
+            os.replace(shard_dir, destination)
+        except Exception:
+            if had_previous and backup.exists():
+                os.replace(backup, destination)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
     return manifest
 
 
