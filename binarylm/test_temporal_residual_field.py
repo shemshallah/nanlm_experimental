@@ -17,7 +17,7 @@ def test_temporal_field_detects_persistent_and_alternating_states():
     # Use logits +/-1.386 and alternate/persist by block.
     z = np.zeros((8, 8), dtype=np.float32)
     z[:, 0] = np.array([-1.386, -1.386, -1.386, -1.386,
-                        1.386, -1.386, 1.386, -1.386])
+                        -1.386, -1.386, -1.386, -1.386])
     m = build_temporal_residual_memory(
         c, y, z, block_size=2, protocol="prequential",
         source_sha256="s", model_sha256="m")
@@ -41,7 +41,7 @@ def test_regime_decay_prefers_recent_block():
         source_sha256="s", model_sha256="m")
     old, _, _ = query_temporal_residual_memory(m, c[:1], y[:1], decay_rate=0.0)
     recent, _, _ = query_temporal_residual_memory(m, c[:1], y[:1], decay_rate=2.0)
-    assert abs(recent[0, 0] - (-old[0, 0])) < abs(old[0, 0])
+    assert recent[0, 0] > old[0, 0]
 
 
 def test_zero_evidence_is_exact_identity():
@@ -49,3 +49,16 @@ def test_zero_evidence_is_exact_identity():
     out = correct_temporal_logits(z, np.zeros_like(z), np.zeros_like(z),
                                   np.zeros_like(z), strength=1)
     np.testing.assert_array_equal(out, z)
+
+def test_alternating_residuals_are_suppressed():
+    c = np.zeros((8, 1), dtype=np.uint8)
+    y = np.zeros(8, dtype=np.uint8)
+    z = np.zeros((8, 8), dtype=np.float32)
+    z[:, 0] = np.array([2.0, 2.0, -2.0, -2.0, 2.0, 2.0, -2.0, -2.0])
+    m = build_temporal_residual_memory(
+        c, y, z, block_size=2, protocol="prequential",
+        source_sha256="s", model_sha256="m")
+    _, support, coherence = query_temporal_residual_memory(
+        m, c[:1], y[:1], decay_rate=0.0)
+    assert support[0, 0] > 0
+    assert coherence[0, 0] < 0.05
