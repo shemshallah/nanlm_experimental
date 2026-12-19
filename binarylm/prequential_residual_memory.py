@@ -147,10 +147,10 @@ def evaluate_residual_memory(memory, contexts, targets, logits, *, strength=1.0,
         "coverage": float(np.mean(counts > 0)),
         "mean_support": float(counts.mean()),
         "useful_correction_fraction": float(np.mean(
-            (np.abs(corrected - z) > 1e-8) & (
-                (np.unpackbits(y[:, None], axis=1) - 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))) *
-                (np.unpackbits(y[:, None], axis=1) - 1.0 / (1.0 + np.exp(-np.clip(corrected, -30, 30)))) > 0
-            )
+            np.abs(np.unpackbits(y[:, None], axis=1) -
+                   1.0 / (1.0 + np.exp(-np.clip(corrected, -30, 30)))) <
+            np.abs(np.unpackbits(y[:, None], axis=1) -
+                   1.0 / (1.0 + np.exp(-np.clip(z, -30, 30))))
         )),
         "support_bins": {
             label: {
