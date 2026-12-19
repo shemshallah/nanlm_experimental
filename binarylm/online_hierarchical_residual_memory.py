@@ -1,140 +1,205 @@
-"""Segment-local online conditional-bit residual memory with hierarchical backoff.
+"""Segment-local hierarchical online residual memory in the original masked protocol.
 
-Every segment starts with an empty memory. Each bit is predicted before its
-target is observed; its incumbent residual is inserted immediately afterward.
-The hierarchy backs off from longer byte contexts to shorter contexts and
-finally a context-free bit/prefix state.
+Exact reference semantics are defined by ``binarylm.online_residual_memory``:
+canonical evidence mask gates both correction and memory updates, full raw byte
+streams build causal keys, and a state with one prior observation is sufficient.
+The hierarchy keeps those rules identical at every level; only the context
+width that supplies a correction differs.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
-from binarylm.prequential_residual_memory import bit_bpb
+from binarylm.online_residual_memory import build_online_keys
 
-FORMAT = "nan-online-hierarchical-residual-v1"
-
-
-def _sigmoid(x):
-    return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
+FORMAT = "nan-online-hierarchical-residual-v2"
 
 
-def _state(context, bit, prefix, width):
-    if width:
-        packed = 0
-        for v in context[-width:]:
-            packed = (packed << 8) | int(v)
-    else:
-        packed = 0
-    return (packed, int(bit), int(prefix))
+def _context_free_keys(raw: np.ndarray) -> np.ndarray:
+    raw = np.asarray(raw, dtype=np.uint8).reshape(-1)
+    T = len(raw)
+    x = raw.astype(np.uint64)
+    pref = np.zeros((T, 8), dtype=np.uint64)
+    for k in range(1, 8):
+        pref[:, k] = (x >> np.uint64(8 - k)) & np.uint64((1 << k) - 1)
+    bit_pos = (np.arange(8, dtype=np.uint64) << np.uint64(7))[None, :]
+    return bit_pos | pref
 
 
-def _validate(contexts, targets, logits):
-    c = np.asarray(contexts, dtype=np.uint8)
-    y = np.asarray(targets, dtype=np.uint8).reshape(-1)
-    z = np.asarray(logits, dtype=np.float64)
-    if c.ndim != 2 or c.shape[0] != len(y):
-        raise ValueError("contexts must have shape [N,C]")
-    if not 1 <= c.shape[1] <= 6:
-        raise ValueError("context width must be in [1,6]")
-    if z.shape != (len(y), 8) or not np.all(np.isfinite(z)):
-        raise ValueError("logits must be finite with shape [N,8]")
-    return c, y, z
+def context_free_dominance_from_level_stats(level_stats: dict) -> dict:
+    """Report whether the width-0 fallback dominates absolute contribution.
 
-
-def evaluate_online_residual_memory(contexts, targets, logits, *,
-                                    hierarchy_widths=(2,),
-                                    strength=0.2, count_scale=64.0,
-                                    min_support=2, min_coherence=0.15,
-                                    max_correction=0.15, control="none", seed=0):
-    """Causal online evaluation; memory is reset at the start of this segment.
-
-    hierarchy_widths is ordered most-specific to broadest. (2,) is the
-    exact-context online baseline; (4,2,1,0) is hierarchical backoff.
-    Residual updates always use incumbent probabilities, never corrected
-    probabilities, so the adaptive layer cannot train on its own intervention.
+    Contribution convention: positive BPB means a reduction in loss relative
+    to the incumbent. The width-0 level is considered dominant on a panel when
+    its absolute contribution is a strict majority of the summed absolute
+    contributions of all levels.
     """
-    c, y, z = _validate(contexts, targets, logits)
-    widths = tuple(int(w) for w in hierarchy_widths)
-    if not widths or any(w < 0 or w > c.shape[1] for w in widths):
-        raise ValueError("hierarchy widths must be nonempty and within context width")
-    if tuple(sorted(widths, reverse=True)) != widths:
-        raise ValueError("hierarchy widths must be ordered descending")
-    if strength < 0 or count_scale <= 0 or min_support < 1:
-        raise ValueError("invalid correction/support parameters")
-    if not 0 <= min_coherence <= 1 or not 0 < max_correction < 0.5:
-        raise ValueError("invalid coherence/correction bound")
-
-    # state -> [signed residual sum, absolute residual sum, support]
-    if control not in {"none", "sign_destroyed", "context_mismatch"}:
-        raise ValueError("control must be none, sign_destroyed, or context_mismatch")
-    rng = np.random.default_rng(seed)
-    memories = [dict() for _ in widths]
-    lookup_contexts = c if control != "context_mismatch" else c[rng.permutation(len(c))]
-    corrected = z.copy()
-    selected = np.full((len(y), 8), -1, dtype=np.int8)
-    support_out = np.zeros((len(y), 8), dtype=np.uint32)
-    coherence_out = np.zeros((len(y), 8), dtype=np.float32)
-    incumbent_p = _sigmoid(z)
-
-    for i in range(len(y)):
-        byte = int(y[i])
-        prefix = 0
-        for bit in range(8):
-            target_bit = (byte >> (7 - bit)) & 1
-            p0 = float(incumbent_p[i, bit])
-            chosen = -1
-            chosen_stats = None
-            for level, width in enumerate(widths):
-                key = _state(lookup_contexts[i], bit, prefix, width)
-                stats = memories[level].get(key)
-                if stats is None:
-                    continue
-                total, absolute, count = stats
-                coherence = abs(total) / max(absolute, 1e-12)
-                if count >= min_support and coherence >= min_coherence:
-                    chosen, chosen_stats = level, (total, absolute, count, coherence)
-                    break
-
-            if chosen_stats is not None and strength > 0:
-                total, absolute, count, coherence = chosen_stats
-                mean = total / count
-                confidence = count / (count + count_scale)
-                delta = np.clip(strength * confidence * mean,
-                                -max_correction, max_correction)
-                p1 = float(np.clip(p0 + delta, 1e-7, 1.0 - 1e-7))
-                corrected[i, bit] = np.log(p1 / (1.0 - p1))
-                selected[i, bit] = chosen
-                support_out[i, bit] = count
-                coherence_out[i, bit] = coherence
-
-            # Strict prequential update: reveal this bit only after prediction.
-            residual = float(target_bit - p0)
-            if control == "sign_destroyed":
-                residual = float(rng.choice((-1.0, 1.0)) * abs(residual))
-            for level, width in enumerate(widths):
-                key = _state(c[i], bit, prefix, width)
-                stats = memories[level].get(key)
-                if stats is None:
-                    memories[level][key] = [residual, abs(residual), 1]
-                else:
-                    stats[0] += residual
-                    stats[1] += abs(residual)
-                    stats[2] += 1
-            prefix = (prefix << 1) | target_bit
-
-    # Score directly from the corrected logits, with byte-aligned bit order.
-    result = {
-        "incumbent_bpb": bit_bpb(z, y),
-        "online_bpb": bit_bpb(corrected, y),
-        "delta_bpb": bit_bpb(corrected, y) - bit_bpb(z, y),
-        "coverage": float(np.mean(selected >= 0)),
-        "mean_selected_support": float(support_out[selected >= 0].mean()) if np.any(selected >= 0) else 0.0,
-        "mean_selected_coherence": float(coherence_out[selected >= 0].mean()) if np.any(selected >= 0) else 0.0,
-        "backoff_histogram": {
-            str(level): int(np.sum(selected == level)) for level in range(len(widths))
-        },
-        "uncovered_bits": int(np.sum(selected < 0)),
-        "control": control,
-        "corrected_logits": corrected.astype(np.float32),
+    contrib = {str(k): float(v["bpb_contribution"]) for k, v in level_stats.items()}
+    total_abs = float(sum(abs(v) for v in contrib.values()))
+    zero = float(contrib.get("0", 0.0))
+    largest = None
+    if total_abs > 0.0:
+        largest = max(contrib.items(), key=lambda kv: (abs(kv[1]), kv[0]))[0]
+    return {
+        "context_free_bpb_contribution": zero,
+        "absolute_contribution_sum": total_abs,
+        "context_free_absolute_share": float(abs(zero) / total_abs) if total_abs > 0.0 else 0.0,
+        "context_free_dominated": bool(total_abs > 0.0 and 2.0 * abs(zero) > total_abs),
+        "largest_absolute_contributor": largest,
+        "contribution_convention": "positive_bpb_reduction",
     }
-    return result
+
+
+def build_hierarchy_keys(raw: np.ndarray, widths, *, control: str = "none",
+                         seed: int = 0):
+    """Build full-stream causal key matrices for each context width."""
+    raw = np.asarray(raw, dtype=np.uint8).reshape(-1)
+    keys = []
+    for width in widths:
+        width = int(width)
+        if width == 0:
+            keys.append(_context_free_keys(raw))
+        else:
+            keys.append(build_online_keys(
+                raw, width, mismatch=(control == "mismatch"), seed=seed
+            ))
+    return keys
+
+
+def evaluate_online_hierarchical_stream(raw, logits, mask, *,
+                                        hierarchy_widths=(4, 2, 1, 0),
+                                        strength: float = 0.2,
+                                        count_scale: float = 64.0,
+                                        max_correction: float = 0.15,
+                                        control: str = "none",
+                                        seed: int = 0) -> dict:
+    """Score every bit; gate both corrections and updates by the evidence mask."""
+    raw = np.asarray(raw, dtype=np.uint8).reshape(-1)
+    z = np.asarray(logits, dtype=np.float64)
+    T = len(raw)
+    if z.shape != (T, 8) or not np.all(np.isfinite(z)):
+        raise ValueError("logits must be finite with shape [len(stream), 8]")
+    mask = np.asarray(mask, dtype=bool)
+    if mask.shape != (T, 8):
+        raise ValueError("mask must have shape [len(stream), 8]")
+    widths = tuple(int(w) for w in hierarchy_widths)
+    if (not widths or any(w < 0 or w > 6 for w in widths)
+            or tuple(sorted(widths, reverse=True)) != widths):
+        raise ValueError("hierarchy widths must be nonempty descending values in [0,6]")
+    if control not in {"none", "sign", "mismatch"}:
+        raise ValueError("control must be none, sign, or mismatch")
+    if strength < 0 or count_scale <= 0 or not 0 < max_correction < 0.5:
+        raise ValueError("invalid correction parameters")
+
+    p_all = 1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0)))
+    bits = np.unpackbits(raw[:, None], axis=1).astype(np.float64)
+    residuals = bits - p_all
+    if control == "sign":
+        rng = np.random.default_rng(int(seed))
+        signs = rng.choice(np.asarray([-1.0, 1.0]), size=(T, 8))
+        update_residuals = signs * np.abs(residuals)
+    else:
+        update_residuals = residuals
+    keys_by_level = build_hierarchy_keys(
+        raw, widths, control=("mismatch" if control == "mismatch" else "none"),
+        seed=seed,
+    )
+    keys_py = [k.tolist() for k in keys_by_level]
+    p_py = p_all.tolist()
+    bits_py = bits.tolist()
+    r_py = update_residuals.tolist()
+    mask_py = mask.tolist()
+    memories = [dict() for _ in widths]
+    selected_counts = [0] * len(widths)
+    support_sums = [0.0] * len(widths)
+    contributions = [0.0] * len(widths)
+    base_loss = 0.0
+    cand_loss = 0.0
+
+    for t in range(T):
+        for k in range(8):
+            p = p_py[t][k]
+            b = bits_py[t][k]
+            event_base = -math.log2(p if b > 0.5 else 1.0 - p)
+            base_loss += event_base
+            pc = p
+            selected = -1
+            chosen_stats = None
+            if mask_py[t][k] and strength > 0:
+                for level, width in enumerate(widths):
+                    if t < width:
+                        continue
+                    state = memories[level].get(keys_py[level][t][k])
+                    if state is None or state[2] < 1.0:
+                        continue
+                    selected = level
+                    chosen_stats = state
+                    break
+                if chosen_stats is not None:
+                    total, _, count = chosen_stats
+                    mean = total / count
+                    delta = strength * (count / (count + count_scale)) * mean
+                    if delta > max_correction:
+                        delta = max_correction
+                    elif delta < -max_correction:
+                        delta = -max_correction
+                    pc = p + delta
+                    if pc < 1e-7:
+                        pc = 1e-7
+                    elif pc > 1.0 - 1e-7:
+                        pc = 1.0 - 1e-7
+            event_cand = -math.log2(pc if b > 0.5 else 1.0 - pc)
+            cand_loss += event_cand
+            if selected >= 0:
+                selected_counts[selected] += 1
+                support_sums[selected] += chosen_stats[2]
+                contributions[selected] += event_base - event_cand
+            if mask_py[t][k]:
+                rr = r_py[t][k]
+                ar = abs(rr)
+                for level, width in enumerate(widths):
+                    if t < width:
+                        continue
+                    key = keys_py[level][t][k]
+                    state = memories[level].get(key)
+                    if state is None:
+                        memories[level][key] = [rr, ar, 1.0]
+                    else:
+                        state[0] += rr
+                        state[1] += ar
+                        state[2] += 1.0
+
+    events = T * 8
+    level_stats = {}
+    for level, width in enumerate(widths):
+        selected = selected_counts[level]
+        level_stats[str(width)] = {
+            "selected_events": int(selected),
+            "coverage": float(selected / max(1, events)),
+            "mean_support_when_selected": float(support_sums[level] / selected) if selected else 0.0,
+            "bpb_contribution": float(contributions[level] / T),
+            "stored_states": int(len(memories[level])),
+        }
+    dominance = context_free_dominance_from_level_stats(level_stats)
+    return {
+        "incumbent_bpb": float(base_loss / T),
+        "online_bpb": float(cand_loss / T),
+        "delta_bpb": float((cand_loss - base_loss) / T),
+        "sum_level_bpb_contribution": float(sum(contributions) / T),
+        "context_free_dominance": dominance,
+        "n_events": int(events),
+        "masked_events": int(mask.sum()),
+        "coverage": float(sum(selected_counts) / max(1, events)),
+        "selected_events": int(sum(selected_counts)),
+        "level_stats": level_stats,
+        "context_bytes": int(max(widths)),
+        "hierarchy_widths": list(widths),
+        "strength": float(strength),
+        "count_scale": float(count_scale),
+        "max_correction": float(max_correction),
+        "control": control,
+        "scoring": "causal_conditional_bits_full_stream_masked",
+        "format": FORMAT,
+    }

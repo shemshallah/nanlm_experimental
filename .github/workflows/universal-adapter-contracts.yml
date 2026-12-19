@@ -8,6 +8,8 @@ on:
       - "binarylm/prequential_residual_memory.py"
       - "binarylm/temporal_residual_field.py"
       - "binarylm/online_hierarchical_residual_memory.py"
+      - "binarylm/online_residual_memory.py"
+      - "scripts/check_online_exact_parity.py"
       - "binarylm/test_prequential_residual_memory.py"
       - "binarylm/test_temporal_residual_field.py"
       - "binarylm/test_online_hierarchical_residual_memory.py"
@@ -24,6 +26,8 @@ on:
       - "binarylm/adapters/**"
       - "binarylm/temporal_residual_field.py"
       - "binarylm/online_hierarchical_residual_memory.py"
+      - "binarylm/online_residual_memory.py"
+      - "scripts/check_online_exact_parity.py"
       - "binarylm/test_temporal_residual_field.py"
       - "binarylm/test_online_hierarchical_residual_memory.py"
       - "binarylm/prequential_residual_memory.py"
@@ -46,6 +50,6 @@ jobs:
       - name: Install test dependency
         run: python -m pip install --upgrade numpy pytest
       - name: Compile entrypoints
-        run: python -m py_compile binarylm/temporal_residual_field.py binarylm/online_hierarchical_residual_memory.py scripts/evaluate_sscf_prequential_residual_memory.py
+        run: python -m py_compile binarylm/temporal_residual_field.py binarylm/online_hierarchical_residual_memory.py scripts/evaluate_sscf_prequential_residual_memory.py scripts/check_online_exact_parity.py binarylm/online_residual_memory.py
       - name: Run adapter and residual-memory tests
         run: PYTHONPATH=. pytest -q binarylm/test_adapter_contracts.py binarylm/test_adapter_causal_index.py binarylm/test_sharded_byte_index.py binarylm/test_prequential_residual_memory.py binarylm/test_temporal_residual_field.py binarylm/test_online_hierarchical_residual_memory.py

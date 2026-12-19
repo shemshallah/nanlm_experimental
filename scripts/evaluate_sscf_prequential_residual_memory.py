@@ -23,8 +23,12 @@ from binarylm.prequential_residual_memory import (
 from binarylm.temporal_residual_field import (
     build_temporal_residual_memory, evaluate_temporal_residual_memory,
 )
+from binarylm.online_residual_memory import (
+    evaluate_online_stream, evidence_mask_from_bundle,
+)
 from binarylm.online_hierarchical_residual_memory import (
-    evaluate_online_residual_memory,
+    context_free_dominance_from_level_stats,
+    evaluate_online_hierarchical_stream,
 )
 
 CAL_PREFIXES = [f"train_calib__{j}" for j in range(4)]
@@ -63,9 +67,8 @@ def main() -> int:
     ap.add_argument("--temporal-coherence-grid", default="0.15,0.3,0.5,0.75")
     ap.add_argument("--online-strength-grid", default="0.1,0.2,0.4")
     ap.add_argument("--online-count-scale-grid", default="32,64,128")
-    ap.add_argument("--online-min-support", type=int, default=2)
-    ap.add_argument("--online-min-coherence", type=float, default=0.15)
-    ap.add_argument("--online-recovery-min-delta", type=float, default=-0.0040)
+    ap.add_argument("--online-control-seeds", default="11,23,37,53")
+    ap.add_argument("--online-recovery-tolerance", type=float, default=1e-4)
     args = ap.parse_args()
 
     for p in (args.m2_data, args.wiki_train, args.wiki_valid, args.dev_file,
@@ -82,6 +85,7 @@ def main() -> int:
     bundle = np.load(args.m2_data, allow_pickle=False)
     required = CAL_PREFIXES + [f"{p}__{j}" for p in PANELS for j in (0, 1)]
     logits = {}
+    evidence_masks = {}
     for name in required:
         raw = np.asarray(segments[name], dtype=np.uint8)
         y = np.asarray(bundle[name + "__y"], dtype=np.float32)
@@ -93,6 +97,7 @@ def main() -> int:
         if len(y) != 8 * len(raw) or X.shape[0] != len(y):
             raise SystemExit(f"m2/byte alignment failure: {name}")
         mask = system.mask_from_evidence(ex, rss) if ex is not None and rss is not None else np.ones(len(y), np.float32)
+        evidence_masks[name] = evidence_mask_from_bundle(ex, rss, len(raw))
         with torch.inference_mode():
             wb = system.wiki_bit_logits_from_segment(raw)
         logits[name] = np.asarray(system.predict_bits(
@@ -189,103 +194,222 @@ def main() -> int:
         temporal_result.pop("corrected_logits", None)
         temporal_results[name] = temporal_result
 
-    # Segment-local online experiment: every segment resets its own memory.
-    # Exact baseline uses the two-byte context that produced the earlier
-    # online-static gain; hierarchy backs off 4 -> 2 -> 1 -> 0 bytes.
-    online_strengths = [float(v) for v in args.online_strength_grid.split(",")]
-    online_scales = [float(v) for v in args.online_count_scale_grid.split(",")]
-    if (not online_strengths or not online_scales or
-            any(v < 0 for v in online_strengths) or any(v <= 0 for v in online_scales) or
-            args.online_min_support < 1 or not 0 <= args.online_min_coherence <= 1):
-        raise SystemExit("invalid online residual configuration")
+    # Stage A: pinned reference exact online protocol from
+    # binarylm.online_residual_memory. Context 2, strength 0.2, scale 64,
+    # evidence mask gates both correction and updates; all bits are scored.
+    exact_strength, exact_scale, exact_context = 0.2, 64.0, 2
+    control_seeds = [int(v) for v in args.online_control_seeds.split(",")]
+    if not control_seeds or args.online_recovery_tolerance <= 0:
+        raise SystemExit("invalid online control/recovery settings")
+    exact_expected = {
+        "wiki_valid_clean": (1.2109339702459583, 1.2106942381084242, -0.00023973213753403222,
+                             1.2112205315576265, 1.2118661368360248),
+        "wiki_valid_noise": (2.4936000402704046, 2.493597384351052, -2.6559193524455793e-06,
+                             2.493602754934484, 2.4936001445252876),
+        "dev_clean": (2.343426153079079, 2.338883910156312, -0.004542242922767059,
+                      2.3511976844583877, 2.346542385815213),
+        "dev_noise": (3.063744742971158, 3.0637208747503584, -2.386822079980533e-05,
+                      3.06373677781996, 3.0637452463270645),
+    }
+    exact_segments = {"true": {}, "sign_control": {}, "mismatch_control": {}}
+    for panel in PANELS:
+        for j in (0, 1):
+            name = f"{panel}__{j}"
+            raw = np.asarray(segments[name], dtype=np.uint8).reshape(-1)
+            z = logits[name].astype(np.float64)
+            mask = evidence_masks[name]
+            exact_segments["true"][name] = evaluate_online_stream(
+                raw, z, mask, context_bytes=exact_context,
+                strength=exact_strength, count_scale=exact_scale,
+                max_correction=0.15, control="none",
+            )
+            sign_vals, mismatch_vals = [], []
+            for seed in control_seeds:
+                sign_vals.append(evaluate_online_stream(
+                    raw, z, mask, context_bytes=exact_context,
+                    strength=exact_strength, count_scale=exact_scale,
+                    max_correction=0.15, control="sign", seed=seed,
+                )["candidate_bpb"])
+                mismatch_vals.append(evaluate_online_stream(
+                    raw, z, mask, context_bytes=exact_context,
+                    strength=exact_strength, count_scale=exact_scale,
+                    max_correction=0.15, control="mismatch", seed=seed,
+                )["candidate_bpb"])
+            exact_segments["sign_control"][name] = float(np.mean(sign_vals))
+            exact_segments["mismatch_control"][name] = float(np.mean(mismatch_vals))
 
-    online_calibration = {"exact": [], "hierarchical": []}
-    for mode, widths in (("exact", (2,)), ("hierarchical", (4, 2, 1, 0))):
+    online_exact_panel_means = {}
+    exact_max_abs_error = 0.0
+    for panel in PANELS:
+        rows = [exact_segments["true"][f"{panel}__{j}"] for j in (0, 1)]
+        inc = float(np.mean([r["incumbent_bpb"] for r in rows]))
+        cand = float(np.mean([r["candidate_bpb"] for r in rows]))
+        delta = float(np.mean([r["delta_bpb"] for r in rows]))
+        sign = float(np.mean([exact_segments["sign_control"][f"{panel}__{j}"] for j in (0, 1)]))
+        mism = float(np.mean([exact_segments["mismatch_control"][f"{panel}__{j}"] for j in (0, 1)]))
+        online_exact_panel_means[panel] = {
+            "incumbent_bpb": inc, "exact_online_bpb": cand, "exact_delta_bpb": delta,
+            "sign_control_bpb": sign, "mismatch_control_bpb": mism,
+            "delta_vs_sign_control": cand - sign,
+            "delta_vs_mismatch_control": cand - mism,
+            "beats_both_controls": bool(cand < sign and cand < mism),
+        }
+        exp_inc, exp_cand, exp_delta, exp_sign, exp_mism = exact_expected[panel]
+        for actual, expected in ((inc, exp_inc), (cand, exp_cand), (delta, exp_delta),
+                                 (sign, exp_sign), (mism, exp_mism)):
+            exact_max_abs_error = max(exact_max_abs_error, abs(actual - expected))
+    exact_controls_pass = all(v["beats_both_controls"] for v in online_exact_panel_means.values())
+    online_exact_recovery_gate = bool(
+        exact_max_abs_error <= args.online_recovery_tolerance and exact_controls_pass
+    )
+
+    # Stage B: hierarchy runs only when the exact Stage A parity gate passes.
+    # It keeps the identical masked events, residuals, incumbent probabilities,
+    # causal update order, and full-stream key semantics.
+    hierarchy_widths = (4, 2, 1, 0)
+    hierarchy_calibration = []
+    hierarchy_selected = None
+    hierarchy_segments = None
+    online_hierarchical_panel_means = {}
+    hierarchy_controls_pass = False
+    hierarchy_beats_exact_clean = False
+    hierarchy_noise_non_regression = False
+    hierarchy_dominance_gate = False
+    hierarchy_dominated_panels = []
+    hierarchy_rejection_reasons = []
+
+    if not online_exact_recovery_gate:
+        hierarchy_rejection_reasons.append(
+            "exact_recovery_gate_failed_hierarchy_not_evaluated"
+        )
+    else:
+        online_strengths = [float(v) for v in args.online_strength_grid.split(",")]
+        online_scales = [float(v) for v in args.online_count_scale_grid.split(",")]
+        if (not online_strengths or not online_scales or
+                any(v < 0 for v in online_strengths) or
+                any(v <= 0 for v in online_scales)):
+            raise SystemExit("invalid hierarchical online grid")
         for strength in online_strengths:
             for scale in online_scales:
                 scores = []
                 for name in CAL_PREFIXES:
-                    raw = segments[name]
-                    c4, y4 = contexts_for_bytes(raw, 4)
-                    z4 = logits[name][4:].reshape(-1, 8)
-                    score = evaluate_online_residual_memory(
-                        c4, y4, z4, hierarchy_widths=widths,
-                        strength=strength, count_scale=scale,
-                        min_support=args.online_min_support,
-                        min_coherence=args.online_min_coherence,
-                    )["online_bpb"]
-                    scores.append(score)
-                online_calibration[mode].append({
+                    raw = np.asarray(segments[name], dtype=np.uint8).reshape(-1)
+                    z = logits[name].astype(np.float64)
+                    mask = evidence_masks[name]
+                    scores.append(evaluate_online_hierarchical_stream(
+                        raw, z, mask, hierarchy_widths=hierarchy_widths,
+                        strength=strength, count_scale=scale, max_correction=0.15,
+                    )["online_bpb"])
+                hierarchy_calibration.append({
                     "strength": strength, "count_scale": scale,
                     "mean_bpb": float(np.mean(scores)),
                 })
-    online_selected = {
-        mode: min(rows, key=lambda r: (r["mean_bpb"], r["strength"], r["count_scale"]))
-        for mode, rows in online_calibration.items()
-    }
+        hierarchy_selected = min(
+            hierarchy_calibration,
+            key=lambda r: (r["mean_bpb"], r["strength"], r["count_scale"]),
+        )
 
-    online_segments = {"exact": {}, "hierarchical": {}, "sign_control": {}, "mismatch_control": {}}
-    online_panel_means = {}
-    for panel in PANELS:
-        for j in (0, 1):
-            name = f"{panel}__{j}"
-            raw = segments[name]
-            c4, y4 = contexts_for_bytes(raw, 4)
-            z4 = logits[name][4:].reshape(-1, 8)
-            for mode, widths in (("exact", (2,)), ("hierarchical", (4, 2, 1, 0))):
-                cfg = online_selected[mode]
-                result = evaluate_online_residual_memory(
-                    c4, y4, z4, hierarchy_widths=widths,
-                    strength=cfg["strength"], count_scale=cfg["count_scale"],
-                    min_support=args.online_min_support,
-                    min_coherence=args.online_min_coherence,
-                )
-                result.pop("corrected_logits", None)
-                online_segments[mode][name] = result
-            cfg = online_selected["hierarchical"]
-            for label, control in (("sign_control", "sign_destroyed"),
-                                   ("mismatch_control", "context_mismatch")):
-                result = evaluate_online_residual_memory(
-                    c4, y4, z4, hierarchy_widths=(4, 2, 1, 0),
-                    strength=cfg["strength"], count_scale=cfg["count_scale"],
-                    min_support=args.online_min_support,
-                    min_coherence=args.online_min_coherence,
-                    control=control, seed=41,
-                )
-                result.pop("corrected_logits", None)
-                online_segments[label][name] = result
-        online_panel_means[panel] = {
-            "incumbent_bpb": float(np.mean([
-                online_segments["exact"][f"{panel}__{j}"]["incumbent_bpb"] for j in (0, 1)
-            ])),
-            "exact_online_bpb": float(np.mean([
-                online_segments["exact"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
-            ])),
-            "hierarchical_online_bpb": float(np.mean([
-                online_segments["hierarchical"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
-            ])),
-            "sign_control_bpb": float(np.mean([
-                online_segments["sign_control"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
-            ])),
-            "mismatch_control_bpb": float(np.mean([
-                online_segments["mismatch_control"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
-            ])),
-            "exact_delta_bpb": float(np.mean([
-                online_segments["exact"][f"{panel}__{j}"]["delta_bpb"] for j in (0, 1)
-            ])),
-            "hierarchical_delta_bpb": float(np.mean([
-                online_segments["hierarchical"][f"{panel}__{j}"]["delta_bpb"] for j in (0, 1)
-            ])),
-            "hierarchy_vs_exact_bpb": float(np.mean([
-                online_segments["hierarchical"][f"{panel}__{j}"]["online_bpb"] -
-                online_segments["exact"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
-            ])),
+        hierarchy_segments = {
+            "true": {}, "sign_control": {}, "mismatch_control": {}
         }
+        for panel in PANELS:
+            for j in (0, 1):
+                name = f"{panel}__{j}"
+                raw = np.asarray(segments[name], dtype=np.uint8).reshape(-1)
+                z = logits[name].astype(np.float64)
+                mask = evidence_masks[name]
+                kwargs = dict(
+                    hierarchy_widths=hierarchy_widths,
+                    strength=hierarchy_selected["strength"],
+                    count_scale=hierarchy_selected["count_scale"],
+                    max_correction=0.15,
+                )
+                hierarchy_segments["true"][name] = evaluate_online_hierarchical_stream(
+                    raw, z, mask, control="none", **kwargs
+                )
+                sign_vals, mismatch_vals = [], []
+                for seed in control_seeds:
+                    sign_vals.append(evaluate_online_hierarchical_stream(
+                        raw, z, mask, control="sign", seed=seed, **kwargs
+                    )["online_bpb"])
+                    mismatch_vals.append(evaluate_online_hierarchical_stream(
+                        raw, z, mask, control="mismatch", seed=seed, **kwargs
+                    )["online_bpb"])
+                hierarchy_segments["sign_control"][name] = float(np.mean(sign_vals))
+                hierarchy_segments["mismatch_control"][name] = float(np.mean(mismatch_vals))
 
-    online_recovery_gate = bool(
-        online_panel_means.get("dev_clean", {}).get("exact_delta_bpb", 0.0)
-        <= args.online_recovery_min_delta
+        for panel in PANELS:
+            rows = [hierarchy_segments["true"][f"{panel}__{j}"] for j in (0, 1)]
+            inc = float(np.mean([r["incumbent_bpb"] for r in rows]))
+            cand = float(np.mean([r["online_bpb"] for r in rows]))
+            delta = float(np.mean([r["delta_bpb"] for r in rows]))
+            sign = float(np.mean([
+                hierarchy_segments["sign_control"][f"{panel}__{j}"] for j in (0, 1)
+            ]))
+            mism = float(np.mean([
+                hierarchy_segments["mismatch_control"][f"{panel}__{j}"] for j in (0, 1)
+            ]))
+            exact_cand = online_exact_panel_means[panel]["exact_online_bpb"]
+            widths = [str(w) for w in hierarchy_widths]
+            level_stats = {}
+            for w in widths:
+                level_stats[w] = {
+                    "selected_events": int(sum(r["level_stats"][w]["selected_events"] for r in rows)),
+                    "coverage": float(np.mean([r["level_stats"][w]["coverage"] for r in rows])),
+                    "mean_support_when_selected": float(np.mean([
+                        r["level_stats"][w]["mean_support_when_selected"] for r in rows
+                    ])),
+                    "bpb_contribution": float(np.mean([
+                        r["level_stats"][w]["bpb_contribution"] for r in rows
+                    ])),
+                    "stored_states": int(sum(r["level_stats"][w]["stored_states"] for r in rows)),
+                }
+            online_hierarchical_panel_means[panel] = {
+                "incumbent_bpb": inc, "hierarchical_online_bpb": cand,
+                "hierarchical_delta_bpb": delta,
+                "hierarchy_vs_exact_bpb": cand - exact_cand,
+                "sign_control_bpb": sign, "mismatch_control_bpb": mism,
+                "delta_vs_sign_control": cand - sign,
+                "delta_vs_mismatch_control": cand - mism,
+                "beats_both_controls": bool(cand < sign and cand < mism),
+                "level_stats": level_stats,
+                "context_free_dominance": context_free_dominance_from_level_stats(level_stats),
+            }
+        hierarchy_controls_pass = all(
+            v["beats_both_controls"] for v in online_hierarchical_panel_means.values()
+        )
+        hierarchy_beats_exact_clean = all(
+            online_hierarchical_panel_means[p]["hierarchical_online_bpb"]
+            < online_exact_panel_means[p]["exact_online_bpb"]
+            for p in ("wiki_valid_clean", "dev_clean")
+        )
+        hierarchy_noise_non_regression = all(
+            online_hierarchical_panel_means[p]["hierarchical_delta_bpb"] <= 0.0
+            for p in ("wiki_valid_noise", "dev_noise")
+        )
+        hierarchy_dominated_panels = [
+            p for p in PANELS
+            if online_hierarchical_panel_means[p]["context_free_dominance"]["context_free_dominated"]
+        ]
+        hierarchy_dominance_gate = not hierarchy_dominated_panels
+        if not hierarchy_controls_pass:
+            hierarchy_rejection_reasons.append("failed_to_beat_both_controls")
+        if not hierarchy_beats_exact_clean:
+            hierarchy_rejection_reasons.append("did_not_beat_exact_on_clean_panels")
+        if not hierarchy_noise_non_regression:
+            hierarchy_rejection_reasons.append("noise_panel_regression_vs_incumbent")
+        if not hierarchy_dominance_gate:
+            hierarchy_rejection_reasons.append(
+                "context_free_level_dominated:" + ",".join(hierarchy_dominated_panels)
+            )
+    hierarchy_evaluation_gate = bool(
+        online_exact_recovery_gate
+        and hierarchy_controls_pass
+        and hierarchy_beats_exact_clean
+        and hierarchy_noise_non_regression
+        and hierarchy_dominance_gate
     )
+
     panel_means = {}
     for panel in PANELS:
         rows = [results[f"{panel}__{j}"] for j in (0, 1)
@@ -342,17 +466,36 @@ def main() -> int:
         "temporal_segments": temporal_results,
         "temporal_memory_unique_states": int(len(temporal_memory["keys"])),
         "temporal_memory_records": temporal_memory["records"],
-        "online_residual_protocol": "segment-local-reset; predict-bit-then-update-incumbent-residual",
-        "online_residual_widths": {"exact": [2], "hierarchical": [4, 2, 1, 0]},
-        "online_residual_selected": online_selected,
-        "online_residual_calibration": online_calibration,
-        "online_residual_segments": online_segments,
-        "online_residual_panel_means": online_panel_means,
-        "online_residual_min_support": args.online_min_support,
-        "online_residual_min_coherence": args.online_min_coherence,
-        "online_recovery_min_dev_clean_delta": args.online_recovery_min_delta,
-        "online_exact_recovery_gate": online_recovery_gate,
-        "hierarchy_interpretation_valid": online_recovery_gate,
+        "online_residual_protocol": "original-reference-exact; masked-segment-local-online",
+        "online_exact_reference": {
+            "context_bytes": exact_context, "strength": exact_strength,
+            "count_scale": exact_scale, "max_correction": 0.15,
+            "evidence_mask_rule": "(ex>=12)|(rss>0.05)",
+            "mask_gates_updates_and_corrections": True,
+            "loss_masked": False,
+        },
+        "online_exact_control_seeds": control_seeds,
+        "online_exact_panel_means": online_exact_panel_means,
+        "online_exact_segments": exact_segments,
+        "online_exact_expected_reference": exact_expected,
+        "online_exact_recovery_max_abs_error": exact_max_abs_error,
+        "online_exact_recovery_tolerance": args.online_recovery_tolerance,
+        "online_exact_controls_pass": exact_controls_pass,
+        "online_exact_recovery_gate": online_exact_recovery_gate,
+        "online_hierarchical_evaluated": online_exact_recovery_gate,
+        "online_hierarchical_widths": list(hierarchy_widths),
+        "online_hierarchical_selected": hierarchy_selected,
+        "online_hierarchical_calibration": hierarchy_calibration,
+        "online_hierarchical_segments": hierarchy_segments,
+        "online_hierarchical_panel_means": online_hierarchical_panel_means,
+        "online_hierarchical_controls_pass": hierarchy_controls_pass,
+        "online_hierarchical_beats_exact_on_clean": hierarchy_beats_exact_clean,
+        "online_hierarchical_noise_non_regression": hierarchy_noise_non_regression,
+        "online_hierarchical_context_free_dominated_panels": hierarchy_dominated_panels,
+        "online_hierarchical_context_free_dominance_gate": hierarchy_dominance_gate,
+        "online_hierarchical_evaluation_gate": hierarchy_evaluation_gate,
+        "online_hierarchical_rejection_reasons": hierarchy_rejection_reasons,
+        "hierarchy_interpretation_valid": online_exact_recovery_gate,
         "git_head": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
                                    text=True, check=False).stdout.strip() or None,
         "provenance_warning": (
@@ -366,11 +509,21 @@ def main() -> int:
                       "selected_temporal_fusion": best_temporal,
                       "promotion_gate": promotion_gate,
                       "panel_means": panel_means,
-                      "online_selected": online_selected,
-                      "online_exact_recovery_gate": online_recovery_gate,
-                      "online_panel_means": online_panel_means,
+                      "online_exact_panel_means": online_exact_panel_means,
+                      "online_exact_recovery_max_abs_error": exact_max_abs_error,
+                      "online_exact_recovery_gate": online_exact_recovery_gate,
+                      "online_hierarchical_selected": hierarchy_selected,
+                      "online_hierarchical_panel_means": online_hierarchical_panel_means,
+                      "online_hierarchical_controls_pass": hierarchy_controls_pass,
+                      "online_hierarchical_beats_exact_on_clean": hierarchy_beats_exact_clean,
+                      "online_hierarchical_noise_non_regression": hierarchy_noise_non_regression,
+                      "online_hierarchical_context_free_dominated_panels": hierarchy_dominated_panels,
+                      "online_hierarchical_context_free_dominance_gate": hierarchy_dominance_gate,
+                      "online_hierarchical_evaluation_gate": hierarchy_evaluation_gate,
+                      "online_hierarchical_rejection_reasons": hierarchy_rejection_reasons,
+                      "hierarchy_interpretation_valid": online_exact_recovery_gate,
                       "out": str(args.out)}, indent=2), flush=True)
-    return 0
+    return 0 if online_exact_recovery_gate else 1
 
 
 if __name__ == "__main__":
