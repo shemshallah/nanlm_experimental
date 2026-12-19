@@ -23,6 +23,9 @@ from binarylm.prequential_residual_memory import (
 from binarylm.temporal_residual_field import (
     build_temporal_residual_memory, evaluate_temporal_residual_memory,
 )
+from binarylm.residual_transition_memory import (
+    build_transition_memory, evaluate_transition_memory,
+)
 
 CAL_PREFIXES = [f"train_calib__{j}" for j in range(4)]
 PANELS = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
@@ -107,6 +110,15 @@ def main() -> int:
         protocol="disjoint", source_sha256=sha256(args.wiki_valid),
         model_sha256=sha256(args.sscf_checkpoint),
     )
+    # Second-order transition memory uses a two-byte causal context to match
+    # the best static residual configuration observed in the first T4 run.
+    transition_contexts, transition_targets = contexts_for_bytes(source_raw, 2)
+    transition_logits = logits[source_name].reshape(-1, 8)[2:]
+    transition_memory = build_transition_memory(
+        transition_contexts, transition_targets, transition_logits,
+        protocol="disjoint", source_sha256=sha256(args.wiki_valid),
+        model_sha256=sha256(args.sscf_checkpoint),
+    )
 
     strengths = [float(v) for v in args.strength_grid.split(",")]
     scales = [float(v) for v in args.count_scale_grid.split(",")]
@@ -160,10 +172,33 @@ def main() -> int:
                        r["strength"], r["count_scale"]),
     )
 
+    # Calibrate the second-order predictor on exactly the same train-only
+    # calibration windows. The previous-byte surprise state is causal.
+    transition_calibration = []
+    for strength in strengths:
+        for scale in scales:
+            scores = []
+            for name in CAL_PREFIXES:
+                raw = segments[name]
+                c2, y2 = contexts_for_bytes(raw, 2)
+                z2 = logits[name][2:].reshape(-1, 8)
+                scores.append(evaluate_transition_memory(
+                    transition_memory, c2, y2, z2, strength=strength,
+                    count_scale=scale, seed=17,
+                )["transition_bpb"])
+            transition_calibration.append({
+                "strength": strength, "count_scale": scale,
+                "mean_bpb": float(np.mean(scores)),
+            })
+    best_transition = min(
+        transition_calibration,
+        key=lambda r: (r["mean_bpb"], r["strength"], r["count_scale"]),
+    )
+
     candidate_names = [f"{panel}__{j}" for panel in PANELS for j in (0, 1)]
     evaluation_names = exclude_source_segments(
         candidate_names, source_name, "wiki_valid_noise__0")
-    results, temporal_results = {}, {}
+    results, temporal_results, transition_results = {}, {}, {}
     for name in evaluation_names:
         c, yb = contexts_for_bytes(segments[name], 4)
         z = logits[name][4:].reshape(-1, 8)
@@ -180,6 +215,15 @@ def main() -> int:
         )
         temporal_result.pop("corrected_logits", None)
         temporal_results[name] = temporal_result
+        c2, y2 = contexts_for_bytes(segments[name], 2)
+        z2 = logits[name][2:].reshape(-1, 8)
+        transition_result = evaluate_transition_memory(
+            transition_memory, c2, y2, z2,
+            strength=best_transition["strength"],
+            count_scale=best_transition["count_scale"], seed=17,
+        )
+        transition_result.pop("corrected_logits", None)
+        transition_results[name] = transition_result
 
     panel_means = {}
     for panel in PANELS:
@@ -201,6 +245,23 @@ def main() -> int:
                 temporal_results[f"{panel}__{j}"]["temporal_bpb"] -
                 results[f"{panel}__{j}"]["residual_memory_bpb"]
                 for j in (0, 1) if f"{panel}__{j}" in results
+            ])),
+            "transition_bpb": float(np.mean([
+                transition_results[f"{panel}__{j}"]["transition_bpb"]
+                for j in (0, 1) if f"{panel}__{j}" in transition_results
+            ])),
+            "transition_sign_control_bpb": float(np.mean([
+                transition_results[f"{panel}__{j}"]["sign_destroyed_control_bpb"]
+                for j in (0, 1) if f"{panel}__{j}" in transition_results
+            ])),
+            "transition_mismatch_control_bpb": float(np.mean([
+                transition_results[f"{panel}__{j}"]["mismatched_context_control_bpb"]
+                for j in (0, 1) if f"{panel}__{j}" in transition_results
+            ])),
+            "transition_delta_bpb": float(np.mean([
+                transition_results[f"{panel}__{j}"]["transition_bpb"] -
+                transition_results[f"{panel}__{j}"]["incumbent_bpb"]
+                for j in (0, 1) if f"{panel}__{j}" in transition_results
             ])),
         }
     promotion_gate = bool(
@@ -237,6 +298,11 @@ def main() -> int:
         "temporal_segments": temporal_results,
         "temporal_memory_unique_states": int(len(temporal_memory["keys"])),
         "temporal_memory_records": temporal_memory["records"],
+        "transition_memory_records": transition_memory["records"],
+        "transition_memory_unique_states": int(len(transition_memory["keys"])),
+        "selected_transition_fusion": best_transition,
+        "transition_calibration_grid": transition_calibration,
+        "transition_segments": transition_results,
         "git_head": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
                                    text=True, check=False).stdout.strip() or None,
         "provenance_warning": (
