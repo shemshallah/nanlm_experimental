@@ -119,22 +119,17 @@ def main() -> int:
                                 "mean_bpb": float(np.mean(scores))})
     best = min(calibration, key=lambda r: (r["mean_bpb"], r["strength"], r["count_scale"]))
 
+    from binarylm.prequential_residual_memory import exclude_source_segments
+    candidate_names = [f"{panel}__{j}" for panel in PANELS for j in (0, 1)]
+    evaluation_names = exclude_source_segments(
+        candidate_names, source_name, "wiki_valid_noise__0")
     results = {}
-    for panel in PANELS:
-        for j in (0, 1):
-            name = f"{panel}__{j}"
-            # The paired noisy segment is synthesized from the same underlying
-            # clean source window, so exclude it as well to prevent source leakage.
-            if name in {source_name, "wiki_valid_noise__0"}:
-                continue
-            c, yb = contexts_for_bytes(segments[name], 4)
-            results[name] = evaluate_residual_memory(
-                memory, c, yb, logits[name][4:].reshape(-1, 8),
-                strength=best["strength"], count_scale=best["count_scale"],
-            )
-
-    if source_name in results or "wiki_valid_noise__0" in results:
-        raise RuntimeError("source window or paired noisy derivative leaked into evaluation")
+    for name in evaluation_names:
+        c, yb = contexts_for_bytes(segments[name], 4)
+        results[name] = evaluate_residual_memory(
+            memory, c, yb, logits[name][4:].reshape(-1, 8),
+            strength=best["strength"], count_scale=best["count_scale"],
+        )
 
     panel_means = {}
     for panel in PANELS:
