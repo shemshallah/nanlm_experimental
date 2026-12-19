@@ -113,3 +113,32 @@ improves BPB. If validation-source disjointness cannot be established, the
 runner must not be used to make a scientific claim; the next alternative is
 capture of genuinely pre-update predictions in the original SSCF training
 loop.
+
+
+## Temporal residual field
+
+The same source partition can also be represented as chronological blocks of
+causal residual state. `binarylm/temporal_residual_field.py` stores
+per-state, per-block signed residual, absolute residual, and support. At query
+time it applies exponential recency weighting and a signed-coherence gate.
+The coherence is the absolute weighted signed residual divided by the weighted
+absolute residual: alternating directions cancel, while a persistent
+direction remains available for correction.
+
+Fractional effective support is intentional under decay. The correction
+preserves the weighted residual mean and uses fractional support only in the
+confidence factor; it must not accidentally divide the mean by one when
+effective support is below one.
+
+The end-to-end runner now evaluates static and temporal memories on the same
+source, calibration windows, evaluation windows, and final SSCF logits. Each
+method selects its own fusion settings from the same train-only calibration
+set. Temporal controls include block-sign destruction and context mismatch.
+The promotion gate requires temporal BPB below 1.10 on Wiki-clean, no panel
+regressions, a win over both temporal controls, and a strict win over static
+residual memory on every reported panel. This is intentionally difficult to
+pass; no architecture is promoted on complexity or one-panel gains.
+
+The source clean window and its paired noisy derivative are removed through a
+tested exclusion helper before any evaluation loop. The runner also asserts
+the exclusion contract in the saved result by reporting the excluded pair.
