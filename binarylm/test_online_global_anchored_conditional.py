@@ -38,7 +38,11 @@ def test_zero_conditional_rate_is_global_only():
         b, eta_global=16.0, eta_conditional=0.0, incumbent_floor=0.01,
         initial_weights=[0.04, 0.005, 0.95, 0.005])
     assert out["mean_correction_l1"] == 0.0
-    assert out["candidate_bpb"] == out["incumbent_bpb"] or np.isfinite(out["candidate_bpb"])
+    reference = arbitrate_context_conditioned(
+        b, eta_global=16.0, eta_local=0.0, incumbent_floor=0.01,
+        local_enabled=False, initial_weights=[0.04, 0.005, 0.95, 0.005],
+        record_trajectory=False)
+    assert abs(out["candidate_bpb"] - reference["candidate_bpb"]) < 1e-12
 
 
 def test_conditional_correction_respects_trust_region():
