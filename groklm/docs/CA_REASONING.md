@@ -205,6 +205,8 @@ bpb on identical windows.
 | GLA matrix-state memory | 1.8666 (no better than GLR) |
 | delta-rule memory (chunked WY, verified) | 1.8442 |
 | GLR + SwiGLU/QK-norm | **1.8327** (best 12M screen) |
+| Muon optimizer, 800 steps, 13M hybrid | AdamW 1.9203; Muon aux 3e-3 1.6214; Muon aux 3e-2 **1.5664** |
+| Muon under matched recipe | transformer 1.6626 vs hybrid **1.5664** |
 
 The edge over the transformer is small but stable across checkpoints; the largest
 single architectural win was the SwiGLU/QK-norm block, not the memory type. A 134M

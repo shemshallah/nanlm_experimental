@@ -28,9 +28,52 @@ for root, dirs, files in os.walk('/kaggle/input'):
         break
 assert CODE, 'code dir not found'
 sys.path.insert(0, CODE)
+from lm_model import LMConfig, CausalLM
 
 
 # ---------------------------------------------------------------- hybrid model
+def zeropower_via_newtonschulz5(G, steps=5):
+    a, b, c = 3.4445, -4.7750, 2.0315
+    X = G.float()
+    transposed = X.size(0) > X.size(1)
+    if transposed:
+        X = X.T
+    X = X / (X.norm() + 1e-7)
+    for _ in range(steps):
+        A = X @ X.T
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+    if transposed:
+        X = X.T
+    return X.to(G.dtype)
+
+
+class Muon(torch.optim.Optimizer):
+    """Momentum + Newton-Schulz orthogonalized updates for hidden matrices."""
+
+    def __init__(self, params, lr=0.02, momentum=0.95, nesterov=True, ns_steps=5):
+        super().__init__(params, defaults=dict(lr=lr, momentum=momentum,
+                                               nesterov=nesterov, ns_steps=ns_steps))
+
+    @torch.no_grad()
+    def step(self):
+        for group in self.param_groups:
+            lr, mu = group['lr'], group['momentum']
+            for p in group['params']:
+                if p.grad is None:
+                    continue
+                g = p.grad
+                state = self.state[p]
+                if len(state) == 0:
+                    state['momentum_buffer'] = torch.zeros_like(g)
+                buf = state['momentum_buffer']
+                buf.mul_(mu).add_(g)
+                upd = g.add(buf, alpha=mu) if group['nesterov'] else buf
+                upd = zeropower_via_newtonschulz5(upd, group['ns_steps'])
+                scale = max(1.0, p.size(0) / p.size(1)) ** 0.5
+                p.add_(upd, alpha=-lr * scale)
+
+
 class RoPE(nn.Module):
     def __init__(self, head_dim, max_ctx):
         super().__init__()
@@ -331,25 +374,42 @@ def eval_bpb(model, windows, bpt, dev):
     return nats, nats / math.log(2) / bpt
 
 
-def train_arm(name, model, sample_fn, val_windows, bpt, dev, steps=STEPS, lr=3e-4):
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05)
+def train_arm(name, model, sample_fn, val_windows, bpt, dev, optim='adamw',
+              lr=3e-4, muon_lr=0.02, aux_lr=0.003, steps=STEPS):
+    if optim == 'adamw':
+        opts = [torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05)]
+    else:
+        hidden = [p for n, p in model.named_parameters()
+                  if p.ndim == 2 and 'emb' not in n]
+        aux = [p for n, p in model.named_parameters()
+               if not (p.ndim == 2 and 'emb' not in n)]
+        opts = [Muon(hidden, lr=muon_lr, momentum=0.95, nesterov=True, ns_steps=5),
+                torch.optim.AdamW(aux, lr=aux_lr, betas=(0.9, 0.95), weight_decay=0.0)]
+        print(f'  {name}: muon params {sum(p.numel() for p in hidden)}, '
+              f'aux params {sum(p.numel() for p in aux)}', flush=True)
+    for o in opts:
+        for g in o.param_groups:
+            g['initial_lr'] = g['lr']
     rng = np.random.default_rng(0)
     t0 = time.time()
     model.train()
     for step in range(steps):
         warm = min(1.0, (step + 1) / 200)
         cos = 0.5 * (1 + math.cos(math.pi * step / steps))
-        for g in opt.param_groups:
-            g['lr'] = lr * warm * (0.1 + 0.9 * cos)
+        for o in opts:
+            for g in o.param_groups:
+                g['lr'] = g['initial_lr'] * warm * (0.1 + 0.9 * cos)
         x, y = sample_fn(rng, BS, CTX)
         x, y = x.to(dev), y.to(dev)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=(dev == 'cuda')):
             logits = model(x)
         loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), y.reshape(-1))
-        opt.zero_grad(set_to_none=True)
+        for o in opts:
+            o.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        for o in opts:
+            o.step()
         if step % 500 == 0:
             nats, bpb = eval_bpb(model, val_windows, bpt, dev)
             print(f'  {name} step {step} loss {float(loss.detach()):.4f} val {nats:.4f} bpb {bpb:.4f} '
@@ -404,19 +464,27 @@ def main():
     val_windows = [sample_windows(read, val_lo, val_hi, BS, CTX, rng) for _ in range(EVAL_BATCHES)]
 
     vocab = len(tok.get_vocab())
-    torch.manual_seed(0)
-    hy = HybridLM(vocab, d=896, layers=15, heads=14, max_ctx=4096,
-                  pattern=['R', 'C', 'A'] * 5).to(dev)
-    print('hybrid params', sum(p.numel() for p in hy.parameters()), flush=True)
-    bpb_hy = train_arm('hybrid-RCARCA', hy, sample_buf, val_windows, bpt, dev)
-    print(f'RESULT hybrid bpb {bpb_hy:.4f}', flush=True)
-    torch.save({'model': {k: v.cpu() for k, v in hy.state_dict().items()},
-                'pattern': ['R', 'C', 'A'] * 5, 'd': 896, 'layers': 15, 'heads': 14},
-               os.path.join('/kaggle/working', 'hybrid134m.pt'))
-    print('saved hybrid134m.pt', flush=True)
-    for cctx, cbs, nb in ((512, 16, 4), (1024, 8, 4), (2048, 2, 4)):
-        nats, b = eval_ctx(hy, read, val_lo, val_hi, cctx, cbs, nb, bpt, dev)
-        print(f'CTXCHECK ctx={cctx} bs={cbs} nats={nats:.4f} bpb={b:.4f}', flush=True)
+    arms = [
+        ('transformer-muon', 'transformer', dict(optim='muon', muon_lr=0.02, aux_lr=3e-2)),
+        ('hybrid-muon', 'hybrid', dict(optim='muon', muon_lr=0.02, aux_lr=3e-2)),
+    ]
+    results = {}
+    for name, kind, kw in arms:
+        torch.manual_seed(0)
+        if kind == 'transformer':
+            cfg = LMConfig(vocab=vocab, d=256, nhead=4, layers=6, ffn=1024, dropout=0.0,
+                           max_ctx=CTX, pad_id=0, unk_id=1, bos_id=2, eos_id=3)
+            hy = CausalLM(cfg).to(dev)
+        else:
+            hy = HybridLM(vocab, d=288, layers=6, heads=6, max_ctx=4096,
+                          pattern=['R', 'C', 'A', 'R', 'C', 'A']).to(dev)
+        print('params', sum(p.numel() for p in hy.parameters()), name, flush=True)
+        b = train_arm(name, hy, sample_buf, val_windows, bpt, dev, **kw)
+        results[name] = b
+        del hy
+        if dev == 'cuda':
+            torch.cuda.empty_cache()
+    print('MUON RESULTS ' + ' '.join(f'{k}:{v:.4f}' for k, v in results.items()), flush=True)
     print('NOTRANSFORMER DONE', flush=True)
 
 
