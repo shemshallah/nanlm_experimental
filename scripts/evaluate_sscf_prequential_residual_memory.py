@@ -130,8 +130,32 @@ def main() -> int:
                 strength=best["strength"], count_scale=best["count_scale"],
             )
 
+    panel_means = {}
+    for panel in PANELS:
+        rows = [results[f"{panel}__{j}"] for j in (0, 1)
+                if f"{panel}__{j}" in results]
+        if not rows:
+            continue
+        panel_means[panel] = {
+            "incumbent_bpb": float(np.mean([r["incumbent_bpb"] for r in rows])),
+            "residual_memory_bpb": float(np.mean([r["residual_memory_bpb"] for r in rows])),
+            "sign_destroyed_control_bpb": float(np.mean([r["sign_destroyed_control_bpb"] for r in rows])),
+            "mismatched_context_control_bpb": float(np.mean([r["mismatched_context_control_bpb"] for r in rows])),
+            "delta_bpb": float(np.mean([r["residual_memory_bpb"] - r["incumbent_bpb"] for r in rows])),
+        }
+    promotion_gate = bool(
+        "wiki_valid_clean" in panel_means
+        and panel_means["wiki_valid_clean"]["residual_memory_bpb"] < 1.10
+        and all(v["delta_bpb"] <= 0.0 for v in panel_means.values())
+        and all(v["residual_memory_bpb"] < min(
+            v["sign_destroyed_control_bpb"], v["mismatched_context_control_bpb"]
+        ) for v in panel_means.values())
+    )
+
     report = {
         "status": "HELD_OUT_RESIDUAL_MEMORY_EVALUATION",
+        "promotion_gate": promotion_gate,
+        "panel_means": panel_means,
         "device": args.device,
         "gpu_name": torch.cuda.get_device_name(0) if str(args.device).startswith("cuda") else None,
         "elapsed_seconds": time.time() - started,
@@ -154,7 +178,7 @@ def main() -> int:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps({"selected_fusion": best, "segments": results,
+    print(json.dumps({"selected_fusion": best, "promotion_gate": promotion_gate,\n                      "panel_means": panel_means, "segments": results,
                       "out": str(args.out)}, indent=2), flush=True)
     return 0
 
