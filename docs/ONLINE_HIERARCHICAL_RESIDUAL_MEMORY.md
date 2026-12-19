@@ -40,3 +40,13 @@ Hierarchy must beat the exact online baseline on held-out clean panels, beat
 its controls, and not regress either noise panel. A gain from broader fallback
 alone is insufficient if a context-mismatch control obtains the same gain.
 No checkpoint or canonical model weights are modified.
+
+## Reproduction gate
+
+The runner's default online calibration grid includes the previously selected
+strength 0.2 and count scale 64. The exact two-byte mode is evaluated on both
+Dev-clean windows. The report sets `online_exact_recovery_gate` only when its
+Dev-clean mean delta is at most -0.0040 BPB (the previously reported result was
+-0.004542). If this gate is false, `hierarchy_interpretation_valid` is false:
+do not claim the hierarchy helped or hurt until the exact protocol's support
+and evidence-gate settings have been reconciled with the prior diagnostic.
