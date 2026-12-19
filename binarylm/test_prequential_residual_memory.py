@@ -3,6 +3,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+import test_adapter_bootstrap
+test_adapter_bootstrap.bootstrap()
+
 from binarylm.prequential_residual_memory import (
     build_residual_memory, correct_logits, evaluate_residual_memory,
     query_residual_memory, save_residual_memory, load_residual_memory,
