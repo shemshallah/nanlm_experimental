@@ -23,6 +23,9 @@ from binarylm.prequential_residual_memory import (
 from binarylm.temporal_residual_field import (
     build_temporal_residual_memory, evaluate_temporal_residual_memory,
 )
+from binarylm.online_hierarchical_residual_memory import (
+    evaluate_online_residual_memory,
+)
 
 CAL_PREFIXES = [f"train_calib__{j}" for j in range(4)]
 PANELS = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
@@ -58,6 +61,11 @@ def main() -> int:
     ap.add_argument("--count-scale-grid", default="1,2,4,8,16,32")
     ap.add_argument("--temporal-decay-grid", default="0,0.1,0.35,0.7,1.5")
     ap.add_argument("--temporal-coherence-grid", default="0.15,0.3,0.5,0.75")
+    ap.add_argument("--online-strength-grid", default="0.1,0.2,0.4")
+    ap.add_argument("--online-count-scale-grid", default="32,64,128")
+    ap.add_argument("--online-min-support", type=int, default=2)
+    ap.add_argument("--online-min-coherence", type=float, default=0.15)
+    ap.add_argument("--online-recovery-min-delta", type=float, default=-0.0040)
     args = ap.parse_args()
 
     for p in (args.m2_data, args.wiki_train, args.wiki_valid, args.dev_file,
@@ -181,6 +189,103 @@ def main() -> int:
         temporal_result.pop("corrected_logits", None)
         temporal_results[name] = temporal_result
 
+    # Segment-local online experiment: every segment resets its own memory.
+    # Exact baseline uses the two-byte context that produced the earlier
+    # online-static gain; hierarchy backs off 4 -> 2 -> 1 -> 0 bytes.
+    online_strengths = [float(v) for v in args.online_strength_grid.split(",")]
+    online_scales = [float(v) for v in args.online_count_scale_grid.split(",")]
+    if (not online_strengths or not online_scales or
+            any(v < 0 for v in online_strengths) or any(v <= 0 for v in online_scales) or
+            args.online_min_support < 1 or not 0 <= args.online_min_coherence <= 1):
+        raise SystemExit("invalid online residual configuration")
+
+    online_calibration = {"exact": [], "hierarchical": []}
+    for mode, widths in (("exact", (2,)), ("hierarchical", (4, 2, 1, 0))):
+        for strength in online_strengths:
+            for scale in online_scales:
+                scores = []
+                for name in CAL_PREFIXES:
+                    raw = segments[name]
+                    c4, y4 = contexts_for_bytes(raw, 4)
+                    z4 = logits[name][4:].reshape(-1, 8)
+                    score = evaluate_online_residual_memory(
+                        c4, y4, z4, hierarchy_widths=widths,
+                        strength=strength, count_scale=scale,
+                        min_support=args.online_min_support,
+                        min_coherence=args.online_min_coherence,
+                    )["online_bpb"]
+                    scores.append(score)
+                online_calibration[mode].append({
+                    "strength": strength, "count_scale": scale,
+                    "mean_bpb": float(np.mean(scores)),
+                })
+    online_selected = {
+        mode: min(rows, key=lambda r: (r["mean_bpb"], r["strength"], r["count_scale"]))
+        for mode, rows in online_calibration.items()
+    }
+
+    online_segments = {"exact": {}, "hierarchical": {}, "sign_control": {}, "mismatch_control": {}}
+    online_panel_means = {}
+    for panel in PANELS:
+        for j in (0, 1):
+            name = f"{panel}__{j}"
+            raw = segments[name]
+            c4, y4 = contexts_for_bytes(raw, 4)
+            z4 = logits[name][4:].reshape(-1, 8)
+            for mode, widths in (("exact", (2,)), ("hierarchical", (4, 2, 1, 0))):
+                cfg = online_selected[mode]
+                result = evaluate_online_residual_memory(
+                    c4, y4, z4, hierarchy_widths=widths,
+                    strength=cfg["strength"], count_scale=cfg["count_scale"],
+                    min_support=args.online_min_support,
+                    min_coherence=args.online_min_coherence,
+                )
+                result.pop("corrected_logits", None)
+                online_segments[mode][name] = result
+            cfg = online_selected["hierarchical"]
+            for label, control in (("sign_control", "sign_destroyed"),
+                                   ("mismatch_control", "context_mismatch")):
+                result = evaluate_online_residual_memory(
+                    c4, y4, z4, hierarchy_widths=(4, 2, 1, 0),
+                    strength=cfg["strength"], count_scale=cfg["count_scale"],
+                    min_support=args.online_min_support,
+                    min_coherence=args.online_min_coherence,
+                    control=control, seed=41,
+                )
+                result.pop("corrected_logits", None)
+                online_segments[label][name] = result
+        online_panel_means[panel] = {
+            "incumbent_bpb": float(np.mean([
+                online_segments["exact"][f"{panel}__{j}"]["incumbent_bpb"] for j in (0, 1)
+            ])),
+            "exact_online_bpb": float(np.mean([
+                online_segments["exact"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
+            ])),
+            "hierarchical_online_bpb": float(np.mean([
+                online_segments["hierarchical"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
+            ])),
+            "sign_control_bpb": float(np.mean([
+                online_segments["sign_control"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
+            ])),
+            "mismatch_control_bpb": float(np.mean([
+                online_segments["mismatch_control"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
+            ])),
+            "exact_delta_bpb": float(np.mean([
+                online_segments["exact"][f"{panel}__{j}"]["delta_bpb"] for j in (0, 1)
+            ])),
+            "hierarchical_delta_bpb": float(np.mean([
+                online_segments["hierarchical"][f"{panel}__{j}"]["delta_bpb"] for j in (0, 1)
+            ])),
+            "hierarchy_vs_exact_bpb": float(np.mean([
+                online_segments["hierarchical"][f"{panel}__{j}"]["online_bpb"] -
+                online_segments["exact"][f"{panel}__{j}"]["online_bpb"] for j in (0, 1)
+            ])),
+        }
+
+    online_recovery_gate = bool(
+        online_panel_means.get("dev_clean", {}).get("exact_delta_bpb", 0.0)
+        <= args.online_recovery_min_delta
+    )
     panel_means = {}
     for panel in PANELS:
         rows = [results[f"{panel}__{j}"] for j in (0, 1)
@@ -215,7 +320,7 @@ def main() -> int:
     )
 
     report = {
-        "status": "MATCHED_STATIC_VS_TEMPORAL_RESIDUAL_EVALUATION",
+        "status": "MATCHED_STATIC_TEMPORAL_AND_SEGMENT_LOCAL_ONLINE_RESIDUAL_EVALUATION",
         "promotion_gate": promotion_gate,
         "panel_means": panel_means,
         "device": args.device,
@@ -237,6 +342,17 @@ def main() -> int:
         "temporal_segments": temporal_results,
         "temporal_memory_unique_states": int(len(temporal_memory["keys"])),
         "temporal_memory_records": temporal_memory["records"],
+        "online_residual_protocol": "segment-local-reset; predict-bit-then-update-incumbent-residual",
+        "online_residual_widths": {"exact": [2], "hierarchical": [4, 2, 1, 0]},
+        "online_residual_selected": online_selected,
+        "online_residual_calibration": online_calibration,
+        "online_residual_segments": online_segments,
+        "online_residual_panel_means": online_panel_means,
+        "online_residual_min_support": args.online_min_support,
+        "online_residual_min_coherence": args.online_min_coherence,
+        "online_recovery_min_dev_clean_delta": args.online_recovery_min_delta,
+        "online_exact_recovery_gate": online_recovery_gate,
+        "hierarchy_interpretation_valid": online_recovery_gate,
         "git_head": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
                                    text=True, check=False).stdout.strip() or None,
         "provenance_warning": (
@@ -250,6 +366,9 @@ def main() -> int:
                       "selected_temporal_fusion": best_temporal,
                       "promotion_gate": promotion_gate,
                       "panel_means": panel_means,
+                      "online_selected": online_selected,
+                      "online_exact_recovery_gate": online_recovery_gate,
+                      "online_panel_means": online_panel_means,
                       "out": str(args.out)}, indent=2), flush=True)
     return 0
 
