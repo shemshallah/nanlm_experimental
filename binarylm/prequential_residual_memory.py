@@ -120,8 +120,8 @@ def bit_bpb(logits, targets):
     y = np.unpackbits(np.asarray(targets, dtype=np.uint8).reshape(-1, 1), axis=1)
     if z.shape != y.shape:
         raise ValueError("logits and target bytes are not aligned")
-    # Stable Bernoulli cross entropy in bits.
-    return float(np.mean((np.logaddexp(0.0, z) - y * z) / np.log(2.0)))
+    # Stable Bernoulli cross entropy in bits per byte (8 bit events per byte).
+    return float(np.mean((np.logaddexp(0.0, z) - y * z) / np.log(2.0)) * 8.0)
 
 
 def evaluate_residual_memory(memory, contexts, targets, logits, *, strength=1.0,

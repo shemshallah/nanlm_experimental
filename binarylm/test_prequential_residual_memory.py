@@ -8,7 +8,7 @@ test_adapter_bootstrap.bootstrap()
 
 from binarylm.prequential_residual_memory import (
     build_residual_memory, correct_logits, evaluate_residual_memory,
-    query_residual_memory, save_residual_memory, load_residual_memory,
+    query_residual_memory, save_residual_memory, load_residual_memory, bit_bpb,
 )
 
 
@@ -84,3 +84,9 @@ def test_source_and_paired_derivative_are_excluded():
     assert kept == ["wiki_valid_clean__1", "dev_clean__0"]
     with pytest.raises(ValueError, match="absent"):
         exclude_source_segments(candidates, "missing", "wiki_valid_noise__0")
+
+def test_bit_bpb_reports_bits_per_byte():
+    z = np.zeros((4, 8), dtype=np.float32)
+    y = np.zeros(4, dtype=np.uint8)
+    assert abs(bit_bpb(z, y) - 8.0) < 1e-12
+
