@@ -13,11 +13,10 @@ def test_temporal_field_detects_persistent_and_alternating_states():
     # share identical causal keys; logits encode controlled signed residuals.
     c = np.zeros((8, 2), dtype=np.uint8)
     y = np.zeros(8, dtype=np.uint8)
-    # For target bit 0, p=0.8 gives residual -0.8; p=0.2 gives +0.2.
-    # Use logits +/-1.386 and alternate/persist by block.
+    # For target bit 0, p=0.8 gives residual -0.8. Keep that
+    # direction in every chronological block.
     z = np.zeros((8, 8), dtype=np.float32)
-    z[:, 0] = np.array([-1.386, -1.386, -1.386, -1.386,
-                        -1.386, -1.386, -1.386, -1.386])
+    z[:, 0] = 1.386
     m = build_temporal_residual_memory(
         c, y, z, block_size=2, protocol="prequential",
         source_sha256="s", model_sha256="m")
@@ -30,10 +29,12 @@ def test_temporal_field_detects_persistent_and_alternating_states():
 
 def test_regime_decay_prefers_recent_block():
     c = np.zeros((4, 1), dtype=np.uint8)
-    y = np.zeros(4, dtype=np.uint8)
+    # The bit-0 target changes from 0 to 1 while its causal key remains
+    # identical (bit 0 has an empty observed-prefix).
+    y = np.array([0, 0, 128, 128], dtype=np.uint8)
     z = np.zeros((4, 8), dtype=np.float32)
-    # First two rows predict target bit 0 badly in one direction, last two
-    # reverse the error. Recency weighting must move the estimate toward last.
+    # Old regime: p(bit=1) high when target is 0. New regime: p(bit=1)
+    # low when target is 1. Residual direction genuinely reverses.
     z[:2, 0] = 2.0
     z[2:, 0] = -2.0
     m = build_temporal_residual_memory(
@@ -52,7 +53,7 @@ def test_zero_evidence_is_exact_identity():
 
 def test_alternating_residuals_are_suppressed():
     c = np.zeros((8, 1), dtype=np.uint8)
-    y = np.zeros(8, dtype=np.uint8)
+    y = np.array([0, 0, 128, 128, 0, 0, 128, 128], dtype=np.uint8)
     z = np.zeros((8, 8), dtype=np.float32)
     z[:, 0] = np.array([2.0, 2.0, -2.0, -2.0, 2.0, 2.0, -2.0, -2.0])
     m = build_temporal_residual_memory(
