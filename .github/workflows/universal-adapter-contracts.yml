@@ -8,6 +8,7 @@ on:
       - "binarylm/test_adapter_contracts.py"
       - "binarylm/test_adapter_causal_index.py"
       - "binarylm/test_sharded_byte_index.py"
+      - "binarylm/test_adapter_bootstrap.py"
       - "scripts/gpu_preflight_universal_adapter.py"
       - "scripts/build_sharded_causal_index.py"
       - ".github/workflows/universal-adapter-contracts.yml"
@@ -26,6 +27,6 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install test dependency
-        run: python -m pip install --upgrade pytest
+        run: python -m pip install --upgrade numpy pytest
       - name: Run adapter contract and reference-parity tests
         run: PYTHONPATH=. pytest -q binarylm/test_adapter_contracts.py binarylm/test_adapter_causal_index.py binarylm/test_sharded_byte_index.py
