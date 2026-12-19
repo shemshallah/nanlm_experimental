@@ -90,6 +90,32 @@ Only after preflight and sharded-index parity tests pass:
 7. Save JSON metrics, environment report, source/index hashes, checkpoint hashes,
    code SHA, calibration choices, and exact segment offsets.
 
+## 5. Run the routed SSCF + retrieval evaluation
+
+After preflight passes, run the end-to-end harness. It loads the frozen SSCF
+checkpoint on the T4, computes final routed conditional-bit logits for all four
+canonical panels and the four train-only calibration windows, selects fusion
+strength/count-scale using only those train-only windows, and scores retrieval
+plus randomized-label and mismatched-context controls.
+
+```bash
+PYTHONPATH=. python scripts/evaluate_sscf_causal_adapter.py \
+  --m2-data /content/data/m2_data.npz \
+  --wiki-train /content/data/wiki.train.raw \
+  --wiki-valid /content/data/wiki.valid.raw \
+  --dev-file /content/data/dev.txt \
+  --base-checkpoint /content/checkpoints/bytectx50m_v3c.pt \
+  --sscf-checkpoint /content/checkpoints/sscf_unified.pt \
+  --index /content/adapter/wiki-byte-index \
+  --out /content/adapter/results/t4-causal-retrieval.json \
+  --device cuda
+```
+
+The harness uses the final routed SSCF bit logits, not a single expert. It keeps
+the retrieval index on CPU/disk and only sends SSCF inference through the GPU.
+It writes checkpoint/data/index fingerprints, calibration search results, panel
+metrics, controls, elapsed time, and peak CUDA memory to the JSON report.
+
 ## 6. GPU memory discipline
 
 - Start with batch/segment chunks sized to fit T4; never materialize all four panels'
