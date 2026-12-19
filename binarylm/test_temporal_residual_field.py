@@ -63,3 +63,15 @@ def test_alternating_residuals_are_suppressed():
         m, c[:1], y[:1], decay_rate=0.0)
     assert support[0, 0] > 0
     assert coherence[0, 0] < 0.05
+
+def test_fractional_decay_support_preserves_weighted_residual_mean():
+    z = np.zeros((1, 8), dtype=np.float32)
+    mean = np.full((1, 8), 0.4, dtype=np.float64)
+    support = np.full((1, 8), 0.25, dtype=np.float64)
+    coherence = np.ones((1, 8), dtype=np.float64)
+    out = correct_temporal_logits(
+        z, mean, support, coherence, strength=1.0,
+        count_scale=1.0, max_correction=0.15, min_coherence=0.15)
+    # p'=0.5 + (0.25/1.25)*0.4 = 0.58
+    expected = np.log(0.58 / 0.42)
+    np.testing.assert_allclose(out[0, 0], expected, rtol=1e-6, atol=1e-6)
