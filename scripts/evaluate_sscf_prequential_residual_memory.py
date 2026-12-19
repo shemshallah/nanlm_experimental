@@ -146,7 +146,7 @@ def main() -> int:
                         score = evaluate_temporal_residual_memory(
                             temporal_memory, c, yb, z, strength=strength,
                             count_scale=scale, decay_rate=decay,
-                            min_coherence=coherence,
+                            min_coherence=coherence, include_controls=False,
                         )["temporal_bpb"]
                         scores.append(score)
                     temporal_calibration.append({
