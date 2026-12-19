@@ -2,7 +2,7 @@ name: universal-adapter-contracts
 
 on:
   push:
-    branches: ["research/universal-corpus-adapters", "research/prequential-residual-memory", "research/online-hierarchical-residual-memory", "research/online-residual-expert-arbitration"]
+    branches: ["research/universal-corpus-adapters", "research/prequential-residual-memory", "research/online-hierarchical-residual-memory", "research/online-residual-expert-arbitration", "research/global-anchored-conditional-regret"]
     paths:
       - "binarylm/adapters/**"
       - "binarylm/prequential_residual_memory.py"
