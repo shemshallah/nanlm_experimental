@@ -109,7 +109,10 @@ def correct_logits(logits, residual_sum, counts, *, strength=1.0, count_scale=16
     weight = n / (n + count_scale)
     delta = np.clip(strength * weight * mean, -max_correction, max_correction)
     corrected = np.clip(p + delta, 1e-7, 1 - 1e-7)
-    return np.log(corrected / (1.0 - corrected)).astype(np.float32)
+    out = np.log(corrected / (1.0 - corrected)).astype(np.float32)
+    # Preserve the incumbent bit-for-bit wherever there is no usable evidence.
+    active = (n > 0) & (strength > 0)
+    return np.where(active, out, np.asarray(logits, dtype=np.float32))
 
 
 def bit_bpb(logits, targets):
