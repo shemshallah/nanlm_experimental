@@ -123,8 +123,7 @@ def main() -> int:
     for panel in PANELS:
         for j in (0, 1):
             name = f"{panel}__{j}"
-            if name == source_name:
-                continue
+            # The paired noisy segment is synthesized from the same underlying\n            # clean source window, so exclude it as well to prevent source leakage.\n            if name in {source_name, "wiki_valid_noise__0"}:\n                continue
             c, yb = contexts_for_bytes(segments[name], 4)
             results[name] = evaluate_residual_memory(
                 memory, c, yb, logits[name][4:].reshape(-1, 8),
@@ -136,7 +135,7 @@ def main() -> int:
         "device": args.device,
         "gpu_name": torch.cuda.get_device_name(0) if str(args.device).startswith("cuda") else None,
         "elapsed_seconds": time.time() - started,
-        "memory_source": source_name,
+        "memory_source": source_name,\n        "excluded_overlapping_segments": [source_name, "wiki_valid_noise__0"],
         "memory_source_sha256": sha256(args.wiki_valid),
         "checkpoint_sha256": sha256(args.sscf_checkpoint),
         "base_checkpoint_sha256": sha256(args.base_checkpoint),
