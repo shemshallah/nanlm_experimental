@@ -15,7 +15,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from binarylm.causal_residual_retrieval import load_index, sha256_file\nfrom binarylm.adapters.sharded_byte_index import ShardedCausalByteIndex
+from binarylm.causal_residual_retrieval import load_index, sha256_file
+from binarylm.adapters.sharded_byte_index import ShardedCausalByteIndex
 
 
 def main() -> int:
@@ -29,11 +30,13 @@ def main() -> int:
                     help="required exact interval START:END; repeatable")
     args = ap.parse_args()
 
-    for label, path in (("train", args.train), ("index", args.index),
+    for label, path in (("train", args.train),
                         ("base checkpoint", args.base_checkpoint),
                         ("SSCF checkpoint", args.sscf_checkpoint)):
         if not path.is_file():
             raise SystemExit(f"missing {label}: {path}")
+    if not args.index.exists():
+        raise SystemExit(f"missing index: {args.index}")
 
     if args.device.startswith("cuda"):
         if not torch.cuda.is_available():

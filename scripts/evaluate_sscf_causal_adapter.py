@@ -148,8 +148,13 @@ def main() -> int:
             "mismatched_control_bpb": float(np.mean([x["mismatched_context_mixed_bpb"] for x in entries])),
         }
 
+    promotion_gate = bool(
+        panel_means["wiki_valid_clean"]["mixed_bpb"] < 1.10
+        and all(panel_means[p]["delta_bpb"] <= 0.0 for p in panel_means)
+    )
     report = {
         "status": "EVALUATION_COMPLETE",
+        "promotion_gate": promotion_gate,
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
         "torch": torch.__version__, "numpy": np.__version__,

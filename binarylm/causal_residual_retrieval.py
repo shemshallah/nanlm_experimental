@@ -391,7 +391,7 @@ def evaluate_segment_bits(index: dict, segment: np.ndarray, base_bit_logits: np.
     retrieval_p = conditional_path(retrieved, targets)
     w = np.clip(strength * totals.astype(np.float64) /
                 (totals.astype(np.float64) + count_scale), 0.0, 1.0)[:, None]
-    mixed_p = (1.0 - w) * base_p + w * retrieval_p
+    mixed_suffix = (1.0 - w) * base_p + w * retrieval_p
 
     rng = np.random.default_rng(seed)
     randomized = conditional_path(retrieved[:, rng.permutation(256)], targets)
@@ -400,23 +400,36 @@ def evaluate_segment_bits(index: dict, segment: np.ndarray, base_bit_logits: np.
     wrong_retrieval = retrieval_distribution(wrong_counts, smoothing=smoothing)
     mismatched = conditional_path(wrong_retrieval, targets)
 
-    bits = np.unpackbits(targets[:, None], axis=1).astype(np.float64)
-    def bpb(probs):
+    full_base_p = 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
+    bits = np.unpackbits(y[:, None], axis=1).astype(np.float64)
+
+    def with_suffix(suffix_p):
+        out = full_base_p.copy()
+        out[cbytes:] = suffix_p
+        return out
+
+    def bpb(probs, target_bits=None):
         probs = np.clip(probs, 1e-12, 1.0 - 1e-12)
-        nll = -(bits * np.log2(probs) + (1.0 - bits) * np.log2(1.0 - probs))
+        tb = bits if target_bits is None else target_bits
+        nll = -(tb * np.log2(probs) + (1.0 - tb) * np.log2(1.0 - probs))
         return float(nll.mean() * 8.0)
 
     return {
-        "n_bytes": int(len(targets)),
-        "incumbent_bpb": bpb(base_p),
-        "retrieval_only_bpb": bpb(retrieval_p),
-        "mixed_bpb": bpb(mixed_p),
-        "randomized_retrieval_mixed_bpb": bpb((1.0 - w) * base_p + w * randomized),
-        "mismatched_context_mixed_bpb": bpb((1.0 - w) * base_p + w * mismatched),
+        "n_bytes": int(len(y)),
+        "n_retrieval_bytes": int(len(targets)),
+        "incumbent_bpb": bpb(full_base_p),
+        "retrieval_only_bpb": bpb(retrieval_p, bits[cbytes:]),
+        "mixed_bpb": bpb(with_suffix(mixed_suffix)),
+        "randomized_retrieval_mixed_bpb": bpb(
+            with_suffix((1.0 - w) * base_p + w * randomized)
+        ),
+        "mismatched_context_mixed_bpb": bpb(
+            with_suffix((1.0 - w) * base_p + w * mismatched)
+        ),
         "retrieval_coverage": float(np.mean(totals > 0)),
         "mean_matching_observations": float(totals.mean()),
         "median_matching_observations": float(np.median(totals)),
         "strength": float(strength), "count_scale": float(count_scale),
         "smoothing": float(smoothing),
-        "scoring": "causal_conditional_bits",
+        "scoring": "causal_conditional_bits_full_segment_incumbent_prefix_fallback",
     }
