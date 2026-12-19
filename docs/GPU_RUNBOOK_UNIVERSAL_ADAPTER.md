@@ -38,28 +38,32 @@ For the standard Wiki train calibration interval, the retrieval index must exclu
 record whose span intersects the interval. Any additional train-derived evaluation
 window must also be excluded. Validation and dev holdouts must never be indexed.
 
-## 3. Build the reference index on CPU first
+## 3. Build the disk-sharded index on CPU
 
-Example (small pilot slice only):
+Use the production sharded builder; it writes temporary record streams to disk,
+aggregates one first-byte partition at a time, and publishes independently checksummed
+`.npy` shards with a manifest. It does not concatenate the global unique arrays.
+
 ```bash
-python -m binarylm.causal_residual_retrieval \
+PYTHONPATH=. python scripts/build_sharded_causal_index.py \
   --train /content/data/wiki.train.raw \
-  --out /content/adapter/index-pilot.npz \
-  --context-bytes 4 --stride 4 --chunk-records 250000 \
+  --out /content/adapter/wiki-byte-index \
+  --context-bytes 4 --stride 4 --chunk-records 1000000 \
   --exclude-range 17500000:17508192
 ```
 
-Important: the current chunked reference builder bounds temporary record construction,
-but still concatenates final unique arrays in RAM and writes a monolithic NPZ. It is
-**not yet the production sharded memory backend**. Do not treat the full-corpus build
-as GPU-ready until Phase B's lazy sharded backend exists and has measured resource use.
+The index remains CPU/disk resident. The current shard build holds one partition's
+raw records and its unique arrays during aggregation; actual peak RAM, build time,
+and temporary disk requirements must be recorded on the real corpus. The design
+avoids a single global in-memory unique-array concatenation, but it is not a claim
+of constant memory independent of shard size.
 
 ## 4. Run fail-closed preflight
 
 ```bash
 PYTHONPATH=. python scripts/gpu_preflight_universal_adapter.py \
   --train /content/data/wiki.train.raw \
-  --index /content/adapter/index-pilot.npz \
+  --index /content/adapter/wiki-byte-index \
   --base-checkpoint /content/checkpoints/bytectx50m_v3c.pt \
   --sscf-checkpoint /content/checkpoints/sscf_unified.pt \
   --device cuda \
