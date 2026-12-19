@@ -63,6 +63,12 @@ def test_alternating_residuals_are_suppressed():
         m, c[:1], y[:1], decay_rate=0.0)
     assert support[0, 0] > 0
     assert coherence[0, 0] < 0.05
+    query_mean, query_support, query_coherence = query_temporal_residual_memory(
+        m, c, y, decay_rate=0.0)
+    corrected = correct_temporal_logits(
+        z, query_mean, query_support, query_coherence,
+        strength=1.0, min_coherence=0.15)
+    np.testing.assert_array_equal(corrected, z)
 
 def test_fractional_decay_support_preserves_weighted_residual_mean():
     z = np.zeros((1, 8), dtype=np.float32)
