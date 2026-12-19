@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 
 from binarylm.adapters.causal_index import make_byte_retrieval_adapter
-from binarylm.adapters.contracts import AdapterManifest, SourceManifest\nfrom binarylm.adapters.sharded_byte_index import (
+from binarylm.adapters.contracts import AdapterManifest, SourceManifest
+from binarylm.adapters.sharded_byte_index import (
     ShardedCausalByteIndex, build_sharded_index,
 )
 from binarylm.causal_residual_retrieval import build_index, query_counts
