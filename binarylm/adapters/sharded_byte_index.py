@@ -54,6 +54,8 @@ def build_sharded_index(data_path: str | Path, output_dir: str | Path, *,
         raw_paths = [raw_dir / f"{i:03d}.bin" for i in range(256)]
         x = np.memmap(source, mode="r", dtype=np.uint8)
         n = size - context_bytes
+        if n <= 0:
+            raise ValueError("source is too short for the context width")
         for first in range(0, n, chunk_records):
             last = min(n, first + chunk_records)
             starts = np.arange(first, last, dtype=np.int64)
