@@ -92,11 +92,13 @@ def correct_temporal_logits(logits, residual_mean, support, coherence, *,
     # so preserve the weighted mean explicitly while retaining fractional n
     # for the confidence term n/(n+count_scale).
     weighted_sum = residual_mean * np.maximum(support, 1.0)
-    return correct_logits(
+    corrected = correct_logits(
         logits, weighted_sum * gate, support,
         strength=strength, count_scale=count_scale,
         max_correction=max_correction,
     )
+    active = (support > 0) & (gate > 0) & (np.abs(residual_mean) > 0) & (strength > 0)
+    return np.where(active, corrected, np.asarray(logits, dtype=np.float32))
 
 
 def evaluate_temporal_residual_memory(memory, contexts, targets, logits, *,
