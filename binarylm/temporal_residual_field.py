@@ -52,29 +52,34 @@ def query_temporal_residual_memory(memory, contexts, targets, *, decay_rate=0.35
     c, y, _ = _validate(contexts, targets, np.zeros((len(targets), 8)),
                         memory["context_bytes"])
     q = _keys(c, y).reshape(-1)
+    keys, blocks = memory["keys"], memory["blocks"]
+    if len(keys) == 0:
+        shape = (len(y), 8)
+        zeros = np.zeros(shape, np.float64)
+        return zeros, zeros.copy(), zeros.copy()
+
+    # Collapse each key's chronological blocks once, then vectorized lookup.
+    # This avoids a Python loop over every predicted bit during grid search.
+    starts = np.r_[0, np.flatnonzero(keys[1:] != keys[:-1]) + 1]
+    unique_keys = keys[starts]
+    age = memory["latest_block"] - blocks.astype(np.int64)
+    weights = np.exp(-decay_rate * age)
+    weighted_sum = np.add.reduceat(weights * memory["residual_sum"], starts)
+    weighted_abs = np.add.reduceat(weights * memory["abs_residual_sum"], starts)
+    weighted_count = np.add.reduceat(weights * memory["counts"].astype(np.float64), starts)
+
+    pos = np.searchsorted(unique_keys, q)
+    valid = pos < len(unique_keys)
+    valid[valid] &= unique_keys[pos[valid]] == q[valid]
     means = np.zeros(len(q), np.float64)
     support = np.zeros(len(q), np.float64)
     coherence = np.zeros(len(q), np.float64)
-    keys, blocks = memory["keys"], memory["blocks"]
-    for i, key in enumerate(q):
-        lo = np.searchsorted(keys, key, side="left")
-        hi = np.searchsorted(keys, key, side="right")
-        if lo == hi:
-            continue
-        age = memory["latest_block"] - blocks[lo:hi]
-        w = np.exp(-decay_rate * age)
-        s = memory["residual_sum"][lo:hi]
-        a = memory["abs_residual_sum"][lo:hi]
-        n = memory["counts"][lo:hi].astype(np.float64)
-        weighted_sum = float(np.sum(w * s))
-        weighted_abs = float(np.sum(w * a))
-        weighted_n = float(np.sum(w * n))
-        means[i] = weighted_sum / max(weighted_n, 1e-12)
-        support[i] = weighted_n
-        coherence[i] = abs(weighted_sum) / max(weighted_abs, 1e-12)
+    means[valid] = weighted_sum[pos[valid]] / np.maximum(weighted_count[pos[valid]], 1e-12)
+    support[valid] = weighted_count[pos[valid]]
+    coherence[valid] = np.abs(weighted_sum[pos[valid]]) / np.maximum(
+        weighted_abs[pos[valid]], 1e-12)
     shape = (len(y), 8)
     return means.reshape(shape), support.reshape(shape), coherence.reshape(shape)
-
 
 def correct_temporal_logits(logits, residual_mean, support, coherence, *,
                             strength=1.0, count_scale=16.0,
