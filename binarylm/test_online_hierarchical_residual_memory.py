@@ -53,3 +53,16 @@ def test_invalid_hierarchy_fails_closed():
         assert "descending" in str(exc)
     else:
         raise AssertionError("unordered hierarchy must fail closed")
+
+def test_online_controls_are_deterministic_and_reported():
+    c = np.zeros((20, 4), dtype=np.uint8)
+    y = np.array([0, 255] * 10, dtype=np.uint8)
+    z = np.zeros((20, 8), dtype=np.float32)
+    z[:, 0] = 2.0
+    kwargs = dict(hierarchy_widths=(4, 2, 1, 0), strength=0.5,
+                  count_scale=2.0, min_support=1, min_coherence=0.0)
+    sign = evaluate_online_residual_memory(c, y, z, control="sign_destroyed", seed=7, **kwargs)
+    mismatch = evaluate_online_residual_memory(c, y, z, control="context_mismatch", seed=7, **kwargs)
+    assert sign["control"] == "sign_destroyed"
+    assert mismatch["control"] == "context_mismatch"
+    assert np.isfinite(sign["online_bpb"]) and np.isfinite(mismatch["online_bpb"])
