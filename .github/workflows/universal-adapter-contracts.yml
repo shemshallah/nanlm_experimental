@@ -6,7 +6,9 @@ on:
     paths:
       - "binarylm/adapters/**"
       - "binarylm/prequential_residual_memory.py"
+      - "binarylm/temporal_residual_field.py"
       - "binarylm/test_prequential_residual_memory.py"
+      - "binarylm/test_temporal_residual_field.py"
       - "binarylm/test_adapter_contracts.py"
       - "binarylm/test_adapter_causal_index.py"
       - "binarylm/test_sharded_byte_index.py"
@@ -43,4 +45,4 @@ jobs:
       - name: Compile entrypoints
         run: python -m py_compile scripts/build_sharded_causal_index.py scripts/gpu_preflight_universal_adapter.py scripts/evaluate_sscf_causal_adapter.py scripts/build_prequential_residual_memory.py scripts/evaluate_sscf_prequential_residual_memory.py
       - name: Run adapter and residual-memory tests
-        run: PYTHONPATH=. pytest -q binarylm/test_adapter_contracts.py binarylm/test_adapter_causal_index.py binarylm/test_sharded_byte_index.py binarylm/test_prequential_residual_memory.py
+        run: PYTHONPATH=. pytest -q binarylm/test_adapter_contracts.py binarylm/test_adapter_causal_index.py binarylm/test_sharded_byte_index.py binarylm/test_prequential_residual_memory.py binarylm/test_temporal_residual_field.py
