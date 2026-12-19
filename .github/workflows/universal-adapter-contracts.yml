@@ -37,7 +37,7 @@ on:
       - "binarylm/online_residual_expert_arbitration.py"
       - "binarylm/online_context_conditioned_arbitration.py"
       - "binarylm/test_online_context_conditioned_arbitration.py"
-      - "scripts/evaluate_sscf_context_conditioned_arbitration.py"
+      - "scripts/evaluate_sscf_context_conditioned_arbitration.py scripts/evaluate_sscf_global_anchored_conditional.py"
       - "binarylm/test_online_residual_expert_arbitration.py"
       - "scripts/evaluate_sscf_online_residual_arbitration.py"
       - "binarylm/online_residual_memory.py"
