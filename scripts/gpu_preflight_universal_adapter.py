@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from binarylm.causal_residual_retrieval import load_index, sha256_file
+from binarylm.causal_residual_retrieval import load_index, sha256_file\nfrom binarylm.adapters.sharded_byte_index import ShardedCausalByteIndex
 
 
 def main() -> int:
@@ -47,10 +47,28 @@ def main() -> int:
         gpu = None
 
     digest = sha256_file(args.train)
-    index = load_index(args.index)
-    if index["source_sha256"] != digest:
+    if args.index.is_dir():
+        sharded = ShardedCausalByteIndex(args.index, verify_hashes=True)
+        index_meta = sharded.manifest
+        context_bytes = sharded.context_bytes
+        index_source_hash = index_meta["source_sha256"]
+        index_stride = index_meta["stride"]
+        index_records = index_meta["total_records"]
+        index_unique = index_meta["total_unique_pairs"]
+        index_exclusions = tuple(tuple(map(int, x)) for x in index_meta["exclude_ranges"])
+        index_bytes = sum(p.stat().st_size for p in args.index.rglob("*") if p.is_file())
+    else:
+        index = load_index(args.index)
+        context_bytes = index["context_bytes"]
+        index_source_hash = index["source_sha256"]
+        index_stride = index["stride"]
+        index_records = int(index["counts"].sum())
+        index_unique = int(index["keys"].size)
+        index_exclusions = tuple(tuple(map(int, x)) for x in index["exclude_ranges"])
+        index_bytes = args.index.stat().st_size
+    if index_source_hash != digest:
         raise SystemExit("index source SHA-256 does not match the supplied training corpus")
-    if index["context_bytes"] not in range(1, 7):
+    if context_bytes not in range(1, 7):
         raise SystemExit("unsupported context width")
 
     expected = []
@@ -60,7 +78,7 @@ def main() -> int:
         except Exception as exc:
             raise SystemExit(f"invalid exclusion {spec!r}; expected START:END") from exc
         expected.append((lo, hi))
-    actual = tuple(tuple(map(int, x)) for x in index["exclude_ranges"])
+    actual = index_exclusions
     if expected and tuple(sorted(expected)) != actual:
         raise SystemExit(f"index exclusions {actual} != required exclusions {tuple(sorted(expected))}")
 
@@ -76,12 +94,12 @@ def main() -> int:
         "train_bytes": args.train.stat().st_size,
         "train_sha256": digest,
         "index_path": str(args.index),
-        "index_context_bytes": index["context_bytes"],
-        "index_stride": index["stride"],
-        "index_records": int(index["counts"].sum()),
-        "index_unique_pairs": int(index["keys"].size),
+        "index_context_bytes": context_bytes,
+        "index_stride": index_stride,
+        "index_records": index_records,
+        "index_unique_pairs": index_unique,
         "index_exclusions": actual,
-        "index_bytes": args.index.stat().st_size,
+        "index_bytes": index_bytes,
         "base_checkpoint_bytes": args.base_checkpoint.stat().st_size,
         "sscf_checkpoint_bytes": args.sscf_checkpoint.stat().st_size,
         "disk_free_bytes_at_index_location": disk.free,
