@@ -65,6 +65,7 @@ def main() -> int:
     ap.add_argument("--online-count-scale-grid", default="32,64,128")
     ap.add_argument("--online-min-support", type=int, default=2)
     ap.add_argument("--online-min-coherence", type=float, default=0.15)
+    ap.add_argument("--online-recovery-min-delta", type=float, default=-0.0040)
     args = ap.parse_args()
 
     for p in (args.m2_data, args.wiki_train, args.wiki_valid, args.dev_file,
@@ -281,6 +282,10 @@ def main() -> int:
             ])),
         }
 
+    online_recovery_gate = bool(
+        online_panel_means.get("dev_clean", {}).get("exact_delta_bpb", 0.0)
+        <= args.online_recovery_min_delta
+    )
     panel_means = {}
     for panel in PANELS:
         rows = [results[f"{panel}__{j}"] for j in (0, 1)
@@ -315,7 +320,7 @@ def main() -> int:
     )
 
     report = {
-        "status": "MATCHED_STATIC_VS_TEMPORAL_RESIDUAL_EVALUATION",
+        "status": "MATCHED_STATIC_TEMPORAL_AND_SEGMENT_LOCAL_ONLINE_RESIDUAL_EVALUATION",
         "promotion_gate": promotion_gate,
         "panel_means": panel_means,
         "device": args.device,
@@ -345,6 +350,9 @@ def main() -> int:
         "online_residual_panel_means": online_panel_means,
         "online_residual_min_support": args.online_min_support,
         "online_residual_min_coherence": args.online_min_coherence,
+        "online_recovery_min_dev_clean_delta": args.online_recovery_min_delta,
+        "online_exact_recovery_gate": online_recovery_gate,
+        "hierarchy_interpretation_valid": online_recovery_gate,
         "git_head": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
                                    text=True, check=False).stdout.strip() or None,
         "provenance_warning": (
@@ -358,6 +366,9 @@ def main() -> int:
                       "selected_temporal_fusion": best_temporal,
                       "promotion_gate": promotion_gate,
                       "panel_means": panel_means,
+                      "online_selected": online_selected,
+                      "online_exact_recovery_gate": online_recovery_gate,
+                      "online_panel_means": online_panel_means,
                       "out": str(args.out)}, indent=2), flush=True)
     return 0
 
