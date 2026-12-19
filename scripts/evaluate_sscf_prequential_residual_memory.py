@@ -123,12 +123,18 @@ def main() -> int:
     for panel in PANELS:
         for j in (0, 1):
             name = f"{panel}__{j}"
-            # The paired noisy segment is synthesized from the same underlying\n            # clean source window, so exclude it as well to prevent source leakage.\n            if name in {source_name, "wiki_valid_noise__0"}:\n                continue
+            # The paired noisy segment is synthesized from the same underlying
+            # clean source window, so exclude it as well to prevent source leakage.
+            if name in {source_name, "wiki_valid_noise__0"}:
+                continue
             c, yb = contexts_for_bytes(segments[name], 4)
             results[name] = evaluate_residual_memory(
                 memory, c, yb, logits[name][4:].reshape(-1, 8),
                 strength=best["strength"], count_scale=best["count_scale"],
             )
+
+    if source_name in results or "wiki_valid_noise__0" in results:
+        raise RuntimeError("source window or paired noisy derivative leaked into evaluation")
 
     panel_means = {}
     for panel in PANELS:
