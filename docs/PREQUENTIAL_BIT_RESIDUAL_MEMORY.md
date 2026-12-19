@@ -71,11 +71,45 @@ No promotion based on a single aggregate. Require clean improvement, no
 regression on canonical noise/dev panels, and the true residual memory to beat
 both controls. Keep canonical SSCF source and weights untouched.
 
-## Current limitation / next integration step
+## Held-out SSCF runner
 
-This commit implements the memory and its correctness tests, not a model-runner
-hook that emits pre-update logits. The next required piece is an instrumented
-prequential pass in the actual SSCF training lineage (or a verified disjoint
-source/checkpoint pair). Do not run the builder against ordinary in-sample
-Wiki predictions. Until the prediction artifact is produced with auditable
-ordering, there is no valid GPU efficacy experiment to report.
+`scripts/evaluate_sscf_prequential_residual_memory.py` now connects the
+memory to the real `SSCFUnifiedSystem.predict_bits` path. It uses the final
+routed conditional-bit logits, not an individual expert's outputs.
+
+The runner builds the memory only from `wiki_valid_clean__0`, with a four-byte
+preceding context, then excludes that source window from all reported evaluation
+rows. It evaluates the other Wiki-valid clean/noise and dev clean/noise windows.
+Correction strength and support scale are selected on the four train-only
+calibration windows. It writes source, checkpoint, base-checkpoint, and m2
+SHA-256 fingerprints plus the selected grid and per-segment controls.
+
+Example:
+
+```bash
+PYTHONPATH=. python scripts/evaluate_sscf_prequential_residual_memory.py \
+  --m2-data /content/data/m2_data.npz \
+  --wiki-train /content/data/wiki.train.raw \
+  --wiki-valid /content/data/wiki.valid.raw \
+  --dev-file /content/data/dev.txt \
+  --base-checkpoint /content/checkpoints/bytectx50m_v3c.pt \
+  --sscf-checkpoint /content/checkpoints/sscf_unified.pt \
+  --out /content/adapter/results/t4-prequential-residual-memory.json \
+  --device cuda
+```
+
+**Provenance caveat:** this is a disjoint-window design only if the supplied
+`wiki.valid.raw` file was genuinely excluded from the training history of the
+SSCF checkpoint and its adapters. The runner records hashes but cannot prove
+that historical fact. Verify the checkpoint's training manifest before
+accepting the result. The source window is never reused as an evaluation row.
+
+## Remaining limitation
+
+The repository now has the aggregation implementation, correctness tests, and
+an end-to-end SSCF evaluation runner. No GPU efficacy result has yet been run.
+Do not interpret this as a promotion or as evidence that residual memory
+improves BPB. If validation-source disjointness cannot be established, the
+runner must not be used to make a scientific claim; the next alternative is
+capture of genuinely pre-update predictions in the original SSCF training
+loop.
