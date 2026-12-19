@@ -99,7 +99,7 @@ def evaluate_online_residual_memory(contexts, targets, logits, *,
                 total, absolute, count, coherence = chosen_stats
                 mean = total / count
                 confidence = count / (count + count_scale)
-                delta = np.clip(strength * confidence * coherence * mean,
+                delta = np.clip(strength * confidence * mean,
                                 -max_correction, max_correction)
                 p1 = float(np.clip(p0 + delta, 1e-7, 1.0 - 1e-7))
                 corrected[i, bit] = np.log(p1 / (1.0 - p1))
