@@ -225,3 +225,14 @@ Implement Phase A on this branch:
 - `binarylm/test_adapter_contracts.py`
 
 Keep the first implementation dependency-light and testable without PyTorch. Do not begin full-corpus indexing until the manifest, split-exclusion, and adapter conformance tests pass.
+
+
+## 13. Implementation status — 2026-12-19
+
+- Phase A contracts and reference adapter are implemented.
+- The existing causal retrieval reference is vendored on this isolated research branch and wrapped by the adapter interface.
+- A disk-sharded 256-way byte index is implemented with one-partition-at-a-time aggregation, per-shard SHA-256 checksums, lazy memory-mapped query, and transactional generation publication.
+- Reference-versus-sharded query parity, adapter provenance, checksum failure, overwrite, and conditional-bit evaluator parity tests are included.
+- A T4 preflight script and end-to-end SSCF routed-bit evaluation harness are implemented. Fusion calibration is confined to the four train-only calibration windows; their complete byte interval is excluded from the retrieval index.
+- GitHub Actions passed the adapter contract/reference/sharded tests on commit `d893479a844e7af2f14a3ed0d37aed4e55f3f56a`. The PR head subsequently advanced with workflow-only CI compilation coverage; no GPU execution has yet been performed.
+- The next execution gate is a real Colab/T4 run: build the sharded index from the verified Wiki train file, run preflight, then execute the four-panel evaluation harness. Resource use and predictive metrics must be measured, not inferred from synthetic CI fixtures.
