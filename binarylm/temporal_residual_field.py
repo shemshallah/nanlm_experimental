@@ -96,15 +96,36 @@ def correct_temporal_logits(logits, residual_mean, support, coherence, *,
 
 def evaluate_temporal_residual_memory(memory, contexts, targets, logits, *,
                                       strength=1.0, count_scale=16.0,
-                                      decay_rate=0.35, min_coherence=0.15):
+                                      decay_rate=0.35, min_coherence=0.15, seed=0):
     mean, support, coherence = query_temporal_residual_memory(
         memory, contexts, targets, decay_rate=decay_rate)
     corrected = correct_temporal_logits(
         logits, mean, support, coherence, strength=strength,
         count_scale=count_scale, min_coherence=min_coherence)
+    rng = np.random.default_rng(seed)
+    sign_memory = dict(memory)
+    sign_memory["residual_sum"] = (
+        rng.choice(np.asarray([-1.0, 1.0]), size=len(memory["keys"]))
+        * memory["abs_residual_sum"]
+    )
+    sm, ss, sc = query_temporal_residual_memory(
+        sign_memory, contexts, targets, decay_rate=decay_rate)
+    sign_logits = correct_temporal_logits(
+        logits, sm, ss, sc, strength=strength, count_scale=count_scale,
+        min_coherence=min_coherence)
+    c = np.asarray(contexts, dtype=np.uint8)
+    y = np.asarray(targets, dtype=np.uint8).reshape(-1)
+    wrong_contexts = c[rng.permutation(len(c))]
+    wm, ws, wc = query_temporal_residual_memory(
+        memory, wrong_contexts, y, decay_rate=decay_rate)
+    wrong_logits = correct_temporal_logits(
+        logits, wm, ws, wc, strength=strength, count_scale=count_scale,
+        min_coherence=min_coherence)
     return {
         "incumbent_bpb": bit_bpb(logits, targets),
         "temporal_bpb": bit_bpb(corrected, targets),
+        "sign_destroyed_control_bpb": bit_bpb(sign_logits, targets),
+        "mismatched_context_control_bpb": bit_bpb(wrong_logits, targets),
         "coverage": float(np.mean(support > 0)),
         "mean_support": float(support.mean()),
         "mean_coherence": float(coherence[support > 0].mean()) if np.any(support > 0) else 0.0,
