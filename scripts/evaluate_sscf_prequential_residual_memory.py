@@ -18,7 +18,10 @@ import torch
 
 from binarylm.sscf_unified import SSCFUnifiedSystem, build_standard_segments
 from binarylm.prequential_residual_memory import (
-    build_residual_memory, evaluate_residual_memory,
+    build_residual_memory, evaluate_residual_memory, exclude_source_segments,
+)
+from binarylm.temporal_residual_field import (
+    build_temporal_residual_memory, evaluate_temporal_residual_memory,
 )
 
 CAL_PREFIXES = [f"train_calib__{j}" for j in range(4)]
@@ -53,6 +56,8 @@ def main() -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--strength-grid", default="0,0.05,0.1,0.2,0.4,0.8,1.0")
     ap.add_argument("--count-scale-grid", default="1,2,4,8,16,32")
+    ap.add_argument("--temporal-decay-grid", default="0,0.1,0.35,0.7,1.5")
+    ap.add_argument("--temporal-coherence-grid", default="0.15,0.3,0.5,0.75")
     args = ap.parse_args()
 
     for p in (args.m2_data, args.wiki_train, args.wiki_valid, args.dev_file,
@@ -97,6 +102,11 @@ def main() -> int:
         source_sha256=sha256(args.wiki_valid),
         model_sha256=sha256(args.sscf_checkpoint),
     )
+    temporal_memory = build_temporal_residual_memory(
+        source_contexts, source_targets, source_logits, block_size=256,
+        protocol="disjoint", source_sha256=sha256(args.wiki_valid),
+        model_sha256=sha256(args.sscf_checkpoint),
+    )
 
     strengths = [float(v) for v in args.strength_grid.split(",")]
     scales = [float(v) for v in args.count_scale_grid.split(",")]
@@ -119,17 +129,57 @@ def main() -> int:
                                 "mean_bpb": float(np.mean(scores))})
     best = min(calibration, key=lambda r: (r["mean_bpb"], r["strength"], r["count_scale"]))
 
-    from binarylm.prequential_residual_memory import exclude_source_segments
+    decay_grid = [float(v) for v in args.temporal_decay_grid.split(",")]
+    coherence_grid = [float(v) for v in args.temporal_coherence_grid.split(",")]
+    if not decay_grid or not coherence_grid or any(v < 0 for v in decay_grid) or any(not 0 <= v <= 1 for v in coherence_grid):
+        raise SystemExit("invalid temporal grid")
+    temporal_calibration = []
+    for decay in decay_grid:
+        for coherence in coherence_grid:
+            for strength in strengths:
+                for scale in scales:
+                    scores = []
+                    for name in CAL_PREFIXES:
+                        raw = segments[name]
+                        c, yb = contexts_for_bytes(raw, 4)
+                        z = logits[name][4:].reshape(-1, 8)
+                        score = evaluate_temporal_residual_memory(
+                            temporal_memory, c, yb, z, strength=strength,
+                            count_scale=scale, decay_rate=decay,
+                            min_coherence=coherence,
+                        )["temporal_bpb"]
+                        scores.append(score)
+                    temporal_calibration.append({
+                        "decay_rate": decay, "min_coherence": coherence,
+                        "strength": strength, "count_scale": scale,
+                        "mean_bpb": float(np.mean(scores)),
+                    })
+    best_temporal = min(
+        temporal_calibration,
+        key=lambda r: (r["mean_bpb"], r["decay_rate"], r["min_coherence"],
+                       r["strength"], r["count_scale"]),
+    )
+
     candidate_names = [f"{panel}__{j}" for panel in PANELS for j in (0, 1)]
     evaluation_names = exclude_source_segments(
         candidate_names, source_name, "wiki_valid_noise__0")
-    results = {}
+    results, temporal_results = {}, {}
     for name in evaluation_names:
         c, yb = contexts_for_bytes(segments[name], 4)
+        z = logits[name][4:].reshape(-1, 8)
         results[name] = evaluate_residual_memory(
-            memory, c, yb, logits[name][4:].reshape(-1, 8),
-            strength=best["strength"], count_scale=best["count_scale"],
+            memory, c, yb, z, strength=best["strength"],
+            count_scale=best["count_scale"],
         )
+        temporal_result = evaluate_temporal_residual_memory(
+            temporal_memory, c, yb, z,
+            strength=best_temporal["strength"],
+            count_scale=best_temporal["count_scale"],
+            decay_rate=best_temporal["decay_rate"],
+            min_coherence=best_temporal["min_coherence"],
+        )
+        temporal_result.pop("corrected_logits", None)
+        temporal_results[name] = temporal_result
 
     panel_means = {}
     for panel in PANELS:
@@ -137,24 +187,35 @@ def main() -> int:
                 if f"{panel}__{j}" in results]
         if not rows:
             continue
+        temporal_rows = [temporal_results[f"{panel}__{j}"] for j in (0, 1)
+                         if f"{panel}__{j}" in temporal_results]
         panel_means[panel] = {
             "incumbent_bpb": float(np.mean([r["incumbent_bpb"] for r in rows])),
-            "residual_memory_bpb": float(np.mean([r["residual_memory_bpb"] for r in rows])),
-            "sign_destroyed_control_bpb": float(np.mean([r["sign_destroyed_control_bpb"] for r in rows])),
-            "mismatched_context_control_bpb": float(np.mean([r["mismatched_context_control_bpb"] for r in rows])),
-            "delta_bpb": float(np.mean([r["residual_memory_bpb"] - r["incumbent_bpb"] for r in rows])),
+            "static_residual_bpb": float(np.mean([r["residual_memory_bpb"] for r in rows])),
+            "temporal_residual_bpb": float(np.mean([r["temporal_bpb"] for r in temporal_rows])),
+            "temporal_sign_destroyed_control_bpb": float(np.mean([r["sign_destroyed_control_bpb"] for r in temporal_rows])),
+            "temporal_mismatched_context_control_bpb": float(np.mean([r["mismatched_context_control_bpb"] for r in temporal_rows])),
+            "static_delta_bpb": float(np.mean([r["residual_memory_bpb"] - r["incumbent_bpb"] for r in rows])),
+            "temporal_delta_bpb": float(np.mean([r["temporal_bpb"] - r["incumbent_bpb"] for r in temporal_rows])),
+            "temporal_vs_static_delta_bpb": float(np.mean([
+                temporal_results[f"{panel}__{j}"]["temporal_bpb"] -
+                results[f"{panel}__{j}"]["residual_memory_bpb"]
+                for j in (0, 1) if f"{panel}__{j}" in results
+            ])),
         }
     promotion_gate = bool(
         "wiki_valid_clean" in panel_means
-        and panel_means["wiki_valid_clean"]["residual_memory_bpb"] < 1.10
-        and all(v["delta_bpb"] <= 0.0 for v in panel_means.values())
-        and all(v["residual_memory_bpb"] < min(
-            v["sign_destroyed_control_bpb"], v["mismatched_context_control_bpb"]
+        and panel_means["wiki_valid_clean"]["temporal_residual_bpb"] < 1.10
+        and all(v["temporal_delta_bpb"] <= 0.0 for v in panel_means.values())
+        and all(v["temporal_vs_static_delta_bpb"] < 0.0 for v in panel_means.values())
+        and all(v["temporal_residual_bpb"] < min(
+            v["temporal_sign_destroyed_control_bpb"],
+            v["temporal_mismatched_context_control_bpb"],
         ) for v in panel_means.values())
     )
 
     report = {
-        "status": "HELD_OUT_RESIDUAL_MEMORY_EVALUATION",
+        "status": "MATCHED_STATIC_VS_TEMPORAL_RESIDUAL_EVALUATION",
         "promotion_gate": promotion_gate,
         "panel_means": panel_means,
         "device": args.device,
@@ -168,9 +229,14 @@ def main() -> int:
         "m2_sha256": sha256(args.m2_data),
         "memory_records": memory["records"],
         "memory_unique_states": int(len(memory["keys"])),
-        "selected_fusion": best,
-        "calibration_grid": calibration,
-        "segments": results,
+        "selected_static_fusion": best,
+        "selected_temporal_fusion": best_temporal,
+        "static_calibration_grid": calibration,
+        "temporal_calibration_grid": temporal_calibration,
+        "static_segments": results,
+        "temporal_segments": temporal_results,
+        "temporal_memory_unique_states": int(len(temporal_memory["keys"])),
+        "temporal_memory_records": temporal_memory["records"],
         "git_head": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
                                    text=True, check=False).stdout.strip() or None,
         "provenance_warning": (
@@ -180,8 +246,10 @@ def main() -> int:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps({"selected_fusion": best, "promotion_gate": promotion_gate,
-                      "panel_means": panel_means, "segments": results,
+    print(json.dumps({"selected_static_fusion": best,
+                      "selected_temporal_fusion": best_temporal,
+                      "promotion_gate": promotion_gate,
+                      "panel_means": panel_means,
                       "out": str(args.out)}, indent=2), flush=True)
     return 0
 
