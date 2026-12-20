@@ -21,7 +21,7 @@ def main():
     _,exact_means,exact_error,exact_controls=evaluate_exact_stage(segments,logits,masks,[11,23,37,53])
     if exact_error>1e-4 or not exact_controls:
         report={"status":"EXACT_REFERENCE_GATE_FAILED","max_abs_error":exact_error,"controls_pass":exact_controls}
-        args.out.parent.mkdir(parents=True,exist_ok=True); args.out.write_text(json.dumps(report,indent=2)+"\\n")
+        args.out.parent.mkdir(parents=True,exist_ok=True); args.out.write_text(json.dumps(report,indent=2)+"\n")
         print(json.dumps(report,indent=2),flush=True); return 1
     results={}
     names=CAL_PREFIXES+[f"{p}__{j}" for p in PANELS for j in (0,1)]
@@ -37,7 +37,7 @@ def main():
       "panels":list(PANELS),"widths":list(WIDTHS),"results":results,
       "elapsed_seconds":time.time()-started,
       "warning":"Coalition outcomes are descriptive hindsight diagnostics, not predictive evidence. Any learned predictor requires train-only fitting and untouched temporal evaluation."}
-    args.out.parent.mkdir(parents=True,exist_ok=True); args.out.write_text(json.dumps(report,indent=2)+"\\n")
+    args.out.parent.mkdir(parents=True,exist_ok=True); args.out.write_text(json.dumps(report,indent=2)+"\n")
     compact={"status":report["status"],"exact_reference_gate":True,"max_abs_error":exact_error,
              "elapsed_seconds":report["elapsed_seconds"],"out":str(args.out),"summary":{}}
     for name,r in results.items():
