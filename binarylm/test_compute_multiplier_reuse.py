@@ -1,10 +1,22 @@
 from __future__ import annotations
 
+import sys
 import types
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
+
+# Ensure pytest resolves the repository's top-level namespace package instead
+# of the nested legacy binarylm/binarylm package.
+_root = str(Path(__file__).resolve().parent)
+_pkg = sys.modules.get("binarylm")
+if _pkg is None or not hasattr(_pkg, "__path__") or _root not in list(_pkg.__path__):
+    _pkg = types.ModuleType("binarylm")
+    _pkg.__path__ = [_root]
+    _pkg.__package__ = "binarylm"
+    sys.modules["binarylm"] = _pkg
 
 from binarylm.compute_multiplier_reuse import (
     ComputeMultiplierEngine,
