@@ -25,4 +25,5 @@ jobs:
       - run: python scripts/benchmark_native_gru_threads.py --thread-counts 1,2,4 --length 2047 --warmup 2 --repeats 5
       - run: python scripts/benchmark_gru_stream_concurrency.py --workers 1,2,4 --intra-threads 1,2 --length 2047 --warmup 2 --repeats 5
       # Full 50M architecture inference with shared frozen modules and independent segments.
+      # Import path is resolved inside the benchmark; keep this gate on every PR update.
       - run: python scripts/benchmark_engine_stream_concurrency.py --workers 1,2,4 --length 2048 --warmup 1 --repeats 3
