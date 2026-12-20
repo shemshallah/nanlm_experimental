@@ -251,6 +251,12 @@ def main():
     records = []
     while time.monotonic() - t0 < a.seconds:
         experts.train()
+        # The frozen wiki experts are evaluated in train mode so cuDNN allows
+        # backward through their GRU to the field hidden states.  They contain
+        # no dropout/batch-norm and require_grad is False, so this is identical
+        # to eval mode for their forward function.
+        wiki_shared.train()
+        wiki_delta.train()
         x_np = sample_train_batch(raw, rng, a.batch, a.seq, train_end)
         x = torch.from_numpy(x_np.astype(np.int64)).to(device)
         xin = x[:, :-1]
