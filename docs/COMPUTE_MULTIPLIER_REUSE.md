@@ -146,3 +146,64 @@ Cold/warm definitions:
    early computation allocation with a bounded output guarantee.
 4. Compression: quantized/block-cached GRU weights and hidden-state state
    precision with explicit error bounds.
+
+## Architectural roadmap for the compute-multiplier stack
+
+The audit rules out exact hidden-state deduplication as a primary lever
+(0.92% cross-segment duplicates, zero within-segment duplicates) and shows
+that weight/state reuse across streams is the main throughput lever while
+prefix/traffic reuse is a secondary efficiency lever. The next architectures
+should therefore target the following multipliers:
+
+### 1. Representation reuse / weight-stationary multi-stream engine
+- Keep frozen GRU/head weight pages resident once and schedule many
+  independent streams against them; fork/COW already demonstrates the
+  primitive. On GPU this maps to persistent CUDA graphs + multi-stream
+  micro-batches with one resident weight copy.
+- Cache context-table rows by `(signature, hash_id)` globally across streams
+  (46% of context-table gathers repeat); cache the byte table (only 245 of
+  24,564 byte rows are unique). This targets memory traffic, not GRU FLOPs.
+- Fuse the two wiki-experts' input read and depthwise conv when a bounded
+  numerical difference is acceptable; keep exact mode by default.
+
+### 2. Multi-resolution / uncertainty-triggered computation
+- Stage 0: cheap context-hash + n-gram / table prior predicts most bytes.
+- Stage 1: run only selected layers (or only wiki expert tiers) when entropy
+  or disagreement exceeds a calibrated threshold; use the frozen model's
+  activations to score expected error reduction per FLOP.
+- Stage 2: full 3-layer base GRU + wiki experts for ambiguous positions.
+- Train a tiny calibration gate on `train_calib__0..3` only; enforce a
+  prespecified error budget and measure predictions/FLOP, not just average
+  speed. The audit's hidden-state statistics show no exact shortcut, so this
+  is inherently a bounded-approximation multiplier rather than an exact one.
+
+### 3. Predictive caching with exact causal invalidation
+- Cache recurrent state snapshots keyed by exact prefix hash and state
+  version; invalidate on any byte outside the cached prefix. The audit found
+  ~227 exactly shared hidden rows (0.92%, mostly clean/noise shared prefixes),
+  so exact state reuse helps only shared-prefix streams; useful for serving
+  repeated prompts/continuations, not general single-stream decode.
+- Cache compiled kernels/graphs and weight pages across requests (warm pool
+  already shows the win); never memoize target-dependent outputs across
+  different contexts.
+
+### 4. Information compression
+- Compress the fixed recurrent weights (block int8/NF4 with per-block scales,
+  or low-rank factorization of recurrent matrices) and measure bounded BPB
+  degradation per byte moved; use compressed weights only in the cheap tier.
+- Compress inter-layer activations and the 64x64 delta-rule memory state for
+  bandwidth-bound deployment (fp16/bf16 with explicit error monitor).
+- Keep exact float32 fast path for evaluation; pair every compressed path with
+  an exactness delta and a fallback for high-uncertainty tokens.
+
+### 5. Adaptive compute allocation
+- Allocate a per-token FLOP budget by expected reduction in Bernoulli
+  uncertainty: use cheap-tier logits to estimate margin, then spend full GRU
+  compute only where the expected loss reduction clears a cost-adjusted
+  threshold.
+- Calibrate budget vs BPB on train-only segments and report a Pareto frontier
+  (throughput × BPB) on the four canonical panels; never use panel labels to
+  tune thresholds.
+- Combine with the fork-parallel pool: low-uncertainty tokens stay in cheap
+  workers, high-uncertainty tokens are queued to full-compute workers, giving
+  an elastic throughput/quality knob without changing frozen parameters.
