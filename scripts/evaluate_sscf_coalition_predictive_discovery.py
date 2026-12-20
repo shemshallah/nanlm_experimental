@@ -30,7 +30,7 @@ def main():
             logits[name],masks[name],widths=WIDTHS,strength=.2,count_scale=64.,max_correction=.15)
         results[name]=coalition_discovery(built,window_events=args.window_events)
     report={"status":"COALITION_PREDICTIVE_DISCOVERY_COMPLETE",
-      "format":"nan-coalition-predictive-discovery-campaign-v1",
+      "format":"nan-coalition-predictive-discovery-campaign-v2",
       "exact_reference_gate":True,"exact_recovery_max_abs_error":exact_error,
       "exact_controls_pass":exact_controls,"logits_source":source,"device":device,
       "gpu_name":gpu,"load_seconds":load_s,"calibration_prefixes":CAL_PREFIXES,
@@ -45,7 +45,7 @@ def main():
           "singleton_sum":r["full_coalition_additive_singleton_gain_bpb"],
           "interaction":r["full_coalition_nonadditive_interaction_bpb"],
           "pair_interactions":r["pair_interaction_gain_bpb_on_masked"],
-          "synergy_ac1":r["full_synergy_lag1_autocorrelation"]}
+          "synergy_ac1":r["full_synergy_lag1_autocorrelation"],\n          "shuffle_null":r["full_synergy_shuffle_null"],\n          "window_summary":r["window_summary"],\n          "mobius":r["mobius_interaction_gain_bpb_on_masked"]}
     print(json.dumps(compact,indent=2),flush=True); return 0
 
 if __name__=="__main__": raise SystemExit(main())
