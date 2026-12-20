@@ -6,6 +6,7 @@ on:
       - "binarylm/test_gru_execution.py"
       - "scripts/benchmark_gru_execution.py"
       - "scripts/benchmark_native_gru_threads.py"
+      - "scripts/benchmark_gru_stream_concurrency.py"
       - ".github/workflows/gru-execution-preflight.yml"
   push:
     branches: ["research/gru-execution-engine"]
@@ -14,6 +15,7 @@ on:
       - "binarylm/test_gru_execution.py"
       - "scripts/benchmark_gru_execution.py"
       - "scripts/benchmark_native_gru_threads.py"
+      - "scripts/benchmark_gru_stream_concurrency.py"
       - ".github/workflows/gru-execution-preflight.yml"
 jobs:
   cpu-contract:
@@ -29,5 +31,7 @@ jobs:
       - run: python -m pytest -q binarylm/test_gru_execution.py
       # Candidate gate: keep as a documented negative control.
       - run: python scripts/benchmark_gru_execution.py --device cpu --threads 1 --length 2047 --warmup 2 --repeats 5
-      # Test whether native oneDNN GRU benefits from CPU thread parallelism.
+      # Single-stream native GRU thread scaling.
       - run: python scripts/benchmark_native_gru_threads.py --thread-counts 1,2,4 --length 2047 --warmup 2 --repeats 5
+      # Compare intra-op threads against independent-stream concurrency.
+      - run: python scripts/benchmark_gru_stream_concurrency.py --workers 1,2,4 --intra-threads 1,2 --length 2047 --warmup 2 --repeats 5
