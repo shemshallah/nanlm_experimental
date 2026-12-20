@@ -505,7 +505,7 @@ class SSCFUnifiedSystem:
         else:
             self.checkpoint_path = str(checkpoint)
             ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
-        if ck.get("format") != self.FORMAT:
+        if ck.get("format") != SSCFUnifiedSystem.FORMAT:
             raise ValueError(f"Unsupported checkpoint format: {ck.get('format')}")
         self.checkpoint_meta = ck.get("meta", {})
         self.config = ck["config"]
