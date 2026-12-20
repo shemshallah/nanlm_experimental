@@ -142,7 +142,12 @@ def main():
     print("START_HOLDOUT_BPB", round(holdout0, 5), flush=True)
 
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=0.01)
-    scaler = torch.amp.GradScaler("cuda", init_scale=16384.0) if device.type == "cuda" else None
+    scaler = None
+    if device.type == "cuda":
+        try:
+            scaler = torch.amp.GradScaler("cuda", init_scale=16384.0)
+        except TypeError:
+            scaler = torch.cuda.amp.GradScaler(init_scale=16384.0)
     rng = np.random.default_rng(a.seed)
     t0 = time.monotonic(); step = 0; skipped = 0; best_bpb = holdout0
     best_path = out_dir / "lattice_100m.best.pt"
