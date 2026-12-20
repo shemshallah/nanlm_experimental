@@ -45,7 +45,10 @@ def main():
           "singleton_sum":r["full_coalition_additive_singleton_gain_bpb"],
           "interaction":r["full_coalition_nonadditive_interaction_bpb"],
           "pair_interactions":r["pair_interaction_gain_bpb_on_masked"],
-          "synergy_ac1":r["full_synergy_lag1_autocorrelation"],\n          "shuffle_null":r["full_synergy_shuffle_null"],\n          "window_summary":r["window_summary"],\n          "mobius":r["mobius_interaction_gain_bpb_on_masked"]}
+          "synergy_ac1":r["full_synergy_lag1_autocorrelation"],
+          "shuffle_null":r["full_synergy_shuffle_null"],
+          "window_summary":r["window_summary"],
+          "mobius":r["mobius_interaction_gain_bpb_on_masked"]}
     print(json.dumps(compact,indent=2),flush=True); return 0
 
 if __name__=="__main__": raise SystemExit(main())
