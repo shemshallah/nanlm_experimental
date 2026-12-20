@@ -52,10 +52,12 @@ non-transformer byte model with three new representational layers:
    - carried matrix state across chunks;
    - residual output scale initialized conservatively.
 
-The default configuration has 8.8M parameters (scale width, depth and lexical
-tables upward for full training campaigns).  Output is the usual 256-way next
-byte distribution; canonical bit-level scoring applies the existing causal
-byte-to-conditional-bit conversion, which is unchanged.
+The default configuration is **101,784,456 parameters** (1024 hidden x 8 layers,
+16 delta-memory heads x 64, lexical tables 262144 x 112), making this a genuine
+100M-class trunk rather than the 50M-class canonical base.  Smaller configs are
+available for CPU contract tests and matched scaling controls.  Output is the
+usual 256-way next byte distribution; canonical bit-level scoring applies the
+existing causal byte-to-conditional-bit conversion, which is unchanged.
 
 ## Causal/streaming contract
 
@@ -87,10 +89,10 @@ byte-to-conditional-bit conversion, which is unchanged.
 
 ## Immediate next compute bet
 
-The most informative first GPU campaign is a matched small-scale training run
-(`hidden=384`, `layers=3`, lexical tables `65536`) on `wiki.train.raw` with a
-fixed train-only holdout, compared against a parameter-matched control lacking
-the lexical embeddings and against the frozen canonical base on the same
-train-only holdout.  Only a candidate that clears the train-only gate and then
-the four-panel gate proceeds to scaling.  This branch makes no claim that the
-candidate has reached or will reach sub-1.0 without that campaign.
+The most informative first GPU campaign is a matched 100M-class training run
+on `wiki.train.raw` (excluding the calibration span) with a fixed train-only
+holdout, compared against a parameter-matched ablation lacking the lexical
+embeddings and against the frozen canonical base on the same train-only
+holdout.  Only a candidate that clears the train-only gate and then the
+four-panel gate proceeds to checkpoint promotion.  This branch makes no claim
+that the candidate has reached or will reach sub-1.0 without that campaign.

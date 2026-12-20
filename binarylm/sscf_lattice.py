@@ -40,12 +40,12 @@ _HASH_MUL = 257
 class LatticeConfig:
     """Architecture hyperparameters for :class:`LexicalDeltaLattice`."""
 
-    hidden: int = 384
-    layers: int = 3
-    heads: int = 6
+    hidden: int = 1024
+    layers: int = 8
+    heads: int = 16
     head_dim: int = 64
-    lex_dim: int = 48
-    lex_table_size: int = 65536
+    lex_dim: int = 112
+    lex_table_size: int = 262144
     max_word_len: int = 32
     kernel: int = 5
     dilations: Tuple[int, ...] = (1, 2, 4, 8)
