@@ -16,6 +16,12 @@ def test_run_many_preserves_input_order():
     assert [int(x[0]) for x in outputs] == [6, 2, 8, 4]
 
 
+def test_run_many_accepts_streaming_iterables():
+    with SegmentWorkScheduler(FakeEngine(), workers=2) as scheduler:
+        outputs = scheduler.run_many((x for x in [[5], [2], [7]]))
+    assert [int(x[0]) for x in outputs] == [10, 4, 14]
+
+
 def test_empty_input_and_closed_scheduler():
     scheduler = SegmentWorkScheduler(FakeEngine(), workers=2)
     assert scheduler.run_many([]) == []
