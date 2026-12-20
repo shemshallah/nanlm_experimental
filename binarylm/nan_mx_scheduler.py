@@ -1,6 +1,7 @@
 """Bounded deterministic scheduler for independent frozen-model segments."""
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from collections.abc import Iterable, Sequence
 import statistics
 import time
@@ -24,14 +25,34 @@ class SegmentWorkScheduler:
     def run_many(self, segments: Iterable):
         if self._closed:
             raise RuntimeError("scheduler is closed")
-        items = list(segments)
-        futures = [self._pool.submit(self.engine.wiki_bit_logits_single, x)
-                   for x in items]
+        iterator = iter(segments)
+        pending = deque()
+        outputs = []
+        # Keep at most one task per worker in flight; do not materialize a
+        # potentially enormous corpus or enqueue one Future per segment.
+        for _ in range(self.workers):
+            try:
+                item = next(iterator)
+            except StopIteration:
+                break
+            pending.append(self._pool.submit(
+                self.engine.wiki_bit_logits_single, item
+            ))
         try:
-            return [f.result() for f in futures]
+            while pending:
+                future = pending.popleft()
+                outputs.append(future.result())
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    continue
+                pending.append(self._pool.submit(
+                    self.engine.wiki_bit_logits_single, item
+                ))
+            return outputs
         except BaseException:
-            for f in futures:
-                f.cancel()
+            for future in pending:
+                future.cancel()
             raise
 
     @staticmethod
