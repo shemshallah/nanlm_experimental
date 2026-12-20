@@ -37,8 +37,12 @@ def main():
     ap.add_argument("--repeats", type=int, default=3)
     a = ap.parse_args()
     workers = [int(x) for x in a.workers.split(",")]
-    if any(x < 1 for x in workers):
-        raise SystemExit("workers must be positive")
+    if not workers or any(x < 1 for x in workers) or len(set(workers)) != len(workers):
+        raise SystemExit("workers must be unique positive integers")
+    if a.length < 1 or a.warmup < 0 or a.repeats < 1:
+        raise SystemExit("length/repeats must be positive and warmup non-negative")
+    if 1 not in workers:
+        raise SystemExit("workers must include 1 to establish the serial baseline")
 
     torch.manual_seed(20261220)
     np.random.seed(20261220)
@@ -62,7 +66,7 @@ def main():
         return engine.wiki_bit_logits_single(segments[i])
 
     try:
-        # Warm the exact serial path and establish its outputs as the oracle.
+        # Warm the serial path and establish one exact oracle output per segment.
         serial = [run(i) for i in range(max(workers))]
         results = {}
         configs = workers[:]
@@ -77,6 +81,11 @@ def main():
                     elapsed = time.perf_counter() - t0
                 exact = all(np.array_equal(outputs[i], serial[i]) for i in range(w))
                 maxdiff = max(float(np.max(np.abs(outputs[i] - serial[i]))) for i in range(w))
+                if not exact:
+                    raise RuntimeError(
+                        f"concurrent output differs from serial oracle: "
+                        f"workers={w}, max_abs_logit_diff={maxdiff}"
+                    )
                 results.setdefault(w, []).append({
                     "seconds": elapsed,
                     "segments_per_second": w / elapsed,
@@ -103,6 +112,7 @@ def main():
             "torch_intra_threads": torch.get_num_threads(),
             "configurations_workers": report,
             "best_workers": max(report, key=lambda k: report[k]["segments_per_second"]),
+            "acceptance_exact_concurrency": True,
             "note": "full inference path, synthetic weights/data; validate on canonical checkpoint/data before promotion",
         }, indent=2), flush=True)
     finally:
