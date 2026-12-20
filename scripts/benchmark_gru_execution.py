@@ -1,9 +1,11 @@
 """Matched native-vs-preprojected GRU microbenchmark; no model/checkpoint writes."""
 from __future__ import annotations
-import argparse, json, statistics, time
+import argparse, json, statistics, time, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "binarylm"))
 import torch
 import torch.nn as nn
-from binarylm.gru_execution import preprojected_gru
+from gru_execution import preprojected_gru
 
 def main():
     ap = argparse.ArgumentParser()
