@@ -22,6 +22,8 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install torch pytest
+      # Match the project's established Colab/T4 runtime. Newest PyPI torch
+      # releases are not assumed to preserve the JIT API used by this probe.
+      - run: python -m pip install "torch==2.14.1" pytest
       - run: python -m pytest -q binarylm/test_gru_execution.py
       - run: python scripts/benchmark_gru_execution.py --device cpu --threads 1 --length 128 --warmup 1 --repeats 2
