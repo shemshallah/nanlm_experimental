@@ -726,8 +726,184 @@ def make_unified_checkpoint(base_ckpt, m3_warm_w, wiki_adapter_ckpt, out_path, i
     return ckpt
 
 
+
+class SSCFUnifiedLatticeSystem:
+    """Unified SSCF hybrid whose byte trunk is the 100M-class lattice.
+
+    The canonical :class:`SSCFUnifiedSystem` remains the 50M frozen-trunk
+    path.  This class is the updated unified architecture for the 100M model:
+    it keeps the same M3 feature contract (``X``/``rawn``/``zbase``) and
+    multi-timescale Bayesian router, while replacing the base+wiki-expert byte
+    logits with the causal :class:`LexicalDeltaLattice` trunk.  The lattice
+    output feeds the router as the fourth expert, so the same calibrated
+    feature/evidence stack and router operate on the new 100M trunk.
+    """
+
+    FORMAT = "sscf-unified-100m-v1"
+
+    def __init__(self, checkpoint, base_checkpoint=None, device="auto", verbose=False):
+        self.checkpoint_path = str(checkpoint)
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = torch.device(device)
+        ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        if not isinstance(ck, dict) or ck.get("format") != self.FORMAT:
+            raise ValueError(f"Unsupported checkpoint format: {ck.get('format') if isinstance(ck, dict) else type(ck)}")
+        self.checkpoint_meta = ck.get("meta", {})
+        self.config = ck["config"]
+        self.feature_spec = self.config.get("feature_spec", SSCFUnifiedSystem.DEFAULT_CONFIG["feature_spec"])
+        rcfg = self.config["router"]
+        self.sub_configs = tuple(tuple(float(v) for v in pair) for pair in rcfg["sub_configs"])
+        self.alpha_top = float(rcfg["alpha_top"]); self.gamma_top = float(rcfg["gamma_top"])
+        self.online_lr = float(rcfg.get("online_lr", 0.02))
+        self.wiki_prior = float(rcfg.get("wiki_prior", 0.5))
+        self.priors = [float(x) for x in rcfg.get("priors", [1, 0, 0, 0.5])]
+        w = ck.get("weights", {})
+        if "m3_warm_w" not in w or "lattice" not in w:
+            raise ValueError("unified 100m checkpoint must contain m3_warm_w and lattice weights")
+        self.m3_warm_w = np.asarray(w["m3_warm_w"].detach().cpu().numpy() if torch.is_tensor(w["m3_warm_w"]) else w["m3_warm_w"], dtype=np.float32)
+        from binarylm.sscf_lattice import LatticeConfig, LexicalDeltaLattice
+        lcfg = dict(self.config.get("lattice", {}))
+        if "dilations" in lcfg:
+            lcfg["dilations"] = tuple(int(x) for x in lcfg["dilations"])
+        self.lattice_config = LatticeConfig(**lcfg)
+        self.lattice = LexicalDeltaLattice(self.lattice_config).to(self.device)
+        state = {k: v for k, v in w["lattice"].items()}
+        self.lattice.load_state_dict(state, strict=True)
+        self.lattice.eval()
+        for p in self.lattice.parameters():
+            p.requires_grad_(False)
+        self._kernels = _get_kernels()
+        if verbose:
+            print(f"SSCFUnifiedLatticeSystem loaded on {self.device}; lattice_params={self.lattice.param_count()}; "
+                  f"kernels={self._kernels[0]}; total_params={self.param_count()}", flush=True)
+
+    def param_count(self):
+        return int(self.lattice.param_count() + self.m3_warm_w.size)
+
+    def mask_from_evidence(self, ex, rss):
+        ex = np.asarray(ex); rss = np.asarray(rss)
+        return np.ascontiguousarray((((ex >= 12) | (rss > 0.05))).astype(np.float32))
+
+    def _feature_matrix(self, X, rawn=None):
+        X = np.asarray(X, dtype=np.float32)
+        if rawn is not None:
+            rawn = np.asarray(rawn, dtype=np.float32)
+            X = np.concatenate([X, rawn], axis=1)
+        X = np.ascontiguousarray(X, dtype=np.float32)
+        if X.ndim != 2 or X.shape[1] != int(self.feature_spec["feature_dim"]):
+            raise ValueError(f"Expected feature matrix [T,{self.feature_spec['feature_dim']}], got {X.shape}")
+        return X
+
+    @torch.no_grad()
+    def wiki_bit_logits_from_segment(self, segment_bytes, clip=12.0, state=None):
+        seg = np.asarray(segment_bytes, dtype=np.uint8).reshape(-1)
+        T = len(seg)
+        out = np.zeros(T * 8, dtype=np.float32)
+        if T <= 1:
+            return out
+        x = torch.from_numpy(seg[:-1].astype(np.int64))[None].to(self.device)
+        byte_logits, _ = self.lattice(x, state)
+        probs = torch.softmax(byte_logits[0].float(), dim=-1).cpu().numpy()
+        for t in range(1, T):
+            out[t * 8:(t + 1) * 8] = byte_dist_to_bit_logits(probs[t - 1], int(seg[t]), clip=8.0)
+        return np.clip(out, -clip, clip)
+
+    def predict_bits(self, X, y, zbase, rawn=None, mask=None, ex=None, rss=None,
+                     wiki_bits=None, use_wiki_expert=True):
+        Xf = self._feature_matrix(X, rawn)
+        y = np.ascontiguousarray(np.asarray(y, dtype=np.float32))
+        zbase = np.ascontiguousarray(np.asarray(zbase, dtype=np.float32))
+        T = len(y)
+        if Xf.shape[0] != T or zbase.shape[0] != T:
+            raise ValueError("X/y/zbase length mismatch")
+        if mask is None:
+            mask = self.mask_from_evidence(ex, rss) if (ex is not None and rss is not None) else np.ones(T, dtype=np.float32)
+        mask = np.ascontiguousarray(np.asarray(mask, dtype=np.float32))
+        z_static = (zbase + Xf @ self.m3_warm_w).astype(np.float32)
+        z_online = online_mix_adapt(Xf, y, zbase, mask, self.m3_warm_w, lr=self.online_lr)
+        experts = [z_static, z_online, zbase]
+        priors = [1.0, 0.0, 0.0]
+        if use_wiki_expert:
+            if wiki_bits is None:
+                raise ValueError("use_wiki_expert=True requires wiki_bits (or call score_segment with segment_bytes)")
+            wb = np.ascontiguousarray(np.asarray(wiki_bits, dtype=np.float32))
+            if wb.shape != (T,):
+                raise ValueError("wiki_bits length mismatch")
+            experts.append(wb)
+            priors = [float(p) for p in self.config["router"].get("priors", self.priors)]
+        z = np.ascontiguousarray(np.stack(experts, 0), dtype=np.float32)
+        return bayes_multiscale_predict(z, y, sub_configs=self.sub_configs, alpha_top=self.alpha_top,
+                                        gamma_top=self.gamma_top, priors=np.asarray(priors, dtype=np.float32),
+                                        priors_top=None)
+
+    def score_segment(self, segment_bytes, X, y, zbase, rawn=None, ex=None, rss=None, use_wiki_expert=True):
+        wiki_bits = self.wiki_bit_logits_from_segment(segment_bytes) if use_wiki_expert else None
+        pred = self.predict_bits(X, y, zbase, rawn=rawn, ex=ex, rss=rss,
+                                 wiki_bits=wiki_bits, use_wiki_expert=use_wiki_expert)
+        return {"bit_logits": pred, "bpb": bpb(pred, np.asarray(y, dtype=np.float32))}
+
+    def score_m2_bundle(self, m2_path, segment_bytes=None, prefixes=None, use_wiki_expert=True):
+        Z = np.load(m2_path)
+        allp = [f"train_calib__{j}" for j in range(4)] + \
+               [f"{n}__{j}" for n in ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise") for j in (0, 1)]
+        if prefixes is None:
+            prefixes = [p for p in allp if (p + "__y") in Z]
+        out = {}
+        for pref in prefixes:
+            X = np.concatenate([Z[pref + "__X"], Z[pref + "__rawn"]], axis=1).astype(np.float32)
+            y = Z[pref + "__y"].astype(np.float32)
+            zb = Z[pref + "__zbase"].astype(np.float32)
+            ex = Z[pref + "__ex"] if (pref + "__ex") in Z else None
+            rss = Z[pref + "__rss"] if (pref + "__rss") in Z else None
+            mask = self.mask_from_evidence(ex, rss) if (ex is not None and rss is not None) else np.ones(len(y), dtype=np.float32)
+            if use_wiki_expert and segment_bytes is not None and pref in segment_bytes:
+                wiki_bits = self.wiki_bit_logits_from_segment(segment_bytes[pref])
+                pred = self.predict_bits(X[:, :132], y, zb, rawn=X[:, 132:], mask=mask,
+                                         wiki_bits=wiki_bits, use_wiki_expert=True)
+            else:
+                pred = self.predict_bits(X[:, :132], y, zb, rawn=X[:, 132:], mask=mask,
+                                         use_wiki_expert=False)
+            out[pref] = round(bpb(pred, y), 4)
+        return out
+
+
+def make_unified_lattice_checkpoint(lattice_state, lattice_config, m3_warm_w,
+                                    source_unified_checkpoint, out_path, metrics=None, meta=None):
+    """Save a 100M unified checkpoint reusing the canonical M3 router config."""
+    base_ck = torch.load(source_unified_checkpoint, map_location="cpu", weights_only=False)
+    if not isinstance(base_ck, dict) or "config" not in base_ck:
+        raise ValueError("source unified checkpoint missing config")
+    cfg = json.loads(json.dumps(base_ck["config"]))
+    cfg["name"] = "SSCF Unified 100M Lexical-Delta Lattice"
+    cfg["lattice"] = {k: (list(v) if isinstance(v, tuple) else v) for k, v in lattice_config.__dict__.items()}
+    cfg["base_model"] = {"class": "LexicalDeltaLattice", "params": int(sum(v.numel() for v in lattice_state.values()))}
+    weights = {
+        "m3_warm_w": torch.from_numpy(np.asarray(m3_warm_w, dtype=np.float32)),
+        "lattice": {k: v.detach().cpu().clone() for k, v in lattice_state.items()},
+    }
+    ckpt = {
+        "format": SSCFUnifiedLatticeSystem.FORMAT,
+        "config": cfg,
+        "weights": weights,
+        "meta": {
+            "created_unix": int(time.time()),
+            "source_unified_checkpoint": str(source_unified_checkpoint),
+            "metrics": metrics or {},
+            **(meta or {}),
+        },
+    }
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(ckpt, out_path)
+    return ckpt
+
+
 def _cmd_self_test(a):
-    sysm = SSCFUnifiedSystem(a.checkpoint, base_checkpoint=a.base_ckpt, device=a.device, verbose=True)
+    _probe = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
+    _cls = (SSCFUnifiedLatticeSystem if isinstance(_probe, dict) and
+            _probe.get("format") == SSCFUnifiedLatticeSystem.FORMAT else SSCFUnifiedSystem)
+    sysm = _cls(a.checkpoint, base_checkpoint=a.base_ckpt, device=a.device, verbose=True)
     segs = None
     if a.wiki_train and a.wiki_valid and a.dev_file:
         segs = build_standard_segments(a.wiki_train, a.wiki_valid, a.dev_file)

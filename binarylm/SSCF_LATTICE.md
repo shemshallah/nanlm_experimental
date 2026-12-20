@@ -96,3 +96,25 @@ embeddings and against the frozen canonical base on the same train-only
 holdout.  Only a candidate that clears the train-only gate and then the
 four-panel gate proceeds to checkpoint promotion.  This branch makes no claim
 that the candidate has reached or will reach sub-1.0 without that campaign.
+
+## Updated unified 100M integration
+
+`binarylm/sscf_unified.py` now exposes `SSCFUnifiedLatticeSystem`
+(`FORMAT = "sscf-unified-100m-v1"`) as the updated unified architecture:
+
+- keeps the canonical M3 feature contract (`X`, `rawn`, `zbase`, evidence
+  mask), multi-timescale Bayesian router configuration, and warm/online bit
+  experts unchanged;
+- replaces the byte-distribution evidence path with the causal
+  `LexicalDeltaLattice` trunk (102M-class) and its blockwise conditional-bit
+  conversion (`wiki_bit_logits_from_segment`);
+- inherits the same segment scoring and `score_m2_bundle` evaluation contract,
+  so a lattice checkpoint can be scored directly against canonical panels;
+- `make_unified_lattice_checkpoint(...)` builds a self-contained
+  `sscf-unified-100m-v1` checkpoint from lattice weights plus the canonical M3
+  warm vector; the original `SSCFUnifiedSystem` 50M class is unchanged.
+
+The CLI `self-test` auto-detects the checkpoint format and dispatches to the
+100M unified class when appropriate.  `binarylm/tests/test_sscf_unified_100m.py`
+covers checkpoint round-trip, parameter count, causal bit-logit conversion,
+`predict_bits`, and `score_segment`.
