@@ -7,7 +7,7 @@ class CoalitionDiscoveryTests(unittest.TestCase):
         P=np.asarray(P,dtype=float); bits=np.asarray(bits,dtype=float)
         return {"masked_P":P.tolist(),"masked_bits":bits.tolist(),
                 "masked_events":len(bits),"T":len(bits),
-                "expert_names":["incumbent","w4","w2","w1"]}
+                "expert_names":["incumbent"]+[f"w{i}" for i in range(1,P.shape[0])]}
     def test_empty_coalition_zero_gain(self):
         r=coalition_discovery(self.built([[.7,.3],[.8,.2]],[1,0]))
         self.assertAlmostEqual(r["coalition_gain_bpb_on_masked"]["0"],0.0)
