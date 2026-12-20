@@ -5,6 +5,7 @@ on:
       - "binarylm/gru_execution.py"
       - "binarylm/test_gru_execution.py"
       - "scripts/benchmark_gru_execution.py"
+      - "scripts/benchmark_native_gru_threads.py"
       - ".github/workflows/gru-execution-preflight.yml"
   push:
     branches: ["research/gru-execution-engine"]
@@ -12,6 +13,7 @@ on:
       - "binarylm/gru_execution.py"
       - "binarylm/test_gru_execution.py"
       - "scripts/benchmark_gru_execution.py"
+      - "scripts/benchmark_native_gru_threads.py"
       - ".github/workflows/gru-execution-preflight.yml"
 jobs:
   cpu-contract:
@@ -22,9 +24,10 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install --upgrade pip
-      # Match the project's established Colab/T4 runtime. Newest PyPI torch
-      # releases are not assumed to preserve the JIT API used by this probe.
+      # Match the project's established Colab/T4 runtime.
       - run: python -m pip install "torch==2.14.1" pytest
       - run: python -m pytest -q binarylm/test_gru_execution.py
-      # Production sequence length; CPU only. This decides whether GPU time is justified.
+      # Candidate gate: keep as a documented negative control.
       - run: python scripts/benchmark_gru_execution.py --device cpu --threads 1 --length 2047 --warmup 2 --repeats 5
+      # Test whether native oneDNN GRU benefits from CPU thread parallelism.
+      - run: python scripts/benchmark_native_gru_threads.py --thread-counts 1,2,4 --length 2047 --warmup 2 --repeats 5
