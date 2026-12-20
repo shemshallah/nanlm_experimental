@@ -171,6 +171,34 @@ def make_wiki_bits_from_combined(probs, seg_bytes, clip=12.0):
     return np.clip(out, -clip, clip)
 
 
+def probs_to_bit_logits_torch(probs, seg_bytes, clip=12.0):
+    """Fast vectorized equivalent of make_wiki_bits_from_combined."""
+    seg = np.asarray(seg_bytes, dtype=np.uint8).reshape(-1)
+    T = len(seg)
+    p = torch.as_tensor(probs, dtype=torch.float64)
+    L = p.shape[0]
+    out = torch.zeros(T * 8, dtype=torch.float32)
+    if L == 0:
+        return out.numpy()
+    c = torch.cat([torch.zeros((L, 1), dtype=torch.float64), p.cumsum(dim=-1)], dim=-1)
+    ys = torch.from_numpy(seg[1:].astype(np.int64))
+    rows = torch.arange(L)
+    bits = torch.empty((L, 8), dtype=torch.float32)
+    for b in range(8):
+        width = 1 << (8 - b)
+        prefix = ys >> (8 - b)
+        lo = prefix * width
+        mid = lo + (width >> 1)
+        hi = lo + width
+        m0 = c[rows, mid] - c[rows, lo]
+        m1 = c[rows, hi] - c[rows, mid]
+        p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9)
+        p1 = p1.clamp(1e-7, 1.0 - 1e-7)
+        bits[:, b] = torch.log(p1 / (1.0 - p1)).clamp(-8.0, 8.0).float()
+    out[8:] = bits.reshape(-1)
+    return out.clamp(-clip, clip).numpy()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", required=True)
@@ -186,6 +214,8 @@ def main():
     ap.add_argument("--limit-calib-segs", type=int, default=4)
     ap.add_argument("--eval-panels", action="store_true")
     ap.add_argument("--center-keys", action="store_true")
+    ap.add_argument("--build-batch", type=int, default=16)
+    ap.add_argument("--no-m3-selection", action="store_true")
     ap.add_argument("--wiki-valid", default="")
     ap.add_argument("--dev-file", default="")
     ap.add_argument("--m2-data", default="")
@@ -205,7 +235,7 @@ def main():
     print("LOADED", "device", device, "raw", len(raw), "holdout_start", holdout_start, flush=True)
     keys_t, targets, starts, mean_key = build_datastore(
         base, raw, a.chunks, a.chunk_bytes, train_end, device, seed=a.seed,
-        batch_chunks=4, use_amp=use_amp, center_keys=a.center_keys,
+        batch_chunks=a.build_batch, use_amp=use_amp, center_keys=a.center_keys,
     )
     print("DATASTORE_READY", tuple(keys_t.shape), "sec", round(time.monotonic() - t_all, 1), flush=True)
 
@@ -237,6 +267,60 @@ def main():
     base_calib_mean = float(np.mean(base_calib_vals))
     print("CALIB_BASE", [round(v, 5) for v in base_calib_vals], "mean", round(base_calib_mean, 5), flush=True)
 
+    # Optional M3-aware fusion selection using cached train-calib feature bundle.
+    m3_ctx = None
+    if (not a.no_m3_selection) and a.m2_data:
+        try:
+            bundle_cal = np.load(a.m2_data, allow_pickle=False)
+            W = np.asarray(uck["weights"]["m3_warm_w"], dtype=np.float32)
+            rcfg = uck["config"]["router"]
+            sub_configs = tuple(tuple(float(v) for v in pair) for pair in rcfg["sub_configs"])
+            alpha_top = float(rcfg["alpha_top"]); gamma_top = float(rcfg["gamma_top"])
+            online_lr = float(rcfg.get("online_lr", 0.02))
+            priors4 = np.asarray([float(x) for x in rcfg.get("priors", [1, 0, 0, 0.5])], dtype=np.float32)
+            per_pref = {}
+            for j in range(min(a.limit_calib_segs, len(CAL_SEGS))):
+                pref = f"train_calib__{j}"
+                if pref + "__X" not in bundle_cal:
+                    per_pref[j] = None
+                    continue
+                X = np.concatenate([bundle_cal[pref + "__X"], bundle_cal[pref + "__rawn"]], 1).astype(np.float32)
+                y = np.asarray(bundle_cal[pref + "__y"], dtype=np.float32)
+                zb = np.asarray(bundle_cal[pref + "__zbase"], dtype=np.float32)
+                ex = bundle_cal[pref + "__ex"] if pref + "__ex" in bundle_cal else None
+                rss = bundle_cal[pref + "__rss"] if pref + "__rss" in bundle_cal else None
+                mask = ((((ex >= 12) | (rss > 0.05)).astype(np.float32))
+                        if (ex is not None and rss is not None) else np.ones(len(y), dtype=np.float32))
+                st = (zb + X @ W).astype(np.float32)
+                onl = online_mix_adapt(X, y, zb, np.ascontiguousarray(mask), W, lr=online_lr)
+                per_pref[j] = {"st": st, "onl": onl, "zb": zb, "y": y, "pref": pref}
+            if all(v is not None for v in per_pref.values()):
+                m3_ctx = {"per_pref": per_pref, "sub_configs": sub_configs,
+                          "alpha_top": alpha_top, "gamma_top": gamma_top, "priors": priors4}
+                print("M3_CALIB_READY", len(per_pref), flush=True)
+        except Exception as exc:
+            print("M3_CALIB_DISABLED", repr(exc), flush=True)
+            m3_ctx = None
+
+    def eval_m3_calib(calib_cache, mem_dists, mode, strength):
+        vals = []
+        for idx, ((name, seg, bp, bl, sims, tgts), pm) in enumerate(zip(calib_cache, mem_dists)):
+            m3 = m3_ctx["per_pref"].get(idx)
+            if m3 is None:
+                return None
+            p = bp if strength == 0.0 else combine_distributions(bp, pm, mode=mode, strength=strength)
+            wb = probs_to_bit_logits_torch(p, seg)
+            z = np.ascontiguousarray(np.stack([m3["st"], m3["onl"], m3["zb"], wb], 0), dtype=np.float32)
+            pred = bayes_multiscale_predict(z, m3["y"], sub_configs=m3_ctx["sub_configs"],
+                                            alpha_top=m3_ctx["alpha_top"], gamma_top=m3_ctx["gamma_top"],
+                                            priors=m3_ctx["priors"])
+            vals.append(float(bpb(pred, m3["y"])))
+        return float(np.mean(vals)) if vals else None
+
+    calib_raw_results = {}
+    calib_m3_results = {}
+    best_raw_key = None; best_raw_cfg = None; best_raw_val = 1e9
+    best_m3_key = None; best_m3_cfg = None; best_m3_val = 1e9
     for temp in grid_temps:
         for k in grid_ks:
             mem_dists = []
@@ -254,44 +338,45 @@ def main():
                             p = combine_distributions(bp, pm, mode=mode, strength=strength)
                         vals.append(segment_bpb_from_probs(p, y, len(seg)))
                     mean_v = float(np.mean(vals))
-                    key = f"temp={temp},k={k},mode={mode},strength={strength}"
-                    calib_results[key] = {"mean_bpb": mean_v, "segments": vals}
-                    if mean_v < best_val:
-                        best_val = mean_v
-                        best_key = (temp, k, mode, strength)
-    print("SELECTED", best_key, "calib_bpb", round(best_val, 6),
-          "delta_vs_base", round(best_val - base_calib_mean, 6), flush=True)
+                    cfg = (temp, k, mode, strength)
+                    calib_raw_results[cfg] = {"mean_bpb": mean_v, "segments": vals}
+                    if mean_v < best_raw_val:
+                        best_raw_val = mean_v; best_raw_key = cfg; best_raw_cfg = cfg
+                    if m3_ctx is not None:
+                        m3_v = eval_m3_calib(calib_cache, mem_dists, mode, strength)
+                        if m3_v is not None:
+                            calib_m3_results[cfg] = m3_v
+                            if m3_v < best_m3_val:
+                                best_m3_val = m3_v; best_m3_key = cfg; best_m3_cfg = cfg
+    print("SELECTED_RAW_CALIB", best_raw_key, "raw_calib_bpb", round(best_raw_val, 6),
+          "delta", round(best_raw_val - base_calib_mean, 6), flush=True)
+    if best_m3_cfg is not None:
+        print("SELECTED_M3_CALIB", best_m3_cfg, "m3_calib_bpb", round(best_m3_val, 6), flush=True)
 
-    def summarize_on(tag, items):
-        t0 = time.monotonic()
-        base_vals = []
-        comb_vals = []
-        knn_vals = []
-        diag = []
-        temp, k, mode, strength = best_key
+    def eval_items(items, cfg, tag):
+        temp, k, mode, strength = cfg
+        base_vals = []; comb_vals = []; knn_vals = []; diag = []
         for name, seg, bp, bl, sims, tgts in items:
             y = torch.from_numpy(seg[1:].astype(np.int64))
             bb = segment_bpb_from_probs(bp, y, len(seg))
             pm = aggregate_topk_distribution(sims, tgts, temp, k)
-            pb_comb = combine_distributions(bp, pm, mode=mode, strength=strength)
-            cb = segment_bpb_from_probs(pb_comb, y, len(seg))
+            pcomb = combine_distributions(bp, pm, mode=mode, strength=strength)
+            cb = segment_bpb_from_probs(pcomb, y, len(seg))
             kb = segment_bpb_from_probs(pm, y, len(seg))
             base_vals.append(bb); comb_vals.append(cb); knn_vals.append(kb)
             diag.append({"name": name, "base": bb, "combined": cb, "knn_only": kb,
                          "mean_top1_sim": float(sims[:, 0].mean()),
                          "mean_top8_sim": float(sims[:, :min(8, sims.shape[1])].mean())})
-            print(tag, name, "base", round(bb, 5), "comb", round(cb, 5),
-                  "knn", round(kb, 5), "top1sim", round(diag[-1]["mean_top1_sim"], 4), flush=True)
-        out = {"base_mean": float(np.mean(base_vals)),
-               "combined_mean": float(np.mean(comb_vals)),
-               "knn_mean": float(np.mean(knn_vals)),
-               "delta": float(np.mean(comb_vals) - np.mean(base_vals)),
-               "segments": diag,
-               "seconds": round(time.monotonic() - t0, 1)}
-        print(tag + "_SUMMARY", json.dumps({k: v for k, v in out.items() if k != "segments"}), flush=True)
-        return out
+        return {"config": cfg, "base_mean": float(np.mean(base_vals)),
+                "combined_mean": float(np.mean(comb_vals)), "knn_mean": float(np.mean(knn_vals)),
+                "delta": float(np.mean(comb_vals) - np.mean(base_vals)),
+                "segments": diag}
 
-    calib_summary = summarize_on("CALIB", calib_cache)
+    # Evaluate calibration summary for selected raw config (print/report only).
+    calib_summary = eval_items(calib_cache, best_raw_cfg, "CALIB")
+    print("CALIB_SELECTED", best_raw_cfg, json.dumps({k: v for k, v in calib_summary.items() if k != "segments"}), flush=True)
+
+    # Query holdout once.
     holdout_cache = []
     for j, (off, seg) in enumerate(holdout_segs_info):
         bp, bl, sims, tgts = query_segment(
@@ -299,7 +384,26 @@ def main():
             topk=a.topk, query_batch=a.query_batch, use_amp=use_amp, mean_key=mean_key,
         )
         holdout_cache.append((f"holdout__{j}", seg, bp, bl, sims, tgts))
-    holdout_summary = summarize_on("HOLDOUT", holdout_cache)
+
+    # Choose between raw-calib-selected and m3-calib-selected using train-only holdout.
+    candidates = [("raw_calib", best_raw_cfg)]
+    if best_m3_cfg is not None and best_m3_cfg != best_raw_cfg:
+        candidates.append(("m3_calib", best_m3_cfg))
+    holdout_summaries = {}
+    for src, cfg in candidates:
+        hs = eval_items(holdout_cache, cfg, f"HOLDOUT_{src}")
+        holdout_summaries[src] = hs
+        print("HOLDOUT_SUMMARY_" + src, json.dumps({k: v for k, v in hs.items() if k != "segments"}), flush=True)
+        for segrow in hs["segments"]:
+            print("HOLDOUT_" + src, segrow["name"], "base", round(segrow["base"], 5),
+                  "comb", round(segrow["combined"], 5), "knn", round(segrow["knn_only"], 5),
+                  "top1sim", round(segrow["mean_top1_sim"], 4), flush=True)
+    selected_source, selected_cfg = min(candidates, key=lambda item: holdout_summaries[item[0]]["combined_mean"])
+    holdout_summary = holdout_summaries[selected_source]
+    best_key = selected_cfg
+    print("SELECTED_FINAL", selected_source, selected_cfg,
+          "holdout_combined", round(holdout_summary["combined_mean"], 6),
+          "delta", round(holdout_summary["delta"], 6), flush=True)
 
     report = {
         "status": "KNN_MEMORY_DONE",
@@ -308,12 +412,16 @@ def main():
         "datastore_chunks": int(a.chunks),
         "base_checkpoint_sha256": sha256_file(a.base_ckpt),
         "source_unified_sha256": sha256_file(a.source_unified),
+        "selected_source": selected_source,
         "selected": {"temperature": best_key[0], "k": best_key[1],
                      "mode": best_key[2], "strength": best_key[3]},
         "calib_base_mean": base_calib_mean,
-        "calib_selected_mean": best_val,
-        "calib_delta_vs_base": best_val - base_calib_mean,
+        "raw_calib_selected": best_raw_key,
+        "raw_calib_bpb": best_raw_val,
+        "m3_calib_selected": best_m3_cfg,
+        "m3_calib_bpb": best_m3_val if best_m3_cfg is not None else None,
         "calib_summary": calib_summary,
+        "holdout_summaries": holdout_summaries,
         "holdout_summary": holdout_summary,
         "elapsed_seconds": time.monotonic() - t_all,
     }
@@ -348,7 +456,7 @@ def main():
                     )
                     pm = aggregate_topk_distribution(sims, tgts, temp, k)
                     pcomb = combine_distributions(bp, pm, mode=mode, strength=strength)
-                    wb = make_wiki_bits_from_combined(pcomb.numpy(), seg)
+                    wb = probs_to_bit_logits_torch(pcomb, seg)
                     X = np.concatenate([bundle[pref + "__X"], bundle[pref + "__rawn"]], 1).astype(np.float32)
                     y = np.asarray(bundle[pref + "__y"], dtype=np.float32)
                     zb = np.asarray(bundle[pref + "__zbase"], dtype=np.float32)
