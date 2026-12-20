@@ -16,11 +16,25 @@ class CoalitionDiscoveryTests(unittest.TestCase):
         r=coalition_discovery(self.built(rng.uniform(.1,.9,(4,100)),rng.integers(0,2,100)))
         self.assertAlmostEqual(sum(r["shapley_gain_bpb_on_masked"].values()),
                                r["full_coalition_gain_bpb_on_masked"],places=10)
-    def test_window_partition(self):
+    def test_mobius_reconstructs_full_coalition(self):
+        rng=np.random.default_rng(17)
+        r=coalition_discovery(self.built(rng.uniform(.1,.9,(4,127)),rng.integers(0,2,127)))
+        terms=r["mobius_interaction_gain_bpb_on_masked"]
+        self.assertAlmostEqual(sum(terms.values()),r["full_coalition_gain_bpb_on_masked"],places=10)
+        self.assertIn("7",terms)  # genuine three-way interaction
+    def test_window_partition_and_summary(self):
         r=coalition_discovery(self.built(np.full((3,9),.6),np.ones(9)),window_events=4)
         self.assertEqual([x["events"] for x in r["window_results"]],[4,4,1])
+        self.assertEqual(r["window_summary"]["count"],3)
+    def test_shuffle_null_reproducible(self):
+        rng=np.random.default_rng(23)
+        b=self.built(rng.uniform(.1,.9,(4,200)),rng.integers(0,2,200))
+        a=coalition_discovery(b,shuffle_replicates=32,shuffle_seed=4)
+        c=coalition_discovery(b,shuffle_replicates=32,shuffle_seed=4)
+        self.assertEqual(a["full_synergy_shuffle_null"],c["full_synergy_shuffle_null"])
     def test_empty_stream(self):
         r=coalition_discovery(self.built(np.empty((4,0)),np.empty(0)))
         self.assertEqual(r["masked_events"],0)
+        self.assertEqual(r["window_summary"]["count"],0)
 
 if __name__=="__main__": unittest.main()
