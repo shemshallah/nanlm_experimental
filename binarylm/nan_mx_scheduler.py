@@ -1,7 +1,6 @@
 """Bounded deterministic scheduler for independent frozen-model segments."""
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor
-from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from collections.abc import Iterable, Sequence
 import statistics
 import time
@@ -26,29 +25,40 @@ class SegmentWorkScheduler:
         if self._closed:
             raise RuntimeError("scheduler is closed")
         iterator = iter(segments)
-        pending = deque()
+        pending = {}
+        completed = {}
         outputs = []
-        # Keep at most one task per worker in flight; do not materialize a
-        # potentially enormous corpus or enqueue one Future per segment.
-        for _ in range(self.workers):
+        submitted = 0
+        next_output = 0
+
+        def submit_one():
+            nonlocal submitted
             try:
                 item = next(iterator)
             except StopIteration:
-                break
-            pending.append(self._pool.submit(
+                return False
+            future = self._pool.submit(
                 self.engine.wiki_bit_logits_single, item
-            ))
+            )
+            pending[future] = submitted
+            submitted += 1
+            return True
+
+        # Bound in-flight work to worker count, but replenish as soon as any
+        # task completes so one slow segment cannot leave other workers idle.
+        for _ in range(self.workers):
+            if not submit_one():
+                break
         try:
             while pending:
-                future = pending.popleft()
-                outputs.append(future.result())
-                try:
-                    item = next(iterator)
-                except StopIteration:
-                    continue
-                pending.append(self._pool.submit(
-                    self.engine.wiki_bit_logits_single, item
-                ))
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index = pending.pop(future)
+                    completed[index] = future.result()
+                    submit_one()
+                while next_output in completed:
+                    outputs.append(completed.pop(next_output))
+                    next_output += 1
             return outputs
         except BaseException:
             for future in pending:
