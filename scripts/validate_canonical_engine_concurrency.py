@@ -1,0 +1,366 @@
+"""Canonical-checkpoint validation of concurrent full-engine inference.
+
+Fails closed on any bitwise mismatch between serial and concurrent outputs.
+Tests both thread-pool concurrency (the original synthetic gate transport) and
+fork-process concurrency (copy-on-write shared frozen pages), verifies exact
+canonical bit logits, all four BPB panels, and before/after checkpoint
+fingerprints.  Read-only: no weights or source files are modified.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import multiprocessing as mp
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from binarylm.sscf_unified import SSCFUnifiedSystem, build_standard_segments
+from binarylm.compute_multiplier_reuse import ComputeMultiplierEngine
+
+PANELS = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
+NAMES = ([f"train_calib__{i}" for i in range(4)]
+         + [f"{p}__{j}" for p in PANELS for j in (0, 1)])
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def fingerprint(path: Path):
+    p = Path(path)
+    return {"path": str(p), "size": int(p.stat().st_size),
+            "mtime_ns": int(p.stat().st_mtime_ns), "sha256": sha256_file(p)}
+
+
+def robust_max_abs(a: np.ndarray, b: np.ndarray):
+    d = np.abs(np.asarray(a, np.float64) - np.asarray(b, np.float64))
+    finite = d[np.isfinite(d)]
+    return {
+        "equal": bool(np.array_equal(a, b)),
+        "nan_or_inf_count": int(np.size(d) - finite.size),
+        "max_abs_finite_difference": float(finite.max()) if finite.size else None,
+    }
+
+
+def score_segment(system, name, raw, bits, bundle):
+    X = np.asarray(bundle[name + "__X"], dtype=np.float32)
+    y = np.asarray(bundle[name + "__y"], dtype=np.float32)
+    rawn = np.asarray(bundle[name + "__rawn"], dtype=np.float32)
+    zb = np.asarray(bundle[name + "__zbase"], dtype=np.float32)
+    ex = np.asarray(bundle[name + "__ex"], dtype=np.float32) if name + "__ex" in bundle else None
+    rss = np.asarray(bundle[name + "__rss"], dtype=np.float32) if name + "__rss" in bundle else None
+    mask = (system.mask_from_evidence(ex, rss) if ex is not None and rss is not None
+            else np.ones(len(y), dtype=np.float32))
+    z = system.predict_bits(X, y, zb, rawn=rawn, mask=mask,
+                            wiki_bits=bits, use_wiki_expert=True)
+    p = 1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0)))
+    bpb = float(-np.mean(np.log2(np.maximum(p, 1e-9)) * y
+                         + np.log2(np.maximum(1.0 - p, 1e-9)) * (1.0 - y)) * 8.0)
+    return np.asarray(z, dtype=np.float32), bpb
+
+
+def panel_means(bpbs):
+    return {
+        p: float(np.mean([bpbs[f"{p}__{j}"] for j in (0, 1)]))
+        for p in PANELS
+    }
+
+
+_WORK_SYSTEM = None
+_WORK_ENGINE = None
+_WORK_RAWS = None
+
+
+def _proc_init():
+    global _WORK_ENGINE
+    torch.set_num_threads(1)
+    _WORK_ENGINE = ComputeMultiplierEngine(_WORK_SYSTEM)
+
+
+def _proc_run(i):
+    return _WORK_ENGINE.wiki_bit_logits_single(_WORK_RAWS[i])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--m2-data", type=Path, required=True)
+    ap.add_argument("--wiki-train", type=Path, required=True)
+    ap.add_argument("--wiki-valid", type=Path, required=True)
+    ap.add_argument("--dev-file", type=Path, required=True)
+    ap.add_argument("--base-checkpoint", type=Path, required=True)
+    ap.add_argument("--sscf-checkpoint", type=Path, required=True)
+    ap.add_argument("--sscf-source", type=Path, default=None)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--workers", default="4")
+    args = ap.parse_args()
+    sscf_source = (args.sscf_source or
+                   Path(__file__).resolve().parents[1] / "binarylm" / "sscf_unified.py")
+    for p in (args.m2_data, args.wiki_train, args.wiki_valid, args.dev_file,
+              args.base_checkpoint, args.sscf_checkpoint, sscf_source):
+        if not Path(p).is_file():
+            raise SystemExit(f"missing input: {p}")
+    workers = [int(x) for x in args.workers.split(",")]
+    if not workers or any(w < 1 for w in workers):
+        raise SystemExit("workers must be positive integers")
+
+    started = time.time()
+    fingerprint_paths = {
+        "sscf_checkpoint": args.sscf_checkpoint,
+        "sscf_source": sscf_source,
+        "base_checkpoint": args.base_checkpoint,
+    }
+    before = {k: fingerprint(v) for k, v in fingerprint_paths.items()}
+
+    load_t0 = time.time()
+    system = SSCFUnifiedSystem(
+        args.sscf_checkpoint, base_checkpoint=args.base_checkpoint,
+        device="cpu", verbose=False,
+    )
+    load_seconds = time.time() - load_t0
+    segments = build_standard_segments(args.wiki_train, args.wiki_valid, args.dev_file)
+    raws = [np.asarray(segments[n], dtype=np.uint8).reshape(-1) for n in NAMES]
+    bundle = np.load(args.m2_data, allow_pickle=False)
+    total_bits = sum(len(r) * 8 for r in raws)
+    torch.set_num_threads(1)
+
+    # Authoritative unchanged canonical implementation.
+    base_t0 = time.time()
+    baseline_bits = {}
+    for n, raw in zip(NAMES, raws):
+        baseline_bits[n] = np.asarray(system.wiki_bit_logits_from_segment(raw), dtype=np.float32)
+    baseline_seconds = time.time() - base_t0
+    baseline_bpbs = {}
+    baseline_preds = {}
+    for n, raw in zip(NAMES, raws):
+        z, bpb = score_segment(system, n, raw, baseline_bits[n], bundle)
+        baseline_preds[n] = z
+        baseline_bpbs[n] = bpb
+    baseline_panels = panel_means(baseline_bpbs)
+
+    # Serial reuse-engine oracle.
+    engine = ComputeMultiplierEngine(system)
+    serial_t0 = time.time()
+    serial_bits = {}
+    for n, raw in zip(NAMES, raws):
+        serial_bits[n] = np.asarray(engine.wiki_bit_logits_single(raw), dtype=np.float32)
+    serial_seconds = time.time() - serial_t0
+    serial_bpbs = {}
+    serial_preds = {}
+    for n, raw in zip(NAMES, raws):
+        z, bpb = score_segment(system, n, raw, serial_bits[n], bundle)
+        serial_preds[n] = z
+        serial_bpbs[n] = bpb
+    serial_panels = panel_means(serial_bpbs)
+    serial_vs_baseline = {
+        n: robust_max_abs(serial_bits[n], baseline_bits[n]) for n in NAMES
+    }
+    serial_pred_vs_baseline = {
+        n: robust_max_abs(serial_preds[n], baseline_preds[n]) for n in NAMES
+    }
+
+    # Thread-pool transport (original synthetic gate transport).
+    thread_report = {}
+    def run_thread(i):
+        return engine.wiki_bit_logits_single(raws[i])
+    for w in workers:
+        t0 = time.time()
+        with ThreadPoolExecutor(max_workers=w) as pool:
+            outs = list(pool.map(run_thread, range(len(raws))))
+        dt = time.time() - t0
+        checks = [robust_max_abs(outs[i], serial_bits[NAMES[i]]) for i in range(len(raws))]
+        exact = all(c["equal"] for c in checks)
+        thread_report[str(w)] = {
+            "exact_equal_to_serial": bool(exact),
+            "mismatch_segments": [NAMES[i] for i, c in enumerate(checks) if not c["equal"]],
+            "max_abs_finite_difference": max(
+                (c["max_abs_finite_difference"] for c in checks
+                 if c["max_abs_finite_difference"] is not None), default=0.0
+            ),
+            "nan_or_inf_count": int(sum(c["nan_or_inf_count"] for c in checks)),
+            "fail_closed": bool(exact),
+            "batch_seconds": float(dt),
+            "segments_per_second": float(len(raws) / dt),
+            "note": "thread transport rejected if not exact" if not exact else "exact",
+        }
+    engine.close()
+
+    # Fork-process transport: read-only model pages shared COW.
+    process_report = {}
+    if "fork" in mp.get_all_start_methods():
+        global _WORK_SYSTEM, _WORK_RAWS
+        _WORK_SYSTEM = system
+        _WORK_RAWS = raws
+        ctx = mp.get_context("fork")
+        for w in workers:
+            pool_t0 = time.time()
+            pool = ctx.Pool(w, initializer=_proc_init)
+            startup_seconds = time.time() - pool_t0
+            cold_t0 = time.time()
+            p_cold = pool.map(_proc_run, list(range(len(raws))), chunksize=1)
+            cold_map_seconds = time.time() - cold_t0
+            warm_t0 = time.time()
+            p_warm = pool.map(_proc_run, list(range(len(raws))), chunksize=1)
+            warm_map_seconds = time.time() - warm_t0
+            close_t0 = time.time()
+            pool.close(); pool.join()
+            close_seconds = time.time() - close_t0
+            cold_total_seconds = startup_seconds + cold_map_seconds + close_seconds
+            checks_cold = [robust_max_abs(p_cold[i], serial_bits[NAMES[i]])
+                           for i in range(len(raws))]
+            checks_warm = [robust_max_abs(p_warm[i], serial_bits[NAMES[i]])
+                           for i in range(len(raws))]
+            cold_bpbs = {}
+            cold_preds = {}
+            for n, raw, bits in zip(NAMES, raws, p_cold):
+                z, bpb = score_segment(system, n, raw, np.asarray(bits, np.float32), bundle)
+                cold_preds[n] = z
+                cold_bpbs[n] = bpb
+            panels = panel_means(cold_bpbs)
+            panel_deltas = {p: float(panels[p] - baseline_panels[p]) for p in PANELS}
+            serial_panel_deltas = {p: float(panels[p] - serial_panels[p]) for p in PANELS}
+            exact_cold = all(c["equal"] for c in checks_cold)
+            exact_warm = all(c["equal"] for c in checks_warm)
+            same_cold_warm = all(np.array_equal(np.asarray(a), np.asarray(b))
+                                 for a, b in zip(p_cold, p_warm))
+            panel_pred_diff = max(
+                robust_max_abs(cold_preds[n], serial_preds[n])["max_abs_finite_difference"] or 0.0
+                for n in NAMES
+            )
+            process_report[str(w)] = {
+                "startup_seconds": float(startup_seconds),
+                "cold_map_seconds": float(cold_map_seconds),
+                "close_seconds": float(close_seconds),
+                "cold_total_seconds": float(cold_total_seconds),
+                "warm_map_seconds": float(warm_map_seconds),
+                "segments_per_second_cold": float(len(raws) / cold_total_seconds),
+                "segments_per_second_warm": float(len(raws) / warm_map_seconds),
+                "bits_per_second_cold": float(total_bits / cold_total_seconds),
+                "bits_per_second_warm": float(total_bits / warm_map_seconds),
+                "speedup_vs_serial_engine_cold": float(serial_seconds / cold_total_seconds),
+                "speedup_vs_serial_engine_warm": float(serial_seconds / warm_map_seconds),
+                "exact_equal_cold": bool(exact_cold),
+                "exact_equal_warm": bool(exact_warm),
+                "cold_warm_exact_equal": bool(same_cold_warm),
+                "max_abs_finite_difference_cold": max(
+                    (c["max_abs_finite_difference"] for c in checks_cold
+                     if c["max_abs_finite_difference"] is not None), default=0.0
+                ),
+                "max_abs_finite_difference_warm": max(
+                    (c["max_abs_finite_difference"] for c in checks_warm
+                     if c["max_abs_finite_difference"] is not None), default=0.0
+                ),
+                "nan_or_inf_count": int(sum(c["nan_or_inf_count"] for c in checks_cold)
+                                        + sum(c["nan_or_inf_count"] for c in checks_warm)),
+                "panel_bpb": panels,
+                "panel_bpb_delta_vs_canonical_baseline": panel_deltas,
+                "panel_bpb_delta_vs_serial_engine": serial_panel_deltas,
+                "max_abs_final_logit_difference_vs_serial_engine": float(panel_pred_diff),
+                "fail_closed": bool(exact_cold and exact_warm and same_cold_warm),
+            }
+    else:
+        process_report = {"available": False}
+
+    after = {k: fingerprint(v) for k, v in fingerprint_paths.items()}
+    fingerprints_unchanged = all(before[k]["sha256"] == after[k]["sha256"]
+                                 and before[k]["size"] == after[k]["size"]
+                                 for k in before)
+    thread_all_exact = all(v["exact_equal_to_serial"] for v in thread_report.values())
+    process_all_exact = (bool(process_report) and "available" not in process_report
+                         and all(v["exact_equal_cold"] and v["exact_equal_warm"]
+                                 and v["cold_warm_exact_equal"]
+                                 and v["max_abs_final_logit_difference_vs_serial_engine"] == 0.0
+                                 for v in process_report.values()))
+    panel_bpb_baseline_equal = all(
+        abs(serial_panels[p] - baseline_panels[p]) == 0.0 for p in PANELS
+    )
+    canonical_process_gate = bool(
+        process_all_exact and panel_bpb_baseline_equal and fingerprints_unchanged
+    )
+    report = {
+        "status": "CANONICAL_ENGINE_CONCURRENCY_VALIDATION_COMPLETE",
+        "device": "cpu",
+        "workers": workers,
+        "segments": len(raws),
+        "predicted_bits": int(total_bits),
+        "model_load_seconds": float(load_seconds),
+        "checkpoint_fingerprint_before": before,
+        "checkpoint_fingerprint_after": after,
+        "checkpoint_fingerprints_unchanged": bool(fingerprints_unchanged),
+        "canonical_baseline": {
+            "forward_seconds_total": float(baseline_seconds),
+            "panel_bpb": baseline_panels,
+            "panel_bpb_segments": baseline_bpbs,
+        },
+        "serial_reuse_engine": {
+            "forward_seconds_total": float(serial_seconds),
+            "panel_bpb": serial_panels,
+            "panel_bpb_segments": serial_bpbs,
+            "max_abs_bit_logit_diff_vs_canonical_baseline": max(
+                v["max_abs_finite_difference"] or 0.0 for v in serial_vs_baseline.values()
+            ),
+            "max_abs_bit_logit_diff_segments": serial_vs_baseline,
+            "max_abs_final_logit_diff_vs_canonical_baseline": max(
+                v["max_abs_finite_difference"] or 0.0
+                for v in serial_pred_vs_baseline.values()
+            ),
+            "fail_closed_vs_canonical": bool(
+                all(v["equal"] for v in serial_vs_baseline.values())
+            ),
+        },
+        "threadpool_transport": thread_report,
+        "threadpool_all_exact": bool(thread_all_exact),
+        "processpool_fork_transport": process_report,
+        "processpool_fork_all_exact": bool(process_all_exact),
+        "panel_bpb_serial_equals_canonical_baseline": bool(panel_bpb_baseline_equal),
+        "panel_bpb_canonical_baseline": baseline_panels,
+        "panel_bpb_serial_engine": serial_panels,
+        "canonical_processpool_gate": bool(canonical_process_gate),
+        "canonical_threadpool_gate": bool(thread_all_exact and fingerprints_unchanged),
+        "interpretation": (
+            "ThreadPool transport is rejected fail-closed if any canonical output differs; "
+            "fork-process transport with COW shared frozen pages is the safe candidate."
+        ),
+        "elapsed_seconds": time.time() - started,
+        "warning": "Research validation only; no canonical model/checkpoint modified.",
+    }
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(report, indent=2) + "\n")
+    compact = {
+        "status": report["status"],
+        "workers": workers,
+        "fingerprints_unchanged": report["checkpoint_fingerprints_unchanged"],
+        "panel_bpb_baseline": baseline_panels,
+        "panel_bpb_serial": serial_panels,
+        "serial_vs_baseline_max_wiki_bit_diff": report["serial_reuse_engine"]["max_abs_bit_logit_diff_vs_canonical_baseline"],
+        "threadpool": {k: {"exact": v["exact_equal_to_serial"],
+                            "mismatches": len(v["mismatch_segments"]),
+                            "maxdiff": v["max_abs_finite_difference"],
+                            "nan": v["nan_or_inf_count"]}
+                       for k, v in thread_report.items()},
+        "processpool": {k: {"exact_cold": v["exact_equal_cold"],
+                             "exact_warm": v["exact_equal_warm"],
+                             "cold_total_s": v["cold_total_seconds"],
+                             "warm_map_s": v["warm_map_seconds"],
+                             "speedup_cold": v["speedup_vs_serial_engine_cold"],
+                             "speedup_warm": v["speedup_vs_serial_engine_warm"],
+                             "panel_deltas": v["panel_bpb_delta_vs_canonical_baseline"]}
+                         for k, v in process_report.items() if isinstance(v, dict)},
+        "canonical_processpool_gate": report["canonical_processpool_gate"],
+        "canonical_threadpool_gate": report["canonical_threadpool_gate"],
+        "out": str(args.out),
+    }
+    print(json.dumps(compact, indent=2), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

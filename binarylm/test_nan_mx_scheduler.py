@@ -31,8 +31,10 @@ def test_empty_input_and_closed_scheduler():
 
 
 def test_choose_workers_maximizes_throughput_and_breaks_ties_safely():
+    # Timings are batch seconds for w segments: 1/1.0=1, 2/1.1=1.818,
+    # 4/3.0=1.333, so 2 workers has the highest aggregate segments/sec.
     assert SegmentWorkScheduler.choose_workers({
-        1: [1.0, 1.0], 2: [1.1, 1.1], 4: [2.0, 2.0]
+        1: [1.0, 1.0], 2: [1.1, 1.1], 4: [3.0, 3.0]
     }) == 2
     assert SegmentWorkScheduler.choose_workers({1: [1.0], 2: [2.0]}) == 1
 

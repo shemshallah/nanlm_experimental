@@ -80,6 +80,66 @@ The benchmark now fails closed if any concurrent output differs from its
 serial oracle. The scripted GRU candidate remains rejected. No T4 time has
 been used.
 
+## Canonical checkpoint validation (CPU)
+
+`scripts/validate_canonical_engine_concurrency.py` was run against the actual
+frozen canonical checkpoint, base checkpoint, and all twelve canonical 2KB
+segments (CPU, torch default run with workers pinned to one intra-op thread;
+no T4, no training, no file writes to checkpoint/source). It compares the
+unchanged canonical serial output, serial `ComputeMultiplierEngine` output,
+thread-pool four-worker output, and fork-process four-worker output, computes
+all four canonical BPB panels, checks fingerprints before/after, and fails
+closed on any mismatch.
+
+### Result: ThreadPool transport is rejected; fork-process transport passes
+
+- **ThreadPool four-worker on canonical weights FAILS exactness (fail-closed):**
+  - mismatched segments: `train_calib__1`, `train_calib__2`,
+    `wiki_valid_noise__0`, `wiki_valid_noise__1` (4 of 12);
+  - max finite absolute bit-logit difference `16.0`;
+  - **34,792 NaN/Inf entries** across the mismatched outputs;
+  - transport rejected; synthetic checkout/thread run was not sufficient to
+    prove thread safety on the trained weights.
+- **Fork ProcessPool four-worker PASSES exactness cold and warm:**
+  - all 12 segments bit-identical (`max_abs_diff=0.0`, `nan=0`) to the serial
+    reuse-engine oracle on both cold and warm passes;
+  - max final routed-logit difference vs serial engine `0.0`;
+  - cold/warm outputs identical to each other;
+  - process startup `0.116s`; cold pass total including pool startup/close
+    and mapping all 12 segments `28.60s`; warm map on the same pool `27.87s`;
+  - serial reuse-engine forward `65.94s`; throughput speedups **2.31x cold**
+    and **2.37x warm** (`0.420 -> 0.431 segments/s`, `6,875 -> 7,054 bits/s`);
+  - model load `10.43s` (separate; cold pool total is 36.25s including a
+    fresh process's checkpoint load, vs canonical baseline 78.44s forward).
+
+### Exactness and four-panel BPB
+
+| panel | canonical baseline | serial reuse engine | fork 4-worker | delta |
+|---|---:|---:|---:|---:|
+| Wiki-clean | 1.210919857 | 1.210919857 | 1.210919857 | **0.0** |
+| Wiki-noise | 2.493599176 | 2.493599176 | 2.493599176 | **0.0** |
+| Dev-clean | 2.343416214 | 2.343416214 | 2.343416214 | **0.0** |
+| Dev-noise | 3.063744664 | 3.063744664 | 3.063744664 | **0.0** |
+
+Serial-and-fork reuse outputs agree bit-for-bit. The reuse engine's vectorized
+bit path differs from the unchanged canonical path only by one float32 ULP in
+bit logits (`4.77e-7`) and has `0.0` segment/panel BPB difference. The serial
+reuse-engine outputs are the oracle for the concurrent exactness gate.
+
+### Fingerprints unchanged before/after
+
+- `binarylm/sscf_unified.pt`: size `2,571,691`, SHA256
+  `719301afadfa3509bd00c9a6ead9e2c9f6b677a7f4697f40a73f56abb2e88097`
+- `binarylm/sscf_unified.py`: size `37,014`, SHA256
+  `6f442894b44ca19cb629676dfe25c73222658274e9e9fc18e4ae160f385cfbdc`
+- base `bytectx50m_v3c.pt`: size `200,139,725`, SHA256
+  `fcc3286b7da9c6cfa914e6d21c760a56d508442cb0d4a44d32c05992d54bfb9b`
+
+Gates: `canonical_processpool_gate=true`, `canonical_threadpool_gate=false`.
+The safe canonical transport for the compute-multiplier line is therefore
+**forked process workers sharing frozen pages copy-on-write**, not Python
+threads; do not deploy the ThreadPool transport.
+
 
 ## NaN-MX segment scheduler (new, orchestration-only)
 
@@ -116,3 +176,4 @@ non-scored calibration segments. The current tests use a fake engine to verify
 ordering, lifecycle, worker selection, and fail-closed behavior. The scheduler
 has not yet been benchmarked on the canonical checkpoint/data; it is not
 promoted as a production default. CPU preflight runs its contract tests.
+
