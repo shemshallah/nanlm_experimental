@@ -52,8 +52,8 @@ non-transformer byte model with three new representational layers:
    - carried matrix state across chunks;
    - residual output scale initialized conservatively.
 
-The default configuration is **101,784,456 parameters** (1024 hidden x 8 layers,
-16 delta-memory heads x 64, lexical tables 262144 x 112), making this a genuine
+The default configuration is **100,251,836 parameters** (768 hidden x 4 layers,
+8 delta-memory heads x 48, lexical tables 262144 x 176), making this a genuine
 100M-class trunk rather than the 50M-class canonical base.  Smaller configs are
 available for CPU contract tests and matched scaling controls.  Output is the
 usual 256-way next byte distribution; canonical bit-level scoring applies the

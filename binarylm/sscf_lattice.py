@@ -40,11 +40,11 @@ _HASH_MUL = 257
 class LatticeConfig:
     """Architecture hyperparameters for :class:`LexicalDeltaLattice`."""
 
-    hidden: int = 1024
-    layers: int = 8
-    heads: int = 16
-    head_dim: int = 64
-    lex_dim: int = 112
+    hidden: int = 768
+    layers: int = 4
+    heads: int = 8
+    head_dim: int = 48
+    lex_dim: int = 176
     lex_table_size: int = 262144
     max_word_len: int = 32
     kernel: int = 5
