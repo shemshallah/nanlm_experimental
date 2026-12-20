@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -102,3 +103,36 @@ def test_make_unified_hybrid100m_checkpoint_format(tmp_path):
     assert loaded["format"] == SSCFUnifiedHybrid100MSystem.FORMAT
     assert loaded["meta"]["adapter_parameters"] == adapter.param_count()
     assert loaded["config"]["adapter"]["dilations"] == [1, 2]
+
+
+def test_hybrid_wiki_bit_logits_shapes_causal_prefix_len():
+    from binarylm.sscf_unified import SSCFUnifiedHybrid100MSystem
+    T = 9
+    seen = {}
+
+    class _Base:
+        def forward_hidden(self, xin):
+            seen["xin_len"] = int(xin.shape[1])
+            assert int(xin.shape[1]) == T - 1
+            B = xin.shape[0]
+            return torch.zeros(B, T - 1, 256), torch.zeros(B, T - 1, 608), None
+
+    class _ZeroShared:
+        def __call__(self, hf):
+            return torch.zeros(hf.shape[0], hf.shape[1], 256)
+
+    class _ZeroAdapter:
+        def __call__(self, hf, logits):
+            return torch.zeros_like(logits), logits.new_zeros(())
+
+    dummy = object.__new__(SSCFUnifiedHybrid100MSystem)
+    dummy.device = torch.device("cpu")
+    dummy.base = _Base()
+    dummy.wiki_shared = _ZeroShared()
+    dummy.wiki_delta = _ZeroShared()
+    dummy.adapter = _ZeroAdapter()
+    seg = np.arange(T, dtype=np.uint8)
+    out = SSCFUnifiedHybrid100MSystem.wiki_bit_logits_from_segment(dummy, seg)
+    assert seen["xin_len"] == T - 1
+    assert out.shape == (T * 8,)
+    assert np.isfinite(out).all()

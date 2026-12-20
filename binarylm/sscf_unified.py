@@ -797,7 +797,7 @@ class SSCFUnifiedHybrid100MSystem(SSCFUnifiedSystem):
         out = np.zeros(T * 8, dtype=np.float32)
         if T <= 1:
             return out
-        x = torch.from_numpy(seg[:-1].astype(np.int64))[None].to(self.device)
+        x = torch.from_numpy(seg.astype(np.int64))[None].to(self.device)
         with torch.no_grad():
             if self.device.type == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.float16):
