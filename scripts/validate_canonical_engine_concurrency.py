@@ -21,6 +21,7 @@ import torch
 
 from binarylm.sscf_unified import SSCFUnifiedSystem, build_standard_segments
 from binarylm.compute_multiplier_reuse import ComputeMultiplierEngine
+from binarylm.nan_mx_scheduler import SegmentWorkScheduler
 
 PANELS = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
 NAMES = ([f"train_calib__{i}" for i in range(4)]
@@ -101,6 +102,7 @@ def main():
     ap.add_argument("--sscf-source", type=Path, default=None)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--workers", default="4")
+    ap.add_argument("--thread-repeats", type=int, default=5)
     args = ap.parse_args()
     sscf_source = (args.sscf_source or
                    Path(__file__).resolve().parents[1] / "binarylm" / "sscf_unified.py")
@@ -109,8 +111,8 @@ def main():
         if not Path(p).is_file():
             raise SystemExit(f"missing input: {p}")
     workers = [int(x) for x in args.workers.split(",")]
-    if not workers or any(w < 1 for w in workers):
-        raise SystemExit("workers must be positive integers")
+    if not workers or any(w < 1 for w in workers) or args.thread_repeats < 1:
+        raise SystemExit("workers and thread-repeats must be positive integers")
 
     started = time.time()
     fingerprint_paths = {
@@ -167,29 +169,49 @@ def main():
         n: robust_max_abs(serial_preds[n], baseline_preds[n]) for n in NAMES
     }
 
-    # Thread-pool transport (original synthetic gate transport).
+    # Thread-pool transport (original synthetic gate transport).  Repeated
+    # passes are used because canonical weights expose an intermittent race;
+    # one pass is not sufficient to establish thread safety.
     thread_report = {}
     def run_thread(i):
         return engine.wiki_bit_logits_single(raws[i])
     for w in workers:
-        t0 = time.time()
-        with ThreadPoolExecutor(max_workers=w) as pool:
-            outs = list(pool.map(run_thread, range(len(raws))))
-        dt = time.time() - t0
-        checks = [robust_max_abs(outs[i], serial_bits[NAMES[i]]) for i in range(len(raws))]
-        exact = all(c["equal"] for c in checks)
+        attempts = []
+        overall_exact = True
+        for attempt in range(args.thread_repeats):
+            t0 = time.time()
+            with ThreadPoolExecutor(max_workers=w) as pool:
+                outs = list(pool.map(run_thread, range(len(raws))))
+            dt = time.time() - t0
+            checks = [robust_max_abs(outs[i], serial_bits[NAMES[i]])
+                      for i in range(len(raws))]
+            exact = all(c["equal"] for c in checks)
+            attempts.append({
+                "attempt": attempt,
+                "exact_equal_to_serial": bool(exact),
+                "mismatch_segments": [NAMES[i] for i, c in enumerate(checks) if not c["equal"]],
+                "max_abs_finite_difference": max(
+                    (c["max_abs_finite_difference"] for c in checks
+                     if c["max_abs_finite_difference"] is not None), default=0.0
+                ),
+                "nan_or_inf_count": int(sum(c["nan_or_inf_count"] for c in checks)),
+                "batch_seconds": float(dt),
+            })
+            if not exact:
+                overall_exact = False
+                break
+        durations = [x["batch_seconds"] for x in attempts]
         thread_report[str(w)] = {
-            "exact_equal_to_serial": bool(exact),
-            "mismatch_segments": [NAMES[i] for i, c in enumerate(checks) if not c["equal"]],
+            "attempts": attempts,
+            "attempts_run": len(attempts),
+            "exact_equal_to_serial_all_attempts": bool(overall_exact),
+            "fail_closed": bool(overall_exact),
+            "median_batch_seconds": float(np.median(durations)),
+            "segments_per_second": float(len(raws) / np.median(durations)),
             "max_abs_finite_difference": max(
-                (c["max_abs_finite_difference"] for c in checks
-                 if c["max_abs_finite_difference"] is not None), default=0.0
+                x["max_abs_finite_difference"] for x in attempts
             ),
-            "nan_or_inf_count": int(sum(c["nan_or_inf_count"] for c in checks)),
-            "fail_closed": bool(exact),
-            "batch_seconds": float(dt),
-            "segments_per_second": float(len(raws) / dt),
-            "note": "thread transport rejected if not exact" if not exact else "exact",
+            "nan_or_inf_count": int(sum(x["nan_or_inf_count"] for x in attempts)),
         }
     engine.close()
 
@@ -269,11 +291,78 @@ def main():
     else:
         process_report = {"available": False}
 
+    # Safe scheduler API (fork-process COW transport) on the same canonical
+    # segments, including scheduler construction/teardown overhead.
+    scheduler_report = {}
+    if "fork" in mp.get_all_start_methods():
+        sched_engine = ComputeMultiplierEngine(system)
+        for w in workers:
+            scheduler = SegmentWorkScheduler(sched_engine, workers=w)
+            cold_t0 = time.time()
+            s_cold = scheduler.run_many(raws)
+            cold_seconds = time.time() - cold_t0
+            warm_t0 = time.time()
+            s_warm = scheduler.run_many(raws)
+            warm_seconds = time.time() - warm_t0
+            close_t0 = time.time()
+            scheduler.close()
+            close_seconds = time.time() - close_t0
+            checks_cold = [robust_max_abs(s_cold[i], serial_bits[NAMES[i]])
+                           for i in range(len(raws))]
+            checks_warm = [robust_max_abs(s_warm[i], serial_bits[NAMES[i]])
+                           for i in range(len(raws))]
+            exact_cold = all(c["equal"] for c in checks_cold)
+            exact_warm = all(c["equal"] for c in checks_warm)
+            same_cold_warm = all(np.array_equal(np.asarray(a), np.asarray(b))
+                                 for a, b in zip(s_cold, s_warm))
+            sched_bpbs = {}
+            sched_preds = {}
+            for n, raw, bits in zip(NAMES, raws, s_cold):
+                z, bpb = score_segment(system, n, raw, np.asarray(bits, np.float32), bundle)
+                sched_preds[n] = z
+                sched_bpbs[n] = bpb
+            panels = panel_means(sched_bpbs)
+            scheduler_report[str(w)] = {
+                "cold_total_seconds_including_scheduler_construction": float(cold_seconds),
+                "warm_run_many_seconds": float(warm_seconds),
+                "close_seconds": float(close_seconds),
+                "segments_per_second_cold": float(len(raws) / cold_seconds),
+                "segments_per_second_warm": float(len(raws) / warm_seconds),
+                "bits_per_second_warm": float(total_bits / warm_seconds),
+                "speedup_vs_serial_engine_cold": float(serial_seconds / cold_seconds),
+                "speedup_vs_serial_engine_warm": float(serial_seconds / warm_seconds),
+                "exact_equal_cold": bool(exact_cold),
+                "exact_equal_warm": bool(exact_warm),
+                "cold_warm_exact_equal": bool(same_cold_warm),
+                "max_abs_finite_difference_cold": max(
+                    (c["max_abs_finite_difference"] for c in checks_cold
+                     if c["max_abs_finite_difference"] is not None), default=0.0
+                ),
+                "max_abs_finite_difference_warm": max(
+                    (c["max_abs_finite_difference"] for c in checks_warm
+                     if c["max_abs_finite_difference"] is not None), default=0.0
+                ),
+                "nan_or_inf_count": int(sum(c["nan_or_inf_count"] for c in checks_cold)
+                                        + sum(c["nan_or_inf_count"] for c in checks_warm)),
+                "panel_bpb": panels,
+                "panel_bpb_delta_vs_canonical_baseline": {
+                    p: float(panels[p] - baseline_panels[p]) for p in PANELS
+                },
+                "max_abs_final_logit_difference_vs_serial_engine": float(max(
+                    robust_max_abs(sched_preds[n], serial_preds[n])["max_abs_finite_difference"] or 0.0
+                    for n in NAMES
+                )),
+                "fail_closed": bool(exact_cold and exact_warm and same_cold_warm),
+            }
+        sched_engine.close()
+    else:
+        scheduler_report = {"available": False}
+
     after = {k: fingerprint(v) for k, v in fingerprint_paths.items()}
     fingerprints_unchanged = all(before[k]["sha256"] == after[k]["sha256"]
                                  and before[k]["size"] == after[k]["size"]
                                  for k in before)
-    thread_all_exact = all(v["exact_equal_to_serial"] for v in thread_report.values())
+    thread_all_exact = all(v["exact_equal_to_serial_all_attempts"] for v in thread_report.values())
     process_all_exact = (bool(process_report) and "available" not in process_report
                          and all(v["exact_equal_cold"] and v["exact_equal_warm"]
                                  and v["cold_warm_exact_equal"]
@@ -284,6 +373,14 @@ def main():
     )
     canonical_process_gate = bool(
         process_all_exact and panel_bpb_baseline_equal and fingerprints_unchanged
+    )
+    scheduler_all_exact = (bool(scheduler_report) and "available" not in scheduler_report
+                           and all(v["exact_equal_cold"] and v["exact_equal_warm"]
+                                   and v["cold_warm_exact_equal"]
+                                   and v["max_abs_final_logit_difference_vs_serial_engine"] == 0.0
+                                   for v in scheduler_report.values()))
+    canonical_scheduler_gate = bool(
+        scheduler_all_exact and panel_bpb_baseline_equal and fingerprints_unchanged
     )
     report = {
         "status": "CANONICAL_ENGINE_CONCURRENCY_VALIDATION_COMPLETE",
@@ -320,10 +417,13 @@ def main():
         "threadpool_all_exact": bool(thread_all_exact),
         "processpool_fork_transport": process_report,
         "processpool_fork_all_exact": bool(process_all_exact),
+        "scheduler_fork_transport": scheduler_report,
+        "scheduler_fork_all_exact": bool(scheduler_all_exact),
         "panel_bpb_serial_equals_canonical_baseline": bool(panel_bpb_baseline_equal),
         "panel_bpb_canonical_baseline": baseline_panels,
         "panel_bpb_serial_engine": serial_panels,
         "canonical_processpool_gate": bool(canonical_process_gate),
+        "canonical_scheduler_gate": bool(canonical_scheduler_gate),
         "canonical_threadpool_gate": bool(thread_all_exact and fingerprints_unchanged),
         "interpretation": (
             "ThreadPool transport is rejected fail-closed if any canonical output differs; "
@@ -341,8 +441,9 @@ def main():
         "panel_bpb_baseline": baseline_panels,
         "panel_bpb_serial": serial_panels,
         "serial_vs_baseline_max_wiki_bit_diff": report["serial_reuse_engine"]["max_abs_bit_logit_diff_vs_canonical_baseline"],
-        "threadpool": {k: {"exact": v["exact_equal_to_serial"],
-                            "mismatches": len(v["mismatch_segments"]),
+        "threadpool": {k: {"exact_all_attempts": v["exact_equal_to_serial_all_attempts"],
+                            "attempts_run": v["attempts_run"],
+                            "failed_attempts": sum(1 for a in v["attempts"] if not a["exact_equal_to_serial"]),
                             "maxdiff": v["max_abs_finite_difference"],
                             "nan": v["nan_or_inf_count"]}
                        for k, v in thread_report.items()},
@@ -354,7 +455,16 @@ def main():
                              "speedup_warm": v["speedup_vs_serial_engine_warm"],
                              "panel_deltas": v["panel_bpb_delta_vs_canonical_baseline"]}
                          for k, v in process_report.items() if isinstance(v, dict)},
+        "scheduler": {k: {"exact_cold": v["exact_equal_cold"],
+                           "exact_warm": v["exact_equal_warm"],
+                           "cold_total_s": v["cold_total_seconds_including_scheduler_construction"],
+                           "warm_run_many_s": v["warm_run_many_seconds"],
+                           "speedup_cold": v["speedup_vs_serial_engine_cold"],
+                           "speedup_warm": v["speedup_vs_serial_engine_warm"],
+                           "panel_deltas": v["panel_bpb_delta_vs_canonical_baseline"]}
+                       for k, v in scheduler_report.items() if isinstance(v, dict)},
         "canonical_processpool_gate": report["canonical_processpool_gate"],
+        "canonical_scheduler_gate": report["canonical_scheduler_gate"],
         "canonical_threadpool_gate": report["canonical_threadpool_gate"],
         "out": str(args.out),
     }

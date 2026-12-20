@@ -1,25 +1,65 @@
-"""Bounded deterministic scheduler for independent frozen-model segments."""
+"""Bounded deterministic scheduler for independent frozen-model segments.
+
+Uses fork-process workers with copy-on-write shared frozen model pages.  The
+earlier ThreadPoolExecutor transport passed synthetic-weight tests but produced
+corrupted/NaN outputs on the canonical checkpoint, so thread concurrency is
+rejected fail-closed by the canonical validation gate.
+"""
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+
+from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 from collections.abc import Iterable, Sequence
+import multiprocessing as mp
 import statistics
 import time
 from typing import Any
 
+# Set in the parent immediately before creating a fork pool.  Workers inherit
+# the read-only engine object through fork memory; it is never pickled.
+_FORK_ENGINE = None
+
+
+def _fork_worker_init() -> None:
+    # One intra-op thread per independent process avoids oversubscription and
+    # matched the exact canonical fork-process validation configuration.
+    try:
+        import torch
+        torch.set_num_threads(1)
+    except Exception:
+        pass
+
+
+def _fork_worker_call(segment):
+    if _FORK_ENGINE is None:
+        raise RuntimeError("fork worker started without an engine")
+    return _FORK_ENGINE.wiki_bit_logits_single(segment)
+
 
 class SegmentWorkScheduler:
-    """Concurrent read-only inference; preserves input order and propagates errors."""
+    """Concurrent read-only inference; preserves input order and propagates errors.
+
+    Transport is a persistent fork-process pool sharing frozen engine pages
+    copy-on-write.  Each worker owns its activation buffers and returns results
+    through the process queue in original input order.
+    """
 
     def __init__(self, engine: Any, *, workers: int = 1):
         if not callable(getattr(engine, "wiki_bit_logits_single", None)):
             raise TypeError("engine must expose wiki_bit_logits_single")
         if not isinstance(workers, int) or workers < 1:
             raise ValueError("workers must be a positive integer")
+        if "fork" not in mp.get_all_start_methods():
+            raise RuntimeError("SegmentWorkScheduler requires fork process support")
+        global _FORK_ENGINE
         self.engine = engine
         self.workers = workers
         self._closed = False
-        self._pool = ThreadPoolExecutor(max_workers=workers,
-                                        thread_name_prefix="nanmx-segment")
+        _FORK_ENGINE = engine
+        self._pool = ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=mp.get_context("fork"),
+            initializer=_fork_worker_init,
+        )
 
     def run_many(self, segments: Iterable):
         if self._closed:
@@ -37,9 +77,7 @@ class SegmentWorkScheduler:
                 item = next(iterator)
             except StopIteration:
                 return False
-            future = self._pool.submit(
-                self.engine.wiki_bit_logits_single, item
-            )
+            future = self._pool.submit(_fork_worker_call, item)
             pending[future] = submitted
             submitted += 1
             return True

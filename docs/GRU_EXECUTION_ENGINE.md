@@ -93,24 +93,35 @@ closed on any mismatch.
 
 ### Result: ThreadPool transport is rejected; fork-process transport passes
 
-- **ThreadPool four-worker on canonical weights FAILS exactness (fail-closed):**
-  - mismatched segments: `train_calib__1`, `train_calib__2`,
-    `wiki_valid_noise__0`, `wiki_valid_noise__1` (4 of 12);
-  - max finite absolute bit-logit difference `16.0`;
-  - **34,792 NaN/Inf entries** across the mismatched outputs;
-  - transport rejected; synthetic checkout/thread run was not sufficient to
-    prove thread safety on the trained weights.
+- **ThreadPool four-worker on canonical weights fails exactness intermittently
+  and is rejected fail-closed:**
+  - the validation runs `--thread-repeats 5` passes per worker configuration and
+    stops on first mismatch; an earlier run failed 4/12 segments on the first
+    pass, and a standalone repeated stress run failed 4/10 passes;
+  - mismatch signatures include max finite bit-logit difference `16.0` and
+    thousands of NaN/Inf entries (e.g. 34,792 NaNs; latest stress run failed on
+    attempt 3 with 5,616 NaNs and mismatched `train_calib__0`, `train_calib__2`,
+    `train_calib__3`, `wiki_valid_clean__0`);
+  - a single canonical pass can succeed by chance, so the transport remains
+    rejected; the synthetic-weight ThreadPool gate did not establish safety on
+    the trained weights.
 - **Fork ProcessPool four-worker PASSES exactness cold and warm:**
   - all 12 segments bit-identical (`max_abs_diff=0.0`, `nan=0`) to the serial
     reuse-engine oracle on both cold and warm passes;
   - max final routed-logit difference vs serial engine `0.0`;
   - cold/warm outputs identical to each other;
-  - process startup `0.116s`; cold pass total including pool startup/close
-    and mapping all 12 segments `28.60s`; warm map on the same pool `27.87s`;
-  - serial reuse-engine forward `65.94s`; throughput speedups **2.31x cold**
-    and **2.37x warm** (`0.420 -> 0.431 segments/s`, `6,875 -> 7,054 bits/s`);
-  - model load `10.43s` (separate; cold pool total is 36.25s including a
-    fresh process's checkpoint load, vs canonical baseline 78.44s forward).
+  - latest validation (with thread stress): process startup `0.075s`, cold
+    total including startup/close/map `29.36s`, warm map `29.93s`; canonical
+    baseline forward `58.72s`, serial reuse engine `86.71s` in that thermal run
+    (earlier validation run: baseline `78.44s`, serial `65.94s`, process cold
+    `28.60s`, warm `27.87s`; timing varies with Android CPU throttling);
+  - process throughput `0.409/0.401 segments/s`, `6,697/6,569 bits/s`;
+    scheduler transport below `0.441/0.449 segments/s`, `7,364 bits/s` warm;
+    speedups vs serial engine `2.95x cold / 2.90x warm` (process) and
+    `3.19x cold / 3.25x warm` (scheduler) in that run, and `2.31x/2.37x`
+    process in the earlier run;
+  - model load `6.44s` (separate; cold pool total includes a fresh process's
+    checkpoint load, ~35.8s vs canonical baseline 58.7s forward).
 
 ### Exactness and four-panel BPB
 
@@ -135,27 +146,40 @@ reuse-engine outputs are the oracle for the concurrent exactness gate.
 - base `bytectx50m_v3c.pt`: size `200,139,725`, SHA256
   `fcc3286b7da9c6cfa914e6d21c760a56d508442cb0d4a44d32c05992d54bfb9b`
 
-Gates: `canonical_processpool_gate=true`, `canonical_threadpool_gate=false`.
-The safe canonical transport for the compute-multiplier line is therefore
-**forked process workers sharing frozen pages copy-on-write**, not Python
-threads; do not deploy the ThreadPool transport.
+Gates: `canonical_processpool_gate=true`, `canonical_scheduler_gate=true`,
+`canonical_threadpool_gate=false`. The safe canonical transport for the
+compute-multiplier line is **forked process workers sharing frozen pages
+copy-on-write**, not Python threads; do not deploy the ThreadPool transport.
 
+## NaN-MX segment scheduler (fork-process COW transport)
 
-## NaN-MX segment scheduler (new, orchestration-only)
+`binarylm/nan_mx_scheduler.py` adds `SegmentWorkScheduler` around the existing
+`ComputeMultiplierEngine.wiki_bit_logits_single` call. It does not alter the
+GRU, model weights, model mode, checkpoint, or PyTorch parameter tensors.
 
-`binarylm/nan_mx_scheduler.py` adds `SegmentWorkScheduler` around the
-existing `ComputeMultiplierEngine.wiki_bit_logits_single` call. It does not
-alter the GRU, model weights, model mode, checkpoint, or PyTorch's global
-thread configuration.
-
-- A persistent bounded thread pool runs independent segments concurrently.
-- Results are returned in original input order, regardless of completion order.
+- A persistent bounded **fork-process** pool runs independent segments
+  concurrently; read-only engine pages are shared copy-on-write, and each
+  worker pins `torch.set_num_threads(1)`. The engine is inherited via fork and
+  never pickled.
+- Results are returned in original input order, regardless of completion order;
+  in-flight work is bounded to the worker count and replenished on completion.
 - Exceptions propagate and pending work is cancelled where possible.
 - `calibrate` compares candidate worker counts using measured aggregate
   segments/second and fails closed unless every concurrent result is exactly
   equal to its serial oracle.
 - `choose_workers` is a deterministic policy over supplied timing samples;
   it has no hidden hardware assumptions and ties prefer fewer workers.
+- The original ThreadPoolExecutor implementation was removed after canonical
+  validation exposed intermittent corrupted/NaN outputs on the frozen trained
+  weights.
+
+Canonical scheduler transport result (latest full validation):
+- exact cold and warm vs serial engine on all 12 segments: `max_abs_diff=0.0`,
+  `nan=0`, final-logit difference `0.0`, cold==warm;
+- panel BPB deltas vs canonical baseline all `0.0`;
+- cold total including scheduler construction/run `27.19s`, warm `run_many`
+  `26.70s`, throughput `0.441/0.449 segments/s`, `7,364 bits/s` warm;
+- gate `canonical_scheduler_gate=true`.
 
 Example:
 
@@ -172,8 +196,6 @@ finally:
 ```
 
 Calibration itself performs extra inference and should use representative,
-non-scored calibration segments. The current tests use a fake engine to verify
-ordering, lifecycle, worker selection, and fail-closed behavior. The scheduler
-has not yet been benchmarked on the canonical checkpoint/data; it is not
-promoted as a production default. CPU preflight runs its contract tests.
-
+non-scored calibration segments. The contract tests use a fake engine to verify
+fork ordering, lifecycle, worker selection, and fail-closed behavior; CPU
+preflight runs those contract tests.
