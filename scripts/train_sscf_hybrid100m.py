@@ -284,24 +284,33 @@ def main():
               "records": records, "best_step": int(best["step"]),
               "unified_checkpoint": str(unified_path),
               "base_checkpoint_sha256": sha256_file(a.base_ckpt)}
+    # Persist the training report before any optional panel evaluation so a
+    # downstream evaluation issue never discards the completed training data.
+    (out_dir / "train_report.json").write_text(json.dumps(report, indent=2) + "\n")
 
     if a.eval_panels:
         if not (a.m2_data and a.wiki_valid and a.dev_file):
             print("PANEL_EVAL_SKIPPED missing paths", flush=True)
         else:
-            unified_system = SSCFUnifiedHybrid100MSystem(unified_path, base_checkpoint=a.base_ckpt, device=str(device))
-            segs = build_standard_segments(a.train, a.wiki_valid, a.dev_file)
-            bundle = np.load(a.m2_data, allow_pickle=False)
-            seg_bpbs = {}; panel_vals = {}
-            for nm in NAMES:
-                seg_bpbs[nm] = score_panel_segment(unified_system, bundle, nm, segs[nm])
-            for p in PANELS:
-                panel_vals[p] = float(np.mean([seg_bpbs[f"{p}__0"], seg_bpbs[f"{p}__1"]]))
-            report["panel_bpb"] = panel_vals
-            report["panel_bpb_segments"] = seg_bpbs
-            print("PANEL_BPB", json.dumps(panel_vals), flush=True)
-            print("PANEL_SEGMENTS", json.dumps(seg_bpbs), flush=True)
-    (out_dir / "train_report.json").write_text(json.dumps(report, indent=2) + "\n")
+            try:
+                unified_system = SSCFUnifiedHybrid100MSystem(unified_path, base_checkpoint=a.base_ckpt, device=str(device))
+                segs = build_standard_segments(a.train, a.wiki_valid, a.dev_file)
+                bundle = np.load(a.m2_data, allow_pickle=False)
+                seg_bpbs = {}; panel_vals = {}
+                for nm in NAMES:
+                    seg_bpbs[nm] = score_panel_segment(unified_system, bundle, nm, segs[nm])
+                for p in PANELS:
+                    panel_vals[p] = float(np.mean([seg_bpbs[f"{p}__0"], seg_bpbs[f"{p}__1"]]))
+                report["panel_bpb"] = panel_vals
+                report["panel_bpb_segments"] = seg_bpbs
+                print("PANEL_BPB", json.dumps(panel_vals), flush=True)
+                print("PANEL_SEGMENTS", json.dumps(seg_bpbs), flush=True)
+            except Exception as exc:
+                report["panel_eval_error"] = f"{type(exc).__name__}: {exc}"
+                print("PANEL_EVAL_ERROR", report["panel_eval_error"], flush=True)
+                raise
+            finally:
+                (out_dir / "train_report.json").write_text(json.dumps(report, indent=2) + "\n")
     print("TRAIN_REPORT", out_dir / "train_report.json", flush=True)
 
 

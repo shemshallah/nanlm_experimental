@@ -45,6 +45,26 @@ after selection for the final unified four-panel report.
 Canonical 50M hybridized system (unchanged): Wiki-clean 1.210919829,
 Wiki-noise 2.493599272, Dev-clean 2.343416286, Dev-noise 3.063744793.
 
-The 100M dense-residual training result is reported in the PR/comment and
-Kaggle `shem42/nanlm-sscf-100m-ckpt`; no sub-1.0 claim is made before that
-measurement.
+## First 100M hybrid run (900s T4, train-only selection)
+
+- Parameters: **99,920,632** total = 50,673,080 frozen canonical + 49,247,552
+  dense MoE adapter.
+- Training steps: 4,295 on train-only random segments (batch 32, seq 512;
+  ~70 MB of train bytes seen), excluding the calibration span; 0 skipped.
+- Train-only holdout raw byte BPB: **1.28155 -> 1.28092** (best step 3921
+  `1.2809182`; final evaluated `1.2809723`).
+- Unified four-panel evaluation after selection:
+  - Wiki-valid clean: **1.210878132** (canonical 1.210919829; delta -0.0000417)
+  - Wiki-valid noise: **2.493574789** (canonical 2.493599272; delta -0.0000245)
+  - Dev clean: **2.343399157** (canonical 2.343416286; delta -0.0000171)
+  - Dev noise: **3.063751103** (canonical 3.063744793; delta +0.0000063)
+
+The dense residual adapter learns in the right direction but is severely
+undertrained at ~70 MB of bytes for 49M new parameters: the observed gain is
+within 4e-5 Wiki-clean BPB and is **not** a sub-1.0 result. Further progress
+requires substantially more training bytes (or a more parameter-efficient
+residual/optimization recipe), not a smaller threshold claim. Two fixed
+hybrid-loading bugs found after the run: (1) base-class format check now uses
+`SSCFUnifiedSystem.FORMAT` explicitly instead of being shadowed by the hybrid
+subclass format; (2) hybrid bit decoding now predicts `T-1` prefixes from the
+full `T`-byte segment (off-by-one fixed and regression-tested).
