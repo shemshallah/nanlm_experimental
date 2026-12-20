@@ -11,16 +11,28 @@ one sequence-wide linear operation, then evaluates the recurrent projection in
 a scripted timestep loop. It preserves PyTorch's reset/update/candidate gate
 equations and reads the original parameter tensors.
 
-## Required evidence
+## Results — production-shaped CPU benchmark
 
-1. Native-vs-candidate output and final-state maximum absolute difference.
-2. Alternating paired CPU timings at production shape [1, 2047, 374],
-   hidden size 544, three layers, with thread counts 1 and host default.
-3. Full 2KB end-to-end timing with all downstream memory and expert operations.
-4. Four-panel BPB and exact checkpoint fingerprint unchanged.
-5. GPU/cuDNN tested independently; CPU results must not be extrapolated.
+GitHub Actions run
+[50570864403](https://github.com/shemshallah/nanlm_experimental/actions/runs/50570864403),
+commit `cf9260c8f17a05ff0c04c073119e142941a47647`:
 
-The candidate is not enabled in ComputeMultiplierEngine and must not be
-promoted unless it improves complete workload throughput. A correctness pass
-alone is not a performance result. If the scripted recurrence is slower,
-retain the benchmark as a negative result and stop this path.
+- Numerical contract: 5 tests passed.
+- Shape: batch 1, sequence 2047, input 374, hidden 544, 3 layers.
+- CPU, one thread, 2 warmups, 5 paired samples.
+- Native GRU median: 0.840884 s.
+- Candidate median: 0.936668 s.
+- Candidate is 11.4% slower (native/candidate = 0.8977x).
+- Maximum output/final-state absolute difference: 8.20e-8.
+
+The candidate is numerically faithful but fails the speed gate at the actual
+production sequence length. It is rejected for the CPU execution path. Do not
+run full end-to-end or T4 validation for this candidate: the microbenchmark
+already fails the necessary first-stage performance gate.
+
+## Decision
+
+Do not enable this implementation in ComputeMultiplierEngine. Preserve the
+benchmark as a negative result and stop this scripted-recurrence path. The next
+GRU optimization must change the execution strategy rather than merely move
+input projections out of the timestep loop. Native nn.GRU remains authoritative.
