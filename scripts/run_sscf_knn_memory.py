@@ -1,0 +1,363 @@
+"""Train-free kNN hidden-state retrieval memory experiment for SSCF.
+
+Builds a causal datastore of frozen canonical-base 608-D hidden states and
+observed next bytes from wiki.train.raw (excluding the calibration span and
+fixed train-only holdout), retrieves top-k cosine neighbours for query segment
+positions, forms a smooth next-byte distribution, and selects fusion settings
+only on train_calib__0..3.  The fixed train-only holdout (last 2 MB of
+wiki.train.raw) is scored once for the selected setting.  Panel evaluation is
+optional and only runs if the selected setting improves the train-only
+holdout (never used for selection).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from binarylm.sscf_retrieval_memory import (
+    aggregate_topk_distribution,
+    combine_distributions,
+    sample_chunk_starts,
+    segment_bpb_from_probs,
+)
+from binarylm.sscf_unified import (
+    HashContextStream50M_v3,
+    HybridExpert,
+    bayes_multiscale_predict,
+    bpb,
+    build_standard_segments,
+    byte_dist_to_bit_logits,
+    online_mix_adapt,
+)
+
+CAL_LO = 17_500_000
+CAL_HI = 17_508_192
+CAL_SEGS = [(CAL_LO + j * 2048, CAL_LO + (j + 1) * 2048) for j in range(4)]
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def make_holdout_segs(raw, nbytes=2_000_000, seg_len=2048, nseg=4):
+    n = len(raw)
+    start = max(0, n - nbytes)
+    usable = max(0, n - start - seg_len)
+    segs = []
+    for k in range(nseg):
+        off = start + (usable * k // max(1, nseg - 1) if nseg > 1 else 0)
+        segs.append((off, np.asarray(raw[off:off + seg_len], dtype=np.uint8).copy()))
+    return start, segs
+
+
+def load_base_and_wiki(base_path, source_unified, device):
+    base = HashContextStream50M_v3(chunk=64).to(device)
+    bck = torch.load(base_path, map_location="cpu", weights_only=False)
+    bsd = bck["weights"] if isinstance(bck, dict) and "weights" in bck else bck
+    base.load_state_dict(bsd, strict=True)
+    base.eval()
+    for p in base.parameters():
+        p.requires_grad_(False)
+    uck = torch.load(source_unified, map_location="cpu", weights_only=False)
+    if not isinstance(uck, dict) or uck.get("format") != "sscf-unified-v1":
+        raise ValueError("source unified checkpoint must be canonical sscf-unified-v1")
+    w = uck["weights"]
+    wcfg = uck.get("config", {}).get("wiki_adapter", {})
+    shared = HybridExpert(hidden=int(wcfg.get("hidden", 128)), kernel=int(wcfg.get("kernel", 5))).to(device)
+    delta = HybridExpert(hidden=int(wcfg.get("hidden", 128)), kernel=int(wcfg.get("kernel", 5))).to(device)
+    shared.load_state_dict(w["wiki_shared"], strict=True)
+    delta.load_state_dict(w["wiki_delta_wiki"], strict=True)
+    shared.eval(); delta.eval()
+    for p in list(shared.parameters()) + list(delta.parameters()):
+        p.requires_grad_(False)
+    return base, shared, delta, uck
+
+
+@torch.no_grad()
+def build_datastore(base, raw, n_chunks, chunk_bytes, train_end, device, seed=141,
+                    batch_chunks=4, use_amp=True):
+    rng = np.random.default_rng(seed)
+    starts = sample_chunk_starts(n_chunks, chunk_bytes, train_end, CAL_LO, CAL_HI, rng)
+    n_pos = n_chunks * (chunk_bytes - 1)
+    keys_t = torch.empty((608, n_pos), dtype=torch.float16, device=device)
+    targets = torch.empty((n_pos,), dtype=torch.uint8, device=device)
+    t0 = time.monotonic()
+    write = 0
+    for bi in range(0, n_chunks, batch_chunks):
+        ss = starts[bi:bi + batch_chunks]
+        xs = np.stack([np.asarray(raw[s:s + chunk_bytes], dtype=np.uint8) for s in ss])
+        x = torch.from_numpy(xs.astype(np.int64)).to(device)
+        if use_amp and device.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                _, hf, _ = base.forward_hidden(x[:, :-1])
+        else:
+            _, hf, _ = base.forward_hidden(x[:, :-1])
+        keys = F.normalize(hf.reshape(-1, 608).float(), dim=-1).half()  # [b*(L-1),608]
+        tg = x[:, 1:].reshape(-1).to(torch.uint8)
+        m = keys.shape[0]
+        keys_t[:, write:write + m] = keys.t()
+        targets[write:write + m] = tg
+        write += m
+        if (bi // batch_chunks) % 16 == 0:
+            print("DATASTORE", write, "/", n_pos, "sec", round(time.monotonic() - t0, 1), flush=True)
+    assert write == n_pos
+    return keys_t, targets, starts
+
+
+@torch.no_grad()
+def query_segment(base, wiki_shared, wiki_delta, keys_t, targets, seg_bytes, device,
+                  topk=64, query_batch=32, use_amp=True):
+    """Return base byte probs, base logits, query top-k sims and target ids."""
+    T = len(seg_bytes)
+    x = torch.from_numpy(np.asarray(seg_bytes, dtype=np.uint8).astype(np.int64))[None].to(device)
+    with torch.no_grad():
+        if use_amp and device.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                bl, hf, _ = base.forward_hidden(x[:, :-1])
+        else:
+            bl, hf, _ = base.forward_hidden(x[:, :-1])
+        logits = bl[0].float() + wiki_shared(hf.float())[0] + wiki_delta(hf.float())[0]
+    base_logits = logits.detach().cpu().float()
+    base_probs = F.softmax(base_logits, dim=-1)
+    hf0 = hf[0].float()
+    L = hf0.shape[0]
+    qkeys = F.normalize(hf0, dim=-1).half()
+    vals_all = []
+    tgt_all = []
+    for i in range(0, L, query_batch):
+        q = qkeys[i:i + query_batch].contiguous()
+        scores = torch.matmul(q, keys_t)  # [bq, N] fp16
+        vals, idx = torch.topk(scores, k=min(topk, scores.shape[1]), dim=-1)
+        vals_all.append(vals.float().cpu())
+        tgt_all.append(targets[idx].cpu().long())
+    return base_probs, base_logits, torch.cat(vals_all, 0), torch.cat(tgt_all, 0)
+
+
+def make_wiki_bits_from_combined(probs, seg_bytes, clip=12.0):
+    probs = np.asarray(probs, dtype=np.float32)
+    seg = np.asarray(seg_bytes, dtype=np.uint8).reshape(-1)
+    T = len(seg)
+    out = np.zeros(T * 8, dtype=np.float32)
+    for t in range(1, T):
+        out[t * 8:(t + 1) * 8] = byte_dist_to_bit_logits(probs[t - 1], int(seg[t]), clip=8.0)
+    return np.clip(out, -clip, clip)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--train", required=True)
+    ap.add_argument("--base-ckpt", required=True)
+    ap.add_argument("--source-unified", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--chunks", type=int, default=1024)
+    ap.add_argument("--chunk-bytes", type=int, default=2048)
+    ap.add_argument("--topk", type=int, default=64)
+    ap.add_argument("--query-batch", type=int, default=32)
+    ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
+    ap.add_argument("--seed", type=int, default=141)
+    ap.add_argument("--limit-calib-segs", type=int, default=4)
+    ap.add_argument("--eval-panels", action="store_true")
+    ap.add_argument("--wiki-valid", default="")
+    ap.add_argument("--dev-file", default="")
+    ap.add_argument("--m2-data", default="")
+    a = ap.parse_args()
+    torch.manual_seed(a.seed); np.random.seed(a.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda"
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    t_all = time.monotonic()
+    raw = np.memmap(a.train, mode="r", dtype=np.uint8)
+    holdout_start, holdout_segs_info = make_holdout_segs(raw, a.holdout_bytes)
+    train_end = holdout_start
+    base, wiki_shared, wiki_delta, uck = load_base_and_wiki(a.base_ckpt, a.source_unified, device)
+    print("LOADED", "device", device, "raw", len(raw), "holdout_start", holdout_start, flush=True)
+    keys_t, targets, starts = build_datastore(
+        base, raw, a.chunks, a.chunk_bytes, train_end, device, seed=a.seed,
+        batch_chunks=4, use_amp=use_amp,
+    )
+    print("DATASTORE_READY", tuple(keys_t.shape), "sec", round(time.monotonic() - t_all, 1), flush=True)
+
+    # Query calibration segments once; cache retrieval outputs on CPU.
+    calib_cache = []
+    for j in range(min(a.limit_calib_segs, len(CAL_SEGS))):
+        lo, hi = CAL_SEGS[j]
+        seg = np.asarray(raw[lo:hi], dtype=np.uint8).copy()
+        t0 = time.monotonic()
+        bp, bl, sims, tgts = query_segment(
+            base, wiki_shared, wiki_delta, keys_t, targets, seg, device,
+            topk=a.topk, query_batch=a.query_batch, use_amp=use_amp,
+        )
+        calib_cache.append((f"train_calib__{j}", seg, bp, bl, sims, tgts))
+        print("QUERY_CALIB", j, "sec", round(time.monotonic() - t0, 1),
+              "mean_top1_sim", round(float(sims[:, 0].mean()), 4), flush=True)
+
+    grid_temps = (0.02, 0.05, 0.1, 0.2, 0.4)
+    grid_ks = tuple(k for k in (8, 16, 32, 64) if k <= a.topk)
+    grid_strengths = (0.0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5)
+    calib_results = {}
+    best_key = None
+    best_val = 1e9
+    base_calib_vals = []
+    for name, seg, bp, bl, sims, tgts in calib_cache:
+        y = torch.from_numpy(seg[1:].astype(np.int64))
+        base_bpb = segment_bpb_from_probs(bp, y, len(seg))
+        base_calib_vals.append(base_bpb)
+    base_calib_mean = float(np.mean(base_calib_vals))
+    print("CALIB_BASE", [round(v, 5) for v in base_calib_vals], "mean", round(base_calib_mean, 5), flush=True)
+
+    for temp in grid_temps:
+        for k in grid_ks:
+            mem_dists = []
+            for name, seg, bp, bl, sims, tgts in calib_cache:
+                pm = aggregate_topk_distribution(sims, tgts, temp, k)
+                mem_dists.append(pm)
+            for mode in ("linear", "log"):
+                for strength in grid_strengths:
+                    vals = []
+                    for (name, seg, bp, bl, sims, tgts), pm in zip(calib_cache, mem_dists):
+                        y = torch.from_numpy(seg[1:].astype(np.int64))
+                        if strength == 0.0:
+                            p = bp
+                        else:
+                            p = combine_distributions(bp, pm, mode=mode, strength=strength)
+                        vals.append(segment_bpb_from_probs(p, y, len(seg)))
+                    mean_v = float(np.mean(vals))
+                    key = f"temp={temp},k={k},mode={mode},strength={strength}"
+                    calib_results[key] = {"mean_bpb": mean_v, "segments": vals}
+                    if mean_v < best_val:
+                        best_val = mean_v
+                        best_key = (temp, k, mode, strength)
+    print("SELECTED", best_key, "calib_bpb", round(best_val, 6),
+          "delta_vs_base", round(best_val - base_calib_mean, 6), flush=True)
+
+    def summarize_on(tag, items):
+        t0 = time.monotonic()
+        base_vals = []
+        comb_vals = []
+        knn_vals = []
+        diag = []
+        temp, k, mode, strength = best_key
+        for name, seg, bp, bl, sims, tgts in items:
+            y = torch.from_numpy(seg[1:].astype(np.int64))
+            bb = segment_bpb_from_probs(bp, y, len(seg))
+            pm = aggregate_topk_distribution(sims, tgts, temp, k)
+            pb_comb = combine_distributions(bp, pm, mode=mode, strength=strength)
+            cb = segment_bpb_from_probs(pb_comb, y, len(seg))
+            kb = segment_bpb_from_probs(pm, y, len(seg))
+            base_vals.append(bb); comb_vals.append(cb); knn_vals.append(kb)
+            diag.append({"name": name, "base": bb, "combined": cb, "knn_only": kb,
+                         "mean_top1_sim": float(sims[:, 0].mean()),
+                         "mean_top8_sim": float(sims[:, :min(8, sims.shape[1])].mean())})
+            print(tag, name, "base", round(bb, 5), "comb", round(cb, 5),
+                  "knn", round(kb, 5), "top1sim", round(diag[-1]["mean_top1_sim"], 4), flush=True)
+        out = {"base_mean": float(np.mean(base_vals)),
+               "combined_mean": float(np.mean(comb_vals)),
+               "knn_mean": float(np.mean(knn_vals)),
+               "delta": float(np.mean(comb_vals) - np.mean(base_vals)),
+               "segments": diag,
+               "seconds": round(time.monotonic() - t0, 1)}
+        print(tag + "_SUMMARY", json.dumps({k: v for k, v in out.items() if k != "segments"}), flush=True)
+        return out
+
+    calib_summary = summarize_on("CALIB", calib_cache)
+    holdout_cache = []
+    for j, (off, seg) in enumerate(holdout_segs_info):
+        bp, bl, sims, tgts = query_segment(
+            base, wiki_shared, wiki_delta, keys_t, targets, seg, device,
+            topk=a.topk, query_batch=a.query_batch, use_amp=use_amp,
+        )
+        holdout_cache.append((f"holdout__{j}", seg, bp, bl, sims, tgts))
+    holdout_summary = summarize_on("HOLDOUT", holdout_cache)
+
+    report = {
+        "status": "KNN_MEMORY_DONE",
+        "config": vars(a),
+        "datastore_positions": int(keys_t.shape[1]),
+        "datastore_chunks": int(a.chunks),
+        "base_checkpoint_sha256": sha256_file(a.base_ckpt),
+        "source_unified_sha256": sha256_file(a.source_unified),
+        "selected": {"temperature": best_key[0], "k": best_key[1],
+                     "mode": best_key[2], "strength": best_key[3]},
+        "calib_base_mean": base_calib_mean,
+        "calib_selected_mean": best_val,
+        "calib_delta_vs_base": best_val - base_calib_mean,
+        "calib_summary": calib_summary,
+        "holdout_summary": holdout_summary,
+        "elapsed_seconds": time.monotonic() - t_all,
+    }
+
+    # Optional final panel evaluation: only after train-only selection, and
+    # only if the selected setting improved train-only holdout.
+    if a.eval_panels and holdout_summary["combined_mean"] < holdout_summary["base_mean"]:
+        if not (a.wiki_valid and a.dev_file and a.m2_data):
+            print("PANEL_SKIP_MISSING_PATHS", flush=True)
+        else:
+            temp, k, mode, strength = best_key
+            segs = build_standard_segments(a.train, a.wiki_valid, a.dev_file)
+            bundle = np.load(a.m2_data, allow_pickle=False)
+            w = uck["weights"]
+            W = np.asarray(w["m3_warm_w"], dtype=np.float32)
+            rcfg = uck["config"]["router"]
+            sub_configs = tuple(tuple(float(v) for v in pair) for pair in rcfg["sub_configs"])
+            alpha_top = float(rcfg["alpha_top"]); gamma_top = float(rcfg["gamma_top"])
+            online_lr = float(rcfg.get("online_lr", 0.02))
+            wiki_prior = float(rcfg.get("wiki_prior", 0.5))
+            priors = [float(x) for x in rcfg.get("priors", [1, 0, 0, 0.5])]
+            panel_names = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
+            seg_bpbs = {}
+            for p in panel_names:
+                for j in (0, 1):
+                    pref = f"{p}__{j}"
+                    seg = segs[pref]
+                    t0 = time.monotonic()
+                    bp, bl, sims, tgts = query_segment(
+                        base, wiki_shared, wiki_delta, keys_t, targets, seg, device,
+                        topk=a.topk, query_batch=a.query_batch, use_amp=use_amp,
+                    )
+                    pm = aggregate_topk_distribution(sims, tgts, temp, k)
+                    pcomb = combine_distributions(bp, pm, mode=mode, strength=strength)
+                    wb = make_wiki_bits_from_combined(pcomb.numpy(), seg)
+                    X = np.concatenate([bundle[pref + "__X"], bundle[pref + "__rawn"]], 1).astype(np.float32)
+                    y = np.asarray(bundle[pref + "__y"], dtype=np.float32)
+                    zb = np.asarray(bundle[pref + "__zbase"], dtype=np.float32)
+                    ex = bundle[pref + "__ex"] if pref + "__ex" in bundle else None
+                    rss = bundle[pref + "__rss"] if pref + "__rss" in bundle else None
+                    mask = (((ex >= 12) | (rss > 0.05)).astype(np.float32)
+                            if (ex is not None and rss is not None) else np.ones(len(y), dtype=np.float32))
+                    z_static = (zb + X @ W).astype(np.float32)
+                    z_online = online_mix_adapt(X, y, zb, np.ascontiguousarray(mask), W, lr=online_lr)
+                    z = np.ascontiguousarray(np.stack([z_static, z_online, zb, wb], 0), dtype=np.float32)
+                    pr = np.asarray(priors, dtype=np.float32)
+                    pred = bayes_multiscale_predict(z, y, sub_configs=sub_configs,
+                                                    alpha_top=alpha_top, gamma_top=gamma_top, priors=pr)
+                    seg_bpbs[pref] = float(bpb(pred, y))
+                    print("PANEL_SEG", pref, round(seg_bpbs[pref], 6),
+                          "sec", round(time.monotonic() - t0, 1), flush=True)
+            panels = {p: float(np.mean([seg_bpbs[f"{p}__0"], seg_bpbs[f"{p}__1"]])) for p in panel_names}
+            report["panel_bpb"] = panels
+            report["panel_bpb_segments"] = seg_bpbs
+            print("PANEL_BPB", json.dumps(panels), flush=True)
+    else:
+        print("PANEL_SKIPPED_NO_HOLDOUT_GAIN_OR_NOT_REQUESTED", flush=True)
+
+    (out_dir / "knn_memory_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print("KNN_MEMORY_REPORT", out_dir / "knn_memory_report.json", flush=True)
+
+
+if __name__ == "__main__":
+    main()
