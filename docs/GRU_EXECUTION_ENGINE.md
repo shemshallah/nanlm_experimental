@@ -79,3 +79,40 @@ four-panel BPB comparisons, and a checkpoint fingerprint check.
 The benchmark now fails closed if any concurrent output differs from its
 serial oracle. The scripted GRU candidate remains rejected. No T4 time has
 been used.
+
+
+## NaN-MX segment scheduler (new, orchestration-only)
+
+`binarylm/nan_mx_scheduler.py` adds `SegmentWorkScheduler` around the
+existing `ComputeMultiplierEngine.wiki_bit_logits_single` call. It does not
+alter the GRU, model weights, model mode, checkpoint, or PyTorch's global
+thread configuration.
+
+- A persistent bounded thread pool runs independent segments concurrently.
+- Results are returned in original input order, regardless of completion order.
+- Exceptions propagate and pending work is cancelled where possible.
+- `calibrate` compares candidate worker counts using measured aggregate
+  segments/second and fails closed unless every concurrent result is exactly
+  equal to its serial oracle.
+- `choose_workers` is a deterministic policy over supplied timing samples;
+  it has no hidden hardware assumptions and ties prefer fewer workers.
+
+Example:
+
+```python
+from binarylm.nan_mx_scheduler import SegmentWorkScheduler
+
+scheduler, report = SegmentWorkScheduler.calibrate(
+    engine, calibration_segments, candidates=(1, 2, 4), repeats=3
+)
+try:
+    bit_logits = scheduler.run_many(evaluation_segments)
+finally:
+    scheduler.close()
+```
+
+Calibration itself performs extra inference and should use representative,
+non-scored calibration segments. The current tests use a fake engine to verify
+ordering, lifecycle, worker selection, and fail-closed behavior. The scheduler
+has not yet been benchmarked on the canonical checkpoint/data; it is not
+promoted as a production default. CPU preflight runs its contract tests.
