@@ -1,0 +1,27 @@
+name: GRU execution preflight
+on:
+  pull_request:
+    paths:
+      - "binarylm/gru_execution.py"
+      - "binarylm/test_gru_execution.py"
+      - "scripts/benchmark_gru_execution.py"
+      - ".github/workflows/gru-execution-preflight.yml"
+  push:
+    branches: ["research/gru-execution-engine"]
+    paths:
+      - "binarylm/gru_execution.py"
+      - "binarylm/test_gru_execution.py"
+      - "scripts/benchmark_gru_execution.py"
+      - ".github/workflows/gru-execution-preflight.yml"
+jobs:
+  cpu-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install torch pytest
+      - run: python -m pytest -q binarylm/test_gru_execution.py
+      - run: python scripts/benchmark_gru_execution.py --device cpu --threads 1 --length 128 --warmup 1 --repeats 2
