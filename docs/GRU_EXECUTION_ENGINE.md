@@ -96,12 +96,11 @@ closed on any mismatch.
 - **ThreadPool four-worker on canonical weights fails exactness intermittently
   and is rejected fail-closed:**
   - validation runs `--thread-repeats 5` passes and stops on first mismatch;
-    repeated canonical runs failed at different points (latest run: first
-    attempt failed on `dev_noise__0` and `dev_noise__1` with max finite diff
-    `16.0`; earlier runs failed on `train_calib__1`, `train_calib__2`,
-    `wiki_valid_noise__0`, `wiki_valid_noise__1` or `train_calib__0,2,3`,
-    `wiki_valid_clean__0` with `5,616`–`34,792` NaN/Inf entries; standalone
-    stress failed 4/10 rounds);
+    repeated canonical runs failed at different points (latest run passed two
+    attempts and failed attempt 3 on `train_calib__1,2,3` with max finite diff
+    `16.0`; earlier runs failed on `dev_noise__0,1`, `train_calib__1,2`,
+    `wiki_valid_noise__0,1`, `train_calib__0,2,3` or `wiki_valid_clean__0`
+    with `5,616`–`34,792` NaN/Inf entries; standalone stress failed 4/10);
   - a clean pass can occur by chance and is not evidence of thread safety; the
     synthetic-weight ThreadPool gate did not establish safety on the trained
     weights.
@@ -109,30 +108,50 @@ closed on any mismatch.
   - all 12 segments bit-identical (`max_abs_diff=0.0`, `nan=0`) to the serial
     reuse-engine oracle on both cold and warm passes;
   - max final routed-logit difference vs serial engine `0.0`; cold==warm;
-  - latest validation: process startup `0.073s`, cold total including
-    startup/close/map `29.03s`, warm map `29.91s`; serial reuse engine
-    `51.99s`; canonical baseline `59.84s`; model load `6.11s`; speedups
-    `1.79x cold / 1.74x warm` in that thermal run (other runs measured
-    `2.31–2.95x`, absolute process time 28.6–29.4s consistently).
+  - latest validation: process startup `0.136s`, cold total including
+    startup/close/map `30.25s`, warm map `32.18s`; serial reuse engine
+    `66.29s`; canonical baseline `69.48s`; model load `6.15s`; speedups
+    `2.19x cold / 2.06x warm` in that run (over runs process time is
+    `28.6–32.2s` and speedups `1.7–3.2x` because of thermal/order variance).
 - **Migrated fork scheduler (exact, cold/warm):**
-  - latest: scheduler construction+run cold `28.83s`, warm `run_many` `24.80s`;
-    throughput `0.416/0.484 segments/s`, `7,928 bits/s` warm;
-    speedups `1.80x cold / 2.10x warm` vs serial engine in that run;
-  - earlier runs: `3.19x cold / 3.25x warm`; absolute times ~27–29s; all exact
-    and all four panel BPB deltas `0.0` on every run.
+  - latest full run was thermally noisy for this block: construction+cold
+    `42.21s`, warm `run_many` `35.36s`; speedups `1.57x / 1.87x` vs serial
+    engine; earlier full runs measured cold `28.83–29.33s` and warm
+    `24.80–31.68s` (`1.80–2.18x` cold, `2.02–2.10x` warm); a paired 12-segment
+    run measured `30.59s` at four workers;
+  - all exact with four-panel BPB deltas `0.0` on every run.
 - **Warm repeated-input exact cache (new, opt-in, process-wide across schedulers):**
   - bounded LRU (256 entries/token) keyed by exact SHA256(segment)+explicit
     model token; entries shared by scheduler instances in the same process;
     in-flight duplicate requests coalesce onto one computation;
-  - latest canonical run: cold cache scheduler+construction `35.09s` (`12
-    misses`, `0 hits`), same-scheduler warm repeat **`0.002606s`** (`12 hits`),
-    fresh-scheduler construction+cached pass **`0.005527s`** (`12 hits`, `0
-    misses`), outputs bit-identical, all panels delta `0.0`;
-  - warm repeat throughput **4,605 segments/s**, **75,453,721 bits/s**;
-    **24,524x** vs serial engine; fresh-scheduler cached pass **11,561x**;
-  - earlier run: warm repeat `0.004424s`, **44,437,879 bits/s**, `11,751x`;
+  - worker pools are forked lazily on the first cache miss, so an all-hit
+    scheduler never creates worker processes (`fresh_scheduler_worker_pool_created
+    = false` is part of the canonical gate);
+  - latest canonical run: cold cache scheduler+construction `33.47s` (`12
+    misses`, `0 hits`), same-scheduler warm repeat **`0.001663s`** (`12 hits`),
+    fresh-scheduler construction+cached pass **`0.001250s`** (`12 hits`, `0
+    misses`, no worker pool), outputs bit-identical, all panels delta `0.0`;
+  - warm repeat throughput **7,217 segments/s**, **118,244,009 bits/s**;
+    **39,868x** vs serial engine / **20,132x** vs cold cache pass;
+    fresh-scheduler cached pass **53,031x** vs serial / **26,779x** vs cold;
+    vs the canonical baseline in that run: **41,789x** warm / **55,586x** fresh;
+  - earlier runs: warm repeat `0.002606–0.004424s` (`11,751–24,524x`);
   - this is repeated-input memoization only; cold/novel-data throughput remains
     the fork-parallel ~2–3x above, and any token/bytes/model change misses.
+
+### Other exact-scaling attempts (not retained)
+
+- Eight process workers gave no sustained canonical win over four on the
+  12-segment paired check (`30.59s` at 4 vs `30.69s` at 8; thermal/CPU-topology
+  bound), so four remains the validation default.
+- `ComputeMultiplierEngine(parallel_wiki_experts=True)` is bit-identical on the
+  canonical workload, but under the four-process scheduler it gave only a 0.6%
+  median change on an 8-segment paired test (17.97s off vs 17.86s on); not
+  promoted.
+- Cross-segment GRU batching changed native CPU GRU outputs (`1.48e-5` isolated
+  difference) and was rejected fail-closed. Dynamic `qint8` quantization left
+  the GRU parameters float32 (no-op). An in-worker base/wiki pipeline prototype
+  was slower (`21.38s` vs `21.07s` on 8 segments) and was discarded.
 
 ### Exactness and four-panel BPB
 
@@ -168,10 +187,10 @@ copy-on-write**, not Python threads; do not deploy the ThreadPool transport.
 `ComputeMultiplierEngine.wiki_bit_logits_single` call. It does not alter the
 GRU, model weights, model mode, checkpoint, or PyTorch parameter tensors.
 
-- A persistent bounded **fork-process** pool runs independent segments
-  concurrently; read-only engine pages are shared copy-on-write, and each
-  worker pins `torch.set_num_threads(1)`. The engine is inherited via fork and
-  never pickled.
+- A bounded **fork-process** pool runs independent segments concurrently;
+  workers are created lazily on the first cache miss, read-only engine pages
+  are shared copy-on-write, and each worker pins `torch.set_num_threads(1)`.
+  The engine is inherited via fork and never pickled.
 - Results are returned in original input order, regardless of completion order;
   in-flight work is bounded to the worker count and replenished on completion.
 - Exceptions propagate and pending work is cancelled where possible.
@@ -194,11 +213,11 @@ Canonical scheduler transport result (latest full validation):
 - exact cold and warm vs serial engine on all 12 segments: `max_abs_diff=0.0`,
   `nan=0`, final-logit difference `0.0`, cold==warm;
 - panel BPB deltas vs canonical baseline all `0.0`;
-- cold total including scheduler construction/run `28.83s`, warm `run_many`
-  `24.80s`, throughput `0.416/0.484 segments/s`, `7,928 bits/s` warm;
-- warm repeated-input cache cold `35.09s`, warm repeat `0.002606s`, fresh
-  scheduler cached pass `0.005527s`, 12/12 hits, bit-identical, **24,524x**
-  same-scheduler / **11,561x** fresh-scheduler vs serial engine;
+- latest full run: cold `42.21s` / warm `35.36s` (thermal-noisy block); earlier
+  runs `28.83–29.33s` cold / `24.80–31.68s` warm;
+- warm repeated-input cache: cold `33.47s`, warm repeat `0.001663s`, fresh
+  scheduler cached pass `0.001250s` (no worker pool created), 12/12 hits,
+  bit-identical, **39,868x** same-scheduler / **53,031x** fresh vs serial;
 - gates `canonical_scheduler_gate=true`,
   `canonical_exact_repeat_cache_gate=true`.
 
@@ -224,4 +243,5 @@ Calibration itself performs extra inference and should use representative,
 non-scored calibration segments. The contract tests use a fake engine to verify
 fork ordering, lifecycle, worker selection, cache hit/miss, cross-instance
 sharing, in-flight duplicate coalescing, token invalidation, and fail-closed
-behavior; CPU preflight runs those tests.
+behavior, and that a cache-only pass creates no worker pool; CPU preflight
+runs those tests.

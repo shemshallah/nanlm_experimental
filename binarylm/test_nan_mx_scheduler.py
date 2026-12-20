@@ -127,3 +127,22 @@ def test_cache_requires_explicit_token_and_bytes_like_segments():
                               cache_token="v1") as scheduler:
         with pytest.raises(TypeError, match="bytes-like"):
             scheduler.run_many([[1]])
+
+
+def test_cache_only_pass_does_not_create_worker_pool():
+    engine = FakeEngine()
+    token = f"lazy-{id(engine)}"
+    seg = [np.array([7], dtype=np.uint8)]
+    with SegmentWorkScheduler(engine, workers=2, cache_enabled=True,
+                              cache_token=token) as producer:
+        first = producer.run_many(seg)
+        assert producer._pool is not None
+    with SegmentWorkScheduler(engine, workers=2, cache_enabled=True,
+                              cache_token=token) as cached:
+        second = cached.run_many(seg)
+        assert cached._pool is None
+        assert cached.cache_stats() == _expected_stats(1, 1, 0)
+        assert np.array_equal(first[0], second[0])
+    closed = SegmentWorkScheduler(engine, workers=2, cache_enabled=False)
+    closed.close()
+    assert closed._pool is None

@@ -109,7 +109,6 @@ class SegmentWorkScheduler:
                 hash(cache_token)
             except TypeError as exc:
                 raise TypeError("cache_token must be hashable") from exc
-        global _FORK_ENGINE
         self.engine = engine
         self.workers = workers
         self.cache_enabled = bool(cache_enabled)
@@ -119,12 +118,21 @@ class SegmentWorkScheduler:
         self.cache_misses = 0
         self.cache_dedup_joins = 0
         self._closed = False
-        _FORK_ENGINE = engine
-        self._pool = ProcessPoolExecutor(
-            max_workers=workers,
-            mp_context=mp.get_context("fork"),
-            initializer=_fork_worker_init,
-        )
+        # Worker processes are forked lazily on the first cache miss.  A
+        # cache-only pass therefore needs no process pool at all.
+        self._pool = None
+
+    def _submit(self, segment):
+        """Fork workers on demand while keeping the inherited engine current."""
+        global _FORK_ENGINE
+        _FORK_ENGINE = self.engine
+        if self._pool is None:
+            self._pool = ProcessPoolExecutor(
+                max_workers=self.workers,
+                mp_context=mp.get_context("fork"),
+                initializer=_fork_worker_init,
+            )
+        return self._pool.submit(_fork_worker_call, segment)
 
     def cache_stats(self) -> dict:
         entries = len(self._cache) if self._cache is not None else 0
@@ -186,7 +194,7 @@ class SegmentWorkScheduler:
                     return True
                 inflight[key] = [index]
                 self.cache_misses += 1
-            future = self._pool.submit(_fork_worker_call, item)
+            future = self._submit(item)
             pending[future] = (index, key)
             return True
 
@@ -281,7 +289,8 @@ class SegmentWorkScheduler:
 
     def close(self):
         if not self._closed:
-            self._pool.shutdown(wait=True, cancel_futures=True)
+            if self._pool is not None:
+                self._pool.shutdown(wait=True, cancel_futures=True)
             self._closed = True
 
     def __enter__(self):

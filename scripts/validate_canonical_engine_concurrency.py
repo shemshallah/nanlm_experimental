@@ -389,6 +389,7 @@ def main():
         cache_fresh = fresh_scheduler.run_many(raws)
         fresh_seconds = time.time() - fresh_t0
         cache_stats_fresh = fresh_scheduler.cache_stats()
+        fresh_pool_created = fresh_scheduler._pool is not None
         fresh_scheduler.close()
         checks_cached_fresh = [robust_max_abs(cache_fresh[i], serial_bits[NAMES[i]])
                                for i in range(len(raws))]
@@ -417,6 +418,7 @@ def main():
             "speedup_fresh_scheduler_cached_pass_vs_serial_engine": float(
                 serial_seconds / fresh_seconds
             ),
+            "fresh_scheduler_worker_pool_created": bool(fresh_pool_created),
             "cache_stats_after_cold": cache_stats_after_cold,
             "cache_stats_after_warm": cache_stats_after_warm,
             "cache_stats_fresh_scheduler": cache_stats_fresh,
@@ -483,6 +485,7 @@ def main():
                        and cache_report["cache_stats_after_warm"]["hits"] == len(raws)
                        and cache_report["cache_stats_after_warm"]["misses"] == len(raws)
                        and cache_report["fresh_scheduler_exact_equal"]
+                       and not cache_report["fresh_scheduler_worker_pool_created"]
                        and cache_report["cache_stats_after_warm"]["dedup_joins"] == 0
                        and cache_report["cache_stats_fresh_scheduler"]["hits"] == len(raws)
                        and cache_report["cache_stats_fresh_scheduler"]["misses"] == 0
@@ -581,6 +584,7 @@ def main():
                                         "speedup_warm_repeat_vs_serial_engine",
                                         "fresh_scheduler_cached_pass_seconds",
                                         "speedup_fresh_scheduler_cached_pass_vs_serial_engine",
+                                        "fresh_scheduler_worker_pool_created",
                                         "cache_stats_after_cold", "cache_stats_after_warm",
                                         "cache_stats_fresh_scheduler",
                                         "panel_bpb_delta_vs_canonical_baseline",
