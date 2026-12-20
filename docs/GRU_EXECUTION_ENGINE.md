@@ -12,26 +12,26 @@ a scripted timestep loop. It preserves PyTorch's reset/update/candidate gate
 equations and reads the original parameter tensors.
 
 Production-shaped CPU benchmark, run
-[50572540500](https://github.com/shemshallah/nanlm_experimental/actions/runs/50572540500):
+[50573189181](https://github.com/shemshallah/nanlm_experimental/actions/runs/50573189181):
 
 - Numerical contract: 5 tests passed.
 - Shape: batch 1, sequence 2047, input 374, hidden 544, 3 layers.
-- Native GRU median: 0.487778 s; candidate median: 0.536390 s.
-- Candidate was 10.0% slower; maximum output/state difference: 8.20e-8.
+- Native GRU median: 1.295957 s; candidate median: 1.495069 s.
+- Candidate was 15.4% slower; maximum output/state difference: 8.20e-8.
 - It fails the speed gate. Do not enable it in ComputeMultiplierEngine or
   spend T4 time validating it. Native nn.GRU remains authoritative.
 
 ## Native GRU thread and stream concurrency
 
-Same run, same production GRU dimensions, CPU runner:
+Latest production-shaped CPU run, [50573189181](https://github.com/shemshallah/nanlm_experimental/actions/runs/50573189181):
 
 Single-stream intra-op thread scaling:
 
 | Intra-op threads | Median seconds | Throughput vs 1 thread |
 |---:|---:|---:|
-| 1 | 0.392738 | 1.00x |
-| 2 | 0.356882 | 1.10x |
-| 4 | 0.428893 | 0.92x |
+| 1 | 0.720522 | 1.00x |
+| 2 | 0.675948 | 1.07x |
+| 4 | 0.944098 | 0.76x |
 
 Independent stream concurrency (aggregate throughput normalized to one stream
 with one intra-op thread):
@@ -39,31 +39,43 @@ with one intra-op thread):
 | Workers | Intra-op threads | Relative throughput |
 |---:|---:|---:|
 | 1 | 1 | 1.00x |
-| 1 | 2 | 1.08x |
-| 2 | 1 | 1.82x |
-| 2 | 2 | 1.54x |
-| 4 | 1 | **2.05x** |
-| 4 | 2 | 1.84x |
+| 1 | 2 | 1.05x |
+| 2 | 1 | 1.88x |
+| 2 | 2 | 1.39x |
+| 4 | 1 | **2.02x** |
+| 4 | 2 | 1.82x |
 
-Four independent GRU streams with one intra-op thread each were best in this
-run. The earlier 2.85x figure came from a different diagnostic sample and is
-not the value to use for this run's comparison. These are GRU-only results,
-not end-to-end engine acceleration.
+Four independent GRU streams with one intra-op thread each remain best in this
+run. These are GRU-only results, not end-to-end engine acceleration.
 
 ## Full-engine concurrency gate
 
 `scripts/benchmark_engine_stream_concurrency.py` measures the complete
 inference path (context hashing and embedding lookup, base GRU, delta-memory,
 both wiki experts, softmax, and byte-to-bit conversion) over independent 2KB
-segments with shared frozen modules. It uses synthetic randomly initialized
-weights and data, so it can establish concurrency safety and throughput without
-touching the canonical checkpoint.
+segments with shared frozen modules.
 
-The first full-engine attempt failed before execution because running a script
-from `scripts/` did not put the repository root on Python's import path. The
-script now explicitly adds the repository root. The next PR check reruns the
-full engine benchmark. A positive synthetic result is only a precondition:
-promotion still requires canonical checkpoint/data, exact output and four-panel
-BPB comparisons, and a checkpoint fingerprint check.
+The full-engine CPU benchmark in run
+[50573189181](https://github.com/shemshallah/nanlm_experimental/actions/runs/50573189181)
+passed all three worker configurations:
 
-The scripted GRU candidate remains rejected. No T4 time has been used.
+| Workers | Median batch seconds | Segments/second | Speedup vs 1 worker |
+|---:|---:|---:|---:|
+| 1 | 0.882008 | 1.134 | 1.00x |
+| 2 | 0.890017 | 2.247 | 1.98x |
+| 4 | 1.692083 | 2.364 | **2.09x** |
+
+All concurrent outputs were exactly equal to the serial oracle in every
+sample; maximum absolute logit difference was 0.0. The four-worker configuration
+is the fastest aggregate throughput measured here.
+
+**Scope limitation:** this benchmark uses synthetic, randomly initialized,
+frozen weights and synthetic byte segments. It establishes concurrency safety
+and throughput for the complete execution path, but does not establish the
+same speedup or unchanged predictions on the canonical checkpoint/data.
+Promotion still requires canonical checkpoint/data evaluation, exact output and
+four-panel BPB comparisons, and a checkpoint fingerprint check.
+
+The benchmark now fails closed if any concurrent output differs from its
+serial oracle. The scripted GRU candidate remains rejected. No T4 time has
+been used.
