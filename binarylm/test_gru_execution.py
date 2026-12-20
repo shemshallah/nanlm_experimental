@@ -2,7 +2,7 @@ from __future__ import annotations
 import pytest
 import torch
 import torch.nn as nn
-from binarylm.gru_execution import preprojected_gru
+from gru_execution import preprojected_gru
 
 @pytest.mark.parametrize("batch,length,input_size,hidden,layers", [
     (1, 1, 7, 9, 1), (1, 37, 18, 24, 2), (3, 19, 32, 16, 3)])
