@@ -6,22 +6,34 @@ corrupted/NaN outputs on the canonical checkpoint, so thread concurrency is
 rejected fail-closed by the canonical validation gate.
 
 An off-by-default exact result cache can memoize repeated byte-identical
-segments for a frozen engine identity.  It is keyed by the exact segment digest
-and an explicit model/cache token; changing the token or bytes misses.
+segments for a frozen engine identity.  Entries are keyed by the exact segment
+digest and an explicit model/cache token; changing the token or bytes misses.
+The cache is bounded LRU, shared across scheduler instances in the same
+process for the same token, and coalesces duplicate requests already in flight.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 from collections.abc import Iterable, Sequence
 import hashlib
 import multiprocessing as mp
 import statistics
+import threading
 import time
 from typing import Any
 
 # Set in the parent immediately before creating a fork pool.  Workers inherit
 # the read-only engine object through fork memory; it is never pickled.
 _FORK_ENGINE = None
+
+# Per-token exact segment result cache shared by scheduler instances in this
+# process.  Values are copied on insertion and retrieval so callers cannot
+# corrupt cached arrays.  Explicit cache_token changes invalidate by key.
+_GLOBAL_CACHE: "OrderedDict[Any, OrderedDict]" = OrderedDict()
+_GLOBAL_CACHE_LOCK = threading.Lock()
+_CACHE_MAX_ENTRIES_PER_TOKEN = 256
+_MISSING = object()
 
 
 def _fork_worker_init() -> None:
@@ -54,6 +66,18 @@ def _copy_output(value):
     return value.copy() if hasattr(value, "copy") else value
 
 
+def _token_entries(token) -> OrderedDict:
+    with _GLOBAL_CACHE_LOCK:
+        try:
+            entries = _GLOBAL_CACHE[token]
+        except KeyError:
+            entries = OrderedDict()
+            _GLOBAL_CACHE[token] = entries
+            while len(_GLOBAL_CACHE) > 32:
+                _GLOBAL_CACHE.popitem(last=False)
+        return entries
+
+
 class SegmentWorkScheduler:
     """Concurrent read-only inference; preserves input order and propagates errors.
 
@@ -62,11 +86,12 @@ class SegmentWorkScheduler:
     through the process queue in original input order.
 
     With ``cache_enabled=True`` byte-identical repeated segments are served
-    from an exact in-memory result cache keyed by SHA256(segment bytes) and
-    ``cache_token``.  The token must uniquely identify the frozen model/engine
-    configuration (including weights, precision, and engine mode); changing it
-    invalidates prior entries.  Cold/new-data throughput is reported separately
-    from this warm repeated-input cache.
+    from a bounded process-wide LRU cache keyed by ``(cache_token,
+    SHA256(segment_bytes))``.  The token must uniquely identify the frozen
+    model/engine configuration (weights, mode, precision); changing it
+    invalidates prior entries.  Duplicate requests in the same batch that are
+    already in flight attach to the single computation.  Cold/new-data
+    throughput is reported separately from this warm repeated-input cache.
     """
 
     def __init__(self, engine: Any, *, workers: int = 1,
@@ -79,14 +104,20 @@ class SegmentWorkScheduler:
             raise RuntimeError("SegmentWorkScheduler requires fork process support")
         if cache_enabled and cache_token is None:
             raise ValueError("cache_enabled requires an explicit cache_token")
+        if cache_enabled:
+            try:
+                hash(cache_token)
+            except TypeError as exc:
+                raise TypeError("cache_token must be hashable") from exc
         global _FORK_ENGINE
         self.engine = engine
         self.workers = workers
         self.cache_enabled = bool(cache_enabled)
         self.cache_token = cache_token
-        self._cache = {}
+        self._cache = _token_entries(cache_token) if cache_enabled else None
         self.cache_hits = 0
         self.cache_misses = 0
+        self.cache_dedup_joins = 0
         self._closed = False
         _FORK_ENGINE = engine
         self._pool = ProcessPoolExecutor(
@@ -96,12 +127,30 @@ class SegmentWorkScheduler:
         )
 
     def cache_stats(self) -> dict:
+        entries = len(self._cache) if self._cache is not None else 0
         return {
             "enabled": self.cache_enabled,
-            "entries": len(self._cache),
+            "entries": int(entries),
             "hits": int(self.cache_hits),
             "misses": int(self.cache_misses),
+            "dedup_joins": int(self.cache_dedup_joins),
+            "max_entries_per_token": _CACHE_MAX_ENTRIES_PER_TOKEN,
+            "scope": "process_wide_by_token",
         }
+
+    def _cache_get(self, key):
+        with _GLOBAL_CACHE_LOCK:
+            value = self._cache.get(key, _MISSING)
+            if value is not _MISSING:
+                self._cache.move_to_end(key)
+            return value
+
+    def _cache_put(self, key, value) -> None:
+        with _GLOBAL_CACHE_LOCK:
+            self._cache[key] = _copy_output(value)
+            self._cache.move_to_end(key)
+            while len(self._cache) > _CACHE_MAX_ENTRIES_PER_TOKEN:
+                self._cache.popitem(last=False)
 
     def run_many(self, segments: Iterable):
         if self._closed:
@@ -109,6 +158,7 @@ class SegmentWorkScheduler:
         iterator = iter(segments)
         pending = {}
         completed = {}
+        inflight = {}
         outputs = []
         next_output = 0
         next_index = 0
@@ -124,12 +174,17 @@ class SegmentWorkScheduler:
             next_index += 1
             key = None
             if self.cache_enabled:
-                key = (self.cache_token, _segment_digest(item))
-                cached = self._cache.get(key)
-                if cached is not None:
+                key = _segment_digest(item)
+                cached = self._cache_get(key)
+                if cached is not _MISSING:
                     self.cache_hits += 1
                     completed[index] = _copy_output(cached)
                     return True
+                if key in inflight:
+                    inflight[key].append(index)
+                    self.cache_dedup_joins += 1
+                    return True
+                inflight[key] = [index]
                 self.cache_misses += 1
             future = self._pool.submit(_fork_worker_call, item)
             pending[future] = (index, key)
@@ -156,12 +211,15 @@ class SegmentWorkScheduler:
                     index, key = pending.pop(future)
                     result = future.result()
                     if key is not None:
-                        self._cache[key] = _copy_output(result)
-                    completed[index] = result
+                        self._cache_put(key, result)
+                        for waiter in inflight.pop(key):
+                            completed[waiter] = (
+                                result if waiter == index else _copy_output(result)
+                            )
+                    else:
+                        completed[index] = result
                 fill_pending()
                 drain_completed()
-            # Cached results may have arrived while filling after the last
-            # real future completed; drain once more before returning.
             drain_completed()
             return outputs
         except BaseException:

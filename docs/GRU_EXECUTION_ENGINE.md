@@ -120,13 +120,17 @@ closed on any mismatch.
     speedups `1.80x cold / 2.10x warm` vs serial engine in that run;
   - earlier runs: `3.19x cold / 3.25x warm`; absolute times ~27–29s; all exact
     and all four panel BPB deltas `0.0` on every run.
-- **Warm repeated-input exact cache (new, opt-in):**
-  - byte-identical repeated segments served from exact SHA256(segment)+model-
-    fingerprint cache: cold cache scheduler+construction `27.54s` (`12 misses`,
-    `0 hits`), warm repeat **`0.004424s`** (`12 hits`), outputs bit-identical,
-    all panels delta `0.0`;
-  - warm repeat throughput **2,712 segments/s**, **44,437,879 bits/s**;
-    **11,751x** vs serial engine and **6,225x** vs cold cache-scheduler pass;
+- **Warm repeated-input exact cache (new, opt-in, process-wide across schedulers):**
+  - bounded LRU (256 entries/token) keyed by exact SHA256(segment)+explicit
+    model token; entries shared by scheduler instances in the same process;
+    in-flight duplicate requests coalesce onto one computation;
+  - latest canonical run: cold cache scheduler+construction `35.09s` (`12
+    misses`, `0 hits`), same-scheduler warm repeat **`0.002606s`** (`12 hits`),
+    fresh-scheduler construction+cached pass **`0.005527s`** (`12 hits`, `0
+    misses`), outputs bit-identical, all panels delta `0.0`;
+  - warm repeat throughput **4,605 segments/s**, **75,453,721 bits/s**;
+    **24,524x** vs serial engine; fresh-scheduler cached pass **11,561x**;
+  - earlier run: warm repeat `0.004424s`, **44,437,879 bits/s**, `11,751x`;
   - this is repeated-input memoization only; cold/novel-data throughput remains
     the fork-parallel ~2–3x above, and any token/bytes/model change misses.
 
@@ -177,9 +181,11 @@ GRU, model weights, model mode, checkpoint, or PyTorch parameter tensors.
 - `choose_workers` is a deterministic policy over supplied timing samples;
   it has no hidden hardware assumptions and ties prefer fewer workers.
 - Optional `cache_enabled=True, cache_token=...` memoizes results for
-  byte-identical repeated segments keyed by `(cache_token,
-  sha256(segment_bytes))`; token changes and changed bytes miss; cold/new-data
-  throughput is reported separately from warm repeated-input speedups.
+  byte-identical repeated segments in a bounded process-wide LRU keyed by
+  `(cache_token, sha256(segment_bytes))`; entries survive scheduler recreation
+  for the same token, token changes and changed bytes miss, and duplicate
+  in-flight requests coalesce. Cold/new-data throughput is reported separately
+  from warm repeated-input speedups.
 - The original ThreadPoolExecutor implementation was removed after canonical
   validation exposed intermittent corrupted/NaN outputs on the frozen trained
   weights.
@@ -190,8 +196,9 @@ Canonical scheduler transport result (latest full validation):
 - panel BPB deltas vs canonical baseline all `0.0`;
 - cold total including scheduler construction/run `28.83s`, warm `run_many`
   `24.80s`, throughput `0.416/0.484 segments/s`, `7,928 bits/s` warm;
-- warm repeated-input cache cold `27.54s`, warm repeat `0.004424s`, 12/12
-  hits, bit-identical, **11,751x** vs serial engine;
+- warm repeated-input cache cold `35.09s`, warm repeat `0.002606s`, fresh
+  scheduler cached pass `0.005527s`, 12/12 hits, bit-identical, **24,524x**
+  same-scheduler / **11,561x** fresh-scheduler vs serial engine;
 - gates `canonical_scheduler_gate=true`,
   `canonical_exact_repeat_cache_gate=true`.
 
@@ -215,5 +222,6 @@ cached = SegmentWorkScheduler(engine, workers=4, cache_enabled=True,
 
 Calibration itself performs extra inference and should use representative,
 non-scored calibration segments. The contract tests use a fake engine to verify
-fork ordering, lifecycle, worker selection, cache hit/miss and token
-invalidation, and fail-closed behavior; CPU preflight runs those tests.
+fork ordering, lifecycle, worker selection, cache hit/miss, cross-instance
+sharing, in-flight duplicate coalescing, token invalidation, and fail-closed
+behavior; CPU preflight runs those tests.

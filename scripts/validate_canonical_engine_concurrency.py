@@ -379,6 +379,19 @@ def main():
         cache_close_t0 = time.time()
         cached_scheduler.close()
         cache_close_seconds = time.time() - cache_close_t0
+        # Fresh scheduler instance in the same process reuses the process-wide
+        # exact cache for the same token; worker processes stay unstarted.
+        fresh_t0 = time.time()
+        fresh_scheduler = SegmentWorkScheduler(
+            cache_engine, workers=workers[-1], cache_enabled=True,
+            cache_token=cache_token,
+        )
+        cache_fresh = fresh_scheduler.run_many(raws)
+        fresh_seconds = time.time() - fresh_t0
+        cache_stats_fresh = fresh_scheduler.cache_stats()
+        fresh_scheduler.close()
+        checks_cached_fresh = [robust_max_abs(cache_fresh[i], serial_bits[NAMES[i]])
+                               for i in range(len(raws))]
         checks_cached = [robust_max_abs(cache_cold[i], serial_bits[NAMES[i]])
                          for i in range(len(raws))]
         checks_cached_warm = [robust_max_abs(cache_warm[i], serial_bits[NAMES[i]])
@@ -400,10 +413,16 @@ def main():
             "warm_repeat_bits_per_second": float(total_bits / cache_warm_seconds),
             "speedup_warm_repeat_vs_serial_engine": float(serial_seconds / cache_warm_seconds),
             "speedup_warm_repeat_vs_cold_cache_scheduler": float(cache_cold_seconds / cache_warm_seconds),
+            "fresh_scheduler_cached_pass_seconds": float(fresh_seconds),
+            "speedup_fresh_scheduler_cached_pass_vs_serial_engine": float(
+                serial_seconds / fresh_seconds
+            ),
             "cache_stats_after_cold": cache_stats_after_cold,
             "cache_stats_after_warm": cache_stats_after_warm,
+            "cache_stats_fresh_scheduler": cache_stats_fresh,
             "exact_equal_cold": all(c["equal"] for c in checks_cached),
             "exact_equal_warm": all(c["equal"] for c in checks_cached_warm),
+            "fresh_scheduler_exact_equal": all(c["equal"] for c in checks_cached_fresh),
             "warm_cold_equal": all(np.array_equal(np.asarray(a), np.asarray(b))
                                    for a, b in zip(cache_cold, cache_warm)),
             "max_abs_finite_difference": max(
@@ -424,6 +443,7 @@ def main():
             "fail_closed": bool(
                 all(c["equal"] for c in checks_cached)
                 and all(c["equal"] for c in checks_cached_warm)
+                and all(c["equal"] for c in checks_cached_fresh)
             ),
         }
         cache_engine.close()
@@ -461,7 +481,12 @@ def main():
                        and cache_report["cache_stats_after_cold"]["hits"] == 0
                        and cache_report["cache_stats_after_cold"]["misses"] == len(raws)
                        and cache_report["cache_stats_after_warm"]["hits"] == len(raws)
-                       and cache_report["cache_stats_after_warm"]["misses"] == len(raws))
+                       and cache_report["cache_stats_after_warm"]["misses"] == len(raws)
+                       and cache_report["fresh_scheduler_exact_equal"]
+                       and cache_report["cache_stats_after_warm"]["dedup_joins"] == 0
+                       and cache_report["cache_stats_fresh_scheduler"]["hits"] == len(raws)
+                       and cache_report["cache_stats_fresh_scheduler"]["misses"] == 0
+                       and cache_report["cache_stats_fresh_scheduler"]["entries"] == len(raws))
     canonical_cache_gate = bool(
         cache_all_exact and panel_bpb_baseline_equal and fingerprints_unchanged
     )
@@ -554,7 +579,10 @@ def main():
                                         "warm_repeat_seconds", "warm_repeat_segments_per_second",
                                         "warm_repeat_bits_per_second",
                                         "speedup_warm_repeat_vs_serial_engine",
+                                        "fresh_scheduler_cached_pass_seconds",
+                                        "speedup_fresh_scheduler_cached_pass_vs_serial_engine",
                                         "cache_stats_after_cold", "cache_stats_after_warm",
+                                        "cache_stats_fresh_scheduler",
                                         "panel_bpb_delta_vs_canonical_baseline",
                                         "max_abs_finite_difference")},
         "canonical_processpool_gate": report["canonical_processpool_gate"],

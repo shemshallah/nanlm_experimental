@@ -59,29 +59,65 @@ def test_rejects_invalid_worker_count():
         SegmentWorkScheduler(FakeEngine(), workers=0)
 
 
+def _expected_stats(entries, hits, misses, dedup_joins=0):
+    return {
+        "enabled": True, "entries": entries, "hits": hits, "misses": misses,
+        "dedup_joins": dedup_joins, "max_entries_per_token": 256,
+        "scope": "process_wide_by_token",
+    }
+
+
 def test_exact_segment_cache_hits_misses_and_token_invalidation():
     engine = FakeEngine()
+    token1 = f"model-v1-{id(engine)}"
+    token2 = f"model-v2-{id(engine)}"
     segments = [np.array([3], dtype=np.uint8), np.array([1], dtype=np.uint8)]
     with SegmentWorkScheduler(engine, workers=2, cache_enabled=True,
-                              cache_token="model-v1") as scheduler:
+                              cache_token=token1) as scheduler:
         first = scheduler.run_many(segments)
-        assert scheduler.cache_stats() == {
-            "enabled": True, "entries": 2, "hits": 0, "misses": 2}
+        assert scheduler.cache_stats() == _expected_stats(2, 0, 2)
         second = scheduler.run_many(segments)
         assert [int(x[0]) for x in first] == [6, 2]
         assert all(np.array_equal(a, b) for a, b in zip(first, second))
-        assert scheduler.cache_stats() == {
-            "enabled": True, "entries": 2, "hits": 2, "misses": 2}
+        assert scheduler.cache_stats() == _expected_stats(2, 2, 2)
         changed = scheduler.run_many([np.array([9], dtype=np.uint8)])
         assert int(changed[0][0]) == 18
-        assert scheduler.cache_stats() == {
-            "enabled": True, "entries": 3, "hits": 2, "misses": 3}
+        assert scheduler.cache_stats() == _expected_stats(3, 2, 3)
     with SegmentWorkScheduler(engine, workers=1, cache_enabled=True,
-                              cache_token="model-v2") as scheduler:
+                              cache_token=token2) as scheduler:
         out = scheduler.run_many(segments)
         assert [int(x[0]) for x in out] == [6, 2]
-        assert scheduler.cache_stats() == {
-            "enabled": True, "entries": 2, "hits": 0, "misses": 2}
+        assert scheduler.cache_stats() == _expected_stats(2, 0, 2)
+
+
+def test_cache_shared_across_scheduler_instances_and_inflight_dedup():
+    engine = FakeEngine()
+    token = f"shared-{id(engine)}"
+    seg = [np.array([5], dtype=np.uint8)]
+    with SegmentWorkScheduler(engine, workers=1, cache_enabled=True,
+                              cache_token=token) as a:
+        first = a.run_many(seg)
+        assert a.cache_stats() == _expected_stats(1, 0, 1)
+    with SegmentWorkScheduler(engine, workers=1, cache_enabled=True,
+                              cache_token=token) as b:
+        second = b.run_many(seg)
+        assert np.array_equal(first[0], second[0])
+        assert b.cache_stats() == _expected_stats(1, 1, 0)
+
+    class SlowEngine:
+        def wiki_bit_logits_single(self, segment):
+            time.sleep(0.02)
+            return np.asarray(segment, dtype=np.float32) * 3
+
+    slow = SlowEngine()
+    dup_token = f"dedup-{id(slow)}"
+    dup = [np.array([4], dtype=np.uint8), np.array([4], dtype=np.uint8),
+           np.array([2], dtype=np.uint8)]
+    with SegmentWorkScheduler(slow, workers=2, cache_enabled=True,
+                              cache_token=dup_token) as scheduler:
+        outs = scheduler.run_many(dup)
+        assert [int(x[0]) for x in outs] == [12, 12, 6]
+        assert scheduler.cache_stats() == _expected_stats(2, 0, 2, 1)
 
 
 def test_cache_requires_explicit_token_and_bytes_like_segments():
