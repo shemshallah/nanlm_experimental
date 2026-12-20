@@ -12,7 +12,15 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import statistics
 import time
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+
+# When invoked as `python scripts/<name>.py`, Python puts `scripts/` rather
+# than the repository root on sys.path. Add the root for package imports.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import numpy as np
 import torch
