@@ -87,12 +87,13 @@ def load_base_and_wiki(base_path, source_unified, device):
 
 @torch.no_grad()
 def build_datastore(base, raw, n_chunks, chunk_bytes, train_end, device, seed=141,
-                    batch_chunks=4, use_amp=True):
+                    batch_chunks=4, use_amp=True, center_keys=False):
     rng = np.random.default_rng(seed)
     starts = sample_chunk_starts(n_chunks, chunk_bytes, train_end, CAL_LO, CAL_HI, rng)
     n_pos = n_chunks * (chunk_bytes - 1)
     keys_t = torch.empty((608, n_pos), dtype=torch.float16, device=device)
     targets = torch.empty((n_pos,), dtype=torch.uint8, device=device)
+    key_sum = torch.zeros(608, dtype=torch.float64, device=device) if center_keys else None
     t0 = time.monotonic()
     write = 0
     for bi in range(0, n_chunks, batch_chunks):
@@ -109,16 +110,28 @@ def build_datastore(base, raw, n_chunks, chunk_bytes, train_end, device, seed=14
         m = keys.shape[0]
         keys_t[:, write:write + m] = keys.t()
         targets[write:write + m] = tg
+        if key_sum is not None:
+            key_sum += keys.float().sum(0, dtype=torch.float64)
         write += m
         if (bi // batch_chunks) % 16 == 0:
             print("DATASTORE", write, "/", n_pos, "sec", round(time.monotonic() - t0, 1), flush=True)
     assert write == n_pos
-    return keys_t, targets, starts
+    mean_key = None
+    if center_keys:
+        mean_key = (key_sum / float(n_pos)).float()
+        print("CENTERING_KEYS mean_norm", round(float(mean_key.norm()), 4), flush=True)
+        chunk = 65536
+        for i in range(0, n_pos, chunk):
+            j = min(i + chunk, n_pos)
+            v = keys_t[:, i:j].float() - mean_key[:, None]
+            v = F.normalize(v, dim=0)
+            keys_t[:, i:j] = v.half()
+    return keys_t, targets, starts, mean_key
 
 
 @torch.no_grad()
 def query_segment(base, wiki_shared, wiki_delta, keys_t, targets, seg_bytes, device,
-                  topk=64, query_batch=32, use_amp=True):
+                  topk=64, query_batch=32, use_amp=True, mean_key=None):
     """Return base byte probs, base logits, query top-k sims and target ids."""
     T = len(seg_bytes)
     x = torch.from_numpy(np.asarray(seg_bytes, dtype=np.uint8).astype(np.int64))[None].to(device)
@@ -133,7 +146,10 @@ def query_segment(base, wiki_shared, wiki_delta, keys_t, targets, seg_bytes, dev
     base_probs = F.softmax(base_logits, dim=-1)
     hf0 = hf[0].float()
     L = hf0.shape[0]
-    qkeys = F.normalize(hf0, dim=-1).half()
+    qkeys = F.normalize(hf0, dim=-1)
+    if mean_key is not None:
+        qkeys = F.normalize(qkeys - mean_key.to(qkeys.device), dim=-1)
+    qkeys = qkeys.half()
     vals_all = []
     tgt_all = []
     for i in range(0, L, query_batch):
@@ -169,6 +185,7 @@ def main():
     ap.add_argument("--seed", type=int, default=141)
     ap.add_argument("--limit-calib-segs", type=int, default=4)
     ap.add_argument("--eval-panels", action="store_true")
+    ap.add_argument("--center-keys", action="store_true")
     ap.add_argument("--wiki-valid", default="")
     ap.add_argument("--dev-file", default="")
     ap.add_argument("--m2-data", default="")
@@ -186,9 +203,9 @@ def main():
     train_end = holdout_start
     base, wiki_shared, wiki_delta, uck = load_base_and_wiki(a.base_ckpt, a.source_unified, device)
     print("LOADED", "device", device, "raw", len(raw), "holdout_start", holdout_start, flush=True)
-    keys_t, targets, starts = build_datastore(
+    keys_t, targets, starts, mean_key = build_datastore(
         base, raw, a.chunks, a.chunk_bytes, train_end, device, seed=a.seed,
-        batch_chunks=4, use_amp=use_amp,
+        batch_chunks=4, use_amp=use_amp, center_keys=a.center_keys,
     )
     print("DATASTORE_READY", tuple(keys_t.shape), "sec", round(time.monotonic() - t_all, 1), flush=True)
 
@@ -200,7 +217,7 @@ def main():
         t0 = time.monotonic()
         bp, bl, sims, tgts = query_segment(
             base, wiki_shared, wiki_delta, keys_t, targets, seg, device,
-            topk=a.topk, query_batch=a.query_batch, use_amp=use_amp,
+            topk=a.topk, query_batch=a.query_batch, use_amp=use_amp, mean_key=mean_key,
         )
         calib_cache.append((f"train_calib__{j}", seg, bp, bl, sims, tgts))
         print("QUERY_CALIB", j, "sec", round(time.monotonic() - t0, 1),
@@ -279,7 +296,7 @@ def main():
     for j, (off, seg) in enumerate(holdout_segs_info):
         bp, bl, sims, tgts = query_segment(
             base, wiki_shared, wiki_delta, keys_t, targets, seg, device,
-            topk=a.topk, query_batch=a.query_batch, use_amp=use_amp,
+            topk=a.topk, query_batch=a.query_batch, use_amp=use_amp, mean_key=mean_key,
         )
         holdout_cache.append((f"holdout__{j}", seg, bp, bl, sims, tgts))
     holdout_summary = summarize_on("HOLDOUT", holdout_cache)
@@ -327,7 +344,7 @@ def main():
                     t0 = time.monotonic()
                     bp, bl, sims, tgts = query_segment(
                         base, wiki_shared, wiki_delta, keys_t, targets, seg, device,
-                        topk=a.topk, query_batch=a.query_batch, use_amp=use_amp,
+                        topk=a.topk, query_batch=a.query_batch, use_amp=use_amp, mean_key=mean_key,
                     )
                     pm = aggregate_topk_distribution(sims, tgts, temp, k)
                     pcomb = combine_distributions(bp, pm, mode=mode, strength=strength)
