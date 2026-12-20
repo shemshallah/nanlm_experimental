@@ -95,33 +95,40 @@ closed on any mismatch.
 
 - **ThreadPool four-worker on canonical weights fails exactness intermittently
   and is rejected fail-closed:**
-  - the validation runs `--thread-repeats 5` passes per worker configuration and
-    stops on first mismatch; an earlier run failed 4/12 segments on the first
-    pass, and a standalone repeated stress run failed 4/10 passes;
-  - mismatch signatures include max finite bit-logit difference `16.0` and
-    thousands of NaN/Inf entries (e.g. 34,792 NaNs; latest stress run failed on
-    attempt 3 with 5,616 NaNs and mismatched `train_calib__0`, `train_calib__2`,
-    `train_calib__3`, `wiki_valid_clean__0`);
-  - a single canonical pass can succeed by chance, so the transport remains
-    rejected; the synthetic-weight ThreadPool gate did not establish safety on
-    the trained weights.
-- **Fork ProcessPool four-worker PASSES exactness cold and warm:**
+  - validation runs `--thread-repeats 5` passes and stops on first mismatch;
+    repeated canonical runs failed at different points (latest run: first
+    attempt failed on `dev_noise__0` and `dev_noise__1` with max finite diff
+    `16.0`; earlier runs failed on `train_calib__1`, `train_calib__2`,
+    `wiki_valid_noise__0`, `wiki_valid_noise__1` or `train_calib__0,2,3`,
+    `wiki_valid_clean__0` with `5,616`–`34,792` NaN/Inf entries; standalone
+    stress failed 4/10 rounds);
+  - a clean pass can occur by chance and is not evidence of thread safety; the
+    synthetic-weight ThreadPool gate did not establish safety on the trained
+    weights.
+- **Fork ProcessPool four-worker PASSES exactness cold and warm across runs:**
   - all 12 segments bit-identical (`max_abs_diff=0.0`, `nan=0`) to the serial
     reuse-engine oracle on both cold and warm passes;
-  - max final routed-logit difference vs serial engine `0.0`;
-  - cold/warm outputs identical to each other;
-  - latest validation (with thread stress): process startup `0.075s`, cold
-    total including startup/close/map `29.36s`, warm map `29.93s`; canonical
-    baseline forward `58.72s`, serial reuse engine `86.71s` in that thermal run
-    (earlier validation run: baseline `78.44s`, serial `65.94s`, process cold
-    `28.60s`, warm `27.87s`; timing varies with Android CPU throttling);
-  - process throughput `0.409/0.401 segments/s`, `6,697/6,569 bits/s`;
-    scheduler transport below `0.441/0.449 segments/s`, `7,364 bits/s` warm;
-    speedups vs serial engine `2.95x cold / 2.90x warm` (process) and
-    `3.19x cold / 3.25x warm` (scheduler) in that run, and `2.31x/2.37x`
-    process in the earlier run;
-  - model load `6.44s` (separate; cold pool total includes a fresh process's
-    checkpoint load, ~35.8s vs canonical baseline 58.7s forward).
+  - max final routed-logit difference vs serial engine `0.0`; cold==warm;
+  - latest validation: process startup `0.073s`, cold total including
+    startup/close/map `29.03s`, warm map `29.91s`; serial reuse engine
+    `51.99s`; canonical baseline `59.84s`; model load `6.11s`; speedups
+    `1.79x cold / 1.74x warm` in that thermal run (other runs measured
+    `2.31–2.95x`, absolute process time 28.6–29.4s consistently).
+- **Migrated fork scheduler (exact, cold/warm):**
+  - latest: scheduler construction+run cold `28.83s`, warm `run_many` `24.80s`;
+    throughput `0.416/0.484 segments/s`, `7,928 bits/s` warm;
+    speedups `1.80x cold / 2.10x warm` vs serial engine in that run;
+  - earlier runs: `3.19x cold / 3.25x warm`; absolute times ~27–29s; all exact
+    and all four panel BPB deltas `0.0` on every run.
+- **Warm repeated-input exact cache (new, opt-in):**
+  - byte-identical repeated segments served from exact SHA256(segment)+model-
+    fingerprint cache: cold cache scheduler+construction `27.54s` (`12 misses`,
+    `0 hits`), warm repeat **`0.004424s`** (`12 hits`), outputs bit-identical,
+    all panels delta `0.0`;
+  - warm repeat throughput **2,712 segments/s**, **44,437,879 bits/s**;
+    **11,751x** vs serial engine and **6,225x** vs cold cache-scheduler pass;
+  - this is repeated-input memoization only; cold/novel-data throughput remains
+    the fork-parallel ~2–3x above, and any token/bytes/model change misses.
 
 ### Exactness and four-panel BPB
 
@@ -147,11 +154,11 @@ reuse-engine outputs are the oracle for the concurrent exactness gate.
   `fcc3286b7da9c6cfa914e6d21c760a56d508442cb0d4a44d32c05992d54bfb9b`
 
 Gates: `canonical_processpool_gate=true`, `canonical_scheduler_gate=true`,
-`canonical_threadpool_gate=false`. The safe canonical transport for the
-compute-multiplier line is **forked process workers sharing frozen pages
+`canonical_exact_repeat_cache_gate=true`, `canonical_threadpool_gate=false`.
+The safe canonical transport is **forked process workers sharing frozen pages
 copy-on-write**, not Python threads; do not deploy the ThreadPool transport.
 
-## NaN-MX segment scheduler (fork-process COW transport)
+## NaN-MX segment scheduler (fork-process COW + exact repeat cache)
 
 `binarylm/nan_mx_scheduler.py` adds `SegmentWorkScheduler` around the existing
 `ComputeMultiplierEngine.wiki_bit_logits_single` call. It does not alter the
@@ -169,6 +176,10 @@ GRU, model weights, model mode, checkpoint, or PyTorch parameter tensors.
   equal to its serial oracle.
 - `choose_workers` is a deterministic policy over supplied timing samples;
   it has no hidden hardware assumptions and ties prefer fewer workers.
+- Optional `cache_enabled=True, cache_token=...` memoizes results for
+  byte-identical repeated segments keyed by `(cache_token,
+  sha256(segment_bytes))`; token changes and changed bytes miss; cold/new-data
+  throughput is reported separately from warm repeated-input speedups.
 - The original ThreadPoolExecutor implementation was removed after canonical
   validation exposed intermittent corrupted/NaN outputs on the frozen trained
   weights.
@@ -177,9 +188,12 @@ Canonical scheduler transport result (latest full validation):
 - exact cold and warm vs serial engine on all 12 segments: `max_abs_diff=0.0`,
   `nan=0`, final-logit difference `0.0`, cold==warm;
 - panel BPB deltas vs canonical baseline all `0.0`;
-- cold total including scheduler construction/run `27.19s`, warm `run_many`
-  `26.70s`, throughput `0.441/0.449 segments/s`, `7,364 bits/s` warm;
-- gate `canonical_scheduler_gate=true`.
+- cold total including scheduler construction/run `28.83s`, warm `run_many`
+  `24.80s`, throughput `0.416/0.484 segments/s`, `7,928 bits/s` warm;
+- warm repeated-input cache cold `27.54s`, warm repeat `0.004424s`, 12/12
+  hits, bit-identical, **11,751x** vs serial engine;
+- gates `canonical_scheduler_gate=true`,
+  `canonical_exact_repeat_cache_gate=true`.
 
 Example:
 
@@ -193,9 +207,13 @@ try:
     bit_logits = scheduler.run_many(evaluation_segments)
 finally:
     scheduler.close()
+
+# Optional repeated-input cache with explicit frozen-model fingerprint token:
+cached = SegmentWorkScheduler(engine, workers=4, cache_enabled=True,
+                              cache_token="<checkpoint/source fingerprint>")
 ```
 
 Calibration itself performs extra inference and should use representative,
 non-scored calibration segments. The contract tests use a fake engine to verify
-fork ordering, lifecycle, worker selection, and fail-closed behavior; CPU
-preflight runs those contract tests.
+fork ordering, lifecycle, worker selection, cache hit/miss and token
+invalidation, and fail-closed behavior; CPU preflight runs those tests.

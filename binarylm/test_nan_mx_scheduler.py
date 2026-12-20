@@ -57,3 +57,37 @@ def test_calibration_requires_exact_serial_equivalence():
 def test_rejects_invalid_worker_count():
     with pytest.raises(ValueError):
         SegmentWorkScheduler(FakeEngine(), workers=0)
+
+
+def test_exact_segment_cache_hits_misses_and_token_invalidation():
+    engine = FakeEngine()
+    segments = [np.array([3], dtype=np.uint8), np.array([1], dtype=np.uint8)]
+    with SegmentWorkScheduler(engine, workers=2, cache_enabled=True,
+                              cache_token="model-v1") as scheduler:
+        first = scheduler.run_many(segments)
+        assert scheduler.cache_stats() == {
+            "enabled": True, "entries": 2, "hits": 0, "misses": 2}
+        second = scheduler.run_many(segments)
+        assert [int(x[0]) for x in first] == [6, 2]
+        assert all(np.array_equal(a, b) for a, b in zip(first, second))
+        assert scheduler.cache_stats() == {
+            "enabled": True, "entries": 2, "hits": 2, "misses": 2}
+        changed = scheduler.run_many([np.array([9], dtype=np.uint8)])
+        assert int(changed[0][0]) == 18
+        assert scheduler.cache_stats() == {
+            "enabled": True, "entries": 3, "hits": 2, "misses": 3}
+    with SegmentWorkScheduler(engine, workers=1, cache_enabled=True,
+                              cache_token="model-v2") as scheduler:
+        out = scheduler.run_many(segments)
+        assert [int(x[0]) for x in out] == [6, 2]
+        assert scheduler.cache_stats() == {
+            "enabled": True, "entries": 2, "hits": 0, "misses": 2}
+
+
+def test_cache_requires_explicit_token_and_bytes_like_segments():
+    with pytest.raises(ValueError, match="cache_token"):
+        SegmentWorkScheduler(FakeEngine(), cache_enabled=True)
+    with SegmentWorkScheduler(FakeEngine(), workers=1, cache_enabled=True,
+                              cache_token="v1") as scheduler:
+        with pytest.raises(TypeError, match="bytes-like"):
+            scheduler.run_many([[1]])

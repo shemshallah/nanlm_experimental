@@ -358,6 +358,78 @@ def main():
     else:
         scheduler_report = {"available": False}
 
+    # Exact repeated-segment cache layer (opt-in, explicit model token).
+    cache_report = {}
+    if "fork" in mp.get_all_start_methods():
+        cache_engine = ComputeMultiplierEngine(system)
+        cache_token = "|".join(f"{k}:{before[k]['sha256']}"
+                               for k in sorted(before))
+        cached_scheduler = SegmentWorkScheduler(
+            cache_engine, workers=workers[-1], cache_enabled=True,
+            cache_token=cache_token,
+        )
+        cache_cold_t0 = time.time()
+        cache_cold = cached_scheduler.run_many(raws)
+        cache_cold_seconds = time.time() - cache_cold_t0
+        cache_stats_after_cold = cached_scheduler.cache_stats()
+        cache_warm_t0 = time.time()
+        cache_warm = cached_scheduler.run_many(raws)
+        cache_warm_seconds = time.time() - cache_warm_t0
+        cache_stats_after_warm = cached_scheduler.cache_stats()
+        cache_close_t0 = time.time()
+        cached_scheduler.close()
+        cache_close_seconds = time.time() - cache_close_t0
+        checks_cached = [robust_max_abs(cache_cold[i], serial_bits[NAMES[i]])
+                         for i in range(len(raws))]
+        checks_cached_warm = [robust_max_abs(cache_warm[i], serial_bits[NAMES[i]])
+                              for i in range(len(raws))]
+        cached_bpbs = {}
+        cached_preds = {}
+        for n, raw, bits in zip(NAMES, raws, cache_cold):
+            z, bpb = score_segment(system, n, raw, np.asarray(bits, np.float32), bundle)
+            cached_preds[n] = z
+            cached_bpbs[n] = bpb
+        cached_panels = panel_means(cached_bpbs)
+        cache_report = {
+            "cache_token_sha256_digest_basis": "sorted checkpoint/source fingerprints",
+            "cold_total_seconds_including_scheduler_construction": float(cache_cold_seconds),
+            "warm_repeat_seconds": float(cache_warm_seconds),
+            "close_seconds": float(cache_close_seconds),
+            "cold_segments_per_second": float(len(raws) / cache_cold_seconds),
+            "warm_repeat_segments_per_second": float(len(raws) / cache_warm_seconds),
+            "warm_repeat_bits_per_second": float(total_bits / cache_warm_seconds),
+            "speedup_warm_repeat_vs_serial_engine": float(serial_seconds / cache_warm_seconds),
+            "speedup_warm_repeat_vs_cold_cache_scheduler": float(cache_cold_seconds / cache_warm_seconds),
+            "cache_stats_after_cold": cache_stats_after_cold,
+            "cache_stats_after_warm": cache_stats_after_warm,
+            "exact_equal_cold": all(c["equal"] for c in checks_cached),
+            "exact_equal_warm": all(c["equal"] for c in checks_cached_warm),
+            "warm_cold_equal": all(np.array_equal(np.asarray(a), np.asarray(b))
+                                   for a, b in zip(cache_cold, cache_warm)),
+            "max_abs_finite_difference": max(
+                (c["max_abs_finite_difference"] for c in checks_cached
+                 if c["max_abs_finite_difference"] is not None), default=0.0
+            ),
+            "nan_or_inf_count": int(sum(c["nan_or_inf_count"] for c in checks_cached)
+                                    + sum(c["nan_or_inf_count"] for c in checks_cached_warm)),
+            "panel_bpb": cached_panels,
+            "panel_bpb_delta_vs_canonical_baseline": {
+                p: float(cached_panels[p] - baseline_panels[p]) for p in PANELS
+            },
+            "max_abs_final_logit_difference_vs_serial_engine": float(max(
+                robust_max_abs(cached_preds[n], serial_preds[n])["max_abs_finite_difference"] or 0.0
+                for n in NAMES
+            )),
+            "cache_entries": len(cached_scheduler._cache),
+            "fail_closed": bool(
+                all(c["equal"] for c in checks_cached)
+                and all(c["equal"] for c in checks_cached_warm)
+            ),
+        }
+        cache_engine.close()
+    else:
+        cache_report = {"available": False}
+
     after = {k: fingerprint(v) for k, v in fingerprint_paths.items()}
     fingerprints_unchanged = all(before[k]["sha256"] == after[k]["sha256"]
                                  and before[k]["size"] == after[k]["size"]
@@ -381,6 +453,17 @@ def main():
                                    for v in scheduler_report.values()))
     canonical_scheduler_gate = bool(
         scheduler_all_exact and panel_bpb_baseline_equal and fingerprints_unchanged
+    )
+    cache_all_exact = (bool(cache_report) and "available" not in cache_report
+                       and cache_report["exact_equal_cold"]
+                       and cache_report["exact_equal_warm"]
+                       and cache_report["warm_cold_equal"]
+                       and cache_report["cache_stats_after_cold"]["hits"] == 0
+                       and cache_report["cache_stats_after_cold"]["misses"] == len(raws)
+                       and cache_report["cache_stats_after_warm"]["hits"] == len(raws)
+                       and cache_report["cache_stats_after_warm"]["misses"] == len(raws))
+    canonical_cache_gate = bool(
+        cache_all_exact and panel_bpb_baseline_equal and fingerprints_unchanged
     )
     report = {
         "status": "CANONICAL_ENGINE_CONCURRENCY_VALIDATION_COMPLETE",
@@ -419,11 +502,14 @@ def main():
         "processpool_fork_all_exact": bool(process_all_exact),
         "scheduler_fork_transport": scheduler_report,
         "scheduler_fork_all_exact": bool(scheduler_all_exact),
+        "exact_repeat_cache": cache_report,
+        "exact_repeat_cache_all_exact": bool(cache_all_exact),
         "panel_bpb_serial_equals_canonical_baseline": bool(panel_bpb_baseline_equal),
         "panel_bpb_canonical_baseline": baseline_panels,
         "panel_bpb_serial_engine": serial_panels,
         "canonical_processpool_gate": bool(canonical_process_gate),
         "canonical_scheduler_gate": bool(canonical_scheduler_gate),
+        "canonical_exact_repeat_cache_gate": bool(canonical_cache_gate),
         "canonical_threadpool_gate": bool(thread_all_exact and fingerprints_unchanged),
         "interpretation": (
             "ThreadPool transport is rejected fail-closed if any canonical output differs; "
@@ -463,8 +549,17 @@ def main():
                            "speedup_warm": v["speedup_vs_serial_engine_warm"],
                            "panel_deltas": v["panel_bpb_delta_vs_canonical_baseline"]}
                        for k, v in scheduler_report.items() if isinstance(v, dict)},
+        "exact_repeat_cache": {k: v for k, v in cache_report.items()
+                               if k in ("cold_total_seconds_including_scheduler_construction",
+                                        "warm_repeat_seconds", "warm_repeat_segments_per_second",
+                                        "warm_repeat_bits_per_second",
+                                        "speedup_warm_repeat_vs_serial_engine",
+                                        "cache_stats_after_cold", "cache_stats_after_warm",
+                                        "panel_bpb_delta_vs_canonical_baseline",
+                                        "max_abs_finite_difference")},
         "canonical_processpool_gate": report["canonical_processpool_gate"],
         "canonical_scheduler_gate": report["canonical_scheduler_gate"],
+        "canonical_exact_repeat_cache_gate": report["canonical_exact_repeat_cache_gate"],
         "canonical_threadpool_gate": report["canonical_threadpool_gate"],
         "out": str(args.out),
     }
