@@ -44,3 +44,28 @@ OctoField changes both the parameter allocation and the initialization:
 
 Canonical `master` artifacts remain untouched.  The 50M and previous 100M
 checkpoints stay available; OctoField is additive research.
+
+## First 900s T4 run (train-only holdout selection)
+
+- Unified parameters: **99,804,746** = 50,032,258 frozen canonical base +
+  640,640 wiki experts + 182 m3 warm weights + 49,131,666 nine warm dense
+  field experts (`99,804,564` before m3 warm weights in trainer print).
+- Training: 838 optimizer steps, 0 skipped, ~900s, batch 144 x seq 512,
+  partition mode (16 sequences per expert per step; each expert saw only
+  ~6.8 MB of train bytes).
+- Fixed 2 MB train-only holdout raw byte BPB is used for selection:
+  - start (all experts equal canonical): **1.2815728**
+  - final per-expert mean: **1.2844729** (individual experts 1.2824–1.2886)
+  - final probability-mean ensemble: **1.2814438**
+  - best probability-mean checkpoint (step 771): **1.2813245** (-0.000248)
+  - geometric-mean ensemble worsened to 1.2844729, so geometry-based best
+    selection retained the initial canonical state.
+- Conclusion: warm-starting the dense cores fixed the zero-init starvation,
+  but the 49.1M new dense parameters are still severely compute/data-limited
+  (~1.3 bytes per new parameter in 900s).  This run does not improve the
+  canonical Wiki-clean 1.2109 result meaningfully and is not a sub-1.0 claim.
+- Added `SSCFUnifiedField100MSystem` / `make_unified_field100m_checkpoint`
+  (`sscf-unified-field100m-v1`) and `scripts/eval_sscf_field100m.py` for final
+  panel scoring after any future train-only selection.  No panel evaluation
+  was run for this negative run because selection retained the canonical
+  initial state.
