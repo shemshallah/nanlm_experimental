@@ -79,3 +79,49 @@ train-only holdout guard.
 - `scripts/run_sscf_metric_memory.py`: learned metric + projected datastore.
 
 All canonical artifacts and all groklm resources remain untouched.
+
+### Run 3: learned 128-D metric memory (8,384,512 positions)
+
+A 608->512->128 normalized query/key MLP (377,472 params) was trained for
+300s with differentiable in-batch kNN next-byte cross-entropy on train-only
+chunks, then used to build a compact 128-D projected datastore (8.38M
+positions). Fusion selected on train-calib:
+`temp=0.05, k=64, linear, strength=0.2` (M3-calib candidate `strength=0.5`
+again overfit and was rejected by the train-only holdout guard).
+
+- train-calib: 1.458930 -> **1.451460**
+- train-only holdout: 1.281548 -> **1.278786** (-0.002762; better than raw-key
+  8.4M -0.001405)
+- unified panels:
+  - Wiki-clean **1.209111094** (canonical 1.210919829; -0.001809)
+  - Wiki-noise **2.493588209** (canonical 2.493599272; -0.000011)
+  - Dev-clean **2.342776418** (canonical 2.343416286; -0.000640)
+  - Dev-noise **3.063570142** (canonical 3.063744793; -0.000175)
+
+The learned metric improves the train-only holdout more than raw keys while
+allowing a 4.4x smaller index (128-D vs 608-D keys).
+
+## Promoted unified hybrid
+
+`SSCFUnifiedRetrievalMemorySystem` (`sscf-unified-retrieval-memory-v1`) in
+`binarylm/sscf_retrieval_unified.py` promotes this architecture inside the
+unified system:
+
+- canonical frozen 50M base + wiki experts + M3 feature contract/router remain
+  unchanged;
+- retrieval memory fuses with the base+wiki byte distribution before the exact
+  canonical conditional-bit conversion, then becomes the wiki-bit expert in
+  the unchanged M3 Bayesian router;
+- total params: **51,050,552** = 50,673,080 canonical unified + 377,472
+  learned metric encoder;
+- promoted config: `key_kind=metric_mlp, key_dim=128, chunks=4096,
+  chunk_bytes=2048, seed=252, topk=64, temperature=0.05, k=64, mode=linear,
+  strength=0.2`; datastore is rebuilt deterministically from `wiki.train.raw`
+  excluding `[17500000, 17508192)` and the last 2 MB train-only holdout, or
+  loaded from a prebuilt `sscf-retrieval-index-v1` file;
+- Kaggle checkpoint dataset `shem42/nanlm-sscf-retrieval-memory` contains
+  `sscf_unified_retrieval_memory.pt`, config and reports; final panel
+  verification is run via `scripts/eval_sscf_retrieval_unified.py`.
+
+Not sub-1.0; this is the first protocol-clean retrieval-memory promotion with
+all four panels improving over the canonical 50M unified baseline.
