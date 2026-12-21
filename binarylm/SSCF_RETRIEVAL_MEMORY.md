@@ -166,8 +166,10 @@ strength=0.5` again lost on train-only holdout).
 
 Promoted dataset `shem42/nanlm-sscf-retrieval-memory` version carries this
 33.54M checkpoint (`chunks=16384, seed=272`, metric_mlp 128-D, fusion
-`temp=0.02,k=64,linear,strength=0.3`).  Independent unified verification runs
-via `shem42/nanlm-sscf-retrieval-eval`.  Retrieval memory scales
+`temp=0.02,k=64,linear,strength=0.3`).  Independent unified verification
+(`shem42/nanlm-sscf-retrieval-eval`, v3) reloaded the exported checkpoint,
+rebuilt the 33.54M index from `wiki.train.raw`, and reproduced every panel
+value exactly.  Retrieval memory scales
 monotonically on the train-only holdout: raw 2.1M -0.0008 -> raw/metric
 8.4M -0.0014/-0.0028 -> metric 16.8M -0.0120 -> metric 33.5M -0.0222.
 Still far from the sub-1.0 goal; memory index size is now the T4 ceiling for
