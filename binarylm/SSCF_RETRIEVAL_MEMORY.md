@@ -147,3 +147,28 @@ Promoted dataset `shem42/nanlm-sscf-retrieval-memory` version carries this
 128-D, fusion `temp=0.02,k=64,linear,strength=0.2`).  The exported checkpoint
 was reloaded independently on T4 (`shem42/nanlm-sscf-retrieval-eval`) and
 reproduced every panel value exactly.
+
+### Run 5: 33.54M-position learned metric memory (reusing 480s encoder)
+
+Built a 16,384-chunk projected datastore (**33,538,048 positions**, 128-D
+fp16 keys ~8 GiB) using the trained metric encoder (zero extra encoder
+training) and train-only fusion selection:
+`temp=0.02, k=64, linear, strength=0.3` (raw-calib; M3-calib `k=32,
+strength=0.5` again lost on train-only holdout).
+
+- train-calib raw-calib selected: **1.442698** (base 1.458930)
+- train-only holdout: 1.281548 -> **1.259301** (-0.022247)
+- unified panels:
+  - Wiki-clean **1.206253469** (canonical 1.210919829; -0.004666)
+  - Wiki-noise **2.493149042** (canonical 2.493599272; -0.000450)
+  - Dev-clean **2.342509985** (canonical 2.343416286; -0.000906)
+  - Dev-noise **3.063611984** (canonical 3.063744793; -0.000133)
+
+Promoted dataset `shem42/nanlm-sscf-retrieval-memory` version carries this
+33.54M checkpoint (`chunks=16384, seed=272`, metric_mlp 128-D, fusion
+`temp=0.02,k=64,linear,strength=0.3`).  Independent unified verification runs
+via `shem42/nanlm-sscf-retrieval-eval`.  Retrieval memory scales
+monotonically on the train-only holdout: raw 2.1M -0.0008 -> raw/metric
+8.4M -0.0014/-0.0028 -> metric 16.8M -0.0120 -> metric 33.5M -0.0222.
+Still far from the sub-1.0 goal; memory index size is now the T4 ceiling for
+128-D fp16 keys.
