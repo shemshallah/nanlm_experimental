@@ -6,6 +6,7 @@ import torch
 
 from binarylm.sscf_external_unified import (
     DEFAULT_EXTERNAL_HYBRID_CONFIG,
+    LEGACY_EXTERNAL_HYBRID_CONFIG,
     SSCFUnifiedExternalByteSystem,
     _normalize_state_dict_keys,
     external_hybrid_config_from_report,
@@ -38,6 +39,32 @@ def test_external_config_from_report_maps_selected_values():
     assert by["bit_temperature"] == 1.2
     assert cfg["router"]["experts"] == ["static_warm", "fusion", "fusion", "fusion", "bytelm"]
     assert cfg["router"]["priors"] == [16.0, 0.0, 0.0, 0.0, 0.0]
+
+
+def test_default_config_is_latest_promoted_architecture():
+    cfg = validate_external_hybrid_config(json.loads(json.dumps(DEFAULT_EXTERNAL_HYBRID_CONFIG)))
+    assert cfg["version"] == 3
+    experts = {e["id"]: e for e in cfg["experts"]}
+    assert set(experts) == {"notokenlm_ft18", "notokenlm_ft16", "bytelm48"}
+    assert experts["notokenlm_ft18"]["theta"] == 1.8
+    assert experts["notokenlm_ft16"]["theta"] == 1.6
+    assert experts["notokenlm_ft18"]["weights_file"] == "notokenlm_wiki_ft_best.pt"
+    assert experts["notokenlm_ft18"]["weights_sha256"] == (
+        "d08b7fab78a8f5d1b8a4f5534d01acffad3a65cafad6a8d6a225dbeb634c589f")
+    assert experts["bytelm48"]["local_window"] == 48
+    assert [f["name"] for f in cfg["fusion_experts"]] == ["wb_ft18", "wb_ft16"]
+    assert cfg["fusion_experts"][0]["canonical_weight"] == 0.05
+    assert cfg["fusion_experts"][0]["external_weights"] == {"notokenlm_ft18": 1.15}
+    assert cfg["router"]["experts"] == [
+        "static_warm", "wb_ft18", "wb_ft18", "wb_ft18",
+        "bytelm48", "wb_ft16", "wb_ft16"]
+    assert cfg["router"]["alpha"] == 1.75 and cfg["router"]["gamma"] == 0.95
+    assert cfg["router"]["priors"] == [32.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    sysm = object.__new__(SSCFUnifiedExternalByteSystem)
+    sysm.external_config = cfg
+    sysm._external_models = {}
+    sysm._loaded_models = {}
+    assert sysm.external_param_count() == 520_149_196
 
 
 def test_external_config_validation_rejects_bad_entries():
@@ -113,16 +140,16 @@ def test_compute_bits_and_pred_matches_reference_math():
 
 
 def _multiview_config():
-    cfg = json.loads(json.dumps(DEFAULT_EXTERNAL_HYBRID_CONFIG))
+    cfg = json.loads(json.dumps(LEGACY_EXTERNAL_HYBRID_CONFIG))
     cfg["experts"] = [
         {"id": "nt_hi", "kind": "notokenlm", "model_id": "VeroLM/NoTokenLM-Gen-5.5",
          "params": 168_862_668, "bit_temperature": 1.05, "theta": 1.6},
         {"id": "nt_lo", "kind": "notokenlm", "model_id": "VeroLM/NoTokenLM-Gen-5.5",
          "params": 168_862_668, "bit_temperature": 1.05, "theta": 1.2},
         {"id": "by48", "kind": "bytelm_local64",
-         "checkpoint_sha256": DEFAULT_EXTERNAL_HYBRID_CONFIG["experts"][1]["checkpoint_sha256"],
+         "checkpoint_sha256": LEGACY_EXTERNAL_HYBRID_CONFIG["experts"][1]["checkpoint_sha256"],
          "params": 351_286_528, "bit_temperature": 1.25, "local_window": 48,
-         "model_config": dict(DEFAULT_EXTERNAL_HYBRID_CONFIG["experts"][1]["model_config"])},
+         "model_config": dict(LEGACY_EXTERNAL_HYBRID_CONFIG["experts"][1]["model_config"])},
     ]
     cfg["fusion_experts"] = [
         {"name": "wb16", "canonical_weight": 0.25, "external_weights": {"nt_hi": 0.9}},

@@ -85,6 +85,11 @@ Small promoted checkpoint (`sscf_unified_external_byte.pt`, 2.57 MB):
   M3 static warm feature expert (`m3_warm_w`) — **50,673,080** parameters.
 - Config `external_hybrid` (version 3) selects the external views, fusion
   experts and router; no external weights are embedded.
+- `DEFAULT_EXTERNAL_HYBRID_CONFIG` in `binarylm/sscf_external_unified.py` is
+  updated to this exact promoted v3 architecture (new checkpoints built with
+  `make_unified_external_checkpoint(..., external_config=None)` now use it).
+  The earlier single-view v1 config is retained as
+  `LEGACY_EXTERNAL_HYBRID_CONFIG` for backward compatibility/report conversion.
 
 Frozen/downloaded external models:
 

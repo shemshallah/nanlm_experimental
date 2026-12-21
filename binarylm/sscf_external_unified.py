@@ -2,22 +2,26 @@
 
 Promotes the external byte-backbone route into the canonical unified SSCF
 stack.  The canonical frozen 50M base, wiki experts, M3 static feature expert
-and exact conditional-bit converter are retained unchanged.  Frozen external
-byte-level models are added as follows:
+and exact conditional-bit converter are retained unchanged.
 
-  1. Each external backbone scores the 2048-byte segment as next-byte logits.
-  2. Canonical and external byte logits are temperature-scaled *before* the
-     exact canonical conditional-bit conversion.
-  3. The selected canonical + NoTokenLM bit logits form a fused bit expert
-     ``wb``; the fused expert is repeated in the Bayesian router (selected on
-     ``train_calib__0..3``) and bytelm-local64 is added as a separate router
-     expert.  The resulting bit logits are scored against the M3 bit labels.
+Promoted architecture (``DEFAULT_EXTERNAL_HYBRID_CONFIG`` / config version 3):
 
-No external weights are stored in the small unified checkpoint.  They are
-downloaded lazily from their upstream Apache-2.0 releases and verified by
-SHA-256 when configured.  All evaluation/tuning protocol constants remain
-under train-calib selection; panel artifacts are only scored after the fixed
-configuration is promoted.
+  - NoTokenLM-Gen-5.5 is used through train-only full-parameter fine-tuned
+    weights (``weights_file=notokenlm_wiki_ft_best.pt``) and two shared-weight
+    inference-compute views (entropy patch thresholds theta=1.8 and 1.6).
+  - bytelm-local64-350m is evaluated with a sliding-decoder window-48 view.
+  - Each external view's byte logits are temperature-scaled before exact
+    conditional-bit conversion.  Two fused bit experts combine canonical and
+    fine-tuned NoTokenLM bits; the canonical M3 static expert and a replicated
+    Bayesian tier router combine the fused experts and bytelm bits.
+
+The earlier v1 single-view configuration is retained as
+``LEGACY_EXTERNAL_HYBRID_CONFIG`` for loading v1 checkpoints and converting old
+train-calib reports.  No external weights are stored in the small unified
+checkpoint; they are downloaded from upstream Apache-2.0 releases or located
+from the separate fine-tuned weights dataset and verified by SHA-256.  All
+evaluation/tuning protocol constants remain under train-calib selection; panel
+artifacts are only scored after the fixed configuration is promoted.
 """
 from __future__ import annotations
 
@@ -43,7 +47,95 @@ except ImportError:  # pragma: no cover
     from sscf_unified import SSCFUnifiedSystem, bayes_tier_router, bpb
 
 
+# Current promoted default (compute-multiplier + train-only fine-tuned views).
 DEFAULT_EXTERNAL_HYBRID_CONFIG = {
+    "version": 3,
+    "name": "SSCF Unified External Byte Compute-Multiplier + Train-Only Fine-Tune Hybrid",
+    "protocol": {
+        "selection": "train_calib__0..3 only; panels evaluated once after fixed selection",
+        "calibration_span": [17_500_000, 17_508_192],
+        "holdout_bytes": 2_000_000,
+        "segment_bytes": 2048,
+    },
+    "experts": [
+        {
+            "id": "notokenlm_ft18",
+            "kind": "notokenlm",
+            "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+            "weights_file": "notokenlm_wiki_ft_best.pt",
+            "weights_sha256": "d08b7fab78a8f5d1b8a4f5534d01acffad3a65cafad6a8d6a225dbeb634c589f",
+            "license": "Apache-2.0",
+            "params": 168_862_668,
+            "theta": 1.8,
+            "patch_max_len": 16,
+            "loc_window": 32,
+            "bit_temperature": 0.9,
+            "note": "train-only Wiki fine-tuned NoTokenLM at compute-multiplier theta=1.8",
+        },
+        {
+            "id": "notokenlm_ft16",
+            "kind": "notokenlm",
+            "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+            "weights_file": "notokenlm_wiki_ft_best.pt",
+            "weights_sha256": "d08b7fab78a8f5d1b8a4f5534d01acffad3a65cafad6a8d6a225dbeb634c589f",
+            "license": "Apache-2.0",
+            "params": 168_862_668,
+            "theta": 1.6,
+            "patch_max_len": 16,
+            "loc_window": 32,
+            "bit_temperature": 0.9,
+            "note": "second theta view sharing the same fine-tuned weights",
+        },
+        {
+            "id": "bytelm48",
+            "kind": "bytelm_local64",
+            "repo_url": "https://github.com/AsadullahMaliyawala/bytelm-local64/archive/refs/heads/main.tar.gz",
+            "checkpoint_url": "https://huggingface.co/Asadullah1569/bytelm-local64-350m/resolve/main/matched350m_local64.pt",
+            "checkpoint_sha256": "5080ed9b27bf491465b335f8dff6ceea200ec52d1e7fe4bcbd08a9cb35d0bd0a",
+            "license": "Apache-2.0",
+            "params": 351_286_528,
+            "local_window": 48,
+            "bit_temperature": 1.25,
+            "model_config": {
+                "d_model": 1024,
+                "n_heads": 16,
+                "n_layers": 26,
+                "ffn_mult": 4,
+                "dropout": 0.0,
+                "pool_factor": 4,
+                "vocab_size": 256,
+                "max_len": 2048,
+                "pos_type": "rope",
+                "local_window": 64,
+            },
+            "note": "window-48 local decoder view",
+        },
+    ],
+    "canonical": {"bit_temperature": 0.6, "fusion_weight": 0.05},
+    "fusion_experts": [
+        {
+            "name": "wb_ft18",
+            "canonical_weight": 0.05,
+            "external_weights": {"notokenlm_ft18": 1.15},
+        },
+        {
+            "name": "wb_ft16",
+            "canonical_weight": 0.05,
+            "external_weights": {"notokenlm_ft16": 1.15},
+        },
+    ],
+    "router": {
+        "type": "bayes_tier_router",
+        "experts": ["static_warm", "wb_ft18", "wb_ft18", "wb_ft18",
+                    "bytelm48", "wb_ft16", "wb_ft16"],
+        "alpha": 1.75,
+        "gamma": 0.95,
+        "priors": [32.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+}
+
+# Earlier promoted external-byte v1 config retained for compatibility/report conversion.
+LEGACY_EXTERNAL_HYBRID_CONFIG = {
     "version": 1,
     "name": "SSCF Unified External Byte Hybrid",
     "protocol": {
@@ -88,10 +180,7 @@ DEFAULT_EXTERNAL_HYBRID_CONFIG = {
             "note": "4-byte patch RoPE transformer + 64-byte sliding local byte decoder",
         },
     ],
-    "canonical": {
-        "bit_temperature": 0.6,
-        "fusion_weight": 0.25,
-    },
+    "canonical": {"bit_temperature": 0.6, "fusion_weight": 0.25},
     "fusion_expert": {
         "name": "wb",
         "canonical_weight": 0.25,
@@ -188,9 +277,14 @@ def validate_external_hybrid_config(cfg):
 
 
 def external_hybrid_config_from_report(report):
-    """Build the promoted config from a selected train-calib report."""
+    """Build a v1/legacy config from an older single-view selected report.
+
+    The current promoted default is ``DEFAULT_EXTERNAL_HYBRID_CONFIG`` (compute
+    multiplier + train-only fine-tuned multi-view config).  This helper is kept
+    for reproducing the earlier v1 checkpoint/report format.
+    """
     sel = report.get("selected_on_train_calib", report)
-    cfg = json.loads(json.dumps(DEFAULT_EXTERNAL_HYBRID_CONFIG))
+    cfg = json.loads(json.dumps(LEGACY_EXTERNAL_HYBRID_CONFIG))
     can = cfg["canonical"]
     can["bit_temperature"] = float(sel.get("can_temp", can["bit_temperature"]))
     can["fusion_weight"] = float(sel.get("can_weight", can["fusion_weight"]))
