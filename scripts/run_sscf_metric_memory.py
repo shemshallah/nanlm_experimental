@@ -119,6 +119,8 @@ def main():
     ap.add_argument("--dim", type=int, default=128)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--encoder-ckpt", default="",
+                    help="optional pretrained metric encoder checkpoint; with --train-seconds 0 skips training")
     ap.add_argument("--temperature", type=float, default=0.07)
     ap.add_argument("--build-batch", type=int, default=16)
     ap.add_argument("--topk", type=int, default=64)
@@ -144,6 +146,11 @@ def main():
     train_end = holdout_start
     base, wiki_shared, wiki_delta, uck = load_base_and_wiki(a.base_ckpt, a.source_unified, device)
     encoder = MetricEncoder(608, hidden=a.hidden, out_dim=a.dim).to(device)
+    if a.encoder_ckpt:
+        eck = torch.load(a.encoder_ckpt, map_location="cpu", weights_only=False)
+        esd = eck.get("state_dict", eck) if isinstance(eck, dict) else eck
+        encoder.load_state_dict(esd, strict=True)
+        print("ENCODER_LOADED", a.encoder_ckpt, flush=True)
     print("LOADED", device, "encoder_params", encoder.param_count(),
           "raw", len(raw), "holdout_start", holdout_start, flush=True)
 
