@@ -8,7 +8,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from binarylm.sscf_external_unified import SSCFUnifiedExternalByteSystem
+from binarylm.sscf_external_unified import (
+    SSCFUnifiedExternalByteSystem,
+    external_view_specs,
+)
 from binarylm.sscf_unified import build_standard_segments
 
 PANELS = ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise")
@@ -53,7 +56,7 @@ def main():
         if cache is not None:
             can_log = cache[f"{pref}_can"].astype(np.float32)
             ext_log = {}
-            for e in sysm.external_config["experts"]:
+            for e in external_view_specs(sysm.external_config):
                 eid = e["id"]
                 key = f"{pref}_{eid}"
                 if key not in cache:

@@ -7,9 +7,15 @@ import torch
 from binarylm.sscf_external_unified import (
     DEFAULT_EXTERNAL_HYBRID_CONFIG,
     LEGACY_EXTERNAL_HYBRID_CONFIG,
+    V3_EXTERNAL_HYBRID_CONFIG,
     SSCFUnifiedExternalByteSystem,
+    _apply_bytelm_weight_overlay,
+    _external_model_key_from_exp,
+    _external_plan,
     _normalize_state_dict_keys,
+    external_backbone_specs,
     external_hybrid_config_from_report,
+    external_view_specs,
     make_unified_external_checkpoint,
     validate_external_hybrid_config,
 )
@@ -43,28 +49,64 @@ def test_external_config_from_report_maps_selected_values():
 
 def test_default_config_is_latest_promoted_architecture():
     cfg = validate_external_hybrid_config(json.loads(json.dumps(DEFAULT_EXTERNAL_HYBRID_CONFIG)))
+    assert cfg["version"] == 5
+    # Unified single-checkpoint symbiotic schema: two embedded backbones with nested views.
+    assert [b["id"] for b in cfg["backbones"]] == ["notokenlm", "bytelm"]
+    assert len(external_backbone_specs(cfg)) == 2
+    plan = _external_plan(cfg)
+    assert [len(views) for _bid, _bspec, views in plan] == [6, 1]
+    nt_backbone = [b for b in cfg["backbones"] if b["id"] == "notokenlm"][0]
+    assert nt_backbone["model_config"]["d"] == 768
+    assert nt_backbone["model_config"]["pattern"] == ["R", "A", "R", "R"]
+    assert nt_backbone["model_config"]["hash_rows"] == [103424] * 6
+    views = {v["id"]: v for v in external_view_specs(cfg)}
+    assert set(views) == {
+        "notokenlm_ft18", "notokenlm_ft16", "notokenlm_ft14", "notokenlm_ft24",
+        "notokenlm_ft10", "notokenlm_ft20", "bytelm56"}
+    assert views["notokenlm_ft18"]["theta"] == 1.8
+    assert views["notokenlm_ft16"]["theta"] == 1.6
+    assert views["notokenlm_ft14"]["theta"] == 1.4
+    assert views["notokenlm_ft24"]["theta"] == 2.4163
+    assert views["notokenlm_ft10"]["theta"] == 1.0
+    assert views["notokenlm_ft20"]["theta"] == 2.0
+    assert views["notokenlm_ft18"]["weights_file"] == "notokenlm_wiki_full_ft_best.pt"
+    assert views["notokenlm_ft18"]["weights_sha256"] == (
+        "9fa1f46c67ec6f3f01ad2cc340fc2986b8dda776528c655425d3dfe639676aee")
+    assert views["notokenlm_ft18"]["bit_temperature"] == 0.9
+    assert views["bytelm56"]["local_window"] == 56
+    assert views["bytelm56"]["bit_temperature"] == 1.2
+    assert views["bytelm56"]["weights_scope"] == "full"
+    assert views["bytelm56"]["weights_file"] == "bytelm_full_ft_best_fp16.pt"
+    assert views["bytelm56"]["weights_sha256"] == (
+        "d440cc28837383fbe7c09522508a3afdee8e96867f738fe9996ed2cd10a4d182")
+    assert cfg["canonical"]["bit_temperature"] == 0.65
+    assert cfg["canonical"]["fusion_weight"] == 0.03
+    assert [f["name"] for f in cfg["fusion_experts"]] == [
+        "wb_ft18", "wb_ft16", "wb_ft14", "wb_ft24", "wb_ft10", "syn20"]
+    assert cfg["fusion_experts"][0]["canonical_weight"] == 0.03
+    assert cfg["fusion_experts"][0]["external_weights"] == {"notokenlm_ft18": 1.13}
+    syn = [f for f in cfg["fusion_experts"] if f["name"] == "syn20"][0]
+    assert syn["canonical_weight"] == 0.048
+    assert syn["external_weights"] == {"notokenlm_ft20": 0.678, "bytelm56": 0.4}
+    assert cfg["router"]["experts"] == [
+        "static_warm", "wb_ft18", "bytelm56", "wb_ft16", "wb_ft14",
+        "wb_ft24", "wb_ft10", "syn20", "syn20", "syn20"]
+    assert cfg["router"]["alpha"] == 2.0 and cfg["router"]["gamma"] == 0.95
+    assert cfg["router"]["priors"] == [8192.0] + [0.0] * 9
+    sysm = object.__new__(SSCFUnifiedExternalByteSystem)
+    sysm.external_config = cfg
+    sysm._backbones = {}
+    assert sysm.external_param_count() == 520_149_196
+
+
+def test_v3_config_is_preserved_for_backward_compatibility():
+    cfg = validate_external_hybrid_config(json.loads(json.dumps(V3_EXTERNAL_HYBRID_CONFIG)))
     assert cfg["version"] == 3
     experts = {e["id"]: e for e in cfg["experts"]}
     assert set(experts) == {"notokenlm_ft18", "notokenlm_ft16", "bytelm48"}
-    assert experts["notokenlm_ft18"]["theta"] == 1.8
-    assert experts["notokenlm_ft16"]["theta"] == 1.6
-    assert experts["notokenlm_ft18"]["weights_file"] == "notokenlm_wiki_ft_best.pt"
-    assert experts["notokenlm_ft18"]["weights_sha256"] == (
-        "d08b7fab78a8f5d1b8a4f5534d01acffad3a65cafad6a8d6a225dbeb634c589f")
     assert experts["bytelm48"]["local_window"] == 48
-    assert [f["name"] for f in cfg["fusion_experts"]] == ["wb_ft18", "wb_ft16"]
-    assert cfg["fusion_experts"][0]["canonical_weight"] == 0.05
     assert cfg["fusion_experts"][0]["external_weights"] == {"notokenlm_ft18": 1.15}
-    assert cfg["router"]["experts"] == [
-        "static_warm", "wb_ft18", "wb_ft18", "wb_ft18",
-        "bytelm48", "wb_ft16", "wb_ft16"]
-    assert cfg["router"]["alpha"] == 1.75 and cfg["router"]["gamma"] == 0.95
     assert cfg["router"]["priors"] == [32.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    sysm = object.__new__(SSCFUnifiedExternalByteSystem)
-    sysm.external_config = cfg
-    sysm._external_models = {}
-    sysm._loaded_models = {}
-    assert sysm.external_param_count() == 520_149_196
 
 
 def test_external_config_validation_rejects_bad_entries():
@@ -168,8 +210,7 @@ def test_multiview_config_deduplicates_shared_external_params():
     # Simulate an object without loading weights to check deduplicated accounting.
     sysm = object.__new__(SSCFUnifiedExternalByteSystem)
     sysm.external_config = cfg
-    sysm._external_models = {}
-    sysm._loaded_models = {}
+    sysm._backbones = {}
     assert sysm.external_param_count() == 520_149_196
 
 
@@ -235,6 +276,75 @@ def test_apply_external_view_overrides_notokenlm_and_bytelm():
     by = SimpleNamespace(byte_decoder=SimpleNamespace(window=64, blocks=[blk]))
     sysm._apply_external_view(by, {"kind": "bytelm_local64", "local_window": 48})
     assert by.byte_decoder.window == 48 and blk.attn.window == 48
+
+
+def test_bytelm_overlay_keys_dedupe_only_shared_fine_weights():
+    base = {"kind": "bytelm_local64", "checkpoint_sha256": "base", "model_config": {}}
+    w48 = dict(base, id="by48", local_window=48, weights_file="ft.pt", weights_sha256="ftsha")
+    w64 = dict(base, id="by64", local_window=64, weights_file="ft.pt", weights_sha256="ftsha")
+    plain = dict(base, id="plain", local_window=48)
+    assert _external_model_key_from_exp(w48) == _external_model_key_from_exp(w64)
+    assert _external_model_key_from_exp(w48) != _external_model_key_from_exp(plain)
+
+
+def test_bytelm_decoder_and_full_weight_overlays_apply(tmp_path):
+    class FakeBy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.trunk = torch.nn.Linear(2, 2)
+            self.byte_decoder = torch.nn.Linear(2, 2)
+
+    model = FakeBy()
+    new_dec = {"weight": torch.full((2, 2), 3.0), "bias": torch.full((2,), 4.0)}
+    dec_path = tmp_path / "dec.pt"
+    torch.save({"decoder_state_dict": new_dec}, dec_path)
+    scope = _apply_bytelm_weight_overlay(model, dec_path)
+    assert scope == "decoder"
+    assert torch.equal(model.byte_decoder.weight, new_dec["weight"])
+    assert not torch.equal(model.trunk.weight, torch.full((2, 2), 3.0))
+
+    model2 = FakeBy()
+    full = {k: torch.full_like(v, 5.0) for k, v in model2.state_dict().items()}
+    full_path = tmp_path / "full.pt"
+    torch.save({"model_state_dict": full}, full_path)
+    scope2 = _apply_bytelm_weight_overlay(model2, full_path)
+    assert scope2 == "full"
+    assert all(torch.equal(v, torch.full_like(v, 5.0)) for v in model2.state_dict().values())
+
+
+def test_make_unified_external_checkpoint_embeds_base_and_external(tmp_path):
+    source = tmp_path / "source.pt"
+    torch.save({"format": "sscf-unified-v1", "config": {"name": "src"},
+                "weights": {"m3_warm_w": torch.zeros(182)}, "meta": {}}, source)
+    base_ckpt = tmp_path / "base.pt"
+    torch.save({"weights": {"layer.weight": torch.ones(2, 2)}}, base_ckpt)
+    out = tmp_path / "single.pt"
+    cfg = external_hybrid_config_from_report(_selected_report())
+    ck = make_unified_external_checkpoint(
+        source, out, cfg, base_checkpoint=base_ckpt,
+        embedded_external_state_dicts={
+            "notokenlm": {"emb_in.weight": torch.zeros(257, 256)},
+            "bytelm": {"patch_encoder.embed.weight": torch.zeros(3, 3)}})
+    assert torch.equal(ck["weights"]["base_state_dict"]["layer.weight"], torch.ones(2, 2))
+    assert ck["weights"]["external_state_dicts"]["bytelm"]["patch_encoder.embed.weight"].shape == (3, 3)
+    assert ck["weights"]["external_state_dicts"]["notokenlm"]["emb_in.weight"].shape == (257, 256)
+    loaded = torch.load(out, map_location="cpu", weights_only=False)
+    assert "base_state_dict" in loaded["weights"]
+    assert set(loaded["weights"]["external_state_dicts"]) == {"notokenlm", "bytelm"}
+
+
+def test_native_bytelm_local64_smoke():
+    from binarylm.bytelm_local64_native import ContinuousPool4LM
+    cfg = {"d_model": 32, "n_heads": 4, "n_layers": 1, "ffn_mult": 2,
+           "dropout": 0.0, "pool_factor": 4, "vocab_size": 256, "max_len": 32,
+           "pos_type": "rope", "local_window": 8}
+    m = ContinuousPool4LM(cfg)
+    x = torch.randint(0, 256, (2, 12))
+    lg = m._byte_logits(x)
+    assert lg.shape == (2, 12, 256)
+    sd = m.state_dict()
+    m2 = ContinuousPool4LM(cfg)
+    m2.load_state_dict(sd, strict=True)
 
 
 def test_resolve_weights_file_relative_to_checkpoint_and_sha(tmp_path):

@@ -1,0 +1,235 @@
+{
+  "status": "EXTERNAL_UNIFIED_V4_PANEL_DONE",
+  "format": "sscf-unified-external-byte-v1",
+  "total_params": 570822276,
+  "canonical_params": 50673080,
+  "external_params": 520149196,
+  "external_config": {
+    "version": 4,
+    "name": "SSCF Unified External Byte Full Fine-Tune + Multi-Fusion Router Hybrid",
+    "protocol": {
+      "selection": "train_calib__0..3 only; panels evaluated once after fixed selection",
+      "calibration_span": [
+        17500000,
+        17508192
+      ],
+      "holdout_bytes": 2000000,
+      "segment_bytes": 2048
+    },
+    "experts": [
+      {
+        "id": "notokenlm_ft18",
+        "kind": "notokenlm",
+        "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+        "weights_file": "notokenlm_wiki_full_ft_best.pt",
+        "weights_sha256": "9fa1f46c67ec6f3f01ad2cc340fc2986b8dda776528c655425d3dfe639676aee",
+        "license": "Apache-2.0",
+        "params": 168862668,
+        "theta": 1.8,
+        "patch_max_len": 16,
+        "loc_window": 32,
+        "bit_temperature": 0.9,
+        "note": "full-train-split fine-tuned NoTokenLM compute view theta=1.8"
+      },
+      {
+        "id": "notokenlm_ft16",
+        "kind": "notokenlm",
+        "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+        "weights_file": "notokenlm_wiki_full_ft_best.pt",
+        "weights_sha256": "9fa1f46c67ec6f3f01ad2cc340fc2986b8dda776528c655425d3dfe639676aee",
+        "license": "Apache-2.0",
+        "params": 168862668,
+        "theta": 1.6,
+        "patch_max_len": 16,
+        "loc_window": 32,
+        "bit_temperature": 0.9,
+        "note": "shared full-FT weights theta=1.6"
+      },
+      {
+        "id": "notokenlm_ft14",
+        "kind": "notokenlm",
+        "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+        "weights_file": "notokenlm_wiki_full_ft_best.pt",
+        "weights_sha256": "9fa1f46c67ec6f3f01ad2cc340fc2986b8dda776528c655425d3dfe639676aee",
+        "license": "Apache-2.0",
+        "params": 168862668,
+        "theta": 1.4,
+        "patch_max_len": 16,
+        "loc_window": 32,
+        "bit_temperature": 0.9,
+        "note": "shared full-FT weights theta=1.4"
+      },
+      {
+        "id": "notokenlm_ft24",
+        "kind": "notokenlm",
+        "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+        "weights_file": "notokenlm_wiki_full_ft_best.pt",
+        "weights_sha256": "9fa1f46c67ec6f3f01ad2cc340fc2986b8dda776528c655425d3dfe639676aee",
+        "license": "Apache-2.0",
+        "params": 168862668,
+        "theta": 2.4163,
+        "patch_max_len": 16,
+        "loc_window": 32,
+        "bit_temperature": 0.9,
+        "note": "shared full-FT weights theta=2.4163 (upstream default)"
+      },
+      {
+        "id": "notokenlm_ft10",
+        "kind": "notokenlm",
+        "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+        "weights_file": "notokenlm_wiki_full_ft_best.pt",
+        "weights_sha256": "9fa1f46c67ec6f3f01ad2cc340fc2986b8dda776528c655425d3dfe639676aee",
+        "license": "Apache-2.0",
+        "params": 168862668,
+        "theta": 1.0,
+        "patch_max_len": 16,
+        "loc_window": 32,
+        "bit_temperature": 0.9,
+        "note": "shared full-FT weights theta=1.0"
+      },
+      {
+        "id": "notokenlm_ft20",
+        "kind": "notokenlm",
+        "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+        "weights_file": "notokenlm_wiki_full_ft_best.pt",
+        "weights_sha256": "9fa1f46c67ec6f3f01ad2cc340fc2986b8dda776528c655425d3dfe639676aee",
+        "license": "Apache-2.0",
+        "params": 168862668,
+        "theta": 2.0,
+        "patch_max_len": 16,
+        "loc_window": 32,
+        "bit_temperature": 0.9,
+        "note": "shared full-FT weights theta=2.0 (synthetic fusion view)"
+      },
+      {
+        "id": "bytelm56",
+        "kind": "bytelm_local64",
+        "repo_url": "https://github.com/AsadullahMaliyawala/bytelm-local64/archive/refs/heads/main.tar.gz",
+        "checkpoint_url": "https://huggingface.co/Asadullah1569/bytelm-local64-350m/resolve/main/matched350m_local64.pt",
+        "checkpoint_sha256": "5080ed9b27bf491465b335f8dff6ceea200ec52d1e7fe4bcbd08a9cb35d0bd0a",
+        "weights_file": "bytelm_full_ft_best_fp16.pt",
+        "weights_sha256": "d440cc28837383fbe7c09522508a3afdee8e96867f738fe9996ed2cd10a4d182",
+        "weights_scope": "full",
+        "license": "Apache-2.0",
+        "params": 351286528,
+        "local_window": 56,
+        "bit_temperature": 1.2,
+        "model_config": {
+          "d_model": 1024,
+          "n_heads": 16,
+          "n_layers": 26,
+          "ffn_mult": 4,
+          "dropout": 0.0,
+          "pool_factor": 4,
+          "vocab_size": 256,
+          "max_len": 2048,
+          "pos_type": "rope",
+          "local_window": 64
+        },
+        "note": "train-only prefix full fine-tuned bytelm (fp16 overlay), window-56 view"
+      }
+    ],
+    "canonical": {
+      "bit_temperature": 0.65,
+      "fusion_weight": 0.03
+    },
+    "fusion_experts": [
+      {
+        "name": "wb_ft18",
+        "canonical_weight": 0.03,
+        "external_weights": {
+          "notokenlm_ft18": 1.13
+        }
+      },
+      {
+        "name": "wb_ft16",
+        "canonical_weight": 0.03,
+        "external_weights": {
+          "notokenlm_ft16": 1.13
+        }
+      },
+      {
+        "name": "wb_ft14",
+        "canonical_weight": 0.03,
+        "external_weights": {
+          "notokenlm_ft14": 1.13
+        }
+      },
+      {
+        "name": "wb_ft24",
+        "canonical_weight": 0.03,
+        "external_weights": {
+          "notokenlm_ft24": 1.13
+        }
+      },
+      {
+        "name": "wb_ft10",
+        "canonical_weight": 0.03,
+        "external_weights": {
+          "notokenlm_ft10": 1.13
+        }
+      },
+      {
+        "name": "syn20",
+        "canonical_weight": 0.048,
+        "external_weights": {
+          "notokenlm_ft20": 0.678,
+          "bytelm56": 0.4
+        }
+      }
+    ],
+    "router": {
+      "type": "bayes_tier_router",
+      "experts": [
+        "static_warm",
+        "wb_ft18",
+        "bytelm56",
+        "wb_ft16",
+        "wb_ft14",
+        "wb_ft24",
+        "wb_ft10",
+        "syn20",
+        "syn20",
+        "syn20"
+      ],
+      "alpha": 2.0,
+      "gamma": 0.95,
+      "priors": [
+        8192.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "panel_bpb": {
+    "wiki_valid_clean": 0.9397422075271606,
+    "wiki_valid_noise": 2.7030314207077026,
+    "dev_clean": 1.2673870921134949,
+    "dev_noise": 3.2387079000473022
+  },
+  "panel_bpb_segments": {
+    "wiki_valid_clean__0": 0.9950196743011475,
+    "wiki_valid_clean__1": 0.8844647407531738,
+    "wiki_valid_noise__0": 2.7736268043518066,
+    "wiki_valid_noise__1": 2.6324360370635986,
+    "dev_clean__0": 1.359951376914978,
+    "dev_clean__1": 1.1748228073120117,
+    "dev_noise__0": 3.2540526390075684,
+    "dev_noise__1": 3.223363161087036
+  },
+  "calib_bpb": {
+    "train_calib__0": 1.0013718605041504,
+    "train_calib__1": 1.0836260318756104,
+    "train_calib__2": 1.0811454057693481,
+    "train_calib__3": 1.0535202026367188
+  },
+  "calib_mean_bpb": 1.054915875196457,
+  "elapsed_seconds": 138.725332573
+}

@@ -1,6 +1,8 @@
-# SSCF unified external-byte hybrid (compute multipliers + train-only fine-tune)
+# SSCF unified symbiotic byte hybrid (single-checkpoint hybrid of canonical SSCF + NoTokenLM-Gen-5.5 + bytelm-local64)
 
-Status: **promoted Wiki-clean BPB 0.957073808 (< 1.0)**.
+Status: **promoted Wiki-clean BPB 0.939742208 (< 1.0)** in **one self-contained
+checkpoint** (`sscf_unified_external_byte.pt`, 1,585,640,841 bytes, SHA-256
+`20da88b272543ef8731ad649dd861eeab97c77fda7b995cbdc8c066d59fd75c4`).
 
 This result uses the explicitly user-approved external backbone/new-subword
 relaxation.  No groklm dataset, kernel, branch or checkpoint was modified.
@@ -10,9 +12,11 @@ relaxation.  No groklm dataset, kernel, branch or checkpoint was modified.
 The primary target panel is **Wiki-clean**.  The final configuration was
 selected on `train_calib__0..3` only; the held-out panels were opened once after
 the configuration was fixed.  All numbers are exact conditional bit BPB on the
-standard 2048-byte segments.  The promoted checkpoint was loaded in a T4 kernel
-(`shem42/nanlm-sscf-external-byte-eval-v2`) with the live fine-tuned and
-external models; the table uses live verification values.
+standard 2048-byte segments.  The promoted v5 single checkpoint was reloaded in
+a T4 kernel (`shem42/nanlm-sscf-external-byte-verify-v5`) that mounted **only
+that one checkpoint file** plus the fixed Wiki/M3 evaluation data — no external
+weight files, repositories or Hugging Face hub downloads were available or
+needed.  It reproduced every panel value with **max abs diff 0.0**.
 
 | System | Wiki-clean | Wiki-noise | Dev-clean | Dev-noise |
 |---|---:|---:|---:|---:|
@@ -20,159 +24,271 @@ external models; the table uses live verification values.
 | 33.54M retrieval-memory unified | 1.206253469 | 2.493149042 | 2.342509985 | 3.063611984 |
 | NoTokenLM + canonical M3 (log-fusion 0.7) | 1.052463144 | 2.492180586 | 1.394511461 | 3.019893885 |
 | External-byte v1 (theta compute views, no fine-tune) | 0.995713711 | 2.704206944 | 1.151452601 | 3.223000169 |
-| **External-byte v2 (compute views + train-only fine-tune)** | **0.957073808** | 2.701457024 | 1.181342065 | 3.231317401 |
+| External-byte v3 (compute views + prefix fine-tune) | 0.957073808 | 2.701457024 | 1.181342065 | 3.231317401 |
+| **External-byte v4 (full fine-tunes + multi-fusion router)** | **0.939742208** | 2.703031421 | 1.267387092 | 3.238707900 |
 
-The promoted checkpoint was reloaded in a second independent T4 verification
-kernel (`shem42/nanlm-sscf-external-byte-verify-v2`) with live external models;
-all panel values reproduced with **max absolute diff 0.0**.
+v4 improves **Wiki-clean by -0.01733** vs v3 (and -0.05597 vs v1), reaching a
+new best Wiki-clean value.  However the trade-off is explicit and significant:
+Wiki-noise is +0.00157 vs v3, Dev-clean regresses by **+0.08605** vs v3
+(+0.11593 vs v1), and Dev-noise is +0.00739 vs v3.  This is a Wiki-targeted
+specialization of the train-only fine-tunes plus a router chosen solely on
+`train_calib__0..3`; no panel-driven re-selection was performed.  Noise panels
+remain far above 1.0 and the Dev-clean regression is a real cross-domain
+limitation of the promoted v4 configuration.
 
-Train-calibration and panel segments for the promoted system (live verified):
+Train-calibration and panel segments for v4 (live T4 report):
 
-- train-calib: `1.01098037, 1.08851385, 1.09579504, 1.07291508` (mean **1.06705108**)
-- Wiki-clean: `1.01560950, 0.89853811` (mean **0.95707381**)
-- Wiki-noise: `2.77403831, 2.62887573` (mean `2.70145702`)
-- Dev-clean: `1.27075016, 1.09193397` (mean `1.18134207`)
-- Dev-noise: `3.24299335, 3.21964145` (mean `3.23131740`)
+- train-calib: `1.001371861, 1.083626032, 1.081145406, 1.053520203` (mean **1.054915875**)
+- Wiki-clean: `0.995019674, 0.884464741` (mean **0.939742208**)
+- Wiki-noise: `2.773626804, 2.632436037` (mean `2.703031421`)
+- Dev-clean: `1.359951377, 1.174822807` (mean `1.267387092`)
+- Dev-noise: `3.254052639, 3.223363161` (mean `3.238707900`)
 
-Wiki-clean improves by **-0.03864** vs external-byte v1 and reaches the
-sub-1.0 target with margin.  Wiki-noise is essentially unchanged (-0.00275);
-Dev-clean and Dev-noise regress by +0.02989 / +0.00832 vs v1 (still far below
-the canonical baseline).  No panel-driven re-selection was performed.
+Independent live reload verification: **max abs diff 0.0**; report:
+`binarylm/external_unified_v5_verified_report.json`.
 
-## Compute multipliers
+## Unified implementation (single-checkpoint symbiotic hybrid)
 
-### 1. Entropy-patching threshold (inference compute scaling)
+`binarylm/sscf_external_unified.py` is the single unified implementation
+(`SSCFUnifiedExternalByteSystem`, format `sscf-unified-external-byte-v1`,
+config version 5).  The promoted checkpoint is one self-contained `.pt` file
+that embeds all architectures and weights:
 
-NoTokenLM-Gen-5.5 is a tokenizer-free hierarchical model whose frozen entropy
-patcher chooses patch boundaries.  Lowering `config.theta` at inference creates
-more closed patches and therefore more trunk compute per byte.  On train-calib
-raw byte BPB for the upstream model:
+- canonical SSCF: `base_state_dict` (50M `HashContextStream50M_v3`),
+  `wiki_shared`, `wiki_delta_wiki`, `m3_warm_w` and feature/router metadata;
+- native **NoTokenLM-Gen-5.5** (`168,862,668` parameters, Apache-2.0):
+  `weights.external_state_dicts["notokenlm"]`, the train-only full-train-split
+  fine-tuned state dict (242 tensors, float32);
+- native **bytelm-local64-350m** (`351,286,528` parameters, Apache-2.0):
+  `weights.external_state_dicts["bytelm"]`, the train-only prefix
+  full-parameter fine-tuned state dict (305 tensors, float16), which already
+  includes the upstream topology (no separate base checkpoint is needed).
 
-| theta | calib raw BPB | holdout raw BPB |
+The two upstream architecture implementations are vendored natively in the repo
+(`binarylm/notokenlm_gen55_native.py` and `binarylm/bytelm_local64_native.py`,
+Apache-2.0 attribution) so inference loads the single checkpoint with no
+Hugging Face hub, external repository or weight-file fetch.  The v5 config uses
+the unified `backbones` schema with nested lightweight inference `views`:
+
+- six NoTokenLM entropy-patch thresholds `theta = 1.0, 1.4, 1.6, 1.8, 2.0,
+  2.4163` sharing the one embedded fine-tuned NoTokenLM model;
+- one bytelm sliding-decoder `local_window = 56` view on the embedded bytelm
+  model.
+
+All view overrides, canonical inference, temperature scaling, exact
+conditional-bit conversion, fusion experts and the Bayesian tier router live in
+one `compute_bits_and_pred` / `score_segment` path.  Orchestration is Python;
+the sequential Bayesian router uses the compiled C kernel when a C compiler is
+available and falls back to pure Python otherwise.  The v3/v1 `experts` schema
+remains accepted and grouped internally by backbone key; v3 is retained as
+`V3_EXTERNAL_HYBRID_CONFIG`, v1 as `LEGACY_EXTERNAL_HYBRID_CONFIG`.
+
+Single promoted checkpoint:
+`sscf_unified_external_byte.pt` (1,585,640,841 bytes; SHA-256
+`20da88b272543ef8731ad649dd861eeab97c77fda7b995cbdc8c066d59fd75c4`).
+Combined served parameter count is **570,822,276** (50,673,080 canonical
+unified + 520,149,196 embedded external backbones; views share those two
+backbones).  The separate fine-tuned weight datasets remain published as
+provenance/upstream artifacts, but are not required to run or verify the
+single checkpoint.
+
+## Train-only full fine-tunes
+
+### 1. NoTokenLM-Gen-5.5 (full train split, excluding calibration/holdout)
+
+Fine-tuned all 168,862,668 parameters for up to 4000 AdamW steps (batch
+2×2048 bytes, lr 1e-5 cosine to 1e-6, warmup 50, grad clip 1.0, weight decay
+0.01, seed 2031).  Training chunks were sampled from the **full Wiki train
+split** up to `len(wiki.train.raw) - 2,000,000` (the fixed last-2 MB train-only
+holdout is excluded), rejecting any chunk overlapping the calibration span
+`[17,500,000, 17,508,192)`.  No panel bytes were used.
+
+Best checkpoint on `train_calib__0..3` raw byte BPB at theta 2.4163 was step
+2400: **1.255680 → 1.121378** (early-stopped at step 3200).  Theta-view probe
+on calib / fixed holdout raw BPB:
+
+| theta | calib raw BPB | fixed holdout raw BPB |
 |---:|---:|---:|
-| 2.4163 (upstream default) | 1.25568 | 1.25997 |
-| 2.0 | 1.24291 | 1.24836 |
-| 1.6 | 1.23955 | 1.24416 |
-| 1.2 | 1.24001 | 1.24212 |
-| 0.6 | 1.24374 | 1.25233 |
+| 1.0 | 1.115739 | 1.064217 |
+| 1.2 | 1.114563 | 1.060899 |
+| 1.4 | 1.112618 | 1.061637 |
+| 1.6 | 1.111632 | 1.058745 |
+| 1.8 | 1.109694 | 1.059296 |
+| 2.0 | 1.110708 | 1.060313 |
+| 2.4163 | 1.121378 | 1.063663 |
 
-The same weights can be evaluated at multiple theta views and used as separate
-router experts, adding diversity without adding parameters.  Bytelm-local64's
-sliding local decoder window can similarly be varied at inference (window 48
-slightly beat the trained 64 for calib, while 96+ degraded sharply).
+Artifact: `notokenlm_wiki_full_ft_best.pt` (644 MB, SHA-256
+`9fa1f46c67ec6f3f01ad2cc340fc2986b8dda776528c655425d3dfe639676aee`), hosted
+separately in `shem42/nanlm-notokenlm-wiki-full-ft-weights` (Apache-2.0
+derivative).  The earlier v3 prefix-only 17.5 MB fine-tune
+(`notokenlm_wiki_ft_best.pt`, raw calib 1.129311) remains untouched in its own
+dataset for reproducing v3.
 
-### 2. Train-only full-parameter fine-tuning
+### 2. bytelm-local64-350m (train-only prefix full fine-tune)
 
-`VeroLM/NoTokenLM-Gen-5.5` was fine-tuned for 2400 AdamW steps (batch 2 x 2048
-bytes, lr 1e-5 cosine to 2e-6, warmup 30, grad clip 1.0, weight decay 0.01) on
-raw bytes from the **train-only** prefix `[0, 17,500,000)` of `wiki.train.raw`.
-That prefix excludes the calibration span `[17,500,000, 17,508,192)` and the
-fixed 2 MB train-only holdout; no panel bytes were used.
+Fine-tuned all 351,286,528 parameters for 2400 AdamW steps (best step 2250;
+batch 2×2048, lr 5e-6 cosine to 5e-7, warmup 30, grad clip 1.0, weight decay
+0.01, seed 2029) on random chunks from the train-only prefix
+`[0, 17,500,000)` (no calibration, holdout or panel bytes).  Calib raw byte BPB
+on `train_calib__0..3` improved **1.361384 → 1.196581**; the window-56 probe
+gives raw 1.195380.  Stored as a compact float16 overlay
+`bytelm_full_ft_best_fp16.pt` (675 MB, SHA-256
+`d440cc28837383fbe7c09522508a3afdee8e96867f738fe9996ed2cd10a4d182`) in
+`shem42/nanlm-bytelm-wiki-full-ft-weights`.
 
-Best checkpoint was step 2100, selected only on `train_calib__0..3` raw byte BPB:
-**1.255680 → 1.129311** (holdout raw 1.25997 → ~1.073).  This is a full
-168,862,668-parameter state dict saved as a separate 675,526,371-byte artifact
-(`notokenlm_wiki_ft_best.pt`, SHA-256
-`d08b7fab78a8f5d1b8a4f5534d01acffad3a65cafad6a8d6a225dbeb634c589f`).  After
-fine-tuning, theta=1.8 gave calib raw 1.116319 (holdout 1.068158) and theta=1.6
-gave calib raw 1.118071 (holdout 1.067152); both views are kept.
+Explored/retained alternatives: a decoder-only fine-tune (19,425,536 params,
+calib raw 1.361384 → 1.245319, SHA-256
+`ba356849b3a5cf583a9ff6896789024852dcf88fe8f78597c6828e7126a43c88`) was kept
+as a separate dataset (`nanlm-bytelm-wiki-ft-weights`) but is weaker on calib;
+a full-train-split bytelm fine-tune reached raw 1.198808 and did not beat the
+prefix run on the calib selection metric.  Training scripts:
+`scripts/train_notokenlm_wiki_full_ft.py`, `scripts/train_bytelm_wiki_ft.py`.
 
-## Architecture
-
-Small promoted checkpoint (`sscf_unified_external_byte.pt`, 2.57 MB):
-
-- Canonical frozen `HashContextStream50M_v3` + frozen wiki experts + canonical
-  M3 static warm feature expert (`m3_warm_w`) — **50,673,080** parameters.
-- Config `external_hybrid` (version 3) selects the external views, fusion
-  experts and router; no external weights are embedded.
-- `DEFAULT_EXTERNAL_HYBRID_CONFIG` in `binarylm/sscf_external_unified.py` is
-  updated to this exact promoted v3 architecture (new checkpoints built with
-  `make_unified_external_checkpoint(..., external_config=None)` now use it).
-  The earlier single-view v1 config is retained as
-  `LEGACY_EXTERNAL_HYBRID_CONFIG` for backward compatibility/report conversion.
-
-Frozen/downloaded external models:
-
-1. **`VeroLM/NoTokenLM-Gen-5.5`** — 168,862,668 parameters, Apache-2.0.
-   Tokenizer-free hierarchical byte model: hashed n-gram + ROSA suffix match
-   encoder, entropy patching, RWKV-7 + gated-attention hybrid trunk and local
-   windowed byte decoder.  As noted in its model card it is a hybrid with
-   attention layers, not a pure recurrence.  Promoted checkpoint uses the
-   train-only fine-tuned state dict above and two shared-weight views at
-   theta=1.8 and theta=1.6.
-2. **`Asadullah1569/bytelm-local64-350m`** — 351,286,528 parameters,
-   Apache-2.0.  `ContinuousPool4LM` (`local64`): 4-byte patch encoder, 26-layer
-   RoPE Transformer trunk (`d=1024`, 16 heads), and a 2-layer sliding window
-   local byte decoder; upstream file SHA-256
-   `5080ed9b27bf491465b335f8dff6ceea200ec52d1e7fe4bcbd08a9cb35d0bd0a`.
-   View override: `local_window=48`.
-
-Combined served parameter count: **570,822,276**
-(50,673,080 canonical unified + 520,149,196 external frozen; shared-weight
-views are counted once).
-
-### Fusion and routing (fixed on train-calib)
+## Fusion and routing (fixed on train-calib only)
 
 For a 2048-byte segment with 16,384 bit labels:
 
-1. Canonical base+wiki byte logits are temperature-scaled by `0.6` before exact
-   canonical conditional-bit conversion (`probs_to_bit_logits`).
-2. Fine-tuned NoTokenLM views are evaluated at theta 1.8 (`notokenlm_ft18`) and
-   theta 1.6 (`notokenlm_ft16`), sharing one loaded model; their byte logits
-   are temperature-scaled by `0.9` before bit conversion.
-3. Bytelm-local64 is evaluated with `local_window=48` and bit temperature
-   `1.25`.
-4. Two fused bit experts are formed:
-   - `wb_ft18 = 0.05 * B_can + 1.15 * B_ft18`
-   - `wb_ft16 = 0.05 * B_can + 1.15 * B_ft16`
-5. Canonical M3 static expert remains unchanged:
+1. Canonical base+wiki byte logits are temperature-scaled by `0.65` before
+   exact canonical conditional-bit conversion (`probs_to_bit_logits`).
+2. All six NoTokenLM views use fine-tuned full-split weights and bit
+   temperature `0.9`.  bytelm uses window 56 and bit temperature `1.2`.
+3. Bit-fusion experts (`canonical_weight` + external weights):
+   - `wb_ft18 = 0.03 * B_can + 1.13 * B_ft18`
+   - `wb_ft16 = 0.03 * B_can + 1.13 * B_ft16`
+   - `wb_ft14 = 0.03 * B_can + 1.13 * B_ft14`
+   - `wb_ft24 = 0.03 * B_can + 1.13 * B_ft24` (theta 2.4163)
+   - `wb_ft10 = 0.03 * B_can + 1.13 * B_ft10` (theta 1.0)
+   - `syn20 = 0.048 * B_can + 0.678 * B_ft20 + 0.4 * B_bytelm56`
+4. Canonical M3 static expert remains unchanged:
    `st = zbase + [X, rawn] @ m3_warm_w`.
-6. Bayesian tier router over
-   `[st, wb_ft18, wb_ft18, wb_ft18, by48, wb_ft16, wb_ft16]` with
-   `alpha=1.75`, `gamma=0.95`, `priors=[32, 0, 0, 0, 0, 0, 0]`.
-   Repeated fused entries are an explicit seven-row expert matrix selected on
-   train-calib; they regularize persistence without adding parameters.
+5. Bayesian tier router over ten rows
+   `[st, wb_ft18, bytelm56, wb_ft16, wb_ft14, wb_ft24, wb_ft10, syn20, syn20, syn20]`
+   with `alpha=2.0`, `gamma=0.95`,
+   `priors=[8192, 0, 0, 0, 0, 0, 0, 0, 0, 0]`.
+   All of these constants were selected on `train_calib__0..3` only; repeated
+   rows are a fixed expert matrix, not extra parameters.
+
+## FineWeb evaluation
+
+`fineweb_valid.raw` is a 1,445,567-byte sample from HuggingFaceFW/fineweb-edu
+validation documents; the original 8×2048-byte eval segments are stored in
+`shem42/nanlm-fineweb-eval8`.  M3 static-warm features were cached only for
+the fixed Wiki/Dev panels and were not reconstructed for FineWeb, so the
+promoted unified score cannot be computed verbatim on FineWeb.  Instead we
+report the corpus-agnostic raw components and the same promoted router
+restricted to its external/fusion experts (omitting `static_warm`, remaining
+priors uniform zero), which is an explicit external-only ablation.
+
+| FineWeb-Edu external eval (v3, 8 segments) | mean BPB |
+|---|---:|
+| raw canonical 50M | 2.734842 |
+| raw NoTokenLM prefix-FT theta 1.8 | 1.205942 |
+| raw NoTokenLM prefix-FT theta 1.6 | 1.205507 |
+| raw bytelm-local64 window 48 | 1.108840 |
+| bits `wb_ft18` (0.05 can + 1.15 ft18) | 1.222114 |
+| bits `wb_ft16` (0.05 can + 1.15 ft16) | 1.221519 |
+| external-only router (no static arm) | 1.113167 |
+
+FineWeb-Edu is in-distribution for the upstream bytelm-local64 pretraining
+(FineWeb-Edu/code/math), and NoTokenLM also trained on a broad web/Wiki/math/code
+mix; these FineWeb numbers are an external-hybrid ablation signal, not a
+contamination-free full-promoted-unified score.
+
+v4 results (same 8 FineWeb segments plus 16 additional evenly spaced 2048-byte
+segments from `fineweb_valid.raw`):
+
+| FineWeb-Edu external eval (v4) | 8-seg mean BPB | 16-seg extended mean BPB |
+|---|---:|---:|
+| raw canonical 50M | 2.734842 | 2.355860 |
+| raw NoTokenLM full-FT theta 1.8 | 1.223732 | 1.126651 |
+| raw NoTokenLM full-FT theta 1.6 | 1.223318 | 1.125800 |
+| raw NoTokenLM full-FT theta 1.4 | 1.218995 | 1.124383 |
+| raw NoTokenLM full-FT theta 2.4163 | 1.244632 | 1.151934 |
+| raw NoTokenLM full-FT theta 1.0 | 1.214629 | 1.120459 |
+| raw NoTokenLM full-FT theta 2.0 | 1.227891 | 1.131544 |
+| raw bytelm full-FT window 56 | 1.244706 | 1.123120 |
+| bits `wb_ft18` | 1.231468 | 1.132697 |
+| bits `wb_ft16` | 1.230934 | 1.131763 |
+| bits `wb_ft14` | 1.226606 | 1.130301 |
+| bits `wb_ft24` | 1.252514 | 1.157940 |
+| bits `wb_ft10` | 1.222133 | 1.126510 |
+| bits `syn20` | 1.218616 | 1.109999 |
+| **external-only router (no static arm)** | **1.203858** | **1.101271** |
+
+On the exact same 8 FineWeb segments, v4's Wiki-specialized fine-tunes regress
+the external-only router from v3's 1.113167 to 1.203858 (+0.09069), and raw
+bytelm from 1.108840 to 1.244706 (+0.13587); raw NoTokenLM ft18 moves
+1.205942 → 1.223732 (+0.01779).  The extended 16-segment set is an additional
+robustness view (raw canonical is easier there, 2.355860 vs 2.734842), not a
+like-for-like v3 comparison.  v4 thus remains a strong Wiki-targeted external
+hybrid (FineWeb external-only router 1.10–1.20 BPB, far below raw canonical
+2.36–2.73), but its Wiki fine-tuning trades measurable cross-domain FineWeb
+quality for the 0.939742 Wiki-clean result; v3 remains available via
+`V3_EXTERNAL_HYBRID_CONFIG` and the v3 weights datasets for cross-domain
+deployments.  Full M3 static features are not reconstructed on FineWeb, so
+these are ablation numbers rather than the full promoted unified score.  v5
+uses these exact same frozen weights/constants, so the FineWeb ablation numbers
+are unchanged by the single-checkpoint packaging and native vendoring.
 
 ## Protocol and artifacts
 
-- Calibration/tuning used only `train_calib__0..3` and train-only bytes/cached
-  features; panels were evaluated after fixing the configuration.
-- Earlier rejected/explored directions recorded in the PR: preview/codegen
-  NoTokenLM variants (no router gain), static MLP stacker (improved raw bit
-  fusion but not the Bayesian router), MambaByte probe (abandoned), centered
-  kNN keys and aggressive M3-calib retrieval fusion (holdout guard rejected).
+- Calibration/tuning used only `train_calib__0..3`; full fine-tunes used only
+  train-only bytes (Wiki train split excluding calibration span and the fixed
+  last-2 MB holdout for NoTokenLM; train-only prefix `[0, 17.5 MB)` for bytelm
+  full).  Panels were evaluated once after fixing the config; v5 packages the
+  exact same selected weights/constants into one self-contained checkpoint.
 - Kaggle datasets:
-  - promoted small checkpoint/config/report/code:
-    `shem42/nanlm-sscf-external-byte`
-  - fine-tuned NoTokenLM weights (separate, Apache-2.0 upstream):
+  - promoted single-checkpoint file/config/code/reports:
+    `shem42/nanlm-sscf-external-byte` (contains the 1.59 GB
+    `sscf_unified_external_byte.pt` with embedded canonical + NoTokenLM +
+    bytelm weights; inference needs no other dataset)
+  - v5 unified source snapshot (for checkpoint builder provenance):
+    `shem42/nanlm-sscf-external-byte-v5-src`
+  - v4 fine-tuned NoTokenLM full-split weights:
+    `shem42/nanlm-notokenlm-wiki-full-ft-weights`
+  - v4 fine-tuned bytelm full weights:
+    `shem42/nanlm-bytelm-wiki-full-ft-weights`
+  - older v3 NoTokenLM prefix weights:
     `shem42/nanlm-notokenlm-wiki-ft-weights`
+  - bytelm decoder-only fine-tune (alternative): `shem42/nanlm-bytelm-wiki-ft-weights`
   - data/base/M3 sources: `shem42/nanlm-sscf-v3-data`,
     `shem42/nanlm-sscf-v3c-ckpt`, `shem42/nanlm-m3-data`
 - Kaggle kernels:
-  - fine-tune: `shem42/nanlm-notokenlm-wiki-ft`
-  - fine-tune theta probe: `shem42/nanlm-notokenlm-wiki-ft-probe`
-  - promoted live panel evaluation: `shem42/nanlm-sscf-external-byte-eval-v2`
-  - promoted live reload verification: `shem42/nanlm-sscf-external-byte-verify-v2`
-  - prior v1 verification: `shem42/nanlm-sscf-external-byte-eval`
+  - NoTokenLM v4 fine-tune: `shem42/nanlm-notokenlm-wiki-full-ft`
+  - NoTokenLM v4 theta probe: `shem42/nanlm-notokenlm-wiki-full-ft-probe-cpu`
+  - bytelm fine-tunes: `shem42/nanlm-bytelm-full-ft` (prefix full; promoted),
+    `shem42/nanlm-bytelm-full-ft-alldata` (alternative, not selected)
+  - bytelm probe: `shem42/nanlm-bytelm-wiki-full-ft-probe-cpu`
+  - v5 single-checkpoint builder: `shem42/nanlm-build-symbiotic-checkpoint`
+  - promoted live panel evaluation: `shem42/nanlm-sscf-external-byte-eval-v4`
+  - independent single-checkpoint reload verification:
+    `shem42/nanlm-sscf-external-byte-verify-v5` (max abs diff 0.0)
+  - FineWeb evaluation: `shem42/nanlm-sscf-external-byte-fineweb-eval` (v3),
+    `shem42/nanlm-sscf-external-byte-fineweb-eval-v4` (v4; predictions
+    unchanged by v5 packaging)
 - Repository files:
-  - `binarylm/sscf_external_unified.py` — multi-view/fine-tuned
-    `SSCFUnifiedExternalByteSystem` (`sscf-unified-external-byte-v1`)
-  - `scripts/train_notokenlm_wiki_ft.py` — train-only fine-tune script
-  - `scripts/make_unified_external_checkpoint.py` — pack config/report
-  - `scripts/eval_sscf_external_unified.py` — live/cached evaluator
-  - `binarylm/tests/test_sscf_external_unified.py` — config/checkpoint/math/
-    multi-view/fine-weight resolution tests
-  - `binarylm/external_unified_v2_panel_report.json` — live T4 panel report
-  - `binarylm/external_unified_v2_verified_report.json` — independent reload
-    verification (exact match, max diff 0.0)
-  - `binarylm/external_unified_verified_report.json` — prior v1 verification
+  - `binarylm/sscf_external_unified.py` — unified symbiotic engine and v5 default config
+  - `binarylm/notokenlm_gen55_native.py`,
+    `binarylm/bytelm_local64_native.py` — vendored native backbone implementations
+  - `binarylm/SSCF_EXTERNAL_BYTE.md` — this document
+  - `binarylm/tests/test_sscf_external_unified.py` — unified schema, legacy
+    compatibility, embedded checkpoint/overlay loader, fusion/router math tests
+  - `binarylm/external_unified_v4_panel_report.json` — live T4 panel report
+  - `binarylm/external_unified_v5_verified_report.json` — independent
+    single-checkpoint reload verification (max diff 0.0)
+  - `binarylm/fineweb_external_eval_v3.json`,
+    `binarylm/fineweb_external_eval_v4.json` — FineWeb ablation reports
+  - `scripts/train_notokenlm_wiki_full_ft.py`,
+    `scripts/train_bytelm_wiki_ft.py`, `scripts/train_notokenlm_wiki_ft.py`
+  - `scripts/make_unified_external_checkpoint.py`,
+    `scripts/eval_sscf_external_unified.py`
 
 ## Caveats / provenance
 
 - Both external backbones are third-party pretrained models with their own
-  training corpora (NoTokenLM: ~100B bytes English/math/code/French mix;
+  training corpora (NoTokenLM: large English/math/code/French byte mix;
   bytelm-local64: 10B bytes FineWeb-Edu + codeparrot-clean + OpenWebMath), and
-  the fine-tune used train-only Wiki bytes.  These corpora may overlap
+  the v4 fine-tunes used train-only Wiki bytes.  These corpora may overlap
   Wikipedia/evaluation text; results are an external-backbone research signal,
   not a contamination-free comparison with a train-only canonical 50M model.
 - NoTokenLM contains gated-attention layers and bytelm-local64 uses RoPE
@@ -180,8 +296,12 @@ For a 2048-byte segment with 16,384 bit labels:
   / no agents" restriction and are used only under the explicit
   external-backbone/new-subword user relaxation.
 - Upstream licenses are Apache-2.0; retain upstream attribution and NOTICE
-  when redistributing/serving external weights.  Fine-tuned weights derive from
-  NoTokenLM under Apache-2.0 and are hosted separately from the small promoted
-  checkpoint.
-- Wiki-clean is strongly improved; Dev-clean/Dev-noise regress slightly vs the
-  prior v1 checkpoint and the noise panels remain far above 1.0.
+  when redistributing/serving external weights.  Fine-tuned weights derive
+  from those upstream models under Apache-2.0 and are hosted separately from
+  the small promoted checkpoint.
+- Wiki-clean is strongly improved; **Dev-clean regresses substantially** vs v3
+  and v1, Wiki-noise/Dev-noise are slightly worse than v3, and the noise panels
+  remain far above 1.0.
+- FineWeb numbers are external-only ablations without the cached M3 static
+  feature arm; bytelm's upstream FineWeb-Edu pretraining makes FineWeb an
+  in-distribution cross-check rather than a zero-shot benchmark.

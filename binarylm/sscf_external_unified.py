@@ -4,22 +4,34 @@ Promotes the external byte-backbone route into the canonical unified SSCF
 stack.  The canonical frozen 50M base, wiki experts, M3 static feature expert
 and exact conditional-bit converter are retained unchanged.
 
-Promoted architecture (``DEFAULT_EXTERNAL_HYBRID_CONFIG`` / config version 3):
+Promoted architecture (``DEFAULT_EXTERNAL_HYBRID_CONFIG`` / config version 5,
+single-checkpoint unified symbiotic byte hybrid):
 
-  - NoTokenLM-Gen-5.5 is used through train-only full-parameter fine-tuned
-    weights (``weights_file=notokenlm_wiki_ft_best.pt``) and two shared-weight
-    inference-compute views (entropy patch thresholds theta=1.8 and 1.6).
-  - bytelm-local64-350m is evaluated with a sliding-decoder window-48 view.
-  - Each external view's byte logits are temperature-scaled before exact
-    conditional-bit conversion.  Two fused bit experts combine canonical and
-    fine-tuned NoTokenLM bits; the canonical M3 static expert and a replicated
-    Bayesian tier router combine the fused experts and bytelm bits.
+  - One unified engine and one self-contained checkpoint embed the canonical
+    50M SSCF base + wiki experts + M3 static warm features plus two native
+    fine-tuned byte backbones: NoTokenLM-Gen-5.5 (train-only full-split
+    fine-tuned weights) and bytelm-local64-350m (train-only prefix full
+    fine-tuned overlay).  No external weight files, repositories or Hugging
+    Face downloads are needed at inference time.
+  - Views are lightweight inference overrides nested inside the two embedded
+    backbones (no per-view model objects): six NoTokenLM entropy-patch
+    thresholds theta=1.0, 1.4, 1.6, 1.8, 2.0 and 2.4163, plus one bytelm
+    sliding-decoder window-56 view.  Theta 1.8/1.6/1.4/2.4163/1.0 feed bit
+    fusion experts; theta 2.0 also feeds a synthetic fusion expert mixing
+    canonical, NoTokenLM and bytelm bits.
+  - The separate architecture families are combined symbiotically in one
+    exported state dict/checkpoint: canonical SSCF path, native vendored
+    NoTokenLM module, native vendored bytelm-local64 module, temperature-scaled
+    byte-to-bit conversion, fused bit experts and the Bayesian tier router
+    (compiled C kernel when a C compiler is available, pure-Python fallback
+    otherwise).
 
-The earlier v1 single-view configuration is retained as
-``LEGACY_EXTERNAL_HYBRID_CONFIG`` for loading v1 checkpoints and converting old
-train-calib reports.  No external weights are stored in the small unified
+The earlier promoted v3 compute-multiplier/fine-tune configuration is retained
+as ``V3_EXTERNAL_HYBRID_CONFIG`` and the v1 single-view configuration as
+``LEGACY_EXTERNAL_HYBRID_CONFIG`` for loading old checkpoints and converting
+old train-calib reports.  No external weights are stored in the small unified
 checkpoint; they are downloaded from upstream Apache-2.0 releases or located
-from the separate fine-tuned weights dataset and verified by SHA-256.  All
+from separate fine-tuned weights datasets and verified by SHA-256.  All
 evaluation/tuning protocol constants remain under train-calib selection; panel
 artifacts are only scored after the fixed configuration is promoted.
 """
@@ -47,8 +59,129 @@ except ImportError:  # pragma: no cover
     from sscf_unified import SSCFUnifiedSystem, bayes_tier_router, bpb
 
 
-# Current promoted default (compute-multiplier + train-only fine-tuned views).
+# Current promoted default (single-checkpoint unified symbiotic byte hybrid).
 DEFAULT_EXTERNAL_HYBRID_CONFIG = {
+    "version": 5,
+    "name": "SSCF Unified Symbiotic Byte Hybrid (canonical SSCF + native NoTokenLM-Gen-5.5 + native bytelm-local64)",
+    "protocol": {
+        "selection": "train_calib__0..3 only; panels evaluated once after fixed selection",
+        "calibration_span": [17_500_000, 17_508_192],
+        "holdout_bytes": 2_000_000,
+        "segment_bytes": 2048,
+    },
+    "backbones": [
+        {
+            "id": "notokenlm",
+            "kind": "notokenlm",
+            "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+            "weights_file": "notokenlm_wiki_full_ft_best.pt",
+            "weights_sha256": "9fa1f46c67ec6f3f01ad2cc340fc2986b8dda776528c655425d3dfe639676aee",
+            "license": "Apache-2.0",
+            "params": 168_862_668,
+            "note": "train-only full-split fine-tuned NoTokenLM-Gen-5.5 embedded natively in the single checkpoint",
+            "model_config": {
+                "d": 768, "n_block": 5, "pattern": ["R", "A", "R", "R"], "ffn": 1792,
+                "head_dim": 64, "lora_decay": 64, "lora_a": 64, "lora_v": 64, "lora_g": 128,
+                "attn_gate": True, "qk_norm": True, "attn_block": 192, "ln_scale": True,
+                "d_loc": 256, "enc_blocks": ["conv", "conv", "attn"], "n_dec": 4,
+                "loc_heads": 4, "loc_window": 32, "loc_block": 0, "conv_k": 4,
+                "loc_ffn": 704, "pool_heads": 8, "dec_cross": False, "cross_k": 8,
+                "hash_orders": [3, 4, 5, 6, 7, 8], "hash_rows": [103424, 103424, 103424, 103424, 103424, 103424],
+                "hash_dim": 32, "seq_len": 4096, "max_patches": 1536, "patch_target": 6.0,
+                "patch_max_len": 16, "patch_stride": 6, "chunk": 16, "ent_d": 256,
+                "ent_layers": 8, "ent_ffn": 704, "ent_k": 4, "ent_precision": "high",
+                "vocab": 257, "rosa": True, "deepembed": "byte", "de_rows": 65536,
+                "de_dim": 64, "z_loss": 1e-05, "theta": 2.4163, "training_step": 95367,
+            },
+            "views": [
+                {"id": "notokenlm_ft18", "theta": 1.8, "patch_max_len": 16,
+                 "loc_window": 32, "bit_temperature": 0.9},
+                {"id": "notokenlm_ft16", "theta": 1.6, "patch_max_len": 16,
+                 "loc_window": 32, "bit_temperature": 0.9},
+                {"id": "notokenlm_ft14", "theta": 1.4, "patch_max_len": 16,
+                 "loc_window": 32, "bit_temperature": 0.9},
+                {"id": "notokenlm_ft24", "theta": 2.4163, "patch_max_len": 16,
+                 "loc_window": 32, "bit_temperature": 0.9},
+                {"id": "notokenlm_ft10", "theta": 1.0, "patch_max_len": 16,
+                 "loc_window": 32, "bit_temperature": 0.9},
+                {"id": "notokenlm_ft20", "theta": 2.0, "patch_max_len": 16,
+                 "loc_window": 32, "bit_temperature": 0.9},
+            ],
+        },
+        {
+            "id": "bytelm",
+            "kind": "bytelm_local64",
+            "repo_url": "https://github.com/AsadullahMaliyawala/bytelm-local64/archive/refs/heads/main.tar.gz",
+            "checkpoint_url": "https://huggingface.co/Asadullah1569/bytelm-local64-350m/resolve/main/matched350m_local64.pt",
+            "checkpoint_sha256": "5080ed9b27bf491465b335f8dff6ceea200ec52d1e7fe4bcbd08a9cb35d0bd0a",
+            "weights_file": "bytelm_full_ft_best_fp16.pt",
+            "weights_sha256": "d440cc28837383fbe7c09522508a3afdee8e96867f738fe9996ed2cd10a4d182",
+            "weights_scope": "full",
+            "license": "Apache-2.0",
+            "params": 351_286_528,
+            "model_config": {
+                "d_model": 1024,
+                "n_heads": 16,
+                "n_layers": 26,
+                "ffn_mult": 4,
+                "dropout": 0.0,
+                "pool_factor": 4,
+                "vocab_size": 256,
+                "max_len": 2048,
+                "pos_type": "rope",
+                "local_window": 64,
+            },
+            "note": "train-only prefix full fine-tuned bytelm-local64 embedded natively in the single checkpoint",
+            "views": [
+                {"id": "bytelm56", "local_window": 56, "bit_temperature": 1.2},
+            ],
+        },
+    ],
+    "canonical": {"bit_temperature": 0.65, "fusion_weight": 0.03},
+    "fusion_experts": [
+        {
+            "name": "wb_ft18",
+            "canonical_weight": 0.03,
+            "external_weights": {"notokenlm_ft18": 1.13},
+        },
+        {
+            "name": "wb_ft16",
+            "canonical_weight": 0.03,
+            "external_weights": {"notokenlm_ft16": 1.13},
+        },
+        {
+            "name": "wb_ft14",
+            "canonical_weight": 0.03,
+            "external_weights": {"notokenlm_ft14": 1.13},
+        },
+        {
+            "name": "wb_ft24",
+            "canonical_weight": 0.03,
+            "external_weights": {"notokenlm_ft24": 1.13},
+        },
+        {
+            "name": "wb_ft10",
+            "canonical_weight": 0.03,
+            "external_weights": {"notokenlm_ft10": 1.13},
+        },
+        {
+            "name": "syn20",
+            "canonical_weight": 0.048,
+            "external_weights": {"notokenlm_ft20": 0.678, "bytelm56": 0.4},
+        },
+    ],
+    "router": {
+        "type": "bayes_tier_router",
+        "experts": ["static_warm", "wb_ft18", "bytelm56", "wb_ft16", "wb_ft14",
+                    "wb_ft24", "wb_ft10", "syn20", "syn20", "syn20"],
+        "alpha": 2.0,
+        "gamma": 0.95,
+        "priors": [8192.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+}
+
+# Earlier promoted external-byte v3 config retained for compatibility/report conversion.
+V3_EXTERNAL_HYBRID_CONFIG = {
     "version": 3,
     "name": "SSCF Unified External Byte Compute-Multiplier + Train-Only Fine-Tune Hybrid",
     "protocol": {
@@ -220,29 +353,155 @@ def _external_model_key_from_exp(exp):
         weights_key = exp.get("weights_sha256") or exp.get("weights_file") or exp.get("weights_url") or ""
         return (kind, exp.get("model_id"), weights_key)
     if kind == "bytelm_local64":
-        weights_key = exp.get("checkpoint_sha256") or exp.get("checkpoint_url") or ""
-        return (kind, weights_key)
+        base_key = exp.get("checkpoint_sha256") or exp.get("checkpoint_url") or ""
+        overlay_key = exp.get("weights_sha256") or exp.get("weights_file") or exp.get("weights_url") or ""
+        return (kind, base_key, overlay_key)
     return (kind, exp.get("id"))
+
+
+def _is_unified_schema(cfg):
+    return isinstance(cfg, dict) and isinstance(cfg.get("backbones"), list)
+
+
+def _external_plan(cfg):
+    """Return [(backbone_id, backbone_spec, [view_specs...])].
+
+    Version 4 uses the unified ``backbones`` schema: each backbone is loaded
+    once, and its nested ``views`` are lightweight inference overrides.  Older
+    v1/v3 checkpoints use an ``experts`` list; they are grouped by underlying
+    model key so the runtime still loads each distinct backbone only once.
+    """
+    if not isinstance(cfg, dict):
+        return []
+    if _is_unified_schema(cfg):
+        plan = []
+        for bb in cfg.get("backbones", []):
+            shared = {k: v for k, v in bb.items() if k != "views"}
+            views = []
+            for v in bb.get("views", []):
+                spec = dict(shared)
+                spec.update(v)
+                views.append(spec)
+            plan.append((str(bb.get("id", "backbone")), shared, views))
+        return plan
+    plan = []
+    index = {}
+    used = set()
+    for e in cfg.get("experts", []):
+        key = _external_model_key_from_exp(e)
+        if key not in index:
+            base = str(e.get("kind", "backbone"))
+            bid = base
+            n = 2
+            while bid in used:
+                bid = f"{base}_{n}"
+                n += 1
+            used.add(bid)
+            index[key] = len(plan)
+            plan.append((bid, dict(e), []))
+        plan[index[key]][2].append(dict(e))
+    return plan
+
+
+def external_backbone_specs(cfg):
+    """Return flattened backbone specs (one entry per loaded model)."""
+    return [dict(bspec, id=bid, views=[dict(v) for v in views])
+            for bid, bspec, views in _external_plan(cfg)]
+
+
+def external_view_specs(cfg):
+    """Return all inference view specs with their backbone_id attached."""
+    out = []
+    for bid, _bspec, views in _external_plan(cfg):
+        for v in views:
+            spec = dict(v)
+            spec["_backbone_id"] = bid
+            out.append(spec)
+    return out
+
+
+def _apply_bytelm_weight_overlay(model, weights_path, exp=None):
+    """Overlay fine-tuned bytelm decoder or full weights onto a loaded model."""
+    exp = exp or {}
+    wblob = torch.load(str(weights_path), map_location="cpu", weights_only=False)
+    default_scope = "full"
+    if isinstance(wblob, dict) and "decoder_state_dict" in wblob:
+        wsd = wblob["decoder_state_dict"]; default_scope = "decoder"
+    elif isinstance(wblob, dict) and "model_state_dict" in wblob:
+        wsd = wblob["model_state_dict"]; default_scope = "full"
+    elif isinstance(wblob, dict) and "state_dict" in wblob:
+        wsd = wblob["state_dict"]; default_scope = "full"
+    else:
+        wsd = wblob
+    scope = exp.get("weights_scope") or default_scope
+    wsd = _normalize_state_dict_keys(wsd)
+    if scope == "decoder":
+        model.byte_decoder.load_state_dict(wsd, strict=True)
+    elif scope == "full":
+        model.load_state_dict(wsd, strict=True)
+    else:  # pragma: no cover - validated earlier
+        raise ValueError(f"unsupported bytelm weights_scope: {scope}")
+    return scope
 
 
 def validate_external_hybrid_config(cfg):
     """Validate and return the external-hybrid configuration."""
     if not isinstance(cfg, dict):
         raise ValueError("external_hybrid config must be a dict")
-    experts = cfg.get("experts")
-    if not isinstance(experts, list) or not experts:
-        raise ValueError("external_hybrid.experts must be a non-empty list")
-    ids = set()
-    for e in experts:
-        if not isinstance(e, dict) or not e.get("id") or not e.get("kind"):
-            raise ValueError("each external expert requires id and kind")
-        if e["id"] in ids:
-            raise ValueError(f"duplicate external expert id: {e['id']}")
-        ids.add(e["id"])
-        if float(e.get("bit_temperature", 1.0)) <= 0:
-            raise ValueError(f"expert {e['id']} bit_temperature must be positive")
-        if e["kind"] not in ("notokenlm", "bytelm_local64"):
-            raise ValueError(f"unsupported external expert kind: {e['kind']}")
+    unified = _is_unified_schema(cfg)
+    if unified:
+        backbones = cfg.get("backbones")
+        if not backbones:
+            raise ValueError("external_hybrid.backbones must be a non-empty list")
+        bb_ids = set()
+        view_specs = []
+        for bb in backbones:
+            if not isinstance(bb, dict) or not bb.get("id") or not bb.get("kind"):
+                raise ValueError("each backbone requires id and kind")
+            if bb["id"] in bb_ids:
+                raise ValueError(f"duplicate backbone id: {bb['id']}")
+            bb_ids.add(bb["id"])
+            if bb["kind"] not in ("notokenlm", "bytelm_local64"):
+                raise ValueError(f"unsupported backbone kind: {bb['kind']}")
+            if bb["kind"] == "bytelm_local64" and bb.get("weights_scope", "full") not in ("full", "decoder"):
+                raise ValueError(f"backbone {bb['id']} weights_scope must be 'full' or 'decoder'")
+            views = bb.get("views")
+            if not isinstance(views, list) or not views:
+                raise ValueError(f"backbone {bb['id']} must define a non-empty views list")
+            for v in views:
+                if not isinstance(v, dict) or not v.get("id"):
+                    raise ValueError(f"backbone {bb['id']} has a view without id")
+                merged = {k: val for k, val in bb.items() if k != "views"}
+                merged.update(v)
+                view_specs.append(merged)
+        ids = set()
+        for e in view_specs:
+            if e["id"] in ids:
+                raise ValueError(f"duplicate external view id: {e['id']}")
+            ids.add(e["id"])
+            if float(e.get("bit_temperature", 1.0)) <= 0:
+                raise ValueError(f"view {e['id']} bit_temperature must be positive")
+            if e["kind"] not in ("notokenlm", "bytelm_local64"):
+                raise ValueError(f"unsupported external view kind: {e['kind']}")
+            if e["kind"] == "bytelm_local64" and e.get("weights_scope", "full") not in ("full", "decoder"):
+                raise ValueError(f"view {e['id']} weights_scope must be 'full' or 'decoder'")
+    else:
+        experts = cfg.get("experts")
+        if not isinstance(experts, list) or not experts:
+            raise ValueError("external_hybrid.experts must be a non-empty list")
+        ids = set()
+        for e in experts:
+            if not isinstance(e, dict) or not e.get("id") or not e.get("kind"):
+                raise ValueError("each external expert requires id and kind")
+            if e["id"] in ids:
+                raise ValueError(f"duplicate external expert id: {e['id']}")
+            ids.add(e["id"])
+            if float(e.get("bit_temperature", 1.0)) <= 0:
+                raise ValueError(f"expert {e['id']} bit_temperature must be positive")
+            if e["kind"] not in ("notokenlm", "bytelm_local64"):
+                raise ValueError(f"unsupported external expert kind: {e['kind']}")
+            if e["kind"] == "bytelm_local64" and e.get("weights_scope", "full") not in ("full", "decoder"):
+                raise ValueError(f"expert {e['id']} weights_scope must be 'full' or 'decoder'")
     if float(cfg.get("canonical", {}).get("bit_temperature", 1.0)) <= 0:
         raise ValueError("canonical bit_temperature must be positive")
     fusions = _fusion_experts_from_config(cfg)
@@ -356,8 +615,10 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         self.external_cache_dir = Path(cache_dir)
         self.external_weights_dir = Path(external_weights_dir) if external_weights_dir else (
             Path(os.environ["SSCF_EXTERNAL_WEIGHTS_DIR"]) if os.environ.get("SSCF_EXTERNAL_WEIGHTS_DIR") else None)
-        self._external_models = {}
-        self._loaded_models = {}
+        self._backbones = {}
+        # Backward-compatible alias: now contains only backbone ids (one per loaded model).
+        self._external_models = self._backbones
+        self._embedded_external_weights = raw.get("weights", {}).get("external_state_dicts", {}) or {}
         self._bytelm_repo_root = None
         if load_external:
             self.load_external_models()
@@ -366,7 +627,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                   f"kernels={self._kernels[0]}; total_params={self.param_count()} "
                   f"(canonical={self.canonical_param_count()}, "
                   f"external={self.external_param_count()}); "
-                  f"external_loaded={sorted(self._external_models)}", flush=True)
+                  f"backbones_loaded={sorted(self._backbones)}", flush=True)
 
     # -------- parameter accounting --------
     def canonical_param_count(self):
@@ -377,17 +638,14 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         return int(n)
 
     def external_param_count(self):
-        total = 0; seen = set()
-        for exp in self.external_config["experts"]:
-            key = _external_model_key_from_exp(exp)
-            if key in seen:
-                continue
-            seen.add(key)
-            loaded = self._loaded_models.get(key) or self._external_models.get(exp["id"])
+        total = 0
+        backbones = getattr(self, "_backbones", {})
+        for bid, bspec, views in _external_plan(self.external_config):
+            loaded = backbones.get(bid)
             if loaded is not None:
                 total += sum(p.numel() for p in loaded[1].parameters())
             else:
-                total += int(exp.get("params", 0))
+                total += int(bspec.get("params", views[0].get("params", 0) if views else 0))
         return int(total)
 
     def param_count(self):
@@ -528,37 +786,62 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         return model
 
     def load_external_models(self):
-        for exp in self.external_config["experts"]:
-            if exp["id"] in self._external_models:
+        """Load each distinct external backbone once; views are internal overrides."""
+        for bid, bspec, views in _external_plan(self.external_config):
+            if bid in self._backbones:
                 continue
-            key = _external_model_key_from_exp(exp)
-            if key in self._loaded_models:
-                self._external_models[exp["id"]] = self._loaded_models[key]
-                continue
-            if exp["kind"] == "notokenlm":
-                model = self._load_notokenlm_model(exp)
-                loaded = ("notokenlm", model)
-            elif exp["kind"] == "bytelm_local64":
-                repo = self._ensure_bytelm_repo(exp)
-                if str(repo / "src") not in sys.path:
-                    sys.path.insert(0, str(repo / "src"))
-                from lct.models.continuous_pool4 import ContinuousPool4LM
-                ckpt_path = self._ensure_bytelm_checkpoint(exp)
-                blob = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-                sd = blob["model"] if isinstance(blob, dict) and "model" in blob else blob
-                model = ContinuousPool4LM(dict(exp["model_config"]))
-                model.load_state_dict(_normalize_state_dict_keys(sd), strict=True)
+            kind = bspec["kind"]
+            if kind == "notokenlm":
+                embedded = self._embedded_external_weights.get(bid)
+                if embedded is not None:
+                    try:
+                        from binarylm.notokenlm_gen55_native import (
+                            NoTokenGen55Config, NoTokenGen55ForCausalLM)
+                    except ImportError:  # pragma: no cover
+                        from notokenlm_gen55_native import (
+                            NoTokenGen55Config, NoTokenGen55ForCausalLM)
+                    mcfg = dict(bspec.get("model_config") or {})
+                    model = NoTokenGen55ForCausalLM(NoTokenGen55Config(**mcfg))
+                    model.load_state_dict(_normalize_state_dict_keys(embedded), strict=True)
+                    model.to(self.device).eval()
+                    for p in model.parameters():
+                        p.requires_grad_(False)
+                    print(f"BACKBONE_LOADED {bid} notokenlm (embedded single checkpoint)", flush=True)
+                    loaded = ("notokenlm", model)
+                else:
+                    model = self._load_notokenlm_model(bspec)
+                    loaded = ("notokenlm", model)
+            elif kind == "bytelm_local64":
+                try:
+                    from binarylm.bytelm_local64_native import ContinuousPool4LM
+                except ImportError:  # pragma: no cover
+                    from bytelm_local64_native import ContinuousPool4LM
+                model = ContinuousPool4LM(dict(bspec["model_config"]))
+                embedded = self._embedded_external_weights.get(bid)
+                if embedded is not None:
+                    model.load_state_dict(_normalize_state_dict_keys(embedded), strict=True)
+                    source = "embedded single checkpoint"
+                else:
+                    ckpt_path = self._ensure_bytelm_checkpoint(bspec)
+                    blob = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+                    sd = blob["model"] if isinstance(blob, dict) and "model" in blob else blob
+                    model.load_state_dict(_normalize_state_dict_keys(sd), strict=True)
+                    del blob
+                    if bspec.get("weights_file") or bspec.get("weights_url"):
+                        wpath = self._resolve_weights_file(bspec)
+                        scope = _apply_bytelm_weight_overlay(model, wpath, bspec)
+                        print(f"EXTERNAL_WEIGHTS_LOADED bytelm {wpath} scope={scope}", flush=True)
+                    source = "external base + overlay"
+                print(f"BACKBONE_LOADED {bid} bytelm_local64 ({source})", flush=True)
                 model.to(self.device).eval()
                 for p in model.parameters():
                     p.requires_grad_(False)
-                del blob
                 if self.device.type == "cuda":
                     torch.cuda.empty_cache()
                 loaded = ("bytelm_local64", model)
             else:  # pragma: no cover - validated earlier
-                raise ValueError(f"unsupported external expert kind: {exp['kind']}")
-            self._loaded_models[key] = loaded
-            self._external_models[exp["id"]] = loaded
+                raise ValueError(f"unsupported external backbone kind: {kind}")
+            self._backbones[bid] = loaded
         return self
 
     def _apply_external_view(self, model, exp):
@@ -584,29 +867,35 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
     # -------- external byte logits --------
     @torch.no_grad()
     def external_logits_for_segment(self, segment_bytes):
-        """Return {expert_id: [T-1,256] float32} aligned to seg[1:]."""
-        if not self._external_models:
+        """Return {view_id: [T-1,256] float32} aligned to seg[1:].
+
+        Each underlying backbone is run once per view using its internal view
+        override; no separate model object is instantiated per view.
+        """
+        if not self._backbones:
             self.load_external_models()
         seg = np.asarray(segment_bytes, dtype=np.uint8).reshape(-1)
         T = len(seg)
         out = {}
-        for exp in self.external_config["experts"]:
-            kind, model = self._external_models[exp["id"]]
-            if T <= 1:
-                out[exp["id"]] = np.zeros((0, 256), dtype=np.float32)
-                continue
-            self._apply_external_view(model, exp)
-            if kind == "notokenlm":
-                ids = torch.from_numpy(seg[:-1].astype(np.int64))[None].to(self.device)
-                logits = model(input_ids=ids).logits[0].float()
-                out[exp["id"]] = logits.detach().cpu().numpy().astype(np.float32)
-            elif kind == "bytelm_local64":
-                x = torch.from_numpy(seg.astype(np.int64))[None].to(self.device)
-                logits = model._byte_logits(x)[0].float()
-                # model logits[t] predicts seg[t]; canonical alignment starts at seg[1:].
-                out[exp["id"]] = logits[1:].detach().cpu().numpy().astype(np.float32)
-            else:  # pragma: no cover
-                raise ValueError(kind)
+        for bid, _bspec, views in _external_plan(self.external_config):
+            kind, model = self._backbones[bid]
+            for exp in views:
+                vid = exp["id"]
+                if T <= 1:
+                    out[vid] = np.zeros((0, 256), dtype=np.float32)
+                    continue
+                self._apply_external_view(model, exp)
+                if kind == "notokenlm":
+                    ids = torch.from_numpy(seg[:-1].astype(np.int64))[None].to(self.device)
+                    logits = model(input_ids=ids).logits[0].float()
+                    out[vid] = logits.detach().cpu().numpy().astype(np.float32)
+                elif kind == "bytelm_local64":
+                    x = torch.from_numpy(seg.astype(np.int64))[None].to(self.device)
+                    logits = model._byte_logits(x)[0].float()
+                    # model logits[t] predicts seg[t]; canonical alignment starts at seg[1:].
+                    out[vid] = logits[1:].detach().cpu().numpy().astype(np.float32)
+                else:  # pragma: no cover
+                    raise ValueError(kind)
         return out
 
     # -------- bit fusion + router --------
@@ -628,7 +917,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         canb = probs_to_bit_logits(
             torch.softmax(float(can_cfg["bit_temperature"]) * torch.from_numpy(can_logits), -1), seg)
         ext_bits = {}
-        for exp in self.external_config["experts"]:
+        for exp in external_view_specs(self.external_config):
             eid = exp["id"]
             arr = np.asarray(external_logits[eid], dtype=np.float32)
             if arr.shape != (max(T - 1, 0), 256):
@@ -728,8 +1017,15 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
 
 
 def make_unified_external_checkpoint(source_unified_checkpoint, out_path,
-                                     external_config=None, metrics=None, meta=None):
-    """Pack canonical sscf-unified-v1 plus selected external-byte hybrid config."""
+                                     external_config=None, metrics=None, meta=None,
+                                     base_checkpoint=None, embedded_external_state_dicts=None):
+    """Pack canonical sscf-unified-v1 plus selected external-byte hybrid config.
+
+    When ``base_checkpoint`` is given, its state dict is embedded in the
+    checkpoint (single self-contained file).  When ``embedded_external_state_dicts``
+    is given ({backbone_id: state_dict}), those weights are embedded under
+    ``weights.external_state_dicts`` and loaded directly without external files.
+    """
     base_ck = torch.load(source_unified_checkpoint, map_location="cpu", weights_only=False)
     if not isinstance(base_ck, dict) or base_ck.get("format") != SSCFUnifiedSystem.FORMAT:
         raise ValueError("source_unified_checkpoint must be canonical sscf-unified-v1")
@@ -747,14 +1043,27 @@ def make_unified_external_checkpoint(source_unified_checkpoint, out_path,
                           for kk, vv in v.items()}
         else:
             weights[k] = v
+    if base_checkpoint is not None:
+        payload = torch.load(str(base_checkpoint), map_location="cpu", weights_only=False)
+        base_sd = payload["weights"] if isinstance(payload, dict) and "weights" in payload else payload
+        weights["base_state_dict"] = {
+            k: (v.detach().cpu().clone() if torch.is_tensor(v) else v)
+            for k, v in base_sd.items()}
+    if embedded_external_state_dicts:
+        weights["external_state_dicts"] = {
+            str(bid): {k: (v.detach().cpu().clone() if torch.is_tensor(v) else v)
+                       for k, v in sd.items()}
+            for bid, sd in embedded_external_state_dicts.items()}
     canonical_params = 50_673_080
-    external_params = 0; seen_ext = set()
-    for e in ext_cfg["experts"]:
-        key = _external_model_key_from_exp(e)
-        if key in seen_ext:
-            continue
-        seen_ext.add(key)
-        external_params += int(e.get("params", 0))
+    external_params = 0
+    for _bid, bspec, views in _external_plan(ext_cfg):
+        external_params += int(bspec.get("params", views[0].get("params", 0) if views else 0))
+    embedded = base_checkpoint is not None or bool(embedded_external_state_dicts)
+    if embedded:
+        note = ("single self-contained checkpoint: canonical base and fine-tuned external "
+                "backbone state dicts are embedded; no external weights/repos/Hugging Face downloads at inference")
+    else:
+        note = "external weights are frozen upstream artifacts downloaded lazily, not stored in this checkpoint"
     ckpt = {
         "format": SSCFUnifiedExternalByteSystem.FORMAT,
         "config": cfg,
@@ -767,7 +1076,8 @@ def make_unified_external_checkpoint(source_unified_checkpoint, out_path,
                 "canonical_unified": canonical_params,
                 "external_byte_backbones": external_params,
                 "combined": canonical_params + external_params,
-                "note": "external weights are frozen upstream artifacts downloaded lazily, not stored in this checkpoint",
+                "embedded_in_checkpoint": bool(embedded),
+                "note": note,
             },
             "metrics": metrics or {},
             **(meta or {}),
