@@ -125,3 +125,25 @@ unified system:
 
 Not sub-1.0; this is the first protocol-clean retrieval-memory promotion with
 all four panels improving over the canonical 50M unified baseline.
+
+### Run 4: 16.77M-position learned metric memory (480s encoder training, selected prom)
+
+Trained the same 377,472-param metric encoder for 480s on train-only chunks
+(2,780 steps / 5,560 updates), built an 8,192-chunk projected datastore
+(**16,769,024 positions**, 128-D fp16 keys ~4 GB), selected fusion on
+train-calib (`temp=0.02, k=64, linear, strength=0.2`), and checked the
+train-only holdout before opening panels.
+
+- train-calib raw-calib selected: **1.450660** (base 1.458930)
+- train-only holdout: 1.281548 -> **1.269534** (-0.012014)
+- unified panels verified from exported checkpoint:
+  - Wiki-clean **1.208419800** (canonical 1.210919829; -0.002500)
+  - Wiki-noise **2.493558407** (canonical 2.493599272; -0.000041)
+  - Dev-clean **2.342564344** (canonical 2.343416286; -0.000852)
+  - Dev-noise **3.063306928** (canonical 3.063744793; -0.000438)
+
+Promoted dataset `shem42/nanlm-sscf-retrieval-memory` version carries this
+16.77M checkpoint (`retrieval_config`: `chunks=8192, seed=262`, metric_mlp
+128-D, fusion `temp=0.02,k=64,linear,strength=0.2`).  The exported checkpoint
+was reloaded independently on T4 (`shem42/nanlm-sscf-retrieval-eval`) and
+reproduced every panel value exactly.
