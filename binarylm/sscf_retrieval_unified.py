@@ -63,7 +63,7 @@ DEFAULT_RETRIEVAL_CONFIG = {
 
 
 def retrieval_config_from_report(report, key_kind="raw_hidden", key_dim=608,
-                                 metric_hidden=512):
+                                 metric_hidden=512, datastore_seed=None):
     """Construct a promoted retrieval config from an experiment report."""
     cfg = json.loads(json.dumps(DEFAULT_RETRIEVAL_CONFIG))
     if key_kind == "metric_mlp":
@@ -77,6 +77,8 @@ def retrieval_config_from_report(report, key_kind="raw_hidden", key_dim=608,
     cfg["chunks"] = int(run_cfg.get("chunks", run_cfg.get("mem_chunks", cfg["chunks"])))
     cfg["chunk_bytes"] = int(run_cfg.get("chunk_bytes", cfg["chunk_bytes"]))
     cfg["seed"] = int(run_cfg.get("seed", cfg["seed"]))
+    if datastore_seed is not None:
+        cfg["seed"] = int(datastore_seed)
     cfg["batch_chunks"] = int(run_cfg.get("build_batch", cfg["batch_chunks"]))
     cfg["topk"] = int(run_cfg.get("topk", cfg["topk"]))
     cfg["holdout_bytes"] = int(run_cfg.get("holdout_bytes", cfg["holdout_bytes"]))

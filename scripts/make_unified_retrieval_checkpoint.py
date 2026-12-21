@@ -22,11 +22,13 @@ def main():
     ap.add_argument("--key-dim", type=int, default=608)
     ap.add_argument("--metric-hidden", type=int, default=512)
     ap.add_argument("--encoder-ckpt", default="")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="override datastore sampling seed (metric trainer uses seed+101)")
     ap.add_argument("--meta-json", default="{}")
     a = ap.parse_args()
     report = json.loads(Path(a.report).read_text())
     cfg = retrieval_config_from_report(report, key_kind=a.key_kind, key_dim=a.key_dim,
-                                       metric_hidden=a.metric_hidden)
+                                       metric_hidden=a.metric_hidden, datastore_seed=a.seed)
     encoder_state = None
     if a.encoder_ckpt:
         ck = torch.load(a.encoder_ckpt, map_location="cpu", weights_only=False)
