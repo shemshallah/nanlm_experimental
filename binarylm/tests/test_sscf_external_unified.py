@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -109,3 +110,122 @@ def test_compute_bits_and_pred_matches_reference_math():
     assert np.allclose(extras["fusion"], wb, atol=1e-6)
     assert set(extras["external_bits"]) == {"notokenlm", "bytelm"}
     assert np.allclose(extras["external_bits"]["bytelm"], byb, atol=1e-6)
+
+
+def _multiview_config():
+    cfg = json.loads(json.dumps(DEFAULT_EXTERNAL_HYBRID_CONFIG))
+    cfg["experts"] = [
+        {"id": "nt_hi", "kind": "notokenlm", "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+         "params": 168_862_668, "bit_temperature": 1.05, "theta": 1.6},
+        {"id": "nt_lo", "kind": "notokenlm", "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+         "params": 168_862_668, "bit_temperature": 1.05, "theta": 1.2},
+        {"id": "by48", "kind": "bytelm_local64",
+         "checkpoint_sha256": DEFAULT_EXTERNAL_HYBRID_CONFIG["experts"][1]["checkpoint_sha256"],
+         "params": 351_286_528, "bit_temperature": 1.25, "local_window": 48,
+         "model_config": dict(DEFAULT_EXTERNAL_HYBRID_CONFIG["experts"][1]["model_config"])},
+    ]
+    cfg["fusion_experts"] = [
+        {"name": "wb16", "canonical_weight": 0.25, "external_weights": {"nt_hi": 0.9}},
+        {"name": "wb12", "canonical_weight": 0.25, "external_weights": {"nt_lo": 0.9}},
+    ]
+    cfg.pop("fusion_expert", None)
+    cfg["router"] = {"type": "bayes_tier_router",
+                     "experts": ["static_warm", "wb16", "wb16", "wb16", "by48", "wb12", "wb12"],
+                     "alpha": 2.25, "gamma": 0.95,
+                     "priors": [24.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+    return validate_external_hybrid_config(cfg)
+
+
+def test_multiview_config_deduplicates_shared_external_params():
+    cfg = _multiview_config()
+    # Simulate an object without loading weights to check deduplicated accounting.
+    sysm = object.__new__(SSCFUnifiedExternalByteSystem)
+    sysm.external_config = cfg
+    sysm._external_models = {}
+    sysm._loaded_models = {}
+    assert sysm.external_param_count() == 520_149_196
+
+
+def test_multiview_fusion_and_router_math():
+    rng = np.random.default_rng(11)
+    T = 5
+    seg = np.concatenate([[0], rng.integers(0, 256, T - 1)]).astype(np.uint8)
+    can_logits = rng.normal(0, 2.0, size=(T - 1, 256)).astype(np.float32)
+    nt_hi = rng.normal(0, 2.0, size=(T - 1, 256)).astype(np.float32)
+    nt_lo = rng.normal(0, 2.0, size=(T - 1, 256)).astype(np.float32)
+    by48 = rng.normal(0, 2.0, size=(T - 1, 256)).astype(np.float32)
+    X = rng.normal(size=(T * 8, 132)).astype(np.float32)
+    rawn = rng.normal(size=(T * 8, 50)).astype(np.float32)
+    zbase = rng.normal(size=(T * 8,)).astype(np.float32)
+    y = rng.integers(0, 2, size=T * 8).astype(np.float32)
+    W = rng.normal(size=182).astype(np.float32)
+
+    sysm = object.__new__(SSCFUnifiedExternalByteSystem)
+    sysm.external_config = _multiview_config()
+    sysm.m3_warm_w = W
+    sysm.feature_spec = {"feature_dim": 182}
+    pred, extras = sysm.compute_bits_and_pred(
+        seg, X, y, zbase, rawn=rawn, canonical_logits=can_logits,
+        external_logits={"nt_hi": nt_hi, "nt_lo": nt_lo, "by48": by48})
+    canb = probs_to_bit_logits(torch.softmax(0.6 * torch.from_numpy(can_logits), -1), seg)
+    hi = probs_to_bit_logits(torch.softmax(1.05 * torch.from_numpy(nt_hi), -1), seg)
+    lo = probs_to_bit_logits(torch.softmax(1.05 * torch.from_numpy(nt_lo), -1), seg)
+    by = probs_to_bit_logits(torch.softmax(1.25 * torch.from_numpy(by48), -1), seg)
+    wb16 = (0.25 * canb + 0.9 * hi).astype(np.float32)
+    wb12 = (0.25 * canb + 0.9 * lo).astype(np.float32)
+    st = (zbase + np.concatenate([X, rawn], 1) @ W).astype(np.float32)
+    z = np.ascontiguousarray(np.stack([st, wb16, wb16, wb16, by, wb12, wb12], 0), dtype=np.float32)
+    expected = bayes_tier_router(
+        z, y, alpha=2.25, gamma=0.95,
+        priors=np.asarray([24.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    assert np.allclose(pred, expected, atol=1e-6, rtol=1e-6)
+    assert set(extras["fusion_experts"]) == {"wb16", "wb12"}
+    assert np.allclose(extras["fusion_experts"]["wb12"], wb12, atol=1e-6)
+
+
+def test_multiview_checkpoint_preserves_combined_param_count(tmp_path):
+    source = Path(__file__).resolve().parents[1] / "sscf_unified.pt"
+    out = tmp_path / "multiview.pt"
+    cfg = _multiview_config()
+    ck = make_unified_external_checkpoint(source, out, cfg)
+    assert ck["meta"]["parameter_accounting"]["combined"] == 570_822_276
+    assert len(ck["config"]["external_hybrid"]["fusion_experts"]) == 2
+
+
+def test_apply_external_view_overrides_notokenlm_and_bytelm():
+    from types import SimpleNamespace
+    sysm = object.__new__(SSCFUnifiedExternalByteSystem)
+    nt = SimpleNamespace(
+        config=SimpleNamespace(theta=2.4163, patch_max_len=16, loc_window=32),
+        enc=[SimpleNamespace(window=32)], dec=[SimpleNamespace(window=32)],
+    )
+    sysm._apply_external_view(nt, {"kind": "notokenlm", "theta": 1.6,
+                                   "patch_max_len": 12, "loc_window": 24})
+    assert nt.config.theta == 1.6 and nt.config.patch_max_len == 12
+    assert nt.config.loc_window == 24
+    assert nt.enc[0].window == 24 and nt.dec[0].window == 24
+    blk = SimpleNamespace(attn=SimpleNamespace(window=64))
+    by = SimpleNamespace(byte_decoder=SimpleNamespace(window=64, blocks=[blk]))
+    sysm._apply_external_view(by, {"kind": "bytelm_local64", "local_window": 48})
+    assert by.byte_decoder.window == 48 and blk.attn.window == 48
+
+
+def test_resolve_weights_file_relative_to_checkpoint_and_sha(tmp_path):
+    import hashlib
+    sysm = object.__new__(SSCFUnifiedExternalByteSystem)
+    ckpt = tmp_path / "ckpt.pt"
+    ckpt.write_bytes(b"x")
+    w = tmp_path / "ft.pt"
+    w.write_bytes(b"weights")
+    sysm._checkpoint_file = ckpt
+    sysm.external_weights_dir = None
+    sysm.external_cache_dir = tmp_path / "cache"
+    sha = hashlib.sha256(b"weights").hexdigest()
+    p = sysm._resolve_weights_file({"weights_file": "ft.pt", "weights_sha256": sha})
+    assert p == w
+    try:
+        sysm._resolve_weights_file({"weights_file": "ft.pt", "weights_sha256": "0" * 64})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected SHA256 mismatch")

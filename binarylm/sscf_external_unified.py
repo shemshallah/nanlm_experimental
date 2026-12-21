@@ -115,6 +115,27 @@ def _sha256_file(path, chunk_size=1 << 20):
     return h.hexdigest()
 
 
+def _fusion_experts_from_config(cfg):
+    """Return normalized fusion-expert definitions (old or multi-view schema)."""
+    if cfg.get("fusion_experts"):
+        return list(cfg["fusion_experts"])
+    fe = dict(cfg.get("fusion_expert") or {})
+    fe.setdefault("name", "wb")
+    return [fe]
+
+
+def _external_model_key_from_exp(exp):
+    """Identify the underlying downloaded/fine-tuned external model for a view."""
+    kind = exp.get("kind")
+    if kind == "notokenlm":
+        weights_key = exp.get("weights_sha256") or exp.get("weights_file") or exp.get("weights_url") or ""
+        return (kind, exp.get("model_id"), weights_key)
+    if kind == "bytelm_local64":
+        weights_key = exp.get("checkpoint_sha256") or exp.get("checkpoint_url") or ""
+        return (kind, weights_key)
+    return (kind, exp.get("id"))
+
+
 def validate_external_hybrid_config(cfg):
     """Validate and return the external-hybrid configuration."""
     if not isinstance(cfg, dict):
@@ -135,12 +156,24 @@ def validate_external_hybrid_config(cfg):
             raise ValueError(f"unsupported external expert kind: {e['kind']}")
     if float(cfg.get("canonical", {}).get("bit_temperature", 1.0)) <= 0:
         raise ValueError("canonical bit_temperature must be positive")
+    fusions = _fusion_experts_from_config(cfg)
+    fusion_names = set()
+    for fe in fusions:
+        if not isinstance(fe, dict) or not fe.get("name"):
+            raise ValueError("each fusion expert requires a name")
+        name = str(fe["name"])
+        if name in fusion_names or name in ("static_warm", "st", "base", "online"):
+            raise ValueError(f"invalid or duplicate fusion expert name: {name}")
+        fusion_names.add(name)
+        for eid in (fe.get("external_weights") or {}):
+            if eid not in ids:
+                raise ValueError(f"fusion expert {name} refers to missing external expert: {eid}")
     router = cfg.get("router") or {}
     experts_route = router.get("experts")
     if not isinstance(experts_route, list) or not experts_route:
         raise ValueError("router.experts must be a non-empty list")
-    allowed = {"static_warm", "fusion", "base", "online"} | ids
-    aliases = {"st": "static_warm", "wb": "fusion", "by": "bytelm", "byb": "bytelm"}
+    allowed = {"static_warm", "st", "fusion", "wb", "base", "online"} | fusion_names | ids
+    aliases = {"by": "bytelm", "byb": "bytelm"} if "bytelm" in ids else {}
     bad = [name for name in experts_route if aliases.get(name, name) not in allowed]
     if bad:
         raise ValueError(f"unknown router experts: {bad}")
@@ -201,9 +234,10 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
     FORMAT = "sscf-unified-external-byte-v1"
 
     def __init__(self, checkpoint, base_checkpoint=None, device="auto", verbose=False,
-                 cache_dir=None, load_external=False):
+                 cache_dir=None, load_external=False, external_weights_dir=None):
+        checkpoint_file = None if isinstance(checkpoint, dict) else Path(checkpoint)
         raw = torch.load(checkpoint, map_location="cpu", weights_only=False) \
-            if not isinstance(checkpoint, dict) else checkpoint
+            if checkpoint_file is None else torch.load(checkpoint_file, map_location="cpu", weights_only=False)
         if not isinstance(raw, dict) or raw.get("format") != self.FORMAT:
             raise ValueError(
                 f"Unsupported checkpoint format: {raw.get('format') if isinstance(raw, dict) else type(raw)}")
@@ -222,10 +256,14 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         super().__init__(canonical, base_checkpoint=base_checkpoint, device=device, verbose=False)
         self.checkpoint_path = str(checkpoint) if not isinstance(checkpoint, dict) else "<memory>"
         self.checkpoint_meta = raw.get("meta", {})
+        self._checkpoint_file = checkpoint_file
         if cache_dir is None:
             cache_dir = os.environ.get("SSCF_EXTERNAL_CACHE") or (Path.home() / ".cache" / "sscf_external")
         self.external_cache_dir = Path(cache_dir)
+        self.external_weights_dir = Path(external_weights_dir) if external_weights_dir else (
+            Path(os.environ["SSCF_EXTERNAL_WEIGHTS_DIR"]) if os.environ.get("SSCF_EXTERNAL_WEIGHTS_DIR") else None)
         self._external_models = {}
+        self._loaded_models = {}
         self._bytelm_repo_root = None
         if load_external:
             self.load_external_models()
@@ -245,9 +283,13 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         return int(n)
 
     def external_param_count(self):
-        total = 0
+        total = 0; seen = set()
         for exp in self.external_config["experts"]:
-            loaded = self._external_models.get(exp["id"])
+            key = _external_model_key_from_exp(exp)
+            if key in seen:
+                continue
+            seen.add(key)
+            loaded = self._loaded_models.get(key) or self._external_models.get(exp["id"])
             if loaded is not None:
                 total += sum(p.numel() for p in loaded[1].parameters())
             else:
@@ -335,18 +377,73 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 raise ValueError(f"bytelm checkpoint SHA256 mismatch: got {got}, want {want_sha}")
         return path
 
+    def _resolve_weights_file(self, exp):
+        name = exp.get("weights_file")
+        if not name:
+            return None
+        p = Path(name)
+        cands = [p] if p.is_absolute() else []
+        if self.external_weights_dir is not None:
+            cands.append(self.external_weights_dir / p)
+        if self._checkpoint_file is not None:
+            cands.append(self._checkpoint_file.parent / p)
+        cands.append(self.external_cache_dir / p)
+        for c in cands:
+            if c.exists():
+                if exp.get("weights_sha256"):
+                    got = _sha256_file(c)
+                    if got != exp["weights_sha256"]:
+                        raise ValueError(f"external weights SHA256 mismatch for {c}: {got}")
+                return c
+        if exp.get("weights_url"):
+            dest = self.external_cache_dir / p.name
+            self._download(exp["weights_url"], dest, f"weights_{exp['id']}", min_size=1000)
+            if exp.get("weights_sha256"):
+                got = _sha256_file(dest)
+                if got != exp["weights_sha256"]:
+                    dest.unlink(missing_ok=True)
+                    raise ValueError(f"external weights SHA256 mismatch for {dest}: {got}")
+            return dest
+        # bounded search under /kaggle/input (dataset mounts)
+        root = Path("/kaggle/input")
+        if root.is_dir():
+            count = 0
+            for dp, dns, fns in os.walk(root):
+                if p.name in fns:
+                    c = Path(dp) / p.name
+                    if not exp.get("weights_sha256") or _sha256_file(c) == exp["weights_sha256"]:
+                        return c
+                count += 1
+                if count > 512:
+                    break
+        raise FileNotFoundError(f"external weights file not found: {name}")
+
+    def _load_notokenlm_model(self, exp):
+        from transformers import AutoModelForCausalLM
+        model = AutoModelForCausalLM.from_pretrained(
+            exp["model_id"], trust_remote_code=True, torch_dtype=torch.float32)
+        wpath = self._resolve_weights_file(exp)
+        if wpath is not None:
+            blob = torch.load(str(wpath), map_location="cpu", weights_only=False)
+            sd = blob.get("state_dict", blob) if isinstance(blob, dict) else blob
+            model.load_state_dict(_normalize_state_dict_keys(sd), strict=True)
+            print(f"EXTERNAL_WEIGHTS_LOADED notokenlm {wpath}", flush=True)
+        model.to(self.device).eval()
+        for p in model.parameters():
+            p.requires_grad_(False)
+        return model
+
     def load_external_models(self):
         for exp in self.external_config["experts"]:
             if exp["id"] in self._external_models:
                 continue
+            key = _external_model_key_from_exp(exp)
+            if key in self._loaded_models:
+                self._external_models[exp["id"]] = self._loaded_models[key]
+                continue
             if exp["kind"] == "notokenlm":
-                from transformers import AutoModelForCausalLM
-                model = AutoModelForCausalLM.from_pretrained(
-                    exp["model_id"], trust_remote_code=True, torch_dtype=torch.float32)
-                model.to(self.device).eval()
-                for p in model.parameters():
-                    p.requires_grad_(False)
-                self._external_models[exp["id"]] = ("notokenlm", model)
+                model = self._load_notokenlm_model(exp)
+                loaded = ("notokenlm", model)
             elif exp["kind"] == "bytelm_local64":
                 repo = self._ensure_bytelm_repo(exp)
                 if str(repo / "src") not in sys.path:
@@ -363,10 +460,32 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 del blob
                 if self.device.type == "cuda":
                     torch.cuda.empty_cache()
-                self._external_models[exp["id"]] = ("bytelm_local64", model)
+                loaded = ("bytelm_local64", model)
             else:  # pragma: no cover - validated earlier
                 raise ValueError(f"unsupported external expert kind: {exp['kind']}")
+            self._loaded_models[key] = loaded
+            self._external_models[exp["id"]] = loaded
         return self
+
+    def _apply_external_view(self, model, exp):
+        kind = exp["kind"]
+        if kind == "notokenlm":
+            cfg = model.config
+            if "theta" in exp:
+                cfg.theta = float(exp["theta"])
+            if "patch_max_len" in exp:
+                cfg.patch_max_len = int(exp["patch_max_len"])
+            if "loc_window" in exp:
+                lw = int(exp["loc_window"]); cfg.loc_window = lw
+                for mod in list(model.enc) + list(model.dec):
+                    if hasattr(mod, "window"):
+                        mod.window = lw
+        elif kind == "bytelm_local64":
+            if "local_window" in exp:
+                w = int(exp["local_window"])
+                model.byte_decoder.window = w
+                for blk in model.byte_decoder.blocks:
+                    blk.attn.window = w
 
     # -------- external byte logits --------
     @torch.no_grad()
@@ -382,6 +501,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             if T <= 1:
                 out[exp["id"]] = np.zeros((0, 256), dtype=np.float32)
                 continue
+            self._apply_external_view(model, exp)
             if kind == "notokenlm":
                 ids = torch.from_numpy(seg[:-1].astype(np.int64))[None].to(self.device)
                 logits = model(input_ids=ids).logits[0].float()
@@ -421,13 +541,16 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 raise ValueError(f"external logits shape mismatch for {eid}: {arr.shape}")
             ext_bits[eid] = probs_to_bit_logits(
                 torch.softmax(float(exp["bit_temperature"]) * torch.from_numpy(arr), -1), seg)
-        fe = self.external_config["fusion_expert"]
-        wb = float(fe.get("canonical_weight", can_cfg["fusion_weight"])) * canb
-        for eid, weight in (fe.get("external_weights") or {}).items():
-            if eid not in ext_bits:
-                raise ValueError(f"fusion refers to missing external expert: {eid}")
-            wb = wb + float(weight) * ext_bits[eid]
-        wb = np.ascontiguousarray(wb, dtype=np.float32)
+        fusion_bits = {}
+        for fe in _fusion_experts_from_config(self.external_config):
+            fname = str(fe.get("name", "wb"))
+            wb = float(fe.get("canonical_weight", can_cfg["fusion_weight"])) * canb
+            for eid, weight in (fe.get("external_weights") or {}).items():
+                if eid not in ext_bits:
+                    raise ValueError(f"fusion expert {fname} refers to missing external expert: {eid}")
+                wb = wb + float(weight) * ext_bits[eid]
+            fusion_bits[fname] = np.ascontiguousarray(wb, dtype=np.float32)
+        fusion_default = fusion_bits.get("wb", next(iter(fusion_bits.values())))
         Xf = self._feature_matrix(X, rawn)
         if Xf.shape[0] != T * 8:
             raise ValueError(f"expected {T * 8} feature rows, got {Xf.shape[0]}")
@@ -441,7 +564,14 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             if name in ("static_warm", "st"):
                 zlist.append(st)
             elif name in ("fusion", "wb"):
-                zlist.append(wb)
+                if "fusion" in fusion_bits:
+                    zlist.append(fusion_bits["fusion"])
+                elif "wb" in fusion_bits:
+                    zlist.append(fusion_bits["wb"])
+                else:
+                    zlist.append(fusion_default)
+            elif name in fusion_bits:
+                zlist.append(fusion_bits[name])
             elif name == "base":
                 zlist.append(zbase)
             elif name == "online":
@@ -450,6 +580,8 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 zlist.append(online_mix_adapt(Xf, y, zbase, mask, self.m3_warm_w, lr=self.online_lr))
             elif name in ext_bits:
                 zlist.append(ext_bits[name])
+            elif name in ("by", "byb") and "bytelm" in ext_bits:
+                zlist.append(ext_bits["bytelm"])
             else:  # pragma: no cover
                 raise ValueError(f"unknown router expert: {name}")
         z = np.ascontiguousarray(np.stack(zlist, 0), dtype=np.float32)
@@ -457,7 +589,9 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         pred = bayes_tier_router(
             z, y, alpha=float(router["alpha"]), gamma=float(router["gamma"]),
             priors=np.asarray(priors, dtype=np.float32) if priors is not None else None)
-        return pred, {"static_warm": st, "fusion": wb, "external_bits": ext_bits, "canonical_bits": canb}
+        return pred, {"static_warm": st, "fusion": fusion_default,
+                      "fusion_experts": fusion_bits, "external_bits": ext_bits,
+                      "canonical_bits": canb}
 
     def score_segment(self, segment_bytes, X, y, zbase, rawn=None, ex=None, rss=None,
                       canonical_logits=None, external_logits=None):
@@ -520,7 +654,13 @@ def make_unified_external_checkpoint(source_unified_checkpoint, out_path,
         else:
             weights[k] = v
     canonical_params = 50_673_080
-    external_params = sum(int(e.get("params", 0)) for e in ext_cfg["experts"])
+    external_params = 0; seen_ext = set()
+    for e in ext_cfg["experts"]:
+        key = _external_model_key_from_exp(e)
+        if key in seen_ext:
+            continue
+        seen_ext.add(key)
+        external_params += int(e.get("params", 0))
     ckpt = {
         "format": SSCFUnifiedExternalByteSystem.FORMAT,
         "config": cfg,

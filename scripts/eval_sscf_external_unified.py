@@ -26,6 +26,7 @@ def main():
     ap.add_argument("--m2-data", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--cache-dir", default="")
+    ap.add_argument("--external-weights-dir", default="")
     ap.add_argument("--precomputed-cache", default="",
                     help="optional npz of cached <prefix>_can/_nt/_by logits for offline checks")
     ap.add_argument("--assert-metrics", action="store_true")
@@ -35,11 +36,11 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     sysm = SSCFUnifiedExternalByteSystem(
         a.checkpoint, base_checkpoint=a.base_ckpt, device=device, verbose=True,
-        cache_dir=a.cache_dir or None, load_external=not bool(a.precomputed_cache))
+        cache_dir=a.cache_dir or None, load_external=not bool(a.precomputed_cache),
+        external_weights_dir=a.external_weights_dir or None)
     segs = build_standard_segments(a.train, a.wiki_valid, a.dev_file)
     bundle = np.load(a.m2_data, allow_pickle=False)
     cache = np.load(a.precomputed_cache) if a.precomputed_cache else None
-    alias = {"notokenlm": "nt", "bytelm": "by"}
 
     seg_bpb = {}
     for pref in ALL_PREFIXES:
@@ -51,10 +52,16 @@ def main():
         can_log = ext_log = None
         if cache is not None:
             can_log = cache[f"{pref}_can"].astype(np.float32)
-            ext_log = {
-                e["id"]: cache[f"{pref}_{alias.get(e['id'], e['id'])}"].astype(np.float32)
-                for e in sysm.external_config["experts"]
-            }
+            ext_log = {}
+            for e in sysm.external_config["experts"]:
+                eid = e["id"]
+                key = f"{pref}_{eid}"
+                if key not in cache:
+                    if eid.startswith("notokenlm"):
+                        key = f"{pref}_nt"
+                    elif eid.startswith("bytelm"):
+                        key = f"{pref}_by"
+                ext_log[eid] = cache[key].astype(np.float32)
         res = sysm.score_segment(seg, X, y, zbase, rawn=rawn,
                                  canonical_logits=can_log, external_logits=ext_log)
         seg_bpb[pref] = float(res["bpb"])
