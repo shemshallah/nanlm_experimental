@@ -62,6 +62,8 @@ except ImportError:  # pragma: no cover
 # Current promoted default (single-checkpoint unified symbiotic byte hybrid).
 DEFAULT_EXTERNAL_HYBRID_CONFIG = {
     "version": 5,
+    "architecture": "bit_first_symbiotic_fusion",
+    "primary_output": "conditional_bit_logits",
     "name": "SSCF Unified Symbiotic Byte Hybrid (canonical SSCF + native NoTokenLM-Gen-5.5 + native bytelm-local64)",
     "protocol": {
         "selection": "train_calib__0..3 only; panels evaluated once after fixed selection",
@@ -581,6 +583,87 @@ def _normalize_state_dict_keys(state):
     return out
 
 
+class BitFirstSymbioticHead:
+    """Bit-first fusion and routing head fed by byte, NoTokenLM and bytelm feeders.
+
+    The primary output is always conditional bit logits.  All byte feeders
+    (canonical SSCF byte path, NoTokenLM views, bytelm-local64 views) are
+    converted to exact conditional-bit logits first; fusion experts combine
+    them (including the synthetic three-way canonical+NoTokenLM+bytelm expert),
+    then the static M3 bit expert and Bayesian bit router produce the final
+    conditional-bit prediction.
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def feeder_bits(self, seg, canonical_logits, external_logits):
+        T = len(seg)
+        can_cfg = self.cfg["canonical"]
+        can_logits = np.asarray(canonical_logits, dtype=np.float32)
+        if can_logits.shape != (max(T - 1, 0), 256):
+            raise ValueError(f"canonical_logits shape mismatch: {can_logits.shape}")
+        canb = probs_to_bit_logits(
+            torch.softmax(float(can_cfg["bit_temperature"]) * torch.from_numpy(can_logits), -1), seg)
+        ext_bits = {}
+        for exp in external_view_specs(self.cfg):
+            eid = exp["id"]
+            arr = np.asarray(external_logits[eid], dtype=np.float32)
+            if arr.shape != (max(T - 1, 0), 256):
+                raise ValueError(f"external logits shape mismatch for {eid}: {arr.shape}")
+            ext_bits[eid] = probs_to_bit_logits(
+                torch.softmax(float(exp["bit_temperature"]) * torch.from_numpy(arr), -1), seg)
+        return canb, ext_bits
+
+    def fuse(self, canb, ext_bits):
+        can_cfg = self.cfg["canonical"]
+        fusion_bits = {}
+        for fe in _fusion_experts_from_config(self.cfg):
+            fname = str(fe.get("name", "wb"))
+            wb = float(fe.get("canonical_weight", can_cfg["fusion_weight"])) * canb
+            for eid, weight in (fe.get("external_weights") or {}).items():
+                if eid not in ext_bits:
+                    raise ValueError(f"fusion expert {fname} refers to missing external expert: {eid}")
+                wb = wb + float(weight) * ext_bits[eid]
+            fusion_bits[fname] = np.ascontiguousarray(wb, dtype=np.float32)
+        fusion_default = fusion_bits.get("wb", next(iter(fusion_bits.values())))
+        return fusion_bits, fusion_default
+
+    def route(self, st, fusion_bits, fusion_default, ext_bits, y,
+              base_bits=None, online_bits=None):
+        router = self.cfg["router"]
+        zlist = []
+        for name in router["experts"]:
+            if name in ("static_warm", "st"):
+                zlist.append(st)
+            elif name in ("fusion", "wb"):
+                if "fusion" in fusion_bits:
+                    zlist.append(fusion_bits["fusion"])
+                elif "wb" in fusion_bits:
+                    zlist.append(fusion_bits["wb"])
+                else:
+                    zlist.append(fusion_default)
+            elif name in fusion_bits:
+                zlist.append(fusion_bits[name])
+            elif name == "base":
+                zlist.append(base_bits)
+            elif name == "online":
+                if online_bits is None:
+                    raise ValueError("online router row requested without online_bits")
+                zlist.append(online_bits)
+            elif name in ext_bits:
+                zlist.append(ext_bits[name])
+            elif name in ("by", "byb") and "bytelm" in ext_bits:
+                zlist.append(ext_bits["bytelm"])
+            else:  # pragma: no cover
+                raise ValueError(f"unknown router expert: {name}")
+        z = np.ascontiguousarray(np.stack(zlist, 0), dtype=np.float32)
+        priors = router.get("priors")
+        return bayes_tier_router(
+            z, y, alpha=float(router["alpha"]), gamma=float(router["gamma"]),
+            priors=np.asarray(priors, dtype=np.float32) if priors is not None else None)
+
+
 class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
     """Canonical unified SSCF + frozen external byte-level router experts."""
 
@@ -600,6 +683,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         if ext_cfg is None:
             raise ValueError("external-byte checkpoint lacks config.external_hybrid")
         self.external_config = validate_external_hybrid_config(ext_cfg)
+        self.bit_first_head = BitFirstSymbioticHead(self.external_config)
         canonical = {
             "format": SSCFUnifiedSystem.FORMAT,
             "config": cfg_full,
@@ -910,30 +994,12 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             canonical_logits = self.canonical_byte_logits_from_segment(seg)
         if external_logits is None:
             external_logits = self.external_logits_for_segment(seg)
-        can_logits = np.asarray(canonical_logits, dtype=np.float32)
-        if can_logits.shape != (max(T - 1, 0), 256):
-            raise ValueError(f"canonical_logits shape mismatch: {can_logits.shape}")
-        can_cfg = self.external_config["canonical"]
-        canb = probs_to_bit_logits(
-            torch.softmax(float(can_cfg["bit_temperature"]) * torch.from_numpy(can_logits), -1), seg)
-        ext_bits = {}
-        for exp in external_view_specs(self.external_config):
-            eid = exp["id"]
-            arr = np.asarray(external_logits[eid], dtype=np.float32)
-            if arr.shape != (max(T - 1, 0), 256):
-                raise ValueError(f"external logits shape mismatch for {eid}: {arr.shape}")
-            ext_bits[eid] = probs_to_bit_logits(
-                torch.softmax(float(exp["bit_temperature"]) * torch.from_numpy(arr), -1), seg)
-        fusion_bits = {}
-        for fe in _fusion_experts_from_config(self.external_config):
-            fname = str(fe.get("name", "wb"))
-            wb = float(fe.get("canonical_weight", can_cfg["fusion_weight"])) * canb
-            for eid, weight in (fe.get("external_weights") or {}).items():
-                if eid not in ext_bits:
-                    raise ValueError(f"fusion expert {fname} refers to missing external expert: {eid}")
-                wb = wb + float(weight) * ext_bits[eid]
-            fusion_bits[fname] = np.ascontiguousarray(wb, dtype=np.float32)
-        fusion_default = fusion_bits.get("wb", next(iter(fusion_bits.values())))
+        head = getattr(self, "bit_first_head", None)
+        if head is None or head.cfg is not self.external_config:
+            head = BitFirstSymbioticHead(self.external_config)
+        # Bit-first pipeline: byte feeders -> conditional bit logits -> bit fusion -> bit router.
+        canb, ext_bits = head.feeder_bits(seg, canonical_logits, external_logits)
+        fusion_bits, fusion_default = head.fuse(canb, ext_bits)
         Xf = self._feature_matrix(X, rawn)
         if Xf.shape[0] != T * 8:
             raise ValueError(f"expected {T * 8} feature rows, got {Xf.shape[0]}")
@@ -941,37 +1007,14 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         if zbase.shape != (T * 8,):
             raise ValueError(f"zbase shape mismatch: {zbase.shape}")
         st = (zbase + Xf @ self.m3_warm_w).astype(np.float32)
-        router = self.external_config["router"]
-        zlist = []
-        for name in router["experts"]:
-            if name in ("static_warm", "st"):
-                zlist.append(st)
-            elif name in ("fusion", "wb"):
-                if "fusion" in fusion_bits:
-                    zlist.append(fusion_bits["fusion"])
-                elif "wb" in fusion_bits:
-                    zlist.append(fusion_bits["wb"])
-                else:
-                    zlist.append(fusion_default)
-            elif name in fusion_bits:
-                zlist.append(fusion_bits[name])
-            elif name == "base":
-                zlist.append(zbase)
-            elif name == "online":
-                mask = np.ones(T * 8, dtype=np.float32)
-                from binarylm.sscf_unified import online_mix_adapt
-                zlist.append(online_mix_adapt(Xf, y, zbase, mask, self.m3_warm_w, lr=self.online_lr))
-            elif name in ext_bits:
-                zlist.append(ext_bits[name])
-            elif name in ("by", "byb") and "bytelm" in ext_bits:
-                zlist.append(ext_bits["bytelm"])
-            else:  # pragma: no cover
-                raise ValueError(f"unknown router expert: {name}")
-        z = np.ascontiguousarray(np.stack(zlist, 0), dtype=np.float32)
-        priors = router.get("priors")
-        pred = bayes_tier_router(
-            z, y, alpha=float(router["alpha"]), gamma=float(router["gamma"]),
-            priors=np.asarray(priors, dtype=np.float32) if priors is not None else None)
+        router_names = self.external_config["router"]["experts"]
+        online_bits = None
+        if "online" in router_names:
+            mask = np.ones(T * 8, dtype=np.float32)
+            from binarylm.sscf_unified import online_mix_adapt
+            online_bits = online_mix_adapt(Xf, y, zbase, mask, self.m3_warm_w, lr=self.online_lr)
+        pred = head.route(st, fusion_bits, fusion_default, ext_bits, y,
+                          base_bits=zbase, online_bits=online_bits)
         return pred, {"static_warm": st, "fusion": fusion_default,
                       "fusion_experts": fusion_bits, "external_bits": ext_bits,
                       "canonical_bits": canb}

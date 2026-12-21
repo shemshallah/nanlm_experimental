@@ -47,7 +47,17 @@ Train-calibration and panel segments for v4 (live T4 report):
 Independent live reload verification: **max abs diff 0.0**; report:
 `binarylm/external_unified_v5_verified_report.json`.
 
-## Unified implementation (single-checkpoint symbiotic hybrid)
+## Bit-first symbiotic architecture and single checkpoint
+
+The architecture is **bit-first**: the primary output is exact conditional-bit
+logits.  Three byte feeders — the canonical SSCF byte path, native
+NoTokenLM-Gen-5.5 byte views, and native bytelm-local64 byte view — are each
+converted into conditional-bit logits and fused at the bit level by
+`BitFirstSymbioticHead` (`feeder_bits -> fuse -> route`).  The `wb_*` experts
+fuse canonical+NoTokenLM bits, `syn20` fuses canonical+NoTokenLM+bytelm bits,
+the static M3 expert is the first Bayesian-router row, and the router emits the
+final bit logits.  This is algebraically identical to the verified v4/v5
+computation and preserves **0.939742208** exactly.
 
 `binarylm/sscf_external_unified.py` is the single unified implementation
 (`SSCFUnifiedExternalByteSystem`, format `sscf-unified-external-byte-v1`,
