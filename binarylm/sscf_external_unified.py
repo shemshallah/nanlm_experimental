@@ -672,8 +672,8 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
     def __init__(self, checkpoint, base_checkpoint=None, device="auto", verbose=False,
                  cache_dir=None, load_external=False, external_weights_dir=None):
         checkpoint_file = None if isinstance(checkpoint, dict) else Path(checkpoint)
-        raw = torch.load(checkpoint, map_location="cpu", weights_only=False) \
-            if checkpoint_file is None else torch.load(checkpoint_file, map_location="cpu", weights_only=False)
+        raw = checkpoint if checkpoint_file is None else torch.load(
+            checkpoint_file, map_location="cpu", weights_only=False)
         if not isinstance(raw, dict) or raw.get("format") != self.FORMAT:
             raise ValueError(
                 f"Unsupported checkpoint format: {raw.get('format') if isinstance(raw, dict) else type(raw)}")

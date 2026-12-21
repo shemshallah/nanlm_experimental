@@ -1,8 +1,26 @@
 # SSCF unified symbiotic byte hybrid (single-checkpoint hybrid of canonical SSCF + NoTokenLM-Gen-5.5 + bytelm-local64)
 
-Status: **promoted Wiki-clean BPB 0.939742208 (< 1.0)** in **one self-contained
-checkpoint** (`sscf_unified_external_byte.pt`, 1,585,640,841 bytes, SHA-256
-`20da88b272543ef8731ad649dd861eeab97c77fda7b995cbdc8c066d59fd75c4`).
+Status: **new best Wiki-clean BPB 0.939135283 (< 1.0)** in **one self-contained
+checkpoint** (`sscf_unified_external_byte_mix146.pt`, 1,585,647,131 bytes,
+SHA-256 `d86852c062717fa4210b87b142fd984e1be1e81e9b9434a8325e85248dab437f`,
+built in `shem42/nanlm-full-v5-mix-build-checkpoint` and independently reloaded
+with max abs diff `0.0` in `shem42/nanlm-full-v5-mix-verify`).  This keeps the
+exact v5 architecture/canonical model/router (`570,822,276` total parameters)
+and replaces only the bytelm full fine-tune with a diversified mixed-corpus
+fine-tune (35% public_mix train + 65% full Wiki train excluding calibration and
+holdout, lr 3e-6 cosine, best step 3900): raw bytelm calib `1.196577 -> 1.190630`
+and general-domain valid raw BPB improved on all six public_mix domains
+(fineweb_edu `1.133 -> 1.023`, fineweb `1.437 -> 1.317`, code `0.791 -> 0.653`,
+finemath `1.303 -> 1.141`, openwebmath `1.285 -> 1.146`, ultrachat
+`1.086 -> 0.907`).  NoTokenLM was also mixed-trained (14.4%->general gains:
+fineweb_edu `1.144 -> 1.026`, fineweb `1.359 -> 1.240`, code `0.682 -> 0.602`,
+finemath `1.093 -> 0.964`, openwebmath `1.210 -> 1.078`, ultrachat
+`0.908 -> 0.764`), but its raw calib was `1.1135` vs `1.1116`, so per
+train-calib selection the original v5 NoTokenLM fine-tune was retained.
+Updated panels: Wiki-clean **0.939135283**, Wiki-noise `2.703224540` (+0.00019),
+Dev-clean **1.181450248** (-0.08594), Dev-noise `3.233858824` (-0.00485);
+train-calib mean `1.054384023` (`1.054916` v5).  The earlier v5 checkpoint
+remains preserved unchanged below.
 
 This result uses the explicitly user-approved external backbone/new-subword
 relaxation.  No groklm dataset, kernel, branch or checkpoint was modified.
