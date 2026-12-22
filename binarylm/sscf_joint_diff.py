@@ -56,7 +56,8 @@ def torch_logits_to_bit_logits(logits: torch.Tensor, target_bytes: torch.Tensor,
     if target_bytes.shape != (B, L):
         raise ValueError(f"target_bytes shape mismatch: {tuple(target_bytes.shape)}")
     dev = logits.device
-    p = torch.softmax(logits.float() * float(temperature), dim=-1).double()
+    tscale = temperature.float() if torch.is_tensor(temperature) else float(temperature)
+    p = torch.softmax(logits.float() * tscale, dim=-1).double()
     c = torch.cat([p.new_zeros((B, L, 1)), p.cumsum(dim=-1)], dim=-1)  # [B,L,257]
     ys = target_bytes.to(device=dev, dtype=torch.long)
     bits = []
@@ -71,7 +72,7 @@ def torch_logits_to_bit_logits(logits: torch.Tensor, target_bytes: torch.Tensor,
         p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9)
         p1 = p1.clamp(1e-7, 1.0 - 1e-7)
         bits.append(torch.log(p1 / (1.0 - p1)).clamp(-clip, clip))
-    return torch.stack(bits, dim=-1)
+    return torch.stack(bits, dim=-1).float()
 
 
 def bytes_to_bits(seg: torch.Tensor) -> torch.Tensor:
