@@ -149,7 +149,11 @@ def main():
                                       ortho_weight=a.ortho_weight, sample_weights=sw0,
                                       materialize_scalars=False)
         loss0.backward()
+        del out0, info0, loss0, sw0
+        import gc
+        gc.collect()
         st = {"rb": rb0.clone().detach(), "eb": eb0.clone().detach(), "yb": yb0.clone().detach()}
+        del rb0, eb0, yb0
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
