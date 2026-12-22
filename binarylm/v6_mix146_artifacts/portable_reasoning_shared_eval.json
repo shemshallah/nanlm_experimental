@@ -1,0 +1,28 @@
+{
+  "checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_external_byte_portable_reasoning_shared.pt",
+  "bytes": 1585666031,
+  "sha256": "6216a88d9fae2ea69da71d678aea97dfaab4e8df522edb9694febef1886b485d",
+  "total_params": 570822276,
+  "canonical_params": 50673080,
+  "external_params": 520149196,
+  "portable_static_extra_params": 0,
+  "reallocation": "One embedded reasoning/general/Wiki-tuned bytelm backbone (351,286,528 params) is used twice through inference-time view overrides: external bytelm view window=56 and portable static_warm expert view window=64. No second model/checkpoint state is stored.",
+  "portable_train_calib_bpb": {
+    "shared_portable_static": 1.0903010070323944,
+    "prev_extra_model_portable_static": 1.091145098209381,
+    "syn20_proxy_base": 1.08908265,
+    "segments": [1.0697928667068481, 1.0960546731948853, 1.090999722480774, 1.1043567657470703]
+  },
+  "heldout_portable_reasoning_domains_2segments": {
+    "code": {"base_syn20": 0.6327215899000822, "shared_portable_static": 0.6282675262061881},
+    "finemath": {"base_syn20": 1.1494969346651396, "shared_portable_static": 1.1400714996484331},
+    "openwebmath": {"base_syn20": 1.2645284482047343, "shared_portable_static": 1.257214675022567},
+    "ultrachat": {"base_syn20": 0.7618434568794914, "shared_portable_static": 0.7513257146425764},
+    "fineweb_edu": {"base_syn20": 1.0390875118109837, "shared_portable_static": 1.0281218620130257},
+    "mean": {"base_syn20": 0.9695355882920861, "shared_portable_static": 0.9610002555065581}
+  },
+  "generation_greedy": {
+    "factual_10_bytes": "The capital of France is located i",
+    "coding_12_bytes": "def add(a, b):\n    return a + b + b\n\n"
+  }
+}

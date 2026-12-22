@@ -585,3 +585,32 @@ and Bayesian bit-router configuration is used by `score_segment_portable` and
   accuracy is still weak (second arithmetic answer wrong; factual answer not
   Paris; code logic plausible but buggy).  Report JSON:
   `binarylm/v6_mix146_artifacts/portable_reasoning_eval.json`.
+
+## Zero-extra-parameter reallocation: shared backbone as portable static expert
+
+To keep the original parameter budget, the extra 351M static copy was removed
+and one embedded reasoning/general/Wiki-tuned bytelm backbone
+(351,286,528 params) is reused through two inference-time views inside a single
+unified checkpoint:
+- external `bytelm56` expert: `local_window=56`;
+- portable `static_warm` replacement: `local_window=64`.
+
+Checkpoint:
+`/home/ubuntu/data/ckpt/sscf_unified_external_byte_portable_reasoning_shared.pt`
+- 1,585,666,031 bytes; SHA256
+  `6216a88d9fae2ea69da71d678aea97dfaab4e8df522edb9694febef1886b485d`
+- **570,822,276 total params** — identical to the original `.93` unified
+  checkpoint; zero added parameters (down from 922,108,804 in the separate
+  static-copy checkpoint).
+
+Results (portable, no cached M3 features):
+- portable train-calib: **1.090301** (slightly better than the 922M separate
+  static-copy checkpoint at 1.091145; syn20 proxy base 1.089083).
+- held-out reasoning/general domains (2 segments each, base syn20 -> shared
+  portable static): code `0.632722 -> 0.628268`, finemath
+  `1.149497 -> 1.140071`, openwebmath `1.264528 -> 1.257215`, ultrachat
+  `0.761843 -> 0.751326`, fineweb_edu `1.039088 -> 1.028122`; mean
+  `0.969536 -> 0.961000` (delta `0.008535`).
+- greedy generation: factual `The capital of France is located i` (10 bytes),
+  coding `def add(a, b):\n    return a + b + b\n\n` (12 bytes).
+Report: `binarylm/v6_mix146_artifacts/portable_reasoning_shared_eval.json`.
