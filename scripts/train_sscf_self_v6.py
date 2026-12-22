@@ -33,6 +33,7 @@ import torch
 from binarylm.sscf_self_v6 import (
     SelfExtension,
     attach_self_extension,
+    hardness_weights,
     self_training_loss,
     validate_self_v6_config,
 )
@@ -102,6 +103,9 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--aux-weight", type=float, default=0.05)
     ap.add_argument("--anchor-weight", type=float, default=0.01)
+    ap.add_argument("--ortho-weight", type=float, default=0.0)
+    ap.add_argument("--focus-hardness", action="store_true")
+    ap.add_argument("--hardness-power", type=float, default=1.0)
     ap.add_argument("--time-limit", type=float, default=0.0)
     ap.add_argument("--d-self", type=int, default=64)
     ap.add_argument("--memory-slots", type=int, default=16)
@@ -135,7 +139,10 @@ def main():
         rb, eb, yb = sample_windows(shards, a.batch_windows, a.window_bytes, rng)
         rb = rb.to(a.device); eb = eb.to(a.device); yb = yb.to(a.device)
         out, info = ext.forward_bits(rb, eb, yb, use_persistent=False)
-        loss, parts = self_training_loss(out, rb, yb, info, aux_weight=a.aux_weight, anchor_weight=a.anchor_weight)
+        sw = hardness_weights(rb, yb, power=a.hardness_power) if a.focus_hardness else None
+        loss, parts = self_training_loss(out, rb, yb, info, aux_weight=a.aux_weight,
+                                         anchor_weight=a.anchor_weight, expert_bits=eb,
+                                         ortho_weight=a.ortho_weight, sample_weights=sw)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(ext.parameters(), 1.0)

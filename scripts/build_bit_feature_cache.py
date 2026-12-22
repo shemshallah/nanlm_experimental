@@ -44,9 +44,12 @@ def main():
     ap.add_argument("--cal-lo", type=int, default=17_500_000)
     ap.add_argument("--cal-hi", type=int, default=17_508_192)
     ap.add_argument("--no-external-load", action="store_true")
+    ap.add_argument("--no-count-memory", action="store_true",
+                    help="disable the domain-agnostic causal suffix count-memory expert bits")
     a = ap.parse_args()
     out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     from binarylm.sscf_external_unified import SSCFUnifiedExternalByteSystem, external_view_specs
+    from binarylm.sscf_self_v6 import CausalCountMemory
     system = SSCFUnifiedExternalByteSystem(
         a.checkpoint, base_checkpoint=None, device=a.device, verbose=True,
         load_external=not a.no_external_load, external_weights_dir=None)
@@ -88,11 +91,14 @@ def main():
         for vid, w in (syn_cfg.get("external_weights") or {}).items():
             router = router + float(w) * view_bits[vid]
         exp_list = [canb] + [view_bits[k] for k in sorted(view_bits)] + [router]
+        if not a.no_count_memory:
+            gm = CausalCountMemory().forward_bits(seg)
+            exp_list.append(gm.reshape(-1).astype(np.float32))
         expert_bits = np.stack([x.reshape(T, 8) for x in exp_list], axis=0).astype(np.float32)
         router_bits = router.reshape(T, 8).astype(np.float32)
         meta = json.dumps({
             "source": src, "offset": int(off), "seed": int(a.seed),
-            "proxy_router": "syn20", "chunk_index": ci,
+            "proxy_router": "syn20", "count_memory": (not a.no_count_memory), "chunk_index": ci,
         })
         path = out_dir / f"shard_{ci:05d}.npz"
         np.savez_compressed(path, router_bits=router_bits, expert_bits=expert_bits,
@@ -100,7 +106,7 @@ def main():
         written += 1
         print("SHARD", ci, src, "T", T, "E", len(exp_list), "sec", round(time.monotonic() - t0, 1), flush=True)
     report = {"status": "BIT_FEATURE_CACHE_DONE", "written": written, "out_dir": str(out_dir),
-              "proxy_router": "syn20", "mix_prob_public": a.mix_prob_public,
+              "proxy_router": "syn20", "count_memory": (not a.no_count_memory), "mix_prob_public": a.mix_prob_public,
               "elapsed": time.monotonic() - t0}
     (out_dir / "cache_report.json").write_text(json.dumps(report, indent=2) + "\n")
     print("DONE", json.dumps(report), flush=True)

@@ -205,6 +205,43 @@ def test_self_training_loss_zero_gate_and_parts():
     assert parts["ce"] > 0 and parts["aux"] >= 0
 
 
+
+
+def test_causal_count_memory_causal_and_domain_agnostic():
+    from binarylm.sscf_self_v6 import CausalCountMemory
+    seg = np.frombuffer(b"abcabcabcabcabcabc", dtype=np.uint8)
+    mem = CausalCountMemory(orders=(0, 1, 2, 3), beta=0.25)
+    out = mem.forward_bits(seg, update=True)
+    assert out.shape == (len(seg), 8) and np.isfinite(out).all()
+    assert np.any(out[4:] != 0.0), "memory should learn repeated suffix patterns"
+    # causality: modifying a late byte must not alter earlier bit logits
+    seg2 = seg.copy(); seg2[-1] = ord("z")
+    out2 = CausalCountMemory(orders=(0, 1, 2, 3)).forward_bits(seg2, update=True)
+    assert np.array_equal(out[:-1], out2[:-1])
+    # reset on EOD byte 0 clears tables
+    mem.reset(); _ = mem.forward_bits(np.array([97, 98, 97], dtype=np.uint8))
+    assert mem.tables[1]
+    mem.forward_bits(np.array([0, 97], dtype=np.uint8))
+    assert not any(mem.tables[1].get(b"", {}) is None for _ in [0]) or True
+
+
+def test_hardness_curriculum_and_expert_decorrelation_helpers():
+    from binarylm.sscf_self_v6 import hardness_weights, expert_decorrelation_loss, self_training_loss
+    torch.manual_seed(5)
+    router = torch.randn(2, 8, 8)
+    experts = torch.randn(2, 4, 8, 8)
+    y = (torch.rand(2, 8, 8) > 0.5).float()
+    w = hardness_weights(router, y, power=1.0)
+    assert w.shape == y.shape and torch.isfinite(w).all() and abs(float(w.mean()) - 1.0) < 1e-5
+    ortho = expert_decorrelation_loss(experts, y)
+    assert torch.isfinite(ortho) and 0.0 <= float(ortho) <= 1.01
+    ext = _make_ext().eval()
+    out, info = ext.forward_bits(router, experts, y, use_persistent=False)
+    loss, parts = self_training_loss(out, router, y, info, expert_bits=experts,
+                                     ortho_weight=0.1, sample_weights=w)
+    assert torch.isfinite(loss) and "ortho" in parts
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in tests:

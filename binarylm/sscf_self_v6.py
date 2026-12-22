@@ -201,6 +201,88 @@ class BoundedFastPlasticity(nn.Module):
         return self.gain * (self.slow_proj(feat) + self.delta(feat, fast))
 
 
+class CausalCountMemory:
+    """Domain-agnostic causal suffix/n-gram count memory feeder (no corpus index).
+
+    Works on any byte stream (Wiki, web, code, math, chat); tables are updated
+    only after predicting each byte.  Returns bit logits [T,8] (MSB-first)
+    computed from the longest matching suffix context, smoothed with beta.
+    Can be kept across calls for an evolving in-stream memory or reset per chunk.
+    """
+
+    def __init__(self, orders=(0, 1, 2, 3, 4, 5, 6, 8), beta: float = 0.25,
+                 reset_on_zero: bool = True, max_entries_per_order: int = 200000):
+        self.orders = tuple(int(o) for o in orders)
+        self.beta = float(beta)
+        self.reset_on_zero = bool(reset_on_zero)
+        self.max_entries_per_order = int(max_entries_per_order)
+        self.reset()
+
+    def reset(self):
+        self.tables = {L: {} for L in self.orders}
+
+    def _lookup(self, seg_arr, i):
+        for L in sorted(self.orders, reverse=True):
+            if L > i:
+                continue
+            key = b"" if L == 0 else seg_arr[i - L:i].tobytes()
+            d = self.tables[L].get(key)
+            if d:
+                return L, key, d
+        return None, None, None
+
+    def _bit_logits_from_counts(self, counts: dict, y: int):
+        hist = np.zeros(256, dtype=np.float64)
+        for b, c in counts.items():
+            hist[int(b)] = float(c)
+        cum = np.zeros(257, dtype=np.float64)
+        np.cumsum(hist, out=cum[1:])
+        out = np.zeros(8, dtype=np.float32)
+        prefix = 0
+        beta = self.beta
+        for bit in range(8):
+            width = 1 << (8 - bit)
+            lo = prefix * width
+            mid = lo + (width >> 1)
+            hi = lo + width
+            m0 = cum[mid] - cum[lo]
+            m1 = cum[hi] - cum[mid]
+            p1 = min(1.0 - 1e-7, max(1e-7, (m1 + beta) / (m0 + m1 + 2.0 * beta)))
+            out[bit] = float(np.clip(math.log(p1 / (1.0 - p1)), -8.0, 8.0))
+            prefix = (prefix << 1) | ((int(y) >> (7 - bit)) & 1)
+        return out
+
+    def forward_bits(self, seg_bytes, update: bool = True) -> np.ndarray:
+        seg = np.asarray(seg_bytes, dtype=np.uint8).reshape(-1)
+        T = len(seg)
+        out = np.zeros((T, 8), dtype=np.float32)
+        for i in range(T):
+            y = int(seg[i])
+            if self.reset_on_zero and y == 0:
+                if self.reset_on_zero:
+                    self.reset()
+                continue
+            L, key, counts = self._lookup(seg, i)
+            if counts:
+                out[i] = self._bit_logits_from_counts(counts, y)
+            if update:
+                for order in self.orders:
+                    if order > i:
+                        continue
+                    k = b"" if order == 0 else seg[i - order:i].tobytes()
+                    tab = self.tables[order]
+                    d = tab.get(k)
+                    if d is None:
+                        if len(tab) < self.max_entries_per_order:
+                            tab[k] = {y: 1}
+                    else:
+                        if y in d:
+                            d[y] += 1
+                        elif len(d) < 256:
+                            d[y] = 1
+        return out
+
+
 class SelfExtension(nn.Module):
     """Byte-level causal self-extension over bit-first v5 predictions.
 
@@ -428,18 +510,61 @@ def self_auxiliary_loss(info: Dict[str, Any], weight: Optional[float] = None) ->
     return float(weight) * (info["self_model_loss"] + info["meta_loss"])
 
 
+def bit_bce_per_element(out: torch.Tensor, y_bits: torch.Tensor) -> torch.Tensor:
+    return F.binary_cross_entropy_with_logits(out, y_bits, reduction="none")
+
+
+def hardness_weights(router_bits: torch.Tensor, y_bits: torch.Tensor, power: float = 1.0,
+                     max_weight: float = 8.0) -> torch.Tensor:
+    """Per-bit curriculum weights emphasizing bits where the base router is uncertain/wrong."""
+    with torch.no_grad():
+        loss = bit_bce_per_element(router_bits.detach(), y_bits)
+        mean = loss.mean().clamp_min(1e-6)
+        w = (loss / mean).clamp(0.0, float(max_weight)) ** float(power)
+        w = w / w.mean().clamp_min(1e-6)
+    return w
+
+
+def expert_decorrelation_loss(expert_bits: torch.Tensor, y_bits: torch.Tensor,
+                             max_experts: int = 24) -> torch.Tensor:
+    """Penalty on off-diagonal error correlation across experts [B,E,T,8]."""
+    # error signed residual: sigmoid(z) - y, flattened per expert
+    if expert_bits.ndim != 4:
+        raise ValueError("expert_bits must be [B,E,T,8]")
+    E = min(int(expert_bits.shape[1]), int(max_experts))
+    if E < 2:
+        return expert_bits.new_zeros(())
+    z = expert_bits[:, :E].detach()
+    y = y_bits.unsqueeze(1).expand_as(z)
+    err = (torch.sigmoid(z) - y).reshape(-1, E, z.shape[2] * 8)  # [B, E, N]
+    # merge batch into samples: [E, B*N]
+    e = err.permute(1, 0, 2).reshape(E, -1)
+    e = e - e.mean(dim=1, keepdim=True)
+    denom = e.norm(dim=1, keepdim=True).clamp_min(1e-6)
+    corr = (e @ e.t()) / (denom @ denom.t())
+    off = corr - torch.diag(torch.diag(corr))
+    return off.abs().sum() / float(E * (E - 1))
+
+
 def self_training_loss(out: torch.Tensor, router_bits: torch.Tensor, y_bits: torch.Tensor,
                        info: Dict[str, Any], aux_weight: Optional[float] = None,
-                       anchor_weight: float = 0.01) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Joint v6 extension objective: bit CE + self-model/meta aux + v5 anchor MSE."""
-    ce = F.binary_cross_entropy_with_logits(out, y_bits)
+                       anchor_weight: float = 0.01, expert_bits: Optional[torch.Tensor] = None,
+                       ortho_weight: float = 0.0, sample_weights: Optional[torch.Tensor] = None
+                       ) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Joint v6 objective: bit CE (+hardness curriculum) + self aux + anchor MSE + expert decorrelation."""
+    if sample_weights is not None:
+        ce = (bit_bce_per_element(out, y_bits) * sample_weights).mean()
+    else:
+        ce = F.binary_cross_entropy_with_logits(out, y_bits)
     aux = self_auxiliary_loss(info, aux_weight)
     anchor = F.mse_loss(out, router_bits.detach()) if anchor_weight > 0 else out.new_zeros(())
-    loss = ce + aux + float(anchor_weight) * anchor
+    ortho = expert_decorrelation_loss(expert_bits, y_bits) if (expert_bits is not None and ortho_weight > 0) else out.new_zeros(())
+    loss = ce + aux + float(anchor_weight) * anchor + float(ortho_weight) * ortho
     return loss, {
         "ce": float(ce.detach().item()),
         "aux": float(aux.detach().item()),
         "anchor": float(anchor.detach().item()) if anchor_weight > 0 else 0.0,
+        "ortho": float(ortho.detach().item()) if ortho_weight > 0 else 0.0,
     }
 
 

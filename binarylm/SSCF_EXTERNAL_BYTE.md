@@ -41,6 +41,10 @@ verified `0.939135283` checkpoint (`sscf_unified_external_byte_mix146.pt`):
   in checkpoint);
 - bounded online fast-weight plasticity (`BoundedFastPlasticity`, autonomous
   update from observed bits with norm clipping);
+- domain-agnostic causal suffix count memory (`CausalCountMemory`) usable as a
+  general-LM feeder/extra expert bit stream without any Wiki corpus index;
+- hardness-weighted curriculum and expert-decorrelation auxiliary losses in
+  `self_training_loss` (for general mixed-corpus training);
 - self-conditioned per-bit residual modulation gated by scalar `self_gate`
   initialized to `0.0`. At initialization the v6 output is bit-exact v5.
   Unit tests: `binarylm/tests/test_sscf_self_v6.py` (9 passing). Live kernel
