@@ -463,7 +463,7 @@ def rwkv_tmix(mx, b, x, v_first, first, xprev, wkv, cfg):
     return (y * g).to(x.dtype) @ g_("Wo"), v_first
 
 
-def trunk_attention(mx, b, x, pdoc, valid, cfg):
+def trunk_attention(mx, b, x, pdoc, valid, cfg, use_sdpa=False):
     B, T, D = x.shape
     hd = cfg.head_dim
     H = D // hd
@@ -473,10 +473,16 @@ def trunk_attention(mx, b, x, pdoc, valid, cfg):
     if cfg.qk_norm:
         q, k = rms_norm(q, mx.qn[b]), rms_norm(k, mx.kn[b])
     q, k, v = (t.transpose(1, 2) for t in (q, k, v))                                   # (B,H,T,hd)
-    sc = (q @ k.transpose(-1, -2)).float() / math.sqrt(hd)
-    m = (pdoc[:, :, None] == pdoc[:, None, :]) & valid[:, None, :] & torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device))[None]
-    att = torch.softmax(sc.masked_fill(~m[:, None], -1e30), -1).to(x.dtype)
-    y = (att @ v).transpose(1, 2)                                                      # (B,T,H,hd)
+    if use_sdpa:
+        # Single-document-per-row fast path: end-padding keeps real positions
+        # before padded ones, so is_causal exactly matches the valid/doc mask.
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        y = y.transpose(1, 2)
+    else:
+        sc = (q @ k.transpose(-1, -2)).float() / math.sqrt(hd)
+        m = (pdoc[:, :, None] == pdoc[:, None, :]) & valid[:, None, :] & torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device))[None]
+        att = torch.softmax(sc.masked_fill(~m[:, None], -1e30), -1).to(x.dtype)
+        y = (att @ v).transpose(1, 2)                                                      # (B,T,H,hd)
     if cfg.attn_gate:
         y = y * torch.sigmoid(x.float() @ mx.gate_w[b] + mx.gate_b[b]).to(x.dtype)[..., None]
     return y.reshape(B, T, D) @ mx.wo[b], k, v
@@ -765,7 +771,7 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
         st["last_doc"] = doc_id
         return rms_norm(xx, self.nf)[0, 0]
 
-    def _trunk_batch(self, pv, pdoc, valid):
+    def _trunk_batch(self, pv, pdoc, valid, single_doc=False):
         """Batched trunk over padded patch vectors (B, n, d), pdoc/valid (B, n)."""
         cfg = self.config
         B, n, d = pv.shape
@@ -782,7 +788,7 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
                 s = self._lscale(b, j)
                 h = rms_norm(xx, Lr.n1[b]) * s
                 if kind == "A":
-                    y, k, v = trunk_attention(Lr.mix, b, h, pd, valid, cfg)
+                    y, k, v = trunk_attention(Lr.mix, b, h, pd, valid, cfg, use_sdpa=single_doc)
                 else:
                     xprev = torch.where(doc_start[..., None], torch.zeros_like(h),
                                         F.pad(h, (0, 0, 1, 0))[:, :-1])
@@ -833,52 +839,56 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
             pv = self.pool(h_batch[bi:bi + 1], lay["starts"], lay["lens"]) if n > 0 else torch.zeros((0, cfg.d_loc), device=dev)
             pvs.append((pv, pdc, n))
             max_n = max(max_n, n)
+        single_doc = True
+        for (pv, pdc, n) in pvs:
+            if n > 1 and not bool((pdc == pdc[0]).all()):
+                single_doc = False
+                break
         if max_n > 0:
             Ch = cfg.chunk
             max_pad = ((max_n + Ch - 1) // Ch) * Ch
-            pv_batch, pd_batch, valid_batch, pads = [], [], [], []
+            pv_batch, pd_batch, valid_batch = [], [], []
             for bi, (pv, pdc, n) in enumerate(pvs):
                 pad_i = max_pad - n
                 if pad_i:
-                    pv_i = F.pad(pv, (0, 0, pad_i, 0))
-                    pd_i = torch.cat([torch.full((pad_i,), -5 - bi, dtype=pdc.dtype, device=dev), pdc])
-                    val_i = torch.cat([torch.zeros(pad_i, dtype=torch.bool, device=dev),
-                                       torch.ones(n, dtype=torch.bool, device=dev)])
+                    pv_i = F.pad(pv, (0, 0, 0, pad_i))       # pad at END
+                    pd_i = torch.cat([pdc, torch.full((pad_i,), -5 - bi, dtype=pdc.dtype, device=dev)])
+                    val_i = torch.cat([torch.ones(n, dtype=torch.bool, device=dev),
+                                       torch.zeros(pad_i, dtype=torch.bool, device=dev)])
                 else:
                     pv_i, pd_i = pv, pdc
                     val_i = torch.ones(n, dtype=torch.bool, device=dev)
-                pv_batch.append(pv_i); pd_batch.append(pd_i); valid_batch.append(val_i); pads.append(pad_i)
-            g_batch = self._trunk_batch(torch.stack(pv_batch, 0), torch.stack(pd_batch, 0), torch.stack(valid_batch, 0))
+                pv_batch.append(pv_i); pd_batch.append(pd_i); valid_batch.append(val_i)
+            g_batch = self._trunk_batch(torch.stack(pv_batch, 0), torch.stack(pd_batch, 0),
+                                        torch.stack(valid_batch, 0), single_doc=single_doc)
         else:
             g_batch = torch.zeros((B, 0, cfg.d), device=dev)
-        logits_rows = []
+        # Build all decoder inputs and run the decoder in one batched call.
+        u_rows = []
         for bi, x, doc, lay, p1, bk in rows:
             pv, pdc, n = pvs[bi]
             if n == 0:
                 gl = torch.zeros(0, cfg.d, device=dev)
             else:
-                g = g_batch[bi, (g_batch.shape[1] - n):]
+                g = g_batch[bi, :n]
                 gl = rms_norm(g @ self.down, self.down_nf)
             gext = torch.cat([self.bos[None], gl], 0)
             pdoc_ext = (torch.cat([torch.full((1,), -1, device=dev, dtype=torch.long), pdc])
                         if n > 0 else torch.full((1,), -1, device=dev, dtype=torch.long))
             didx = lay["didx"]
             didx = torch.where(pdoc_ext[didx] == doc[0], didx, torch.zeros_like(didx))
-            u = h_batch[bi] + gext[didx]
-            sl = slice(0, T)
-            u2 = u[sl][None]
-            dsl = doc[:, sl]
-            xs = x[sl][None]
-            for L in self.dec:
-                u2 = L(u2, dsl, xs)
-            lg = rms_norm(u2, self.dec_nf) @ (self.head - self.head.mean(1, keepdim=True))
-            lg = lg[0].float()
-            if cfg.rosa:
-                pp, bb = p1[sl], bk[sl]
-                oh = (pp[:, None] - 1) == torch.arange(256, device=dev)[None, :]
-                lg = lg + oh.float() * self.rosa.boost[bb][:, None]
-            logits_rows.append(lg)
-        return torch.stack(logits_rows, 0)
+            u_rows.append(h_batch[bi] + gext[didx])
+        u_batch = torch.stack(u_rows, 0)                 # [B,T,d_loc]
+        for L in self.dec:
+            u_batch = L(u_batch, docs, xb)
+        lg = rms_norm(u_batch, self.dec_nf) @ (self.head - self.head.mean(1, keepdim=True))
+        lg = lg.float()
+        if cfg.rosa:
+            p1b = torch.stack([r[4] for r in rows], 0)
+            bkb = torch.stack([r[5] for r in rows], 0)
+            oh = (p1b[:, :, None] - 1) == torch.arange(256, device=dev)[None, None, :]
+            lg = lg + oh.to(lg.dtype) * self.rosa.boost[bkb][:, :, None]
+        return lg
 
     # ------------------------------------------------------------------------- forward over one byte sequence
     def _forward_one(self, x_np, cache=None, last_only=False):
