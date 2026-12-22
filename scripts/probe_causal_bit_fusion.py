@@ -104,12 +104,15 @@ def main():
     ap.add_argument("--batch", type=int, default=8192)
     ap.add_argument("--linear", action="store_true")
     ap.add_argument("--wiki-only", action="store_true")
+    ap.add_argument("--mask-expert0", action="store_true")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--seed", type=int, default=17)
     a = ap.parse_args()
     t0 = time.monotonic(); torch.manual_seed(a.seed); np.random.seed(a.seed)
     rb, eb, yb, bitpos, meta = load_shards(a.shard_dirs, wiki_only=a.wiki_only)
     E = meta[2]
+    if a.mask_expert0:
+        eb[:, 0] = 0.0
     print("DATA", meta, "bits", len(rb), "sec", round(time.monotonic() - t0, 1), flush=True)
     x, bp, r_full = make_feats(rb, eb, bitpos, a.device)
     y = torch.from_numpy(yb).to(a.device)
@@ -117,6 +120,10 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     prefs = [f"train_calib__{j}" for j in range(4)]
     calib = load_calib(a.calib_cache, prefs)
+    if a.mask_expert0:
+        calib = [(p, r, e.copy(), y) for p, r, e, y in calib]
+        for p, r, e, y in calib:
+            e[0] = 0.0
     base_mean, base_vals = eval_calib(model, calib, a.device)
     print("BASE_CALIB", round(base_mean, 6), [round(v, 6) for v in base_vals], flush=True)
     n = len(rb); idx = np.arange(n)
