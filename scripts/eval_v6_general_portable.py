@@ -31,6 +31,7 @@ def main():
     ap.add_argument("--static-warm-proxy", default="syn20")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--save-cache", default="")
+    ap.add_argument("--load-cache", default="", help="evaluate extension from a previously saved portable bit cache")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     t0 = time.monotonic()
@@ -52,7 +53,17 @@ def main():
     domains = [d.strip() for d in a.domains.split(",") if d.strip()]
     T = int(a.segment_bytes)
     segs = []; seg_domains = []; base_rbs = []; base_ebs = []; base_ybs = []; v5_preds = []
-    for dom in domains:
+    if a.load_cache:
+        Z = np.load(a.load_cache, allow_pickle=False)
+        base_rbs = [Z["router_bits"][i] for i in range(Z["router_bits"].shape[0])]
+        base_ebs = [Z["expert_bits"][i] for i in range(Z["expert_bits"].shape[0])]
+        base_ybs = [Z["y_bits"][i] for i in range(Z["y_bits"].shape[0])]
+        seg_domains = [str(x) for x in Z["domains"]]
+        v5_preds = [Z["router_bits"][i].reshape(-1) for i in range(Z["router_bits"].shape[0])]
+        if not a.save_cache:
+            pass
+        print("LOADED_CACHE", len(seg_domains), "segments", flush=True)
+    for dom in ([] if a.load_cache else domains):
         fp = Path(a.valid_dir) / f"valid_{dom}.raw"
         if not fp.exists():
             raise FileNotFoundError(fp)
@@ -95,7 +106,7 @@ def main():
     v6_vals = []; v5_vals = []
     for i in range(rb.shape[0]):
         v6_vals.append(bpb_t(v6_out[i], yb_cpu[i]))
-        v5_vals.append(bpb_t(torch.from_numpy(v5_preds[i]), yb_cpu[i]))
+        v5_vals.append(bpb_t(torch.from_numpy(v5_preds[i]).reshape(T, 8), yb_cpu[i]))
     report = {"status": "V6_GENERAL_PORTABLE_EVAL", "checkpoint": a.checkpoint,
               "portable_static_warm_proxy": a.static_warm_proxy, "gate": float(ext.self_gate.detach()),
               "segments_per_domain": int(a.segments_per_domain), "segment_bytes": T,
