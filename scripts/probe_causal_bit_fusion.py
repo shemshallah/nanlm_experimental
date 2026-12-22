@@ -52,11 +52,10 @@ class TinyCal(nn.Module):
         else:
             self.net = nn.Sequential(nn.Linear(in_dim, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, 1))
             nn.init.zeros_(self.net[-1].weight); nn.init.zeros_(self.net[-1].bias)
-        self.gate = nn.Parameter(torch.tensor(0.0))
     def forward(self, x, bp, r):
         z = torch.cat([x, self.bit_emb(bp)], dim=1)
         m = self.net(z).squeeze(-1)
-        return r + self.gate * m
+        return r + m
 
 
 def load_calib(path, prefs):
@@ -125,7 +124,7 @@ def main():
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
             tot += float(loss.detach()) * len(j); cnt += len(j)
         cm, cv = eval_calib(model, calib, a.device)
-        print("EPOCH", ep, "train_ce", round(tot / cnt, 6), "calib", round(cm, 6), [round(v, 5) for v in cv], "gate", round(float(model.gate), 4), "sec", round(time.monotonic() - t0, 1), flush=True)
+        print("EPOCH", ep, "train_ce", round(tot / cnt, 6), "calib", round(cm, 6), [round(v, 5) for v in cv], "sec", round(time.monotonic() - t0, 1), flush=True)
         if cm < best:
             best = cm; best_ep = ep
         # no GPU memory issue
