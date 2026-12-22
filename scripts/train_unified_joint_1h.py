@@ -584,8 +584,11 @@ def main():
         return float(a.min_lr_frac + (1.0 - a.min_lr_frac) * cosv)
 
     history: List[Dict[str, Any]] = []
-    best_score = None
-    best_step = -1
+    # Treat the starting checkpoint as the incumbent best so a run that only
+    # degrades train-calib never promotes a worse "best" checkpoint.
+    init_ev = eval_report.get("initial") if isinstance(eval_report, dict) else None
+    best_score = float(init_ev["extension_bpb"]) if init_ev is not None else None
+    best_step = 0 if init_ev is not None else -1
     latest_path = out_dir / "sscf_unified_external_byte_joint_latest.pt"
     best_path = out_dir / "sscf_unified_external_byte_joint_best.pt"
     report_path = out_dir / "joint_train_report.json"
