@@ -99,6 +99,26 @@ def test_default_config_is_latest_promoted_architecture():
     assert sysm.external_param_count() == 520_149_196
 
 
+def test_static_fusion_experts_config_validation():
+    cfg = json.loads(json.dumps(DEFAULT_EXTERNAL_HYBRID_CONFIG))
+    cfg["static_fusion_experts"] = [
+        {"name": "sf_a", "static_weight": 0.5, "terms": {"notokenlm_ft20": 0.5, "bytelm56": 0.25}},
+        {"name": "sf_c", "static_weight": 0.25, "terms": {"syn20": 1.0}},
+    ]
+    cfg["router"]["experts"] = list(cfg["router"]["experts"]) + ["sf_a", "sf_c"]
+    cfg["router"]["priors"] = list(cfg["router"]["priors"]) + [0.0, 0.0]
+    out = validate_external_hybrid_config(cfg)
+    assert [e["name"] for e in out["static_fusion_experts"]] == ["sf_a", "sf_c"]
+    bad = json.loads(json.dumps(cfg))
+    bad["static_fusion_experts"][0]["terms"] = {"missing_view": 1.0}
+    try:
+        validate_external_hybrid_config(bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for missing static-fusion term")
+
+
 def test_v3_config_is_preserved_for_backward_compatibility():
     cfg = validate_external_hybrid_config(json.loads(json.dumps(V3_EXTERNAL_HYBRID_CONFIG)))
     assert cfg["version"] == 3
