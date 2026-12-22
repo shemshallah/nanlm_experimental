@@ -128,6 +128,8 @@ def main():
                     help="capture fixed-shape extension forward+backward in a CUDA graph for speed")
     ap.add_argument("--checkpoint", default=None,
                     help="optional unified v5/v6 checkpoint to initialize from and attach to")
+    ap.add_argument("--init-extension", default="",
+                    help="optional saved SelfExtension payload to resume training from")
     ap.add_argument("--out-checkpoint", default=None,
                     help="optional path to write a complete unified checkpoint with self_extension embedded")
     a = ap.parse_args()
@@ -139,8 +141,13 @@ def main():
     if a.checkpoint:
         raw_ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
     ext_payload = ((raw_ckpt or {}).get("weights") or {}).get("self_extension") if raw_ckpt else None
+    if a.init_extension:
+        ext_payload = torch.load(a.init_extension, map_location="cpu", weights_only=False)
+        if "state_dict" not in ext_payload and "weights" in ext_payload:
+            ext_payload = ext_payload["weights"]["self_extension"]
+        print("INIT_FROM_EXTENSION_PAYLOAD", a.init_extension, flush=True)
     if ext_payload:
-        # continue training an existing embedded v6 extension; config comes from payload
+        # continue training an existing v6 extension; config comes from payload
         ext = SelfExtension.from_payload(ext_payload).to(a.device)
         print("INIT_FROM_EMBEDDED_SELF_EXTENSION", ext.cfg.get("d_self"), ext.cfg.get("memory_slots"), flush=True)
     else:
