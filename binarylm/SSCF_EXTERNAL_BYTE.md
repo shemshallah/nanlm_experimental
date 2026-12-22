@@ -501,8 +501,7 @@ train-calib before opening panels again.
 
 ### Causal fix applied
 
-`SelfExtension.forward_bits` was rewritten to enforce strict per-bit prefix
-causality: for output bit `b` of each byte, all router/expert-derived features
+`SelfExtension.forward_bits` was rewritten to enforce strict per-bit prefix causality: for output bit `b` of each byte, all router/expert-derived features
 (static summaries, expert encoder/attention context, reliability-weighted bits,
 context projections, plasticity modulation and diagonal residual head outputs)
 are built from inputs masked to bit positions `0..b`; state updates using
@@ -512,3 +511,15 @@ every byte and every bit prefix plus same-byte label invariance; the v6 test
 suite now passes 17/17 and zero-init parity remains exact.  Old v6 extension
 payloads trained under the leaking implementation are invalid and must be
 retrained with the fixed forward.
+
+### Honest post-fix smoke check
+
+A fresh extension retrained for 852 steps (220 s) with the fixed causal forward
+on the same aligned 100-shard cache (unweighted CE, lr 2e-3) scored
+`train_calib__0..3` mean `1.054087` vs v5 router `1.054385` (delta `+0.000298`
+BPB, gate `-0.0893`) instead of the invalid leaking `0.550137`.  This confirms
+the causal bug accounted for the miracle gain; the old v6/v6.1 checkpoint
+payload is invalid, and no panels were opened for the corrected model.  Further
+honest progress now requires causal architecture/training work (and continued
+mixed-backbone training), not just a fusion head exploiting label-conditioned
+bit logits.
