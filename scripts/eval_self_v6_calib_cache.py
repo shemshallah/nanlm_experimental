@@ -33,6 +33,8 @@ def main():
     ap.add_argument("--cache", required=True)
     ap.add_argument("--extension", action="append", required=True)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--no-persistent", action="store_true",
+                    help="seed self-state from zeros/trained parameters instead of checkpoint persistent buffers")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     prefs, rb_np, eb_np, yb_np = load_cache(a.cache)
@@ -48,7 +50,7 @@ def main():
             payload = payload["weights"]["self_extension"]
         ext = SelfExtension.from_payload(payload).to(dev).eval()
         with torch.no_grad():
-            out, info = ext.forward_bits(rb, eb, yb, use_persistent=False)
+            out, info = ext.forward_bits(rb, eb, yb, use_persistent=not a.no_persistent)
         per = {}
         for j, p in enumerate(prefs):
             per[p] = bpb(out[j], yb[j])
