@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Train the v6 zero-initialized self extension from cached bit-feature shards.
 
+This is the CPU/offline training driver for the extension inside the one
+unified v6 architecture (``SSCFUnifiedExternalByteSystem``).  With
+``--checkpoint`` / ``--out-checkpoint`` it initializes from an embedded v6
+payload (if present) and writes a complete self-contained unified checkpoint
+with ``weights.self_extension`` attached.  Without a checkpoint it saves the
+extension payload for later ``attach_self_extension`` / unified checkpoint use.
+
 Each shard is an ``.npz`` file with:
   router_bits: float32 [T,8]   (teacher/base bit logits; v5 router or fusion proxy)
   expert_bits: float32 [E,T,8] (feeder/expert bit logits)
@@ -25,6 +32,7 @@ import torch
 
 from binarylm.sscf_self_v6 import (
     SelfExtension,
+    attach_self_extension,
     self_training_loss,
     validate_self_v6_config,
 )
@@ -99,12 +107,25 @@ def main():
     ap.add_argument("--memory-slots", type=int, default=16)
     ap.add_argument("--seed", type=int, default=17)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--checkpoint", default=None,
+                    help="optional unified v5/v6 checkpoint to initialize from and attach to")
+    ap.add_argument("--out-checkpoint", default=None,
+                    help="optional path to write a complete unified checkpoint with self_extension embedded")
     a = ap.parse_args()
     out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     shards = load_shards(Path(a.cache_dir))
     rng = np.random.default_rng(a.seed)
     torch.manual_seed(a.seed)
-    ext = SelfExtension({"d_self": a.d_self, "memory_slots": a.memory_slots}).to(a.device)
+    raw_ckpt = None
+    if a.checkpoint:
+        raw_ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
+    ext_payload = ((raw_ckpt or {}).get("weights") or {}).get("self_extension") if raw_ckpt else None
+    if ext_payload:
+        # continue training an existing embedded v6 extension; config comes from payload
+        ext = SelfExtension.from_payload(ext_payload).to(a.device)
+        print("INIT_FROM_EMBEDDED_SELF_EXTENSION", ext.cfg.get("d_self"), ext.cfg.get("memory_slots"), flush=True)
+    else:
+        ext = SelfExtension({"d_self": a.d_self, "memory_slots": a.memory_slots}).to(a.device)
     ext.train()
     opt = torch.optim.AdamW(ext.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     t0 = time.monotonic(); hist = []; steps_done = 0
@@ -125,6 +146,18 @@ def main():
             print("STEP", steps_done, json.dumps(rec), "sec", round(time.monotonic() - t0, 1), flush=True)
     payload = ext.extension_payload()
     torch.save(payload, out_dir / "sscf_self_v6_extension.pt")
+    unified_out = None
+    if a.out_checkpoint is not None:
+        if raw_ckpt is None:
+            if not a.checkpoint:
+                raise SystemExit("--out-checkpoint requires --checkpoint (unified base checkpoint)")
+            raw_ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
+        unified = attach_self_extension(raw_ckpt, ext, meta_update={
+            "v6_self_training": {"steps": steps_done, "gate": float(ext.self_gate.detach()),
+                                 "shards": [s[3] for s in shards]}})
+        out_ck = Path(a.out_checkpoint); out_ck.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(unified, out_ck)
+        unified_out = str(out_ck)
     report = {
         "status": "SELF_V6_TRAIN_DONE",
         "steps": steps_done,
@@ -132,7 +165,8 @@ def main():
         "shards": [s[3] for s in shards],
         "history": hist,
         "elapsed": time.monotonic() - t0,
-        "config": validate_self_v6_config({"d_self": a.d_self, "memory_slots": a.memory_slots}),
+        "config": ext.cfg,
+        "unified_checkpoint": unified_out,
     }
     (out_dir / "sscf_self_v6_train_report.json").write_text(json.dumps(report, indent=2) + "\n")
     print("DONE", json.dumps({k: report[k] for k in ("status", "steps", "gate")}), flush=True)
