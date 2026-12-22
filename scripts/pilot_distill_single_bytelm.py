@@ -80,12 +80,23 @@ def main():
         tprob = torch.sigmoid(torch.from_numpy(np.stack(teachers)).to(a.device))
         with torch.amp.autocast("cuda", dtype=torch.float16):
             logits = student._byte_logits(x)
-            # conditional bits for predictions of bytes 1..window
-            bits_batch = []
-            for bi in range(a.batch):
-                probs = torch.softmax(logits[bi].float().cpu()[1:], dim=-1)
-                bts = torch.from_numpy(probs_to_bit_logits(probs, segs[bi])).to(a.device)
-                bits_batch.append(bts[8:])
+            # differentiable conditional-bit logits for predictions of bytes 1..window
+            def bit_logits_torch(lg2d, seg):
+                p = torch.softmax(lg2d.float(), dim=-1)
+                L = p.shape[0]
+                c = torch.cat([torch.zeros((L, 1), dtype=p.dtype, device=p.device), p.cumsum(dim=-1)], dim=-1)
+                ys = torch.from_numpy(seg[1:].astype(np.int64)).to(p.device)
+                rows = torch.arange(L, device=p.device)
+                outb = []
+                for b in range(8):
+                    width = 1 << (8 - b)
+                    prefix = ys >> (8 - b)
+                    lo = prefix * width; mid = lo + (width >> 1); hi = lo + width
+                    m0 = c[rows, mid] - c[rows, lo]; m1 = c[rows, hi] - c[rows, mid]
+                    p1 = ((m1 + 1e-9) / (m0 + m1 + 2e-9)).clamp(1e-7, 1.0 - 1e-7)
+                    outb.append(torch.log(p1 / (1.0 - p1)).clamp(-12.0, 12.0))
+                return torch.stack(outb, 1).reshape(-1)
+            bits_batch = [bit_logits_torch(logits[bi][1:], segs[bi])[8:] for bi in range(a.batch)]
             sbits = torch.stack(bits_batch, 0)
             tgt = tprob.reshape(a.batch, -1)[:, 8:]
             loss = F.binary_cross_entropy_with_logits(sbits, tgt)
