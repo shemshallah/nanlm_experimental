@@ -76,7 +76,7 @@ def eval_calib(model, segs, device):
     with torch.no_grad():
         for p, r, e, y in segs:
             T = r.shape[0]
-            rb = r.reshape(-1); eb = np.transpose(e, (1, 0, 2)).reshape(-1, e.shape[0])
+            rb = r.reshape(-1); eb = np.transpose(e, (1, 2, 0)).reshape(-1, e.shape[0])
             bitpos = np.tile(np.arange(8, dtype=np.int64), T)
             x, bp, rt = make_feats(rb, eb, bitpos, device)
             out = model(x, bp, rt)
