@@ -82,7 +82,7 @@ def main():
         with torch.no_grad():
             can = system.canonical_byte_logits_from_segment(seg)
             ext = system.external_logits_for_segment(seg)
-            lg64 = system._portable_static_view_logits(seg)[1:]
+            lg64 = system._portable_static_view_logits(seg)[1:].float().cpu().numpy()
         def bits_from_logits(logits, temp):
             return probs_to_bit_logits(torch.softmax(float(temp) * torch.from_numpy(np.asarray(logits, dtype=np.float32)), -1), seg).reshape(2048, 8).astype(np.float32)
         canb = bits_from_logits(can, can_temp)
