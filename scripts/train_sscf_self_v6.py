@@ -77,6 +77,15 @@ def sample_windows(shards, batch: int, window: int, rng: np.random.Generator):
     return torch.from_numpy(np.stack(rbs)), torch.from_numpy(np.stack(ebs)), torch.from_numpy(np.stack(ybs))
 
 
+def _curriculum_weights(router_bits, y_bits, args):
+    if args.hardness_mix > 0:
+        w = hardness_weights(router_bits, y_bits, power=args.hardness_power)
+        return (1.0 - float(args.hardness_mix)) + float(args.hardness_mix) * w
+    if args.focus_hardness:
+        return hardness_weights(router_bits, y_bits, power=args.hardness_power)
+    return None
+
+
 def evaluate_shards(ext: SelfExtension, shards, window: int, device: str = "cpu"):
     ext.eval(); vals = []
     with torch.no_grad():
@@ -105,7 +114,11 @@ def main():
     ap.add_argument("--anchor-weight", type=float, default=0.01)
     ap.add_argument("--ortho-weight", type=float, default=0.0)
     ap.add_argument("--focus-hardness", action="store_true")
+    ap.add_argument("--hardness-mix", type=float, default=0.0,
+                    help="if >0, mix unweighted CE with hardness-weighted CE at this weight (mean weight stays 1)")
     ap.add_argument("--hardness-power", type=float, default=1.0)
+    ap.add_argument("--sync-persistent", action="store_true",
+                    help="seed saved persistent memory buffers from trained memory values")
     ap.add_argument("--time-limit", type=float, default=0.0)
     ap.add_argument("--d-self", type=int, default=64)
     ap.add_argument("--memory-slots", type=int, default=16)
@@ -143,7 +156,7 @@ def main():
         rb0 = rb0.to(a.device); eb0 = eb0.to(a.device); yb0 = yb0.to(a.device)
         opt.zero_grad(set_to_none=False)
         out0, info0 = ext.forward_bits(rb0, eb0, yb0, use_persistent=False, materialize_scalars=False)
-        sw0 = hardness_weights(rb0, yb0, power=a.hardness_power) if a.focus_hardness else None
+        sw0 = _curriculum_weights(rb0, yb0, a)
         loss0, _ = self_training_loss(out0, rb0, yb0, info0, aux_weight=a.aux_weight,
                                       anchor_weight=a.anchor_weight, expert_bits=eb0,
                                       ortho_weight=a.ortho_weight, sample_weights=sw0,
@@ -162,7 +175,7 @@ def main():
                     p.grad.zero_()
             out_g, info_g = ext.forward_bits(st["rb"], st["eb"], st["yb"], use_persistent=False,
                                              materialize_scalars=False)
-            sw_g = hardness_weights(st["rb"], st["yb"], power=a.hardness_power) if a.focus_hardness else None
+            sw_g = _curriculum_weights(st["rb"], st["yb"], a)
             graph_loss, graph_parts = self_training_loss(
                 out_g, st["rb"], st["yb"], info_g, aux_weight=a.aux_weight,
                 anchor_weight=a.anchor_weight, expert_bits=st["eb"],
@@ -183,7 +196,7 @@ def main():
             opt.step()
         else:
             out, info = ext.forward_bits(rb, eb, yb, use_persistent=False)
-            sw = hardness_weights(rb, yb, power=a.hardness_power) if a.focus_hardness else None
+            sw = _curriculum_weights(rb, yb, a)
             loss, parts = self_training_loss(out, rb, yb, info, aux_weight=a.aux_weight,
                                              anchor_weight=a.anchor_weight, expert_bits=eb,
                                              ortho_weight=a.ortho_weight, sample_weights=sw)
@@ -196,6 +209,8 @@ def main():
             rec = {"step": steps_done, "loss": float(loss.detach()), "gate": float(ext.self_gate.detach()), **parts}
             hist.append(rec)
             print("STEP", steps_done, json.dumps(rec), "sec", round(time.monotonic() - t0, 1), flush=True)
+    if a.sync_persistent:
+        ext.sync_persistent_memory_from_parameters()
     payload = ext.extension_payload()
     torch.save(payload, out_dir / "sscf_self_v6_extension.pt")
     unified_out = None
