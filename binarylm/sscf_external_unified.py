@@ -747,6 +747,8 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             self.self_extension = ext
         self.portable_static = None
         self.portable_static_config = dict((raw.get("config") or {}).get("portable_static") or {})
+        self.portable_static_view = (dict(self.portable_static_config)
+                                     if self.portable_static_config.get("kind") == "bytelm_view" else None)
         ps_sd = raw.get("weights", {}).get("portable_static_state_dict")
         if ps_sd is not None:
             ps_kind = self.portable_static_config.get("kind", "canonical")
@@ -1131,17 +1133,50 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             extras["self_v6"] = self_info
         return pred, extras
 
+    def _has_portable_static(self):
+        return (getattr(self, "portable_static", None) is not None or
+                getattr(self, "portable_static_view", None) is not None)
+
+    def _restore_external_view(self, bid, kind, model):
+        exp = next((dict(v) for v in external_view_specs(self.external_config)
+                    if v.get("_backbone_id") == bid), None)
+        if exp is not None:
+            exp["kind"] = kind
+            self._apply_external_view(model, exp)
+
+    @torch.no_grad()
+    def _portable_static_view_logits(self, seg_plus):
+        """Raw byte logits for the next byte from a shared-backbone inference view."""
+        cfg = self.portable_static_view
+        bid = str(cfg.get("backbone_id", "bytelm"))
+        if bid not in getattr(self, "_backbones", {}):
+            self.load_external_models()
+        kind, model = self._backbones[bid]
+        if kind != "bytelm_local64":
+            raise ValueError(f"portable_static bytelm_view requires bytelm_local64 backbone, got {kind}")
+        self._apply_external_view(model, {"kind": kind, "local_window": int(cfg.get("local_window", 64))})
+        try:
+            x = torch.from_numpy(np.asarray(seg_plus, dtype=np.uint8).astype(np.int64))[None].to(self.device)
+            logits = model._byte_logits(x)[0].float()
+        finally:
+            self._restore_external_view(bid, kind, model)
+        return logits
+
     @torch.no_grad()
     def portable_static_bits_for_segment(self, segment_bytes, bit_temperature=None):
-        """Conditional bit logits from the embedded portable static expert, or None."""
-        if getattr(self, "portable_static", None) is None:
-            return None
+        """Conditional bit logits from the embedded/shared portable static expert, or None."""
         seg = np.asarray(segment_bytes, dtype=np.uint8).reshape(-1)
         T = len(seg)
         if T <= 1:
             return np.zeros(T * 8, dtype=np.float32)
-        x = torch.from_numpy(seg.astype(np.int64))[None].to(self.device)
         temp = float(self.portable_static_config.get("bit_temperature", 1.0) if bit_temperature is None else bit_temperature)
+        if getattr(self, "portable_static_view", None) is not None:
+            logits = self._portable_static_view_logits(seg)[1:]
+            probs = torch.softmax(temp * logits, dim=-1).cpu()
+            return np.asarray(probs_to_bit_logits(probs, seg), dtype=np.float32).reshape(-1)
+        if getattr(self, "portable_static", None) is None:
+            return None
+        x = torch.from_numpy(seg.astype(np.int64))[None].to(self.device)
         ps_kind = self.portable_static_config.get("kind", "canonical")
         if ps_kind == "bytelm_local64":
             logits = self.portable_static._byte_logits(x)[0].float()[1:]
@@ -1236,20 +1271,25 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         for vid, arr in ext_raw.items():
             logits = torch.from_numpy(np.asarray(arr[-1], dtype=np.float32))
             probs[vid] = torch.softmax(view_temps.get(vid, 1.0) * logits, dim=-1).numpy().astype(np.float64)
-        if getattr(self, "portable_static", None) is not None:
+        if self._has_portable_static():
             temp_ps = float(self.portable_static_config.get("bit_temperature", 1.0))
-            ps_kind = self.portable_static_config.get("kind", "canonical")
-            if ps_kind == "bytelm_local64":
-                x_plus = torch.from_numpy(np.concatenate([seq, np.zeros(1, dtype=np.uint8)]).astype(np.int64))[None].to(dev)
-                lg_last = self.portable_static._byte_logits(x_plus)[0].float()[-1]
+            if getattr(self, "portable_static_view", None) is not None:
+                seq_plus_ps = np.concatenate([seq, np.zeros(1, dtype=np.uint8)])
+                lg_last = self._portable_static_view_logits(seq_plus_ps)[-1]
                 probs["__portable_static__"] = torch.softmax(temp_ps * lg_last, dim=-1).cpu().numpy().astype(np.float64)
             else:
-                if dev.type == "cuda":
-                    with torch.amp.autocast("cuda", dtype=torch.float16):
-                        lg_ps, _, _ = self.portable_static.forward_hidden(x)
+                ps_kind = self.portable_static_config.get("kind", "canonical")
+                if ps_kind == "bytelm_local64":
+                    x_plus_ps = torch.from_numpy(np.concatenate([seq, np.zeros(1, dtype=np.uint8)]).astype(np.int64))[None].to(dev)
+                    lg_last = self.portable_static._byte_logits(x_plus_ps)[0].float()[-1]
+                    probs["__portable_static__"] = torch.softmax(temp_ps * lg_last, dim=-1).cpu().numpy().astype(np.float64)
                 else:
-                    lg_ps, _, _ = self.portable_static.forward_hidden(x)
-                probs["__portable_static__"] = torch.softmax(temp_ps * lg_ps[0].float()[-1], dim=-1).cpu().numpy().astype(np.float64)
+                    if dev.type == "cuda":
+                        with torch.amp.autocast("cuda", dtype=torch.float16):
+                            lg_ps, _, _ = self.portable_static.forward_hidden(x)
+                    else:
+                        lg_ps, _, _ = self.portable_static.forward_hidden(x)
+                    probs["__portable_static__"] = torch.softmax(temp_ps * lg_ps[0].float()[-1], dim=-1).cpu().numpy().astype(np.float64)
         return probs
 
     @staticmethod

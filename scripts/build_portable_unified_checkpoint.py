@@ -25,29 +25,41 @@ def norm_sd(sd):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-checkpoint", required=True)
-    ap.add_argument("--portable-static-state", required=True,
-                    help="state_dict checkpoint (fp16/fp32) for HashContextStream50M_v3")
+    ap.add_argument("--portable-static-state", default="",
+                    help="state_dict checkpoint (fp16/fp32) for an embedded portable static module")
     ap.add_argument("--bytelm-state", default="", help="optional updated bytelm state_dict")
     ap.add_argument("--out", required=True)
     ap.add_argument("--static-bit-temperature", type=float, default=1.0)
-    ap.add_argument("--portable-static-kind", choices=("canonical", "bytelm_local64"), default="canonical")
+    ap.add_argument("--portable-static-kind", choices=("canonical", "bytelm_local64", "bytelm_view"), default="canonical")
     ap.add_argument("--portable-static-window", type=int, default=0)
     ap.add_argument("--static-fusion", action="store_true",
                     help="add the tested static-warm fusion experts to the router config")
     ap.add_argument("--meta-json", default="{}")
     a = ap.parse_args()
     ck = torch.load(a.base_checkpoint, map_location="cpu", weights_only=False)
-    ps = torch.load(a.portable_static_state, map_location="cpu", weights_only=False)
-    ps_sd = ps.get("model_state_dict", ps.get("state_dict", ps.get("weights", ps))) if isinstance(ps, dict) else ps
     ck["weights"] = dict(ck.get("weights", {}))
-    ck["weights"]["portable_static_state_dict"] = norm_sd(ps_sd)
+    if a.portable_static_kind != "bytelm_view":
+        if not a.portable_static_state:
+            raise SystemExit("--portable-static-state is required unless --portable-static-kind bytelm_view")
+        ps = torch.load(a.portable_static_state, map_location="cpu", weights_only=False)
+        ps_sd = ps.get("model_state_dict", ps.get("state_dict", ps.get("weights", ps))) if isinstance(ps, dict) else ps
+        ck["weights"]["portable_static_state_dict"] = norm_sd(ps_sd)
     if a.bytelm_state:
         bs = torch.load(a.bytelm_state, map_location="cpu", weights_only=False)
         bsd = bs.get("model_state_dict", bs.get("state_dict", bs.get("weights", bs))) if isinstance(bs, dict) else bs
         ck["weights"]["external_state_dicts"] = dict(ck["weights"].get("external_state_dicts", {}))
         ck["weights"]["external_state_dicts"]["bytelm"] = norm_sd(bsd)
     cfg = dict(ck.get("config", {}))
-    if a.portable_static_kind == "bytelm_local64":
+    if a.portable_static_kind == "bytelm_view":
+        ps_cfg = {
+            "class": "ContinuousPool4LM",
+            "kind": "bytelm_view",
+            "backbone_id": "bytelm",
+            "local_window": int(a.portable_static_window or 64),
+            "bit_temperature": float(a.static_bit_temperature),
+            "note": "shared embedded bytelm backbone view replacing cached M3 static_warm with zero extra parameters",
+        }
+    elif a.portable_static_kind == "bytelm_local64":
         bb = next((b for b in cfg.get("external_hybrid", {}).get("backbones", [])
                    if b.get("id") == "bytelm"), None)
         mcfg = dict((bb or {}).get("model_config") or {
@@ -97,7 +109,8 @@ def main():
     meta = dict(ck.get("meta", {}))
     meta.update(json.loads(a.meta_json) if a.meta_json else {})
     meta["portable_static"] = {
-        "source": str(a.portable_static_state),
+        "kind": a.portable_static_kind,
+        "source": str(a.portable_static_state) if a.portable_static_state else None,
         "bytelm_override": str(a.bytelm_state) if a.bytelm_state else None,
         "static_fusion": bool(a.static_fusion),
     }
