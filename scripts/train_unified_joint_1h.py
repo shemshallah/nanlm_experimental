@@ -439,6 +439,7 @@ def main():
     ap.add_argument("--skip-init-eval", action="store_true")
     ap.add_argument("--skip-eval-graph", action="store_true")
     ap.add_argument("--resume", default="", help="optional updated unified checkpoint .pt to resume from")
+    ap.add_argument("--profile", action="store_true", help="print stage-level GPU profile timings")
     a = ap.parse_args()
 
     t0 = time.monotonic()
@@ -450,8 +451,8 @@ def main():
     out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
 
     src_ckpt = a.resume or a.checkpoint
-    raw_template = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
-    raw_resume = raw_template if not a.resume else torch.load(a.resume, map_location="cpu", weights_only=False)
+    raw_template = torch.load(src_ckpt, map_location="cpu", weights_only=False)
+    raw_resume = raw_template
     system = SSCFUnifiedExternalByteSystem(
         raw_resume, device="cuda", verbose=True, load_external=True)
     if system.self_extension is None:
@@ -618,6 +619,8 @@ def main():
             print("TIME_LIMIT step", step, flush=True)
             break
         ts = time.monotonic()
+        if a.profile:
+            torch.cuda.synchronize()
         seg_cpu, wflags = sampler.sample_batch(B)
         seg = seg_cpu.cuda()
         tgt = seg[:, 1:]
@@ -634,6 +637,8 @@ def main():
             bytm_model = system._backbones["bytelm"][1]
             windows = sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [int(static_window)]))
             dual = bytm_dual_view_logits(bytm_model, seg, windows)
+        if a.profile:
+            torch.cuda.synchronize(); t_base = time.monotonic()
         # ensure bit conversion / router math runs in fp32 outside autocast
         canb = torch_logits_to_bit_logits(can_lg, tgt, head.temp("canonical"))
         ext_bits: Dict[str, torch.Tensor] = {}
@@ -659,6 +664,8 @@ def main():
         r_flat = bayes_router_torch(z_full, y_flat, head.alpha(), head.gamma(), head.router_priors)
         router_bits = r_flat.reshape(B, T, 8)
         ce_router = F.binary_cross_entropy_with_logits(router_bits[:, 1:, :], y_full[:, 1:, :])
+        if a.profile:
+            torch.cuda.synchronize(); t_bits = time.monotonic()
 
         # -------- extension branch on random 256-byte window --------
         slots = head.expert_slots_for_extension(static_bits, canb, ext_bits, fusion_bits)
@@ -675,9 +682,13 @@ def main():
         ce_ext = F.binary_cross_entropy_with_logits(out_ext, y_sl)
         loss = (float(a.router_loss_weight) * ce_router +
                 float(a.ext_loss_weight) * ce_ext + aux_loss)
+        if a.profile:
+            torch.cuda.synchronize(); t_extf = time.monotonic()
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        if a.profile:
+            torch.cuda.synchronize(); t_bwd = time.monotonic()
         # clip per component group independently
         grad_norms = {}
         for g in opt.param_groups:
@@ -687,8 +698,19 @@ def main():
         for g in opt.param_groups:
             g["lr"] = base_lrs[g["name"]] * scale
         opt.step()
+        if a.profile:
+            torch.cuda.synchronize(); t_opt = time.monotonic()
         steps_done = step + 1
         dt = time.monotonic() - ts
+        if a.profile and step < 6:
+            print("PROFILE", step, json.dumps({
+                "base_fwd": round(t_base - ts, 3),
+                "bits_router": round(t_bits - t_base, 3),
+                "ext_fwd": round(t_extf - t_bits, 3),
+                "backward": round(t_bwd - t_extf, 3),
+                "opt_step": round(t_opt - t_bwd, 3),
+                "total": round(t_opt - ts, 3),
+            }), flush=True)
         optimizer_step_time.append(dt)
 
         if step % a.log_every == 0 or step == 0:
@@ -738,6 +760,11 @@ def main():
 
         if a.save_every > 0 and (step + 1) % a.save_every == 0:
             save_ckpt(latest_path, steps_done, best_score, "latest")
+        # release large per-step tensors before next iteration
+        del seg_cpu, seg, tgt, y_full, y_flat, can_lg, nt_lg, dual, canb, ext_bits
+        del static_bits, fusion_bits, fusion_default, static_fusion_bits, z, z_flat, z_full
+        del r_flat, router_bits, ce_router, slots, slots_full, rb_sl, y_sl, eb_sl
+        del out_ext, aux_loss, ce_ext, loss
 
     # final save
     save_ckpt(latest_path, steps_done, best_score, "latest_final")

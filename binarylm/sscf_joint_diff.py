@@ -86,17 +86,22 @@ def bytes_to_bits(seg: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 def bayes_router_torch(z: torch.Tensor, y: torch.Tensor,
                        alpha: torch.Tensor, gamma: torch.Tensor,
-                       priors: torch.Tensor, chunk: int = 128) -> torch.Tensor:
+                       priors: torch.Tensor, chunk: int = 512) -> torch.Tensor:
     """Differentiable exact equivalent of ``bayes_tier_router``.
+
+    Uses the exact raw-log-weight recurrence ``raw_{t+1} = gamma * (raw_t +
+    alpha * ll_t)`` (the normalized log2 weights used for the output mixture are
+    ``softmax2(raw_t)``).  Within each chunk the weighted causal prefix sums are
+    evaluated with one small lower-triangular matrix multiply, avoiding both a
+    per-bit Python loop and gamma^{-k} overflow.
 
     Parameters
     ----------
     z : [B, E, N] expert bit logits
     y : [B, N] observed bit labels in {0,1}
-    alpha, gamma : scalar tensors (gamma must be > 0; for gamma<1 exponential
-        forgetting is exact)
+    alpha, gamma : scalar tensors (0<gamma<=1 supported)
     priors : [E] log2 prior weights (only differences matter)
-    chunk : length of numerically-safe parallel chunk for the exponential scan.
+    chunk : chunk length for the stable parallel scan (default 512).
 
     Returns
     -------
@@ -111,7 +116,6 @@ def bayes_router_torch(z: torch.Tensor, y: torch.Tensor,
     dtype = torch.float32
     zc = z.float().clamp(-30.0, 30.0)
     yf = y.float()
-    # log2 probabilities, numerically stable for large |z|
     inv_ln2 = 1.0 / math.log(2.0)
     logp1 = F.logsigmoid(zc) * inv_ln2
     logp0 = F.logsigmoid(-zc) * inv_ln2
@@ -125,32 +129,30 @@ def bayes_router_torch(z: torch.Tensor, y: torch.Tensor,
     ll = ll.view(B, E, nC, C)
 
     alpha = alpha.float()
-    gamma = gamma.float().clamp(min=0.05, max=0.999999)
+    gamma = gamma.float().clamp(min=1e-4, max=0.999999)
     pri = priors.float().view(1, E)
-    # raw update at bit t: raw_{t+1} = gamma * (raw_t + alpha * ll_t)
-    # Within a chunk starting from raw state r:
-    #   raw_k = gamma^k * (r + alpha * sum_{j<k} gamma^{-j} ll_j)
     k = torch.arange(C, device=dev, dtype=dtype)
-    # Use exp(k*log(gamma)) so gamma remains differentiable and positive.
     logg = torch.log(gamma)
-    gpow_pos = torch.exp(k * logg)              # gamma^k
-    gpow_neg = torch.exp(-k * logg)             # gamma^{-k}
-    gpow_neg = gpow_neg.clamp(max=1e12)
+    gpow = torch.exp(k * logg)                     # gamma^k, k=0..C-1
+    # W[k,j] = gamma^(k-1-j) for j < k, else 0
+    diff = k[:, None] - k[None, :] - 1.0
+    W = torch.where(diff >= 0, torch.exp(diff.clamp(min=0) * logg),
+                    torch.zeros((), device=dev, dtype=dtype))
+    Wt = W.t().contiguous()
+    v = torch.exp((C - 1.0 - k) * logg)            # gamma^(C-1-j)
     gC = torch.exp(float(C) * logg)
 
-    r = pri.expand(B, E).clone()                # raw state at chunk start
+    r = pri.expand(B, E).clone()
     outs = []
+    ga = gamma * alpha
     for c in range(nC):
-        llc = ll[:, :, c, :]
-        scaled = llc * gpow_neg.view(1, 1, C)
-        cy = torch.cumsum(scaled, dim=-1)
-        excl = cy - scaled                      # sum_{j<k}
-        raw_c = gpow_pos.view(1, 1, C) * (r.unsqueeze(-1) + alpha * excl)
+        llc = ll[:, :, c, :]                       # [B,E,C]
+        weighted = llc @ Wt                        # [B,E,C]
+        raw_c = gpow.view(1, 1, C) * r.unsqueeze(-1) + ga * weighted
         outs.append(raw_c)
-        # raw at end of chunk = gamma^C * (r + alpha * sum_j gamma^{-j} ll_j)
-        r = gC * (r + alpha * cy[..., -1])
+        r = gC * r + ga * (llc @ v)
 
-    raw = torch.cat(outs, dim=-1)[:, :, :N]     # [B,E,N]
+    raw = torch.cat(outs, dim=-1)[:, :, :N]
     m = raw.amax(dim=1, keepdim=True)
     e = torch.exp2(raw - m)
     w = e / e.sum(dim=1, keepdim=True).clamp_min(1e-30)
