@@ -749,7 +749,18 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         self.portable_static_config = dict((raw.get("config") or {}).get("portable_static") or {})
         ps_sd = raw.get("weights", {}).get("portable_static_state_dict")
         if ps_sd is not None:
-            ps_model = HashContextStream50M_v3(chunk=int(self.portable_static_config.get("chunk", 64)))
+            ps_kind = self.portable_static_config.get("kind", "canonical")
+            if ps_kind == "bytelm_local64":
+                from binarylm.bytelm_local64_native import ContinuousPool4LM
+                mcfg = dict(self.portable_static_config.get("model_config") or {
+                    "d_model": 1024, "n_heads": 16, "n_layers": 26, "ffn_mult": 4,
+                    "dropout": 0.0, "pool_factor": 4, "vocab_size": 256, "max_len": 2048,
+                    "pos_type": "rope", "local_window": 64})
+                mcfg["local_window"] = int(self.portable_static_config.get(
+                    "local_window", mcfg.get("local_window", 64)))
+                ps_model = ContinuousPool4LM(mcfg)
+            else:
+                ps_model = HashContextStream50M_v3(chunk=int(self.portable_static_config.get("chunk", 64)))
             ps_model.load_state_dict(_normalize_state_dict_keys(ps_sd), strict=True)
             ps_model.to(self.device).eval()
             for p in ps_model.parameters():
@@ -1130,13 +1141,18 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         if T <= 1:
             return np.zeros(T * 8, dtype=np.float32)
         x = torch.from_numpy(seg.astype(np.int64))[None].to(self.device)
-        if self.device.type == "cuda":
-            with torch.amp.autocast("cuda", dtype=torch.float16):
-                logits, _, _ = self.portable_static.forward_hidden(x[:, :-1])
-        else:
-            logits, _, _ = self.portable_static.forward_hidden(x[:, :-1])
         temp = float(self.portable_static_config.get("bit_temperature", 1.0) if bit_temperature is None else bit_temperature)
-        probs = torch.softmax(temp * logits[0].float(), dim=-1).cpu()
+        ps_kind = self.portable_static_config.get("kind", "canonical")
+        if ps_kind == "bytelm_local64":
+            logits = self.portable_static._byte_logits(x)[0].float()[1:]
+            probs = torch.softmax(temp * logits, dim=-1).cpu()
+        else:
+            if self.device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    logits, _, _ = self.portable_static.forward_hidden(x[:, :-1])
+            else:
+                logits, _, _ = self.portable_static.forward_hidden(x[:, :-1])
+            probs = torch.softmax(temp * logits[0].float(), dim=-1).cpu()
         return np.asarray(probs_to_bit_logits(probs, seg), dtype=np.float32).reshape(-1)
 
     def compute_portable_bits_and_pred(self, segment_bytes, y, canonical_logits=None,
@@ -1221,13 +1237,19 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             logits = torch.from_numpy(np.asarray(arr[-1], dtype=np.float32))
             probs[vid] = torch.softmax(view_temps.get(vid, 1.0) * logits, dim=-1).numpy().astype(np.float64)
         if getattr(self, "portable_static", None) is not None:
-            if dev.type == "cuda":
-                with torch.amp.autocast("cuda", dtype=torch.float16):
-                    lg_ps, _, _ = self.portable_static.forward_hidden(x)
-            else:
-                lg_ps, _, _ = self.portable_static.forward_hidden(x)
             temp_ps = float(self.portable_static_config.get("bit_temperature", 1.0))
-            probs["__portable_static__"] = torch.softmax(temp_ps * lg_ps[0].float()[-1], dim=-1).cpu().numpy().astype(np.float64)
+            ps_kind = self.portable_static_config.get("kind", "canonical")
+            if ps_kind == "bytelm_local64":
+                x_plus = torch.from_numpy(np.concatenate([seq, np.zeros(1, dtype=np.uint8)]).astype(np.int64))[None].to(dev)
+                lg_last = self.portable_static._byte_logits(x_plus)[0].float()[-1]
+                probs["__portable_static__"] = torch.softmax(temp_ps * lg_last, dim=-1).cpu().numpy().astype(np.float64)
+            else:
+                if dev.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        lg_ps, _, _ = self.portable_static.forward_hidden(x)
+                else:
+                    lg_ps, _, _ = self.portable_static.forward_hidden(x)
+                probs["__portable_static__"] = torch.softmax(temp_ps * lg_ps[0].float()[-1], dim=-1).cpu().numpy().astype(np.float64)
         return probs
 
     @staticmethod

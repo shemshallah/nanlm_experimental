@@ -30,6 +30,8 @@ def main():
     ap.add_argument("--bytelm-state", default="", help="optional updated bytelm state_dict")
     ap.add_argument("--out", required=True)
     ap.add_argument("--static-bit-temperature", type=float, default=1.0)
+    ap.add_argument("--portable-static-kind", choices=("canonical", "bytelm_local64"), default="canonical")
+    ap.add_argument("--portable-static-window", type=int, default=0)
     ap.add_argument("--static-fusion", action="store_true",
                     help="add the tested static-warm fusion experts to the router config")
     ap.add_argument("--meta-json", default="{}")
@@ -45,13 +47,32 @@ def main():
         ck["weights"]["external_state_dicts"] = dict(ck["weights"].get("external_state_dicts", {}))
         ck["weights"]["external_state_dicts"]["bytelm"] = norm_sd(bsd)
     cfg = dict(ck.get("config", {}))
-    cfg["portable_static"] = {
-        "class": "HashContextStream50M_v3",
-        "chunk": 64,
-        "bit_temperature": float(a.static_bit_temperature),
-        "weights_key": "portable_static_state_dict",
-        "note": "portable trained byte backbone replacing cached M3 static_warm",
-    }
+    if a.portable_static_kind == "bytelm_local64":
+        bb = next((b for b in cfg.get("external_hybrid", {}).get("backbones", [])
+                   if b.get("id") == "bytelm"), None)
+        mcfg = dict((bb or {}).get("model_config") or {
+            "d_model": 1024, "n_heads": 16, "n_layers": 26, "ffn_mult": 4,
+            "dropout": 0.0, "pool_factor": 4, "vocab_size": 256, "max_len": 2048,
+            "pos_type": "rope", "local_window": 64})
+        ps_cfg = {
+            "class": "ContinuousPool4LM",
+            "kind": "bytelm_local64",
+            "model_config": mcfg,
+            "local_window": int(a.portable_static_window or mcfg.get("local_window", 64)),
+            "bit_temperature": float(a.static_bit_temperature),
+            "weights_key": "portable_static_state_dict",
+            "note": "portable trained bytelm backbone replacing cached M3 static_warm",
+        }
+    else:
+        ps_cfg = {
+            "class": "HashContextStream50M_v3",
+            "kind": "canonical",
+            "chunk": 64,
+            "bit_temperature": float(a.static_bit_temperature),
+            "weights_key": "portable_static_state_dict",
+            "note": "portable trained byte backbone replacing cached M3 static_warm",
+        }
+    cfg["portable_static"] = ps_cfg
     if a.static_fusion:
         ec = json.loads(json.dumps(cfg["external_hybrid"]))
         sf = [
