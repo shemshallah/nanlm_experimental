@@ -445,6 +445,8 @@ def main():
     ap.add_argument("--skip-eval-graph", action="store_true")
     ap.add_argument("--resume", default="", help="optional updated unified checkpoint .pt to resume from")
     ap.add_argument("--profile", action="store_true", help="print stage-level GPU profile timings")
+    ap.add_argument("--nt-train-views", default="notokenlm_ft20,notokenlm_ft24",
+                    help="comma-separated NoTokenLM view ids sampled for joint updates (empty = all)")
     a = ap.parse_args()
 
     t0 = time.monotonic()
@@ -485,17 +487,22 @@ def main():
     portable_cfg = dict(system.portable_static_config or {})
     head = JointBitHead(cfg_ext, portable_cfg).cuda().train()
 
-    nt_views = [dict(v) for v in external_view_specs(cfg_ext) if v.get("kind") == "notokenlm"]
+    nt_views_all = [dict(v) for v in external_view_specs(cfg_ext) if v.get("kind") == "notokenlm"]
     bytm_views = [dict(v) for v in external_view_specs(cfg_ext) if v.get("kind") == "bytelm_local64"]
-    if not nt_views:
+    if not nt_views_all:
         raise RuntimeError("no NoTokenLM views in checkpoint config")
+    sel_ids = [x.strip() for x in str(a.nt_train_views).split(",") if x.strip()]
+    nt_views = [v for v in nt_views_all if str(v["id"]) in sel_ids] if sel_ids else list(nt_views_all)
+    if not nt_views:
+        nt_views = list(nt_views_all)
     static_window = int(portable_cfg.get("local_window", 64))
     # derive expert slot count in exact pack_expert_bits_for_self order
     ext_keys = sorted([str(v["id"]) for v in external_view_specs(cfg_ext)])
     fusion_keys = sorted([str(fe.get("name", "wb")) for fe in _fusion_experts_from_config(cfg_ext)])
     n_ext_slots = 2 + len(ext_keys) + len(fusion_keys)
     print("JOINT_SETUP", json.dumps({
-        "nt_views": [v["id"] for v in nt_views],
+        "nt_views": [v["id"] for v in nt_views_all],
+        "nt_train_views": [v["id"] for v in nt_views],
         "bytm_views": bytm_views,
         "static_window": static_window,
         "fusion_experts": fusion_keys,
@@ -540,7 +547,7 @@ def main():
     if not a.skip_init_eval and ext_eval_graph is not None:
         te = time.monotonic()
         init_eval = evaluate_unified(system, head, ext_eval_graph, calib_seg,
-                                     nt_views, bytm_views, static_window, n_ext_slots)
+                                     nt_views_all, bytm_views, static_window, n_ext_slots)
         init_eval["sec"] = time.monotonic() - te
         eval_report["initial"] = init_eval
         print("INIT_EVAL", json.dumps(init_eval), flush=True)
@@ -744,11 +751,16 @@ def main():
                                             for k, v in rec.items() if k != "grad_norms"}),
                   "gn", {k: round(v, 3) for k, v in grad_norms.items()}, flush=True)
             write_report("RUNNING")
+        # release large per-step tensors before eval/save and next iteration
+        del seg_cpu, seg, tgt, y_full, y_flat, can_lg, nt_lg, dual, canb, ext_bits
+        del static_bits, fusion_bits, fusion_default, static_fusion_bits, z, z_flat, z_full
+        del r_flat, router_bits, ce_router, slots, slots_full, rb_sl, y_sl, eb_sl
+        del out_ext, aux_loss, ce_ext, loss
 
         if a.eval_every > 0 and ext_eval_graph is not None and (step + 1) % a.eval_every == 0:
             te = time.monotonic()
             ev = evaluate_unified(system, head, ext_eval_graph, calib_seg,
-                                  nt_views, bytm_views, static_window, n_ext_slots)
+                                  nt_views_all, bytm_views, static_window, n_ext_slots)
             ev["step"] = steps_done
             ev["sec"] = time.monotonic() - te
             eval_report[f"step_{steps_done}"] = ev
@@ -765,11 +777,6 @@ def main():
 
         if a.save_every > 0 and (step + 1) % a.save_every == 0:
             save_ckpt(latest_path, steps_done, best_score, "latest")
-        # release large per-step tensors before next iteration
-        del seg_cpu, seg, tgt, y_full, y_flat, can_lg, nt_lg, dual, canb, ext_bits
-        del static_bits, fusion_bits, fusion_default, static_fusion_bits, z, z_flat, z_full
-        del r_flat, router_bits, ce_router, slots, slots_full, rb_sl, y_sl, eb_sl
-        del out_ext, aux_loss, ce_ext, loss
 
     # final save
     save_ckpt(latest_path, steps_done, best_score, "latest_final")
