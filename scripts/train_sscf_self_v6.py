@@ -122,6 +122,7 @@ def main():
     ap.add_argument("--time-limit", type=float, default=0.0)
     ap.add_argument("--d-self", type=int, default=64)
     ap.add_argument("--memory-slots", type=int, default=16)
+    ap.add_argument("--reasoning-steps", type=int, default=0)
     ap.add_argument("--seed", type=int, default=17)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--cuda-graph", action="store_true",
@@ -151,7 +152,8 @@ def main():
         ext = SelfExtension.from_payload(ext_payload).to(a.device)
         print("INIT_FROM_EMBEDDED_SELF_EXTENSION", ext.cfg.get("d_self"), ext.cfg.get("memory_slots"), flush=True)
     else:
-        ext = SelfExtension({"d_self": a.d_self, "memory_slots": a.memory_slots}).to(a.device)
+        ext = SelfExtension({"d_self": a.d_self, "memory_slots": a.memory_slots,
+                             "reasoning_steps": a.reasoning_steps}).to(a.device)
     ext.train()
     opt = torch.optim.AdamW(ext.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     params = [p for p in ext.parameters() if p.requires_grad]

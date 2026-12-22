@@ -51,6 +51,7 @@ DEFAULT_SELF_V6_CONFIG: Dict[str, Any] = {
     "max_experts": 16,
     "memory2_slots": 32,
     "reliability_decay": 0.95,
+    "reasoning_steps": 0,
 }
 
 
@@ -67,6 +68,9 @@ def validate_self_v6_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     out["max_experts"] = int(out["max_experts"])
     out["memory2_slots"] = int(out["memory2_slots"])
     out["reliability_decay"] = float(out["reliability_decay"])
+    out["reasoning_steps"] = int(out["reasoning_steps"])
+    if not (0 <= out["reasoning_steps"] <= 8):
+        raise ValueError("reasoning_steps must be between 0 and 8")
     if not (0.0 < out["reliability_decay"] < 1.0):
         raise ValueError("reliability_decay must be in (0,1)")
     if (out["d_self"] <= 0 or out["memory_slots"] <= 0 or out["fast_rank"] <= 0
@@ -400,6 +404,13 @@ class SelfExtension(nn.Module):
             nn.Tanh(),
             nn.Linear(d, 8),
         )
+        # Optional latent reasoning/scratchpad recurrence: extra causal latent
+        # steps per byte computed solely from the prior-byte summary before
+        # emitting byte bits.  Default 0 keeps legacy forward unchanged.
+        self.reasoning_steps = int(self.cfg["reasoning_steps"])
+        self.scratch_in = nn.Linear(12, d)
+        self.scratch_gru = nn.GRUCell(d, d)
+        self.scratch_norm = nn.LayerNorm(d)
         # v6.1 richer expert-identity / learned associative-memory branch.
         # Every new output projection is zero-initialized so legacy v6 payloads
         # (missing these keys) still reproduce their outputs exactly.
@@ -495,6 +506,15 @@ class SelfExtension(nn.Module):
         prev_bits = last_obs[:, 4:12]
         return torch.cat([router_bits, e_mean, e_std, e_range, summary, prev_bits], dim=-1)
 
+    def _latent_reason(self, h: torch.Tensor, last_obs: torch.Tensor) -> torch.Tensor:
+        """Strictly causal latent scratchpad steps over prior-byte summary."""
+        if self.reasoning_steps <= 0:
+            return h
+        x = torch.tanh(self.scratch_in(last_obs.to(dtype=h.dtype)))
+        for _ in range(self.reasoning_steps):
+            h = h + self.scratch_norm(self.scratch_gru(x, h))
+        return h
+
     def forward_bits(self, router_bits: torch.Tensor, expert_bits: torch.Tensor,
                      y_bits: Optional[torch.Tensor] = None,
                      state: Optional[Dict[str, torch.Tensor]] = None,
@@ -575,6 +595,8 @@ class SelfExtension(nn.Module):
         diag_idx = torch.arange(8, device=dev)
         eight = 8
         for t in range(T):
+            if self.reasoning_steps > 0:
+                h = self._latent_reason(h, last_obs)
             rel_use = rel[:, :E_use, :]
             rel_mean = rel_use.mean(dim=-1)                  # [B,E] from prior bytes only
             rel_soft = torch.softmax(rel_mean, dim=1)

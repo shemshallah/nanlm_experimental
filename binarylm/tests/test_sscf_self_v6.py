@@ -319,6 +319,32 @@ def test_within_byte_future_bits_are_strictly_causal():
     assert torch.allclose(out1[:, -1], out3[:, -1], atol=1e-6), "same-byte labels leaked into predictions"
 
 
+def test_latent_reasoning_scratchpad_causal_and_config():
+    cfg = dict(DEFAULT_SELF_V6_CONFIG, d_self=16, memory_slots=8, reasoning_steps=2)
+    torch.manual_seed(211)
+    ext = SelfExtension(cfg).eval()
+    with torch.no_grad():
+        ext.self_gate.fill_(0.5)
+    router, experts, y = _inputs(T=3, B=2, E=4)
+    out1, info1 = ext.forward_bits(router, experts, y, use_persistent=False)
+    assert torch.isfinite(out1).all()
+    # scratchpad uses only prior-byte summary, so future expert bits at the
+    # same byte cannot leak into earlier bits and same-byte labels cannot leak.
+    r2 = router.clone(); e2 = experts.clone()
+    r2[:, -1, 1:] += 4.0; e2[:, :, -1, 1:] += 4.0
+    out2, _ = ext.forward_bits(r2, e2, y, use_persistent=False)
+    assert torch.allclose(out1[:, -1, 0], out2[:, -1, 0], atol=1e-6)
+    y2 = y.clone(); y2[:, -1, :] = 1.0 - y2[:, -1, :]
+    out3, _ = ext.forward_bits(router, experts, y2, use_persistent=False)
+    assert torch.allclose(out1[:, -1], out3[:, -1], atol=1e-6)
+    try:
+        validate_self_v6_config({"reasoning_steps": 9})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in tests:
