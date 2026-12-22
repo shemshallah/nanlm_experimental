@@ -165,8 +165,7 @@ class EpisodicMemory(nn.Module):
         value = h                                                # [B,d]
         delta = torch.einsum("bk,bd->kd", attn, value * strength)
         norm = delta.norm()
-        if float(norm.detach()) > 1.0:
-            delta = delta / (norm + 1e-6)
+        delta = delta * torch.clamp(1.0 / (norm + 1e-6), max=1.0)
         return slots + delta
 
 
@@ -333,8 +332,7 @@ class AssociativeMemoryV2(nn.Module):
         strength = torch.sigmoid(self.write_logit) * (0.05 + 0.95 * torch.clamp(error_score, 0.0, 2.0)).unsqueeze(-1)
         delta = torch.einsum("bk,bd->kd", attn, value * strength)
         norm = delta.norm()
-        if float(norm.detach()) > 1.0:
-            delta = delta / (norm + 1e-6)
+        delta = delta * torch.clamp(1.0 / (norm + 1e-6), max=1.0)
         return slots + delta
 
 
@@ -454,7 +452,8 @@ class SelfExtension(nn.Module):
                      y_bits: Optional[torch.Tensor] = None,
                      state: Optional[Dict[str, torch.Tensor]] = None,
                      use_persistent: bool = True,
-                     detach_every: int = 0) -> Tuple[torch.Tensor, Dict[str, Any]]:
+                     detach_every: int = 0,
+                     materialize_scalars: bool = True) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Apply the causal self-extension to bit logits.
 
         Parameters
@@ -580,7 +579,8 @@ class SelfExtension(nn.Module):
             "state": {"h": h, "memory": mem, "memory2": mem2, "rel": rel, "fast": fast},
             "self_model_loss": (torch.stack(self_state_losses).mean() if self_state_losses else torch.zeros((), device=dev, dtype=dtype)),
             "meta_loss": (torch.stack(meta_losses).mean() if meta_losses else torch.zeros((), device=dev, dtype=dtype)),
-            "gate": float(self.self_gate.detach().item()),
+            "gate": (float(self.self_gate.detach().item()) if materialize_scalars
+                     else self.self_gate.detach()),
         }
         return out, info
 
@@ -686,8 +686,8 @@ def expert_decorrelation_loss(expert_bits: torch.Tensor, y_bits: torch.Tensor,
 def self_training_loss(out: torch.Tensor, router_bits: torch.Tensor, y_bits: torch.Tensor,
                        info: Dict[str, Any], aux_weight: Optional[float] = None,
                        anchor_weight: float = 0.01, expert_bits: Optional[torch.Tensor] = None,
-                       ortho_weight: float = 0.0, sample_weights: Optional[torch.Tensor] = None
-                       ) -> Tuple[torch.Tensor, Dict[str, float]]:
+                       ortho_weight: float = 0.0, sample_weights: Optional[torch.Tensor] = None,
+                       materialize_scalars: bool = True) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """Joint v6 objective: bit CE (+hardness curriculum) + self aux + anchor MSE + expert decorrelation."""
     if sample_weights is not None:
         ce = (bit_bce_per_element(out, y_bits) * sample_weights).mean()
@@ -697,12 +697,14 @@ def self_training_loss(out: torch.Tensor, router_bits: torch.Tensor, y_bits: tor
     anchor = F.mse_loss(out, router_bits.detach()) if anchor_weight > 0 else out.new_zeros(())
     ortho = expert_decorrelation_loss(expert_bits, y_bits) if (expert_bits is not None and ortho_weight > 0) else out.new_zeros(())
     loss = ce + aux + float(anchor_weight) * anchor + float(ortho_weight) * ortho
-    return loss, {
-        "ce": float(ce.detach().item()),
-        "aux": float(aux.detach().item()),
-        "anchor": float(anchor.detach().item()) if anchor_weight > 0 else 0.0,
-        "ortho": float(ortho.detach().item()) if ortho_weight > 0 else 0.0,
-    }
+    if materialize_scalars:
+        return loss, {
+            "ce": float(ce.detach().item()),
+            "aux": float(aux.detach().item()),
+            "anchor": float(anchor.detach().item()) if anchor_weight > 0 else 0.0,
+            "ortho": float(ortho.detach().item()) if ortho_weight > 0 else 0.0,
+        }
+    return loss, {"ce": ce.detach(), "aux": aux.detach(), "anchor": anchor.detach(), "ortho": ortho.detach()}
 
 
 def pack_expert_bits_for_self(extras: Dict[str, Any], y_bits: np.ndarray,

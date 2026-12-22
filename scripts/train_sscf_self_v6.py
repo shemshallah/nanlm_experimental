@@ -111,6 +111,8 @@ def main():
     ap.add_argument("--memory-slots", type=int, default=16)
     ap.add_argument("--seed", type=int, default=17)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--cuda-graph", action="store_true",
+                    help="capture fixed-shape extension forward+backward in a CUDA graph for speed")
     ap.add_argument("--checkpoint", default=None,
                     help="optional unified v5/v6 checkpoint to initialize from and attach to")
     ap.add_argument("--out-checkpoint", default=None,
@@ -132,21 +134,60 @@ def main():
         ext = SelfExtension({"d_self": a.d_self, "memory_slots": a.memory_slots}).to(a.device)
     ext.train()
     opt = torch.optim.AdamW(ext.parameters(), lr=a.lr, weight_decay=a.weight_decay)
+    params = [p for p in ext.parameters() if p.requires_grad]
+    use_graph = bool(a.cuda_graph and str(a.device).startswith("cuda") and torch.cuda.is_available())
+    graph = None; st = None; graph_parts = None; graph_loss = None
+    if use_graph:
+        # warm up once (allocates grads / kernels) and capture fixed-shape forward+backward
+        rb0, eb0, yb0 = sample_windows(shards, a.batch_windows, a.window_bytes, rng)
+        rb0 = rb0.to(a.device); eb0 = eb0.to(a.device); yb0 = yb0.to(a.device)
+        opt.zero_grad(set_to_none=False)
+        out0, info0 = ext.forward_bits(rb0, eb0, yb0, use_persistent=False, materialize_scalars=False)
+        sw0 = hardness_weights(rb0, yb0, power=a.hardness_power) if a.focus_hardness else None
+        loss0, _ = self_training_loss(out0, rb0, yb0, info0, aux_weight=a.aux_weight,
+                                      anchor_weight=a.anchor_weight, expert_bits=eb0,
+                                      ortho_weight=a.ortho_weight, sample_weights=sw0,
+                                      materialize_scalars=False)
+        loss0.backward()
+        st = {"rb": rb0.clone().detach(), "eb": eb0.clone().detach(), "yb": yb0.clone().detach()}
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for p in params:
+                if p.grad is not None:
+                    p.grad.zero_()
+            out_g, info_g = ext.forward_bits(st["rb"], st["eb"], st["yb"], use_persistent=False,
+                                             materialize_scalars=False)
+            sw_g = hardness_weights(st["rb"], st["yb"], power=a.hardness_power) if a.focus_hardness else None
+            graph_loss, graph_parts = self_training_loss(
+                out_g, st["rb"], st["yb"], info_g, aux_weight=a.aux_weight,
+                anchor_weight=a.anchor_weight, expert_bits=st["eb"],
+                ortho_weight=a.ortho_weight, sample_weights=sw_g, materialize_scalars=False)
+            graph_loss.backward()
+        print("CUDA_GRAPH_CAPTURED", flush=True)
     t0 = time.monotonic(); hist = []; steps_done = 0
     for step in range(a.steps):
         if a.time_limit and time.monotonic() - t0 > a.time_limit:
             break
         rb, eb, yb = sample_windows(shards, a.batch_windows, a.window_bytes, rng)
         rb = rb.to(a.device); eb = eb.to(a.device); yb = yb.to(a.device)
-        out, info = ext.forward_bits(rb, eb, yb, use_persistent=False)
-        sw = hardness_weights(rb, yb, power=a.hardness_power) if a.focus_hardness else None
-        loss, parts = self_training_loss(out, rb, yb, info, aux_weight=a.aux_weight,
-                                         anchor_weight=a.anchor_weight, expert_bits=eb,
-                                         ortho_weight=a.ortho_weight, sample_weights=sw)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(ext.parameters(), 1.0)
-        opt.step(); steps_done = step + 1
+        if use_graph:
+            st["rb"].copy_(rb); st["eb"].copy_(eb); st["yb"].copy_(yb)
+            graph.replay()
+            loss = graph_loss; parts = {k: float(v.detach()) for k, v in graph_parts.items()}
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
+        else:
+            out, info = ext.forward_bits(rb, eb, yb, use_persistent=False)
+            sw = hardness_weights(rb, yb, power=a.hardness_power) if a.focus_hardness else None
+            loss, parts = self_training_loss(out, rb, yb, info, aux_weight=a.aux_weight,
+                                             anchor_weight=a.anchor_weight, expert_bits=eb,
+                                             ortho_weight=a.ortho_weight, sample_weights=sw)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(ext.parameters(), 1.0)
+            opt.step()
+        steps_done = step + 1
         if step % 10 == 0 or step == 0:
             rec = {"step": steps_done, "loss": float(loss.detach()), "gate": float(ext.self_gate.detach()), **parts}
             hist.append(rec)
