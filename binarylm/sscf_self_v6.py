@@ -47,6 +47,10 @@ DEFAULT_SELF_V6_CONFIG: Dict[str, Any] = {
     "write_gate_init": 0.0,
     "self_model_weight": 0.05,
     "read_temperature": 0.20,
+    "expert_embed_dim": 16,
+    "max_experts": 16,
+    "memory2_slots": 32,
+    "reliability_decay": 0.95,
 }
 
 
@@ -59,8 +63,15 @@ def validate_self_v6_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     out["d_self"] = int(out["d_self"])
     out["memory_slots"] = int(out["memory_slots"])
     out["fast_rank"] = int(out["fast_rank"])
-    if out["d_self"] <= 0 or out["memory_slots"] <= 0 or out["fast_rank"] <= 0:
-        raise ValueError("d_self, memory_slots and fast_rank must be positive")
+    out["expert_embed_dim"] = int(out["expert_embed_dim"])
+    out["max_experts"] = int(out["max_experts"])
+    out["memory2_slots"] = int(out["memory2_slots"])
+    out["reliability_decay"] = float(out["reliability_decay"])
+    if not (0.0 < out["reliability_decay"] < 1.0):
+        raise ValueError("reliability_decay must be in (0,1)")
+    if (out["d_self"] <= 0 or out["memory_slots"] <= 0 or out["fast_rank"] <= 0
+            or out["expert_embed_dim"] <= 0 or out["max_experts"] <= 0 or out["memory2_slots"] <= 0):
+        raise ValueError("d_self, memory_slots, fast_rank, expert_embed_dim, max_experts and memory2_slots must be positive")
     if float(out["fast_lr"]) < 0 or float(out["fast_max_norm"]) <= 0:
         raise ValueError("invalid plasticity hyperparameters")
     if float(out["read_temperature"]) <= 0:
@@ -98,7 +109,8 @@ class SelfStateCore(nn.Module):
             s = s.unsqueeze(0)
         return s.expand(batch, -1).clone()
 
-    def step(self, feat: torch.Tensor, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def step(self, feat: torch.Tensor, h: torch.Tensor,
+             extra_x: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Advance the causal self-state.
 
         Returns (h_next, predicted_h_next, meta) where ``predicted_h_next`` and
@@ -107,6 +119,8 @@ class SelfStateCore(nn.Module):
         pred_h = self.self_model_state(h)
         meta = self.self_model_meta(h)
         x = self.feat_proj(feat)
+        if extra_x is not None:
+            x = x + extra_x
         cand = torch.tanh(self.gru_cell(x, h))
         gate = torch.sigmoid(self.update_gate(x + h))
         h_next = h + gate * (cand - h)
@@ -151,7 +165,7 @@ class EpisodicMemory(nn.Module):
         value = h                                                # [B,d]
         delta = torch.einsum("bk,bd->kd", attn, value * strength)
         norm = delta.norm()
-        if float(norm) > 1.0:
+        if float(norm.detach()) > 1.0:
             delta = delta / (norm + 1e-6)
         return slots + delta
 
@@ -283,6 +297,47 @@ class CausalCountMemory:
         return out
 
 
+class AssociativeMemoryV2(nn.Module):
+    """Learned differentiable associative memory (general-purpose episodic memory)."""
+
+    def __init__(self, num_slots: int, d_self: int, read_temperature: float = 0.2):
+        super().__init__()
+        self.num_slots = int(num_slots)
+        self.d_self = int(d_self)
+        self.read_temperature = float(read_temperature)
+        self.keys = nn.Parameter(torch.randn(num_slots, d_self) * 0.02)
+        self.values = nn.Parameter(torch.randn(num_slots, d_self) * 0.02)
+        self.q_proj = nn.Linear(d_self, d_self, bias=False)
+        self.k_proj = nn.Linear(d_self, d_self, bias=False)
+        self.v_proj = nn.Linear(d_self, d_self, bias=False)
+        self.write_logit = nn.Parameter(torch.tensor(-1.0))
+
+    def initial_slots(self, device: torch.device, dtype: torch.dtype,
+                      seed_slots: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if seed_slots is None:
+            return self.values.to(device=device, dtype=dtype).clone()
+        return seed_slots.to(device=device, dtype=dtype).clone()
+
+    def _similarity(self, q: torch.Tensor) -> torch.Tensor:
+        qn = F.normalize(self.q_proj(q), dim=-1)
+        kn = F.normalize(self.k_proj(self.keys.to(dtype=q.dtype)), dim=-1)
+        return (qn @ kn.t()) / max(self.read_temperature, 1e-6)
+
+    def read(self, q: torch.Tensor, slots: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        attn = torch.softmax(self._similarity(q), dim=-1)
+        return attn @ slots.to(dtype=q.dtype), attn
+
+    def write(self, q: torch.Tensor, slots: torch.Tensor, error_score: torch.Tensor) -> torch.Tensor:
+        attn = torch.softmax(self._similarity(q), dim=-1)
+        value = self.v_proj(q)
+        strength = torch.sigmoid(self.write_logit) * (0.05 + 0.95 * torch.clamp(error_score, 0.0, 2.0)).unsqueeze(-1)
+        delta = torch.einsum("bk,bd->kd", attn, value * strength)
+        norm = delta.norm()
+        if float(norm.detach()) > 1.0:
+            delta = delta / (norm + 1e-6)
+        return slots + delta
+
+
 class SelfExtension(nn.Module):
     """Byte-level causal self-extension over bit-first v5 predictions.
 
@@ -314,18 +369,46 @@ class SelfExtension(nn.Module):
             nn.Tanh(),
             nn.Linear(d, 8),
         )
+        # v6.1 richer expert-identity / learned associative-memory branch.
+        # Every new output projection is zero-initialized so legacy v6 payloads
+        # (missing these keys) still reproduce their outputs exactly.
+        self.ed = int(self.cfg["expert_embed_dim"])
+        self.max_experts = int(self.cfg["max_experts"])
+        # base expert context (ed+24) + reliability-weighted bits (8) + 2 reliability scalars
+        self.ctx_dim = self.ed + 34
+        self.expert_encoder = nn.Sequential(
+            nn.Linear(16, max(16, self.ed * 2)),
+            nn.Tanh(),
+            nn.Linear(max(16, self.ed * 2), self.ed),
+        )
+        self.expert_pos = nn.Parameter(torch.randn(self.max_experts, self.ed) * 0.02)
+        self.expert_attn = nn.Linear(self.ed + 8, 1)
+        self.v2_core = nn.Linear(self.ctx_dim, d)
+        self.v2_h = nn.Linear(self.ctx_dim, d)
+        self.v2_direct = nn.Linear(self.ctx_dim, 8)
+        for lin in (self.v2_core, self.v2_h, self.v2_direct):
+            nn.init.zeros_(lin.weight); nn.init.zeros_(lin.bias)
+        self.memory2 = AssociativeMemoryV2(
+            int(self.cfg["memory2_slots"]), d,
+            read_temperature=float(self.cfg["read_temperature"]))
+        self.v2_mem_mod = nn.Linear(d, 8)
+        nn.init.zeros_(self.v2_mem_mod.weight); nn.init.zeros_(self.v2_mem_mod.bias)
         # Keep mod_head non-zero (small random init); self_gate=0 alone guarantees
         # exact v5 predictions at init while giving a non-zero gradient to the gate.
         self.self_gate = nn.Parameter(torch.tensor(float(self.cfg["gate_init"])))
         # persistent state buffers (saved in checkpoints)
         self.register_buffer("persistent_h", torch.zeros(d))
         self.register_buffer("persistent_memory", self.memory.values.detach().clone())
+        self.register_buffer("persistent_memory2", self.memory2.values.detach().clone())
+        self.register_buffer("persistent_rel", torch.zeros(self.max_experts, 8))
         self.register_buffer("persistent_fast", torch.zeros(self.feat_dim, 8))
 
     @torch.no_grad()
     def reset_persistent(self) -> None:
         self.persistent_h.zero_()
         self.persistent_memory.copy_(self.memory.values.detach())
+        self.persistent_memory2.copy_(self.memory2.values.detach())
+        self.persistent_rel.zero_()
         self.persistent_fast.zero_()
 
     def initial_state(self, batch: int, device: torch.device, dtype: torch.dtype,
@@ -334,15 +417,23 @@ class SelfExtension(nn.Module):
                                     seed_state=self.persistent_h if use_persistent else None)
         mem = self.memory.initial_slots(device, dtype,
                                         seed_slots=self.persistent_memory if use_persistent else None)
+        mem2 = self.memory2.initial_slots(device, dtype,
+                                          seed_slots=self.persistent_memory2 if use_persistent else None)
+        rel = (self.persistent_rel.to(device=device, dtype=dtype).unsqueeze(0).expand(batch, -1, -1).clone()
+               if use_persistent else torch.zeros(batch, self.max_experts, 8, device=device, dtype=dtype))
         fast = self.plasticity.initial_fast(batch, device, dtype,
                                             seed_fast=self.persistent_fast if use_persistent else None)
-        return {"h": h, "memory": mem, "fast": fast}
+        return {"h": h, "memory": mem, "memory2": mem2, "rel": rel, "fast": fast}
 
     @torch.no_grad()
     def commit_persistent(self, state: Dict[str, torch.Tensor]) -> None:
         if state["h"].shape[0] > 0:
             self.persistent_h.copy_(state["h"][0].detach().to(self.persistent_h.dtype))
         self.persistent_memory.copy_(state["memory"].detach().to(self.persistent_memory.dtype))
+        if "memory2" in state:
+            self.persistent_memory2.copy_(state["memory2"].detach().to(self.persistent_memory2.dtype))
+        if "rel" in state:
+            self.persistent_rel.copy_(state["rel"][0].detach().to(self.persistent_rel.dtype))
         if state["fast"].shape[0] > 0:
             self.persistent_fast.copy_(state["fast"][0].detach().to(self.persistent_fast.dtype))
 
@@ -385,12 +476,32 @@ class SelfExtension(nn.Module):
         if state is None:
             state = self.initial_state(B, dev, dtype, use_persistent=use_persistent)
         h, mem, fast = state["h"], state["memory"], state["fast"]
+        mem2 = state.get("memory2")
+        if mem2 is None:
+            mem2 = self.memory2.initial_slots(dev, dtype, seed_slots=None)
+        rel = state.get("rel")
+        if rel is None:
+            rel = torch.zeros(B, self.max_experts, 8, device=dev, dtype=dtype)
         # Static feeder summaries are independent across bytes; compute them once
         # outside the sequential recurrence to cut per-byte overhead.
         e_mean_all = expert_bits.mean(dim=1)                 # [B,T,8]
         e_std_all = expert_bits.std(dim=1, unbiased=False)   # [B,T,8]
         e_range_all = expert_bits.amax(dim=1) - expert_bits.amin(dim=1)
         static_feat = torch.cat([router_bits, e_mean_all, e_std_all, e_range_all], dim=-1)  # [B,T,32]
+        # v6.1 rich expert-context encoder: preserves expert identity and disagreement.
+        E_use = min(int(expert_bits.shape[1]), int(self.max_experts))
+        eb_use = expert_bits[:, :E_use]
+        eb_diff = eb_use - router_bits.unsqueeze(1)
+        enc_in = torch.cat([eb_use, eb_diff], dim=-1)        # [B,E,T,16]
+        emb = self.expert_encoder(enc_in) + self.expert_pos[:E_use].view(1, E_use, 1, self.ed)
+        score = self.expert_attn(torch.cat([emb, router_bits.unsqueeze(1).expand(-1, E_use, -1, -1)], dim=-1)).squeeze(-1)
+        attn_e = torch.softmax(score, dim=1)                 # [B,E,T]
+        pooled = (attn_e.unsqueeze(-1) * emb).sum(dim=1)     # [B,T,ed]
+        e_max_all = eb_use.amax(dim=1)
+        e_min_all = eb_use.amin(dim=1)
+        e_absdiff_all = eb_diff.abs().mean(dim=1)
+        expert_ctx_base = torch.cat([pooled, e_max_all, e_min_all, e_absdiff_all], dim=-1)  # [B,T,ed+24]
+        rel_decay = float(self.cfg["reliability_decay"])
         # default observed summary: neutral zeros / previous bits unknown
         last_obs = torch.zeros(B, 12, device=dev, dtype=dtype)
         outs = []
@@ -401,11 +512,21 @@ class SelfExtension(nn.Module):
         gate_val = self.self_gate
         for t in range(T):
             feat = torch.cat([static_feat[:, t, :], last_obs], dim=-1)
+            rel_use = rel[:, :E_use, :]
+            rel_mean = rel_use.mean(dim=-1)                  # [B,E]
+            rel_soft = torch.softmax(rel_mean, dim=1)
+            rel_bits = (rel_soft.unsqueeze(-1) * eb_use[:, :, t, :]).sum(dim=1)  # [B,8]
+            rel_max = rel_mean.amax(dim=1, keepdim=True)
+            rel_wmax = rel_soft.amax(dim=1, keepdim=True)
+            ctx = torch.cat([expert_ctx_base[:, t, :], rel_bits, rel_max, rel_wmax], dim=-1)
             # self-model predicts from the current state before update
-            h_next, pred_h, meta = self.core.step(feat, h)
+            h_next, pred_h, meta = self.core.step(feat, h, extra_x=self.v2_core(ctx))
             mem_read, attn = self.memory.read(h, mem)
-            mod = self.mod_head(torch.cat([h, mem_read, feat[:, -8:]], dim=-1))
+            mem2_read, attn2 = self.memory2.read(h, mem2)
+            h_mod = h + self.v2_h(ctx)
+            mod = self.mod_head(torch.cat([h_mod, mem_read, feat[:, -8:]], dim=-1))
             mod = mod + self.plasticity.modulation(feat, fast)
+            mod = mod + self.v2_direct(ctx) + self.v2_mem_mod(mem2_read)
             out_t = router_bits[:, t, :] + gate_val * mod
             outs.append(out_t)
             # online observation update (causal: only affects t+1 onward)
@@ -423,7 +544,17 @@ class SelfExtension(nn.Module):
                     fast = self.plasticity.update_fast(fast, feat.detach(), err)
                     err_score = mean_bce.squeeze(-1)
                     mem = self.memory.write(h.detach(), mem, err_score)
+                    bce_e = F.binary_cross_entropy_with_logits(eb_use[:, :, t, :].detach(), y_t.unsqueeze(1).expand(-1, E_use, -1), reduction="none")
+                    ll_e = -bce_e / math.log(2.0)
+                    centered = ll_e - ll_e.mean(dim=1, keepdim=True)
+                    rel_update = rel[:, :E_use, :] * rel_decay + (1.0 - rel_decay) * centered
+                    if E_use < self.max_experts:
+                        rel = torch.cat([rel_update, rel[:, E_use:, :]], dim=1)
+                    else:
+                        rel = rel_update
                     new_last = torch.cat([mean_err, mean_bce, acc, conf, y_t], dim=-1)
+                # learned episodic memory write (differentiable projection path)
+                mem2 = self.memory2.write(h, mem2, err_score.detach())
                 last_obs = new_last
                 # self-supervised loss on state transition (detached target)
                 self_state_losses.append(F.mse_loss(pred_h, h_next.detach()))
@@ -435,14 +566,18 @@ class SelfExtension(nn.Module):
                     fast = self.plasticity.update_fast(fast, feat.detach(), torch.zeros(B, 8, device=dev, dtype=dtype))
                 # neutral observation vector
                 last_obs = torch.zeros(B, 12, device=dev, dtype=dtype)
+                mem2 = self.memory2.write(h, mem2, torch.zeros(B, device=dev, dtype=dtype))
             h = h_next
             mem = mem.detach() if not self.training else mem
+            mem2 = mem2.detach() if not self.training else mem2
             h = h.detach() if (detach_every and (t + 1) % detach_every == 0) else h
+            if detach_every and (t + 1) % detach_every == 0:
+                mem2 = mem2.detach()
             fast = fast.detach()
             mem_reads.append(mem_read)
         out = torch.stack(outs, dim=1)
         info: Dict[str, Any] = {
-            "state": {"h": h, "memory": mem, "fast": fast},
+            "state": {"h": h, "memory": mem, "memory2": mem2, "rel": rel, "fast": fast},
             "self_model_loss": (torch.stack(self_state_losses).mean() if self_state_losses else torch.zeros((), device=dev, dtype=dtype)),
             "meta_loss": (torch.stack(meta_losses).mean() if meta_losses else torch.zeros((), device=dev, dtype=dtype)),
             "gate": float(self.self_gate.detach().item()),
@@ -457,6 +592,8 @@ class SelfExtension(nn.Module):
             "persistent_state": {
                 "h": self.persistent_h.detach().cpu().clone(),
                 "memory": self.persistent_memory.detach().cpu().clone(),
+                "memory2": self.persistent_memory2.detach().cpu().clone(),
+                "rel": self.persistent_rel.detach().cpu().clone(),
                 "fast": self.persistent_fast.detach().cpu().clone(),
             },
         }

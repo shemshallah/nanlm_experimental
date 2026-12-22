@@ -242,6 +242,43 @@ def test_hardness_curriculum_and_expert_decorrelation_helpers():
     assert torch.isfinite(loss) and "ortho" in parts
 
 
+
+
+def test_legacy_payload_compat_new_branch_zero_init():
+    from binarylm.sscf_self_v6 import SelfExtension
+    torch.manual_seed(31)
+    ext = _make_ext().eval()
+    with torch.no_grad():
+        ext.self_gate.fill_(0.5)
+    router, experts, y = _inputs(T=5)
+    out1, _ = ext.forward_bits(router, experts, y, use_persistent=False)
+    # emulate a legacy v6 payload lacking the v6.1 branch keys
+    sd = ext.state_dict()
+    new_prefixes = ("expert_encoder.", "expert_pos", "expert_attn.", "v2_core.",
+                    "v2_h.", "v2_direct.", "memory2.", "v2_mem_mod.", "persistent_memory2", "persistent_rel")
+    legacy_sd = {k: v for k, v in sd.items() if not k.startswith(new_prefixes)}
+    legacy_cfg = {k: v for k, v in ext.cfg.items()
+                  if k not in ("expert_embed_dim", "max_experts", "memory2_slots", "reliability_decay")}
+    payload = {"config": legacy_cfg, "state_dict": legacy_sd}
+    ext2 = SelfExtension.from_payload(payload).eval()
+    out2, _ = ext2.forward_bits(router, experts, y, use_persistent=False)
+    assert torch.allclose(out1, out2, atol=1e-6), "legacy payload must preserve outputs"
+
+
+def test_new_expert_and_memory_paths_receive_gradient():
+    torch.manual_seed(41)
+    ext = _make_ext().train()
+    with torch.no_grad():
+        ext.self_gate.fill_(0.5)
+    router, experts, y = _inputs(T=4)
+    out, info = ext.forward_bits(router, experts, y, use_persistent=False)
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(out, y)
+    loss.backward()
+    assert ext.v2_direct.weight.grad is not None and float(ext.v2_direct.weight.grad.abs().sum()) > 0
+    assert ext.v2_mem_mod.weight.grad is not None and float(ext.v2_mem_mod.weight.grad.abs().sum()) > 0
+    assert "memory2" in info["state"]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in tests:

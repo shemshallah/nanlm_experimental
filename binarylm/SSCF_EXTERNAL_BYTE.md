@@ -41,6 +41,12 @@ verified `0.939135283` checkpoint (`sscf_unified_external_byte_mix146.pt`):
   in checkpoint);
 - bounded online fast-weight plasticity (`BoundedFastPlasticity`, autonomous
   update from observed bits with norm clipping);
+- **v6.1 richer generalization paths**: per-expert identity encoder with
+  learned attention pooling (not just mean/std/range summaries), online causal
+  per-expert reliability credit assignment, learned differentiable associative
+  memory (`AssociativeMemoryV2`, separate from the legacy episodic slots), and
+  zero-init-compatible residual projections so older v6 payloads still load and
+  reproduce outputs exactly;
 - domain-agnostic causal suffix count memory (`CausalCountMemory`) usable as a
   general-LM feeder/extra expert bit stream without any Wiki corpus index;
 - hardness-weighted curriculum and expert-decorrelation auxiliary losses in

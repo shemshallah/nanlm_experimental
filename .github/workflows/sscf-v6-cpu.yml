@@ -30,6 +30,6 @@ jobs:
           python -m pip install numpy pytest
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - name: Compile unified and v6 modules
-        run: python -m py_compile binarylm/sscf_unified.py binarylm/sscf_external_unified.py binarylm/sscf_self_v6.py scripts/train_sscf_self_v6.py scripts/build_bit_feature_cache.py
+        run: python -m py_compile binarylm/sscf_unified.py binarylm/sscf_external_unified.py binarylm/sscf_self_v6.py scripts/train_sscf_self_v6.py scripts/build_bit_feature_cache.py scripts/bench_self_v6_cpu.py
       - name: Run v6 and unified external tests
         run: python -m pytest -q binarylm/tests/test_sscf_self_v6.py binarylm/tests/test_sscf_external_unified.py
