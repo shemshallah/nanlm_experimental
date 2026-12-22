@@ -9,7 +9,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def load_shards(dirs, wiki_only=False, static_proxy="original", noise_std=2.0):
+def load_shards(dirs, wiki_only=False, static_proxy="original", noise_std=2.0,
+                min_bpb=-1.0, max_bpb=99.0):
     rbs, ebs, ybs = [], [], []
     for d in dirs:
         for p in sorted(glob.glob(str(Path(d) / "*.npz"))):
@@ -24,6 +25,11 @@ def load_shards(dirs, wiki_only=False, static_proxy="original", noise_std=2.0):
             if r.ndim == 2: r = r[None]
             if e.ndim == 3: e = e[None]
             if y.ndim == 2: y = y[None]
+            rr = r.astype(np.float32); yy = y.astype(np.float32)
+            pp = 1.0 / (1.0 + np.exp(-np.clip(rr, -30, 30)))
+            s_bpb = float(-np.mean(yy * np.log2(np.maximum(pp, 1e-12)) + (1 - yy) * np.log2(np.maximum(1 - pp, 1e-12))) * 8.0)
+            if s_bpb < min_bpb or s_bpb > max_bpb:
+                continue
             rbs.append(r.astype(np.float32)); ebs.append(e.astype(np.float32)); ybs.append(y.astype(np.float32))
     # [N, T, 8] and [N, E, T, 8]
     rb = np.concatenate(rbs, 0); eb = np.concatenate(ebs, 0); yb = np.concatenate(ybs, 0)
@@ -124,12 +130,15 @@ def main():
     ap.add_argument("--mask-expert0", action="store_true")
     ap.add_argument("--static-proxy", choices=("original", "canonical", "noisy", "mix"), default="original")
     ap.add_argument("--noise-std", type=float, default=2.0)
+    ap.add_argument("--min-bpb", type=float, default=-1.0)
+    ap.add_argument("--max-bpb", type=float, default=99.0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--seed", type=int, default=17)
     a = ap.parse_args()
     t0 = time.monotonic(); torch.manual_seed(a.seed); np.random.seed(a.seed)
     rb, eb, yb, bitpos, meta = load_shards(a.shard_dirs, wiki_only=a.wiki_only,
-                                           static_proxy=a.static_proxy, noise_std=a.noise_std)
+                                           static_proxy=a.static_proxy, noise_std=a.noise_std,
+                                           min_bpb=a.min_bpb, max_bpb=a.max_bpb)
     E = meta[2]
     if a.mask_expert0:
         eb[:, 0] = 0.0
