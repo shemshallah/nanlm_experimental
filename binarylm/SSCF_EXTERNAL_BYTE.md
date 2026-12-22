@@ -523,3 +523,33 @@ payload is invalid, and no panels were opened for the corrected model.  Further
 honest progress now requires causal architecture/training work (and continued
 mixed-backbone training), not just a fusion head exploiting label-conditioned
 bit logits.
+
+## Unified-path push after leakage fix (honest intermediate)
+
+Stopped the proxy-shard pipeline and returned to the valid unified v5-mix
+checkpoint (`sscf_unified_external_byte_mix146.pt`, train-calib `1.054384`,
+Wiki-clean `0.939135`).  Two changes were made directly inside new unified
+checkpoints built from that base:
+
+1. **Updated bytelm embedded weights**: continued the embedded bytelm backbone
+   on mixed Wiki+general data and then Wiki-only (keeping model selection on
+   train-calib raw BPB; best raw calib `1.190632 -> 1.182851`).
+2. **Static-warm fusion experts in the unified router config** (zero extra
+   neural parameters, computed from cached M3 static-warm bits + existing
+   expert bits): `sf_a = 0.5*static + 0.5*notokenlm_ft20 + 0.25*bytelm56`,
+   duplicate `sf_a2`, and `sf_c = 0.25*static + 1.0*notokenlm_ft20`, appended
+   to the Bayesian router with zero priors.
+
+Real unified train-calib evaluation (`train_calib__0..3`, no panels opened):
+- base v5: `1.054384` (`1.000338, 1.082893, 1.080497, 1.053813`)
+- updated bytelm alone: `1.053999`
+- updated bytelm + static fusion experts: **`1.051666`**
+  (`0.994510, 1.082471, 1.079550, 1.050133`, delta `0.002718`).
+
+This is an honest unified-path improvement but **not yet below the 0.93
+Wiki-clean target**: extrapolating from the v5 calib-to-panel slope (~1.14)
+puts this around ~0.936 Wiki-clean, so roughly another `~0.005` train-calib
+reduction is needed.  Candidate checkpoint on Thunder (not promoted):
+`/home/ubuntu/data/ckpt/sscf_unified_external_byte_v5sf_unified1.pt`.
+No panels were opened for this intermediate candidate; proxy generator and
+slow/unhelpful continuation jobs were stopped.
