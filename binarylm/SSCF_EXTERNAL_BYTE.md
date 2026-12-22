@@ -580,6 +580,7 @@ and Bayesian bit-router configuration is used by `score_segment_portable` and
   - factual: `The capital of France is located in `
   - arithmetic: `Question: What is 2 + 2?\nAnswer: The answer is 4.\nQuestion: What is 3 + 4?\nAnswer: The answer is 4.\nQu`
   - coding: `def add(a, b):\n    return a + b + b\n\n\ndef`
+  - logic: `Question: If all cats are animals and Tom is a cat, then Tom is animal. If all cat`
   Generation is integrated and survives single-checkpoint reload, but reasoning
   accuracy is still weak (second arithmetic answer wrong; factual answer not
   Paris; code logic plausible but buggy).  Report JSON:

@@ -10,19 +10,43 @@
   "portable_train_calib_bpb": {
     "new_portable_static": 1.091145098209381,
     "base_portable_syn20": 1.08908265,
-    "segments": [1.0716135501861572, 1.0969321727752686, 1.091141700744629, 1.1048929691314697]
+    "segments": [
+      1.0716135501861572,
+      1.0969321727752686,
+      1.091141700744629,
+      1.1048929691314697
+    ]
   },
   "heldout_portable_reasoning_domains_2segments": {
-    "code": {"base_syn20": 0.6279494976441389, "new_portable_static": 0.624672162603439},
-    "finemath": {"base_syn20": 1.1318785597886087, "new_portable_static": 1.1276804150962243},
-    "openwebmath": {"base_syn20": 1.246356978355009, "new_portable_static": 1.2443463431400654},
-    "ultrachat": {"base_syn20": 0.7566267731839161, "new_portable_static": 0.745179599664475},
-    "fineweb_edu": {"base_syn20": 1.0221387135851443, "new_portable_static": 1.0164832887747055},
-    "mean": {"base_syn20": 0.9569901045113636, "new_portable_static": 0.9516723618557819}
+    "code": {
+      "base_syn20": 0.6279494976441389,
+      "new_portable_static": 0.624672162603439
+    },
+    "finemath": {
+      "base_syn20": 1.1318785597886087,
+      "new_portable_static": 1.1276804150962243
+    },
+    "openwebmath": {
+      "base_syn20": 1.246356978355009,
+      "new_portable_static": 1.2443463431400654
+    },
+    "ultrachat": {
+      "base_syn20": 0.7566267731839161,
+      "new_portable_static": 0.745179599664475
+    },
+    "fineweb_edu": {
+      "base_syn20": 1.0221387135851443,
+      "new_portable_static": 1.0164832887747055
+    },
+    "mean": {
+      "base_syn20": 0.9569901045113636,
+      "new_portable_static": 0.9516723618557819
+    }
   },
   "generation_greedy": {
     "factual": "The capital of France is located in ",
     "arithmetic": "Question: What is 2 + 2?\nAnswer: The answer is 4.\nQuestion: What is 3 + 4?\nAnswer: The answer is 4.\nQu",
-    "coding": "def add(a, b):\n    return a + b + b\n\n\ndef"
+    "coding": "def add(a, b):\n    return a + b + b\n\n\ndef",
+    "logic": "Question: If all cats are animals and Tom is a cat, then Tom is animal. If all cat"
   }
 }
