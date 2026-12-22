@@ -167,6 +167,31 @@ def test_self_wrapper_exact_zero_init_and_score_m2_path():
     assert abs(float(self_auxiliary_loss(info, 0.5)) - 0.15) < 1e-6
 
 
+
+
+def test_unified_system_apply_self_extension_zero_init_hook():
+    from binarylm.sscf_external_unified import SSCFUnifiedExternalByteSystem
+    from binarylm.sscf_self_v6 import SSCFUnifiedExternalByteSelfSystem
+    ext = _make_ext().eval()
+    fake = _FakeV5System()
+    wrap = SSCFUnifiedExternalByteSelfSystem(fake, ext, device="cpu")
+    # emulate the unified parent hook contract on a light dummy self
+    class Dummy:
+        pass
+    d = Dummy(); d.self_extension = ext; d.device = "cpu"; d.carry_self_state = False; d._self_extension_state = None
+    seg = np.zeros(8, dtype=np.uint8)
+    y = (np.arange(64) % 2 == 0).astype(np.float32)
+    res0 = fake.score_segment(seg, None, y, None)
+    pred, info = SSCFUnifiedExternalByteSystem.apply_self_extension(d, res0["bit_logits"], res0["extras"], y, len(seg))
+    assert info["self_enabled"] and info["gate"] == 0.0
+    assert np.array_equal(pred, res0["bit_logits"])
+    # unified checkpoint payload round-trip
+    ck = {"format": "sscf-unified-external-byte-v1", "config": {}, "weights": {}, "meta": {}}
+    ck2 = attach_self_extension(ck, ext)
+    assert ck2["config"]["self_extension"]["version"] == 6
+    assert "self_extension" in ck2["weights"]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in tests:

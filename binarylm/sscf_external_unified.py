@@ -670,7 +670,8 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
     FORMAT = "sscf-unified-external-byte-v1"
 
     def __init__(self, checkpoint, base_checkpoint=None, device="auto", verbose=False,
-                 cache_dir=None, load_external=False, external_weights_dir=None):
+                 cache_dir=None, load_external=False, external_weights_dir=None,
+                 carry_self_state=False):
         checkpoint_file = None if isinstance(checkpoint, dict) else Path(checkpoint)
         raw = checkpoint if checkpoint_file is None else torch.load(
             checkpoint_file, map_location="cpu", weights_only=False)
@@ -704,6 +705,15 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         self._external_models = self._backbones
         self._embedded_external_weights = raw.get("weights", {}).get("external_state_dicts", {}) or {}
         self._bytelm_repo_root = None
+        self.carry_self_state = bool(carry_self_state)
+        self._self_extension_state = None
+        self.self_extension = None
+        se_payload = raw.get("weights", {}).get("self_extension")
+        if se_payload:
+            from binarylm.sscf_self_v6 import SelfExtension
+            ext = SelfExtension.from_payload(se_payload)
+            ext.to(self.device).eval()
+            self.self_extension = ext
         if load_external:
             self.load_external_models()
         if verbose:
@@ -732,8 +742,50 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 total += int(bspec.get("params", views[0].get("params", 0) if views else 0))
         return int(total)
 
+    def self_extension_param_count(self):
+        return int(sum(p.numel() for p in self.self_extension.parameters())) if getattr(self, "self_extension", None) is not None else 0
+
     def param_count(self):
-        return int(self.canonical_param_count() + self.external_param_count())
+        return int(self.canonical_param_count() + self.external_param_count() + self.self_extension_param_count())
+
+    def set_self_extension(self, ext):
+        """Attach a SelfExtension (v6) to this unified system in memory."""
+        if ext is None:
+            self.self_extension = None
+            self._self_extension_state = None
+            return self
+        ext.to(self.device).eval()
+        self.self_extension = ext
+        self._self_extension_state = None
+        return self
+
+    def reset_self_state(self):
+        self._self_extension_state = None
+        return self
+
+    @torch.no_grad()
+    def apply_self_extension(self, pred, extras, y, T_bytes):
+        """Zero-init-safe v6 self-extension hook used by the unified bit-first path."""
+        ext = getattr(self, "self_extension", None)
+        if ext is None:
+            return pred, {"self_enabled": False}
+        from binarylm.sscf_self_v6 import pack_expert_bits_for_self
+        rb, eb, yb = pack_expert_bits_for_self(extras, y, pred, int(T_bytes))
+        rt = torch.from_numpy(rb).to(self.device)
+        et = torch.from_numpy(eb).to(self.device)
+        yt = torch.from_numpy(yb).to(self.device)
+        st = self._self_extension_state if getattr(self, "carry_self_state", False) else None
+        out, info = ext.forward_bits(rt, et, yt, state=st,
+                                     use_persistent=not bool(getattr(self, "carry_self_state", False)))
+        if getattr(self, "carry_self_state", False):
+            self._self_extension_state = info["state"]
+        pred_out = out[0].detach().cpu().numpy().reshape(-1).astype(np.float32)
+        return pred_out, {
+            "self_enabled": True,
+            "gate": info["gate"],
+            "self_model_loss": float(info["self_model_loss"].detach().cpu()),
+            "meta_loss": float(info["meta_loss"].detach().cpu()),
+        }
 
     # -------- canonical byte logits --------
     @torch.no_grad()
@@ -1015,9 +1067,13 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             online_bits = online_mix_adapt(Xf, y, zbase, mask, self.m3_warm_w, lr=self.online_lr)
         pred = head.route(st, fusion_bits, fusion_default, ext_bits, y,
                           base_bits=zbase, online_bits=online_bits)
-        return pred, {"static_warm": st, "fusion": fusion_default,
-                      "fusion_experts": fusion_bits, "external_bits": ext_bits,
-                      "canonical_bits": canb}
+        extras = {"static_warm": st, "fusion": fusion_default,
+                  "fusion_experts": fusion_bits, "external_bits": ext_bits,
+                  "canonical_bits": canb}
+        if getattr(self, "self_extension", None) is not None:
+            pred, self_info = self.apply_self_extension(pred, extras, y, T)
+            extras["self_v6"] = self_info
+        return pred, extras
 
     def score_segment(self, segment_bytes, X, y, zbase, rawn=None, ex=None, rss=None,
                       canonical_logits=None, external_logits=None):
@@ -1061,7 +1117,8 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
 
 def make_unified_external_checkpoint(source_unified_checkpoint, out_path,
                                      external_config=None, metrics=None, meta=None,
-                                     base_checkpoint=None, embedded_external_state_dicts=None):
+                                     base_checkpoint=None, embedded_external_state_dicts=None,
+                                     self_extension_payload=None):
     """Pack canonical sscf-unified-v1 plus selected external-byte hybrid config.
 
     When ``base_checkpoint`` is given, its state dict is embedded in the
@@ -1097,6 +1154,13 @@ def make_unified_external_checkpoint(source_unified_checkpoint, out_path,
             str(bid): {k: (v.detach().cpu().clone() if torch.is_tensor(v) else v)
                        for k, v in sd.items()}
             for bid, sd in embedded_external_state_dicts.items()}
+    se_params = 0
+    if self_extension_payload is not None:
+        weights["self_extension"] = self_extension_payload
+        cfg["self_extension"] = json.loads(json.dumps(self_extension_payload.get("config", {})))
+        sd = self_extension_payload.get("state_dict") or {}
+        se_params = int(sum(v.numel() for k, v in sd.items()
+                            if torch.is_tensor(v) and not str(k).startswith("persistent_")))
     canonical_params = 50_673_080
     external_params = 0
     for _bid, bspec, views in _external_plan(ext_cfg):
@@ -1118,8 +1182,9 @@ def make_unified_external_checkpoint(source_unified_checkpoint, out_path,
             "parameter_accounting": {
                 "canonical_unified": canonical_params,
                 "external_byte_backbones": external_params,
-                "combined": canonical_params + external_params,
-                "embedded_in_checkpoint": bool(embedded),
+                "self_extension_v6": int(se_params),
+                "combined": canonical_params + external_params + int(se_params),
+                "embedded_in_checkpoint": bool(embedded or self_extension_payload is not None),
                 "note": note,
             },
             "metrics": metrics or {},

@@ -28,7 +28,10 @@ relaxation.  No groklm dataset, kernel, branch or checkpoint was modified.
 ## v6 self-extension (zero-initialized, built; GPU retrain pending quota refresh)
 
 `binarylm/sscf_self_v6.py` adds an optional v6 "functional self" extension
-around the v5 bit-first system, designed as a zero-initialized extension of the
+natively inside the single unified engine `SSCFUnifiedExternalByteSystem`
+(`sscf_external_unified.py`); there is one scoring/loading/checkpoint path and
+one format `sscf-unified-external-byte-v1` with optional
+`weights.self_extension`.  It is a zero-initialized extension of the
 verified `0.939135283` checkpoint (`sscf_unified_external_byte_mix146.pt`):
 
 - causal persistent self-state (`SelfStateCore`, GRU-style workspace);
@@ -43,9 +46,12 @@ verified `0.939135283` checkpoint (`sscf_unified_external_byte_mix146.pt`):
   Unit tests: `binarylm/tests/test_sscf_self_v6.py` (9 passing). Live kernel
   `shem42/nanlm-sscf-self-v6-zeroinit-verify` confirmed on `train_calib__0`:
   v5 BPB `1.000334501`, v6 zero-init BPB `1.000334501`, max bit diff `0.0`.
+  Unified-parent verification (`shem42/nanlm-sscf-v6-unified-verify`) confirmed
+  the extension loads and applies inside `SSCFUnifiedExternalByteSystem` with
+  v5 `1.000334501`, v6 zero-init `1.000334501`, max bit diff `0.0`
+  (base params `570,822,276` + extension `54,230` for the test config).
   Retraining from the `.939135` checkpoint with mixed Wiki replay + general
-  corpus is queued for the Dec 26 GPU quota refresh (quota 21,015 / 21,600 s
-  used at verification time).
+  corpus is queued for the Dec 26 GPU quota refresh.
 
 ## Result summary
 

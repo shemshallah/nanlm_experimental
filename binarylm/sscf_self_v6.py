@@ -516,18 +516,24 @@ class SSCFUnifiedExternalByteSelfSystem:
 
 def load_self_v6_system(checkpoint_path: str, base_checkpoint=None, device: str = "cuda",
                         carry_state: bool = False, cache_dir=None,
-                        external_weights_dir=None, **kwargs) -> SSCFUnifiedExternalByteSelfSystem:
-    """Load a v5 or v6 unified checkpoint; enable the embedded self extension if present."""
+                        external_weights_dir=None, ext: Optional[SelfExtension] = None,
+                        config: Optional[Dict[str, Any]] = None, **kwargs):
+    """Load a v5 or v6 unified checkpoint through the single unified system class.
+
+    If the checkpoint embeds ``weights.self_extension``, the unified
+    ``SSCFUnifiedExternalByteSystem`` loads and applies it natively.  For a v5
+    checkpoint, an in-memory zero-init extension can be attached with ``ext``
+    or ``config``.
+    """
     from binarylm.sscf_external_unified import SSCFUnifiedExternalByteSystem
-    raw = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    payload = None
-    if isinstance(raw, dict):
-        payload = (raw.get("weights") or {}).get("self_extension")
     system = SSCFUnifiedExternalByteSystem(
         checkpoint_path, base_checkpoint=base_checkpoint, device=device,
-        verbose=kwargs.pop("verbose", False), cache_dir=cache_dir, load_external=kwargs.pop("load_external", True),
-        external_weights_dir=external_weights_dir)
-    ext = SelfExtension.from_payload(payload) if payload else None
-    if ext is not None:
-        ext.to(device)
-    return SSCFUnifiedExternalByteSelfSystem(system, ext, device=device, carry_state=carry_state)
+        verbose=kwargs.pop("verbose", False), cache_dir=cache_dir,
+        load_external=kwargs.pop("load_external", True),
+        external_weights_dir=external_weights_dir,
+        carry_self_state=carry_state)
+    if ext is not None or config is not None:
+        if system.self_extension is None or ext is not None:
+            ext_obj = ext if ext is not None else SelfExtension(config or {})
+            system.set_self_extension(ext_obj)
+    return system
