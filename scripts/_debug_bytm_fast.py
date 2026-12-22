@@ -33,5 +33,6 @@ for speed in [False,True]:
   torch.cuda.synchronize(); step(); torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats()
   t=time.monotonic(); lv=step(); torch.cuda.synchronize(); dt=time.monotonic()-t
   print('SPEED',label,'sec',round(dt,3),'loss',round(lv,4),'memGB',round(torch.cuda.max_memory_allocated()/1e9,2),flush=True)
-  del opt; torch.cuda.empty_cache()
+  torch.cuda.empty_cache()
+ del opt
  break
