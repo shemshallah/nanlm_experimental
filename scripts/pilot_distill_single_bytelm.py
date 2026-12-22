@@ -79,7 +79,7 @@ def main():
         x = torch.from_numpy(np.stack(segs).astype(np.int64)).to(a.device)
         tprob = torch.sigmoid(torch.from_numpy(np.stack(teachers)).to(a.device))
         with torch.amp.autocast("cuda", dtype=torch.float16):
-            logits = student._byte_logits(x)[0]
+            logits = student._byte_logits(x)
             # conditional bits for predictions of bytes 1..window
             bits_batch = []
             for bi in range(a.batch):
