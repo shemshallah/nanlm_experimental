@@ -1075,6 +1075,53 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             extras["self_v6"] = self_info
         return pred, extras
 
+    def compute_portable_bits_and_pred(self, segment_bytes, y, canonical_logits=None,
+                                       external_logits=None, static_warm_proxy="syn20"):
+        """M3-free portable v5/v6 inference path.
+
+        Replaces the cached M3 ``static_warm`` expert with a reproducible fusion
+        proxy (``syn20`` by default) in both the 15-expert set and the Bayesian
+        tier router.  This matches the deployment-aligned bit-shard training
+        representation and works on arbitrary byte chunks.
+        """
+        seg = np.asarray(segment_bytes, dtype=np.uint8).reshape(-1)
+        T = len(seg)
+        y = np.ascontiguousarray(np.asarray(y, dtype=np.float32))
+        if len(y) != T * 8:
+            raise ValueError(f"expected {T * 8} bit labels for segment, got {len(y)}")
+        if canonical_logits is None:
+            canonical_logits = self.canonical_byte_logits_from_segment(seg)
+        if external_logits is None:
+            external_logits = self.external_logits_for_segment(seg)
+        head = getattr(self, "bit_first_head", None)
+        if head is None or head.cfg is not self.external_config:
+            head = BitFirstSymbioticHead(self.external_config)
+        canb, ext_bits = head.feeder_bits(seg, canonical_logits, external_logits)
+        fusion_bits, fusion_default = head.fuse(canb, ext_bits)
+        if static_warm_proxy in fusion_bits:
+            sw = fusion_bits[static_warm_proxy]
+        elif "syn20" in fusion_bits:
+            sw = fusion_bits["syn20"]
+        else:
+            sw = fusion_default
+        pred = head.route(sw, fusion_bits, fusion_default, ext_bits, y,
+                          base_bits=None, online_bits=None)
+        extras = {"static_warm": sw, "fusion": fusion_default,
+                  "fusion_experts": fusion_bits, "external_bits": ext_bits,
+                  "canonical_bits": canb, "portable_static_warm_proxy": static_warm_proxy}
+        if getattr(self, "self_extension", None) is not None:
+            pred, self_info = self.apply_self_extension(pred, extras, y, T)
+            extras["self_v6"] = self_info
+        return pred, extras
+
+    def score_segment_portable(self, segment_bytes, y, canonical_logits=None,
+                               external_logits=None, static_warm_proxy="syn20"):
+        pred, extras = self.compute_portable_bits_and_pred(
+            segment_bytes, y, canonical_logits=canonical_logits,
+            external_logits=external_logits, static_warm_proxy=static_warm_proxy)
+        return {"bit_logits": pred, "bpb": bpb(pred, np.asarray(y, dtype=np.float32)),
+                "extras": extras}
+
     def score_segment(self, segment_bytes, X, y, zbase, rawn=None, ex=None, rss=None,
                       canonical_logits=None, external_logits=None):
         pred, extras = self.compute_bits_and_pred(
