@@ -302,15 +302,17 @@ def test_within_byte_future_bits_are_strictly_causal():
         ext.self_gate.fill_(0.5)
     router, experts, y = _inputs(T=4, B=2, E=4)
     out1, _ = ext.forward_bits(router, experts, y, use_persistent=False)
-    # Perturb only future bit positions at the last byte. Earlier bytes and
-    # output bits <= b of the last byte must be unchanged for every b.
-    for b in range(7):
-        r2 = router.clone(); e2 = experts.clone()
-        r2[:, -1, b + 1:] += 4.0
-        e2[:, :, -1, b + 1:] += 4.0
-        out2, _ = ext.forward_bits(r2, e2, y, use_persistent=False)
-        assert torch.allclose(out1[:, :-1], out2[:, :-1], atol=1e-6), f"earlier bytes changed at b={b}"
-        assert torch.allclose(out1[:, -1, :b + 1], out2[:, -1, :b + 1], atol=1e-6), f"output bit {b} leaked future bits"
+    # Perturb only future bit positions of one byte at a time: output bits
+    # 0..b of that same byte must be unchanged for every byte t and bit b.
+    for t in range(router.shape[1]):
+        for b in range(7):
+            r2 = router.clone(); e2 = experts.clone()
+            r2[:, t, b + 1:] += 4.0
+            e2[:, :, t, b + 1:] += 4.0
+            out2, _ = ext.forward_bits(r2, e2, y, use_persistent=False)
+            if t > 0:
+                assert torch.allclose(out1[:, :t], out2[:, :t], atol=1e-6), f"earlier bytes changed at t={t}, b={b}"
+            assert torch.allclose(out1[:, t, :b + 1], out2[:, t, :b + 1], atol=1e-6), f"output bit {b} leaked future bits at t={t}"
     # All 8 outputs of the last byte must also be invariant to its observed y.
     y2 = y.clone(); y2[:, -1, :] = 1.0 - y2[:, -1, :]
     out3, _ = ext.forward_bits(router, experts, y2, use_persistent=False)
