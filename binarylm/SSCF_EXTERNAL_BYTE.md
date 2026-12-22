@@ -498,3 +498,17 @@ Required fix: make every bit output `out[t,b]` depend only on expert/router
 bits `0..b` of the current byte (or process bits sequentially), add a
 future-bit invariance regression test, retrain the extension, and re-evaluate
 train-calib before opening panels again.
+
+### Causal fix applied
+
+`SelfExtension.forward_bits` was rewritten to enforce strict per-bit prefix
+causality: for output bit `b` of each byte, all router/expert-derived features
+(static summaries, expert encoder/attention context, reliability-weighted bits,
+context projections, plasticity modulation and diagonal residual head outputs)
+are built from inputs masked to bit positions `0..b`; state updates using
+`y_bits` and the full byte context happen only after all 8 bits of the byte are
+predicted.  Added `test_within_byte_future_bits_are_strictly_causal` covering
+every byte and every bit prefix plus same-byte label invariance; the v6 test
+suite now passes 17/17 and zero-init parity remains exact.  Old v6 extension
+payloads trained under the leaking implementation are invalid and must be
+retrained with the fixed forward.
