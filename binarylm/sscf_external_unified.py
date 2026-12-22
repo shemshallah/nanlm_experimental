@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -53,7 +54,7 @@ import torch.nn.functional as F
 
 try:
     from binarylm.sscf_retrieval_unified import probs_to_bit_logits
-    from binarylm.sscf_unified import SSCFUnifiedSystem, bayes_tier_router, bpb
+    from binarylm.sscf_unified import SSCFUnifiedSystem, HashContextStream50M_v3, bayes_tier_router, bpb
 except ImportError:  # pragma: no cover
     from sscf_retrieval_unified import probs_to_bit_logits
     from sscf_unified import SSCFUnifiedSystem, bayes_tier_router, bpb
@@ -744,6 +745,16 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             ext = SelfExtension.from_payload(se_payload)
             ext.to(self.device).eval()
             self.self_extension = ext
+        self.portable_static = None
+        self.portable_static_config = dict((raw.get("config") or {}).get("portable_static") or {})
+        ps_sd = raw.get("weights", {}).get("portable_static_state_dict")
+        if ps_sd is not None:
+            ps_model = HashContextStream50M_v3(chunk=int(self.portable_static_config.get("chunk", 64)))
+            ps_model.load_state_dict(_normalize_state_dict_keys(ps_sd), strict=True)
+            ps_model.to(self.device).eval()
+            for p in ps_model.parameters():
+                p.requires_grad_(False)
+            self.portable_static = ps_model
         if load_external:
             self.load_external_models()
         if verbose:
@@ -775,8 +786,12 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
     def self_extension_param_count(self):
         return int(sum(p.numel() for p in self.self_extension.parameters())) if getattr(self, "self_extension", None) is not None else 0
 
+    def portable_static_param_count(self):
+        return int(sum(p.numel() for p in self.portable_static.parameters())) if getattr(self, "portable_static", None) is not None else 0
+
     def param_count(self):
-        return int(self.canonical_param_count() + self.external_param_count() + self.self_extension_param_count())
+        return int(self.canonical_param_count() + self.external_param_count() +
+                   self.self_extension_param_count() + self.portable_static_param_count())
 
     def set_self_extension(self, ext):
         """Attach a SelfExtension (v6) to this unified system in memory."""
@@ -1105,6 +1120,25 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             extras["self_v6"] = self_info
         return pred, extras
 
+    @torch.no_grad()
+    def portable_static_bits_for_segment(self, segment_bytes, bit_temperature=None):
+        """Conditional bit logits from the embedded portable static expert, or None."""
+        if getattr(self, "portable_static", None) is None:
+            return None
+        seg = np.asarray(segment_bytes, dtype=np.uint8).reshape(-1)
+        T = len(seg)
+        if T <= 1:
+            return np.zeros(T * 8, dtype=np.float32)
+        x = torch.from_numpy(seg.astype(np.int64))[None].to(self.device)
+        if self.device.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                logits, _, _ = self.portable_static.forward_hidden(x[:, :-1])
+        else:
+            logits, _, _ = self.portable_static.forward_hidden(x[:, :-1])
+        temp = float(self.portable_static_config.get("bit_temperature", 1.0) if bit_temperature is None else bit_temperature)
+        probs = torch.softmax(temp * logits[0].float(), dim=-1).cpu()
+        return np.asarray(probs_to_bit_logits(probs, seg), dtype=np.float32).reshape(-1)
+
     def compute_portable_bits_and_pred(self, segment_bytes, y, canonical_logits=None,
                                        external_logits=None, static_warm_proxy="syn20"):
         """M3-free portable v5/v6 inference path.
@@ -1128,17 +1162,25 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             head = BitFirstSymbioticHead(self.external_config)
         canb, ext_bits = head.feeder_bits(seg, canonical_logits, external_logits)
         fusion_bits, fusion_default = head.fuse(canb, ext_bits)
-        if static_warm_proxy in fusion_bits:
+        ps_bits = self.portable_static_bits_for_segment(seg)
+        if ps_bits is not None:
+            sw = ps_bits
+            sw_source = "portable_static_backbone"
+        elif static_warm_proxy in fusion_bits:
             sw = fusion_bits[static_warm_proxy]
+            sw_source = "fusion_proxy:" + static_warm_proxy
         elif "syn20" in fusion_bits:
             sw = fusion_bits["syn20"]
+            sw_source = "fusion_proxy:syn20"
         else:
             sw = fusion_default
+            sw_source = "fusion_default"
         pred = head.route(sw, fusion_bits, fusion_default, ext_bits, y,
                           base_bits=None, online_bits=None)
         extras = {"static_warm": sw, "fusion": fusion_default,
                   "fusion_experts": fusion_bits, "external_bits": ext_bits,
-                  "canonical_bits": canb, "portable_static_warm_proxy": static_warm_proxy}
+                  "canonical_bits": canb, "portable_static_warm_proxy": static_warm_proxy,
+                  "portable_static_source": sw_source}
         if getattr(self, "self_extension", None) is not None:
             pred, self_info = self.apply_self_extension(pred, extras, y, T)
             extras["self_v6"] = self_info
@@ -1151,6 +1193,165 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             external_logits=external_logits, static_warm_proxy=static_warm_proxy)
         return {"bit_logits": pred, "bpb": bpb(pred, np.asarray(y, dtype=np.float32)),
                 "extras": extras}
+
+    @torch.no_grad()
+    def _portable_base_next_probs(self, seq_bytes):
+        """Next-byte probability distributions from all portable base experts."""
+        seq = np.asarray(seq_bytes, dtype=np.uint8).reshape(-1)
+        T = len(seq)
+        if T < 1:
+            raise ValueError("generation prompt must be non-empty")
+        dev = self.device
+        # Canonical base + wiki adapters: logits[t] predicts byte t+1.
+        x = torch.from_numpy(seq.astype(np.int64))[None].to(dev)
+        if dev.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                bl, hf, _ = self.base.forward_hidden(x)
+                lg = (bl[0].float() + self.wiki_shared(hf.float())[0] + self.wiki_delta(hf.float())[0])
+        else:
+            bl, hf, _ = self.base.forward_hidden(x)
+            lg = (bl[0].float() + self.wiki_shared(hf.float())[0] + self.wiki_delta(hf.float())[0])
+        temp_can = float(self.external_config.get("canonical", {}).get("bit_temperature", 1.0))
+        probs = {"canonical": torch.softmax(temp_can * lg[-1], dim=-1).cpu().numpy().astype(np.float64)}
+        # External views: append a placeholder byte so the final logit row is the next-byte distribution.
+        seq_plus = np.concatenate([seq, np.zeros(1, dtype=np.uint8)])
+        view_temps = {e["id"]: float(e.get("bit_temperature", 1.0)) for e in external_view_specs(self.external_config)}
+        ext_raw = self.external_logits_for_segment(seq_plus)
+        for vid, arr in ext_raw.items():
+            logits = torch.from_numpy(np.asarray(arr[-1], dtype=np.float32))
+            probs[vid] = torch.softmax(view_temps.get(vid, 1.0) * logits, dim=-1).numpy().astype(np.float64)
+        if getattr(self, "portable_static", None) is not None:
+            if dev.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    lg_ps, _, _ = self.portable_static.forward_hidden(x)
+            else:
+                lg_ps, _, _ = self.portable_static.forward_hidden(x)
+            temp_ps = float(self.portable_static_config.get("bit_temperature", 1.0))
+            probs["__portable_static__"] = torch.softmax(temp_ps * lg_ps[0].float()[-1], dim=-1).cpu().numpy().astype(np.float64)
+        return probs
+
+    @staticmethod
+    def _cond_bit_logit(probs_arr, prefix, bit):
+        width = 1 << (8 - bit)
+        lo = int(prefix) * width
+        mid = lo + (width >> 1)
+        hi = lo + width
+        p = np.asarray(probs_arr, dtype=np.float64)
+        m0 = float(p[lo:mid].sum()); m1 = float(p[mid:hi].sum())
+        p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9)
+        p1 = min(1.0 - 1e-7, max(1e-7, p1))
+        return float(np.clip(math.log(p1 / (1.0 - p1)), -12.0, 12.0))
+
+    @staticmethod
+    def _norm_logweights(lw):
+        lw = np.asarray(lw, dtype=np.float64)
+        lw = lw - lw.max()
+        lw = lw - math.log2(float(np.exp2(lw).sum()))
+        return lw
+
+    @torch.no_grad()
+    def generate_portable(self, prompt, max_new_bytes=32, temperature=0.8, greedy=False,
+                          seed=0, static_warm_proxy="syn20"):
+        """Causal byte generation through the portable unified bit-fusion/router path.
+
+        Uses all embedded backbones plus the embedded portable static expert (when
+        present) or the configured fusion surrogate, with the same fusion,
+        static-fusion and Bayesian bit-router configuration as scoring.
+        """
+        if isinstance(prompt, str):
+            seq = bytearray(prompt.encode("utf-8"))
+        else:
+            seq = bytearray(bytes(prompt))
+        if len(seq) == 0:
+            raise ValueError("generation prompt must be non-empty")
+        rng = np.random.default_rng(seed)
+        cfg = self.external_config
+        router = cfg["router"]
+        route_names = list(router["experts"])
+        E = len(route_names)
+        priors = router.get("priors")
+        lw = np.zeros(E, dtype=np.float64) if priors is None else np.asarray(priors, dtype=np.float64).copy()
+        lw = self._norm_logweights(lw)
+        alpha = float(router["alpha"]); gamma = float(router["gamma"])
+        fusion_specs = _fusion_experts_from_config(cfg)
+        static_fusion_specs = cfg.get("static_fusion_experts") or []
+        for _ in range(int(max_new_bytes)):
+            base_probs = self._portable_base_next_probs(np.frombuffer(bytes(seq), dtype=np.uint8))
+            p_can = base_probs["canonical"]
+            p_views = {k: v for k, v in base_probs.items() if k not in ("canonical", "__portable_static__")}
+            p_ps = base_probs.get("__portable_static__")
+            prefix = 0
+            for b in range(8):
+                canb = self._cond_bit_logit(p_can, prefix, b)
+                ext_bits = {vid: self._cond_bit_logit(p, prefix, b) for vid, p in p_views.items()}
+                fusion_bits = {}
+                for fe in fusion_specs:
+                    fb = float(fe.get("canonical_weight", 0.0)) * canb
+                    for vid, w in (fe.get("external_weights") or {}).items():
+                        if vid not in ext_bits:
+                            raise ValueError(f"fusion expert {fe.get('name')} refers to missing view {vid}")
+                        fb += float(w) * ext_bits[vid]
+                    fusion_bits[str(fe.get("name", "wb"))] = fb
+                fusion_default = fusion_bits.get("wb", next(iter(fusion_bits.values()), canb))
+                if p_ps is not None:
+                    sw = self._cond_bit_logit(p_ps, prefix, b)
+                elif static_warm_proxy in fusion_bits:
+                    sw = fusion_bits[static_warm_proxy]
+                elif "syn20" in fusion_bits:
+                    sw = fusion_bits["syn20"]
+                else:
+                    sw = fusion_default
+                static_fusion_bits = {}
+                for sfe in static_fusion_specs:
+                    fb = float(sfe.get("static_weight", 0.0)) * sw
+                    for tname, w in (sfe.get("terms") or {}).items():
+                        if tname in ext_bits:
+                            fb += float(w) * ext_bits[tname]
+                        elif tname in fusion_bits:
+                            fb += float(w) * fusion_bits[tname]
+                        else:
+                            raise ValueError(f"static fusion expert {sfe['name']} refers to missing expert {tname}")
+                    static_fusion_bits[str(sfe["name"])] = fb
+                zvals = []
+                for name in route_names:
+                    if name in ("static_warm", "st"):
+                        zvals.append(sw)
+                    elif name in static_fusion_bits:
+                        zvals.append(static_fusion_bits[name])
+                    elif name in ("fusion", "wb"):
+                        zvals.append(fusion_bits.get("fusion", fusion_bits.get("wb", fusion_default)))
+                    elif name in fusion_bits:
+                        zvals.append(fusion_bits[name])
+                    elif name in ext_bits:
+                        zvals.append(ext_bits[name])
+                    elif name == "base":
+                        zvals.append(canb)
+                    elif name in ("by", "byb") and "bytelm" in ext_bits:
+                        zvals.append(ext_bits["bytelm"])
+                    else:
+                        raise ValueError(f"generation router expert unsupported: {name}")
+                zvals = np.asarray(zvals, dtype=np.float64)
+                pe = 1.0 / (1.0 + np.exp(-np.clip(zvals, -30.0, 30.0)))
+                w = np.exp2(lw)
+                pmix = float(np.dot(w, pe))
+                pmix = min(1.0 - 1e-9, max(1e-9, pmix))
+                bit_logit = math.log(pmix / (1.0 - pmix))
+                if greedy or temperature <= 0:
+                    bit = 1 if bit_logit > 0 else 0
+                else:
+                    p1 = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, bit_logit / float(temperature)))))
+                    bit = 1 if rng.random() < p1 else 0
+                lw = lw + alpha * np.log2(np.maximum(np.where(bit > 0, pe, 1.0 - pe), 1e-12))
+                lw = self._norm_logweights(lw)
+                if gamma < 1.0:
+                    lw = self._norm_logweights(lw * gamma)
+                prefix = (prefix << 1) | bit
+            seq.append(int(prefix))
+        return bytes(seq)
+
+    def generate(self, prompt, **kwargs):
+        """Portable generation entry point (single self-contained checkpoint)."""
+        return self.generate_portable(prompt, **kwargs)
 
     def score_segment(self, segment_bytes, X, y, zbase, rawn=None, ex=None, rss=None,
                       canonical_logits=None, external_logits=None):
