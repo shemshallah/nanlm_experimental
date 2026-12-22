@@ -305,8 +305,8 @@ class TrunkLayer(nn.Module):
         self.ffn = StackedFFN(cfg)
 
 
-def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
-    """chunk-parallel RWKV-7 with document resets (port of the training kernel in plain XLA form). All (B,T,H,N) fp32, doc (B,T) long."""
+def _wkv7_chunked_serial(r, lw, k, v, kk, a, L, doc):
+    """Serial chunk-parallel RWKV-7 reference implementation (kept for fallback/parity)."""
     B, T, H, N = r.shape
     nC = T // L
     assert nC * L == T
@@ -358,6 +358,71 @@ def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
     Ra = Ra * cm
     Y = torch.einsum("...lk,...vk->...lv", Ra, Sstart) + Ystat
     return Y.permute(0, 2, 3, 1, 4).reshape(B, T, H, N), S                           # S: state after the last token
+
+
+def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
+    """Chunk-parallel RWKV-7 with document resets using an O(log nC) affine prefix scan.
+
+    Mathematically equivalent to the serial chunk recurrence but avoids the
+    Python loop over all chunks, replacing it with batched matrix compositions
+    for much lower CUDA kernel-launch overhead on GPU training/inference.
+    """
+    B, T, H, N = r.shape
+    nC = T // L
+    assert nC * L == T
+    dev = r.device
+    if nC <= 1 or os.environ.get("NOTOKEN_SERIAL_WKV", "0") == "1":
+        return _wkv7_chunked_serial(r, lw, k, v, kk, a, L, doc)
+
+    def rs(x):
+        return x.reshape(B, nC, L, H, N).permute(0, 3, 1, 2, 4)
+
+    r, lw, k, v, kk, a = map(rs, (r, lw, k, v, kk, a))
+    u, b = kk, kk * a
+    lg = torch.cumsum(lw, dim=3)
+    lgp = lg - lw
+    lgL = lg[:, :, :, -1:, :]
+    Up, Rp, Kp, Bp = u * torch.exp(lgp), r * torch.exp(lg), k * torch.exp(-lg), b * torch.exp(-lg)
+    Khat, Bhat = k * torch.exp(lgL - lg), b * torch.exp(lgL - lg)
+    mm = lambda A, Bm: A @ Bm.transpose(-1, -2)
+    strict = torch.tril(torch.ones(L, L, device=dev), -1)
+    incl = torch.tril(torch.ones(L, L, device=dev))
+    dch = doc.reshape(B, nC, L)
+    dc = dch[:, None]
+    same = (dc[..., :, None] == dc[..., None, :]).float()
+    strict, incl = strict * same, incl * same
+    d_in = torch.cat([torch.full((B, 1), -1, dtype=dch.dtype, device=dev), dch[:, :-1, -1]], 1)
+    d_out = dch[:, :, -1]
+    cm = (dc == d_in[:, None, :, None]).float()[..., None]
+    om = (dc == d_out[:, None, :, None]).float()[..., None]
+    keep = (d_in == d_out).float()[:, None, :, None, None]
+    Kc, Bc, Kr, Br = mm(Up, Kp) * strict, mm(Up, Bp) * strict, mm(Rp, Kp) * incl, mm(Rp, Bp) * incl
+    I = torch.eye(L, device=dev)
+    Minv, Pw = I - Bc, Bc
+    for _ in range(int(math.log2(L)) - 1):
+        Pw = Pw @ Pw
+        Minv = Minv @ (I + Pw)
+    Mu = Minv @ Up
+    Cstat = Minv @ (Kc @ v)
+    Ra = Rp - Br @ Mu
+    Ystat = Kr @ v - Br @ Cstat
+    expL = torch.exp(lgL[:, :, :, 0, :])
+    Ach = expL[..., :, None] * torch.eye(N, device=dev) - torch.einsum("...ln,...lm->...nm", Mu, Bhat)
+    vs, Cs = v * om, Cstat * om
+    Sst = torch.einsum("...lv,...lk->...vk", vs, Khat) - torch.einsum("...lv,...lk->...vk", Cs, Bhat)
+    Ach = Ach * keep
+    # Inclusive affine prefix scan over chunks: state after chunk c = S0 @ P_c + Q_c.
+    P, Q = Ach, Sst
+    d = 1
+    while d < nC:
+        P_old, Q_old = P, Q
+        P = torch.cat([P_old[:, :, :d], P_old[:, :, :-d] @ P_old[:, :, d:]], dim=2)
+        Q = torch.cat([Q_old[:, :, :d], Q_old[:, :, :-d] @ P_old[:, :, d:] + Q_old[:, :, d:]], dim=2)
+        d *= 2
+    Sstart = torch.cat([torch.zeros_like(Q[:, :, :1]), Q[:, :, :-1]], dim=2)
+    Ra = Ra * cm
+    Y = torch.einsum("...lk,...vk->...lv", Ra, Sstart) + Ystat
+    return Y.permute(0, 2, 3, 1, 4).reshape(B, T, H, N), Q[:, :, -1]
 
 
 def wkv7_step(S, r, lw, k, v, kk, a):
@@ -697,6 +762,121 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
         st["last_doc"] = doc_id
         return rms_norm(xx, self.nf)[0, 0]
 
+    def _trunk_batch(self, pv, pdoc, valid):
+        """Batched trunk over padded patch vectors (B, n, d), pdoc/valid (B, n)."""
+        cfg = self.config
+        B, n, d = pv.shape
+        dev = pv.device
+        xx = pv
+        pd = pdoc
+        doc_start = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev),
+                               pd[:, 1:] != pd[:, :-1]], 1)
+        vf = torch.zeros_like(xx)
+        pat = cfg.pattern
+        for b in range(cfg.n_block):
+            for j, kind in enumerate(pat):
+                Lr = self.trunk[f"l{j}"]
+                s = self._lscale(b, j)
+                h = rms_norm(xx, Lr.n1[b]) * s
+                if kind == "A":
+                    y, k, v = trunk_attention(Lr.mix, b, h, pd, valid, cfg)
+                else:
+                    xprev = torch.where(doc_start[..., None], torch.zeros_like(h),
+                                        F.pad(h, (0, 0, 1, 0))[:, :-1])
+
+                    def wkv(r, lw, k, v, kk, a):
+                        y, S = wkv7_chunked(r, lw, k, v, kk, a, cfg.chunk, pd)
+                        return y
+
+                    y, vf = rwkv_tmix(Lr.mix, b, h, vf, (b == 0 and j == 0), xprev, wkv, cfg)
+                xx = xx + y
+                h2 = rms_norm(xx, Lr.n2[b]) * s
+                f = Lr.ffn
+                xx = xx + (F.silu(h2 @ f.w1[b]) * (h2 @ f.w3[b])) @ f.w2[b]
+        return rms_norm(xx, self.nf)
+
+    def _forward_many(self, x_np, cache=None, last_only=False):
+        """Vectorized batch forward for same-length byte rows (no incremental cache)."""
+        cfg = self.config
+        dev = self.head.device
+        x_np = np.asarray(x_np)
+        B, T = x_np.shape
+        assert T >= 1 and cache is None and not last_only
+        xb = torch.as_tensor(x_np, dtype=torch.long, device=dev)
+        docs = doc_ids(xb)
+        theta = float(cfg.theta)
+        with torch.no_grad():
+            ent_b = self.patcher(xb, docs)
+        # Per-row layout + embedding + pooled patch vectors
+        h_list = []
+        rows = []
+        for bi in range(B):
+            x = xb[bi]
+            doc = docs[bi:bi + 1]
+            lay = self._layout(x, ent_b[bi], theta)
+            h, p1, bk = self._embed(np.asarray(x_np[bi]), x, doc[0])
+            h_list.append(h)
+            rows.append((bi, x, doc, lay, p1, bk))
+        # Encoder can run as a batch (LocalBlock supports B)
+        h_batch = torch.cat(h_list, 0)
+        for L in self.enc:
+            h_batch = L(h_batch, docs, xb)
+        h_batch = rms_norm(h_batch, self.enc_nf)
+        max_n = 0
+        pvs = []
+        for bi, x, doc, lay, p1, bk in rows:
+            n = lay["n_closed"]
+            pdc = doc[0][lay["starts"]] if n > 0 else torch.zeros(0, dtype=torch.long, device=dev)
+            pv = self.pool(h_batch[bi:bi + 1], lay["starts"], lay["lens"]) if n > 0 else torch.zeros((0, cfg.d_loc), device=dev)
+            pvs.append((pv, pdc, n))
+            max_n = max(max_n, n)
+        if max_n > 0:
+            Ch = cfg.chunk
+            max_pad = ((max_n + Ch - 1) // Ch) * Ch
+            pv_batch, pd_batch, valid_batch, pads = [], [], [], []
+            for bi, (pv, pdc, n) in enumerate(pvs):
+                pad_i = max_pad - n
+                if pad_i:
+                    pv_i = F.pad(pv, (0, 0, pad_i, 0))
+                    pd_i = torch.cat([torch.full((pad_i,), -5 - bi, dtype=pdc.dtype, device=dev), pdc])
+                    val_i = torch.cat([torch.zeros(pad_i, dtype=torch.bool, device=dev),
+                                       torch.ones(n, dtype=torch.bool, device=dev)])
+                else:
+                    pv_i, pd_i = pv, pdc
+                    val_i = torch.ones(n, dtype=torch.bool, device=dev)
+                pv_batch.append(pv_i); pd_batch.append(pd_i); valid_batch.append(val_i); pads.append(pad_i)
+            g_batch = self._trunk_batch(torch.stack(pv_batch, 0), torch.stack(pd_batch, 0), torch.stack(valid_batch, 0))
+        else:
+            g_batch = torch.zeros((B, 0, cfg.d), device=dev)
+        logits_rows = []
+        for bi, x, doc, lay, p1, bk in rows:
+            pv, pdc, n = pvs[bi]
+            if n == 0:
+                gl = torch.zeros(0, cfg.d, device=dev)
+            else:
+                g = g_batch[bi, (g_batch.shape[1] - n):]
+                gl = rms_norm(g @ self.down, self.down_nf)
+            gext = torch.cat([self.bos[None], gl], 0)
+            pdoc_ext = (torch.cat([torch.full((1,), -1, device=dev, dtype=torch.long), pdc])
+                        if n > 0 else torch.full((1,), -1, device=dev, dtype=torch.long))
+            didx = lay["didx"]
+            didx = torch.where(pdoc_ext[didx] == doc[0], didx, torch.zeros_like(didx))
+            u = h_batch[bi] + gext[didx]
+            sl = slice(0, T)
+            u2 = u[sl][None]
+            dsl = doc[:, sl]
+            xs = x[sl][None]
+            for L in self.dec:
+                u2 = L(u2, dsl, xs)
+            lg = rms_norm(u2, self.dec_nf) @ (self.head - self.head.mean(1, keepdim=True))
+            lg = lg[0].float()
+            if cfg.rosa:
+                pp, bb = p1[sl], bk[sl]
+                oh = (pp[:, None] - 1) == torch.arange(256, device=dev)[None, :]
+                lg = lg + oh.float() * self.rosa.boost[bb][:, None]
+            logits_rows.append(lg)
+        return torch.stack(logits_rows, 0)
+
     # ------------------------------------------------------------------------- forward over one byte sequence
     def _forward_one(self, x_np, cache=None, last_only=False):
         cfg = self.config
@@ -706,7 +886,10 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
         x = torch.as_tensor(np.asarray(x_np), dtype=torch.long, device=dev)
         doc = doc_ids(x[None])
         theta = float(cfg.theta)
-        ent_logits = self.patcher(x[None], doc)
+        # Patch boundaries are discrete (non-differentiable); patcher weights
+        # do not receive gradients, so avoid retaining an autograd graph.
+        with torch.no_grad():
+            ent_logits = self.patcher(x[None], doc)
         lay = self._layout(x, ent_logits, theta)
         h, p1, bk = self._embed(np.asarray(x_np), x, doc[0])
         for L in self.enc:
@@ -757,7 +940,12 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
     def forward(self, input_ids=None, labels=None, **kwargs):
         """input_ids (B,T) byte ids (0..255; 0 = end of document). returns logits (B,T,256): logits[:,j] predict byte j+1."""
         ids = input_ids.detach().cpu().numpy()
-        logits = torch.stack([self._forward_one(row) for row in ids])
+        if ids.ndim == 1:
+            ids = ids[None]
+        if ids.shape[0] > 1:
+            logits = self._forward_many(ids)
+        else:
+            logits = torch.stack([self._forward_one(row) for row in ids])
         loss = None
         if labels is not None:
             loss = F.cross_entropy(logits[:, :-1].reshape(-1, 256), labels[:, 1:].reshape(-1).to(logits.device))
