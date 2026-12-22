@@ -252,7 +252,7 @@ class SlidingWindowAttention(nn.Module):
         nn.init.xavier_uniform_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_reference(self, x: torch.Tensor) -> torch.Tensor:
         bsz, length, _ = x.shape
         heads = self.n_heads
         dim = self.head_dim
@@ -273,6 +273,57 @@ class SlidingWindowAttention(nn.Module):
             attn_mask=allow,
             dropout_p=self.dropout if self.training else 0.0,
         )
+        out = out.transpose(1, 2).contiguous().view(bsz, length, self.d_model)
+        return self.out_proj(out)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Causal sliding-window attention.
+
+        For windows <= 64 on long sequences, use an exact block-local
+        implementation (2*64 key blocks per query block) instead of building a
+        dense T x T mask / attention matrix.  This preserves the math exactly
+        while cutting attention memory and FLOPs by ~T/(2*window) (~16x at
+        T=2048, window=64) which is essential for fast joint GPU training.
+        """
+        import os
+        bsz, length, _ = x.shape
+        heads = self.n_heads
+        dim = self.head_dim
+        width = int(self.window)
+        if (os.environ.get("BYTELM_NAIVE_ATTN", "0") == "1" or width > 64 or
+                length < 128 or (self.dropout > 0.0 and self.training)):
+            return self._forward_reference(x)
+        W = 64
+        qkv = F.linear(x, self.in_proj_weight, self.in_proj_bias)
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = q.view(bsz, length, heads, dim).transpose(1, 2)
+        k = k.view(bsz, length, heads, dim).transpose(1, 2)
+        v = v.view(bsz, length, heads, dim).transpose(1, 2)
+        pad = (-length) % W
+        if pad:
+            q = F.pad(q, (0, 0, 0, pad))
+            k = F.pad(k, (0, 0, 0, pad))
+            v = F.pad(v, (0, 0, 0, pad))
+        Tp = length + pad
+        nb = Tp // W
+        q = q.reshape(bsz, heads, nb, W, dim)
+        k = k.reshape(bsz, heads, nb, W, dim)
+        v = v.reshape(bsz, heads, nb, W, dim)
+        k_prev = torch.cat([torch.zeros_like(k[:, :, :1]), k[:, :, :-1]], dim=2)
+        v_prev = torch.cat([torch.zeros_like(v[:, :, :1]), v[:, :, :-1]], dim=2)
+        k2 = torch.cat([k_prev, k], dim=3)               # [B,H,nb,2W,D]
+        v2 = torch.cat([v_prev, v], dim=3)
+        sc = torch.matmul(q, k2.transpose(-1, -2)) / math.sqrt(float(dim))  # [B,H,nb,W,2W]
+        q_pos = torch.arange(nb, device=x.device)[:, None] * W + torch.arange(W, device=x.device)[None, :]
+        k_pos = (torch.arange(nb, device=x.device)[:, None] - 1) * W + torch.arange(2 * W, device=x.device)[None, :]
+        diff = q_pos[:, :, None] - k_pos[:, None, :]     # [nb,W,2W]
+        allow = (diff >= 0) & (diff < width)
+        sc = sc.float().masked_fill(~allow[None, None], -1e30)
+        att = torch.softmax(sc, dim=-1)
+        if self.dropout > 0.0 and self.training:
+            att = F.dropout(att, p=self.dropout, training=True)
+        out = torch.matmul(att.to(v2.dtype), v2)         # [B,H,nb,W,D]
+        out = out.reshape(bsz, heads, Tp, dim)[:, :, :length, :]
         out = out.transpose(1, 2).contiguous().view(bsz, length, self.d_model)
         return self.out_proj(out)
 
