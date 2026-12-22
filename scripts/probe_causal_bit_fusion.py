@@ -124,7 +124,11 @@ def main():
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
             tot += float(loss.detach()) * len(j); cnt += len(j)
         cm, cv = eval_calib(model, calib, a.device)
-        print("EPOCH", ep, "train_ce", round(tot / cnt, 6), "calib", round(cm, 6), [round(v, 5) for v in cv], "sec", round(time.monotonic() - t0, 1), flush=True)
+        pm = None
+        if a.portable_cache:
+            psegs = load_calib(a.portable_cache, prefs)
+            pm, _ = eval_calib(model, psegs, a.device)
+        print("EPOCH", ep, "train_ce", round(tot / cnt, 6), "calib", round(cm, 6), [round(v, 5) for v in cv], "portable", (round(pm, 6) if pm is not None else None), "sec", round(time.monotonic() - t0, 1), flush=True)
         if cm < best:
             best = cm; best_ep = ep
         # no GPU memory issue
