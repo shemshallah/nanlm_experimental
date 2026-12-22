@@ -224,7 +224,13 @@ class BoundedFastPlasticity(nn.Module):
         return new_fast * scale[:, None, None]
 
     def modulation(self, feat: torch.Tensor, fast: torch.Tensor) -> torch.Tensor:
-        return self.gain * (self.slow_proj(feat) + self.delta(feat, fast))
+        slow = self.slow_proj(feat)
+        if feat.ndim == 3:
+            # feat [B, M, F]: each row M uses the shared prior-byte fast state.
+            delta = torch.einsum("bmf,bfk->bmk", feat, fast)
+        else:
+            delta = self.delta(feat, fast)
+        return self.gain * (slow + delta)
 
 
 class CausalCountMemory:
@@ -495,7 +501,14 @@ class SelfExtension(nn.Module):
                      use_persistent: bool = True,
                      detach_every: int = 0,
                      materialize_scalars: bool = True) -> Tuple[torch.Tensor, Dict[str, Any]]:
-        """Apply the causal self-extension to bit logits.
+        """Apply the strictly causal bit-wise self-extension to bit logits.
+
+        Causality is enforced both across bytes and within each byte: for bit
+        ``b`` of byte ``t``, every router/expert-derived feature is prefix-
+        masked to bit positions ``<= b``, so conditional-bit logits for later
+        bits (which depend on observed earlier prefix bits of the target byte)
+        can never leak into earlier bit predictions.  Observed bits ``y_bits``
+        only update state after the full byte has been predicted.
 
         Parameters
         ----------
@@ -522,25 +535,35 @@ class SelfExtension(nn.Module):
         rel = state.get("rel")
         if rel is None:
             rel = torch.zeros(B, self.max_experts, 8, device=dev, dtype=dtype)
-        # Static feeder summaries are independent across bytes; compute them once
-        # outside the sequential recurrence to cut per-byte overhead.
-        e_mean_all = expert_bits.mean(dim=1)                 # [B,T,8]
-        e_std_all = expert_bits.std(dim=1, unbiased=False)   # [B,T,8]
-        e_range_all = expert_bits.amax(dim=1) - expert_bits.amin(dim=1)
-        static_feat = torch.cat([router_bits, e_mean_all, e_std_all, e_range_all], dim=-1)  # [B,T,32]
-        # v6.1 rich expert-context encoder: preserves expert identity and disagreement.
         E_use = min(int(expert_bits.shape[1]), int(self.max_experts))
         eb_use = expert_bits[:, :E_use]
-        eb_diff = eb_use - router_bits.unsqueeze(1)
-        enc_in = torch.cat([eb_use, eb_diff], dim=-1)        # [B,E,T,16]
-        emb = self.expert_encoder(enc_in) + self.expert_pos[:E_use].view(1, E_use, 1, self.ed)
-        score = self.expert_attn(torch.cat([emb, router_bits.unsqueeze(1).expand(-1, E_use, -1, -1)], dim=-1)).squeeze(-1)
-        attn_e = torch.softmax(score, dim=1)                 # [B,E,T]
-        pooled = (attn_e.unsqueeze(-1) * emb).sum(dim=1)     # [B,T,ed]
-        e_max_all = eb_use.amax(dim=1)
-        e_min_all = eb_use.amin(dim=1)
-        e_absdiff_all = eb_diff.abs().mean(dim=1)
-        expert_ctx_base = torch.cat([pooled, e_max_all, e_min_all, e_absdiff_all], dim=-1)  # [B,T,ed+24]
+        # Prefix masks: row b permits only bit dimensions 0..b.  Every static
+        # feature/context for output bit b is built from its own masked input.
+        prefix_matrix = torch.tril(torch.ones(8, 8, device=dev, dtype=dtype))
+        static_by_bit = []
+        ctx_base_by_bit = []
+        for b in range(8):
+            mask = prefix_matrix[b].view(1, 1, 8)   # [1,1,8]
+            rb_m = router_bits * mask              # [B,T,8]
+            eb_m = eb_use * mask.view(1, 1, 1, 8)  # [B,E,T,8]
+            e_mean = eb_m.mean(dim=1)
+            e_std = eb_m.std(dim=1, unbiased=False)
+            e_range = eb_m.amax(dim=1) - eb_m.amin(dim=1)
+            static_by_bit.append(torch.cat([rb_m, e_mean, e_std, e_range], dim=-1))
+            eb_diff = eb_m - rb_m.unsqueeze(1)
+            enc_in = torch.cat([eb_m, eb_diff], dim=-1)
+            emb = self.expert_encoder(enc_in) + self.expert_pos[:E_use].view(1, E_use, 1, self.ed)
+            score = self.expert_attn(torch.cat([
+                emb, rb_m.unsqueeze(1).expand(-1, E_use, -1, -1)
+            ], dim=-1)).squeeze(-1)
+            attn_e = torch.softmax(score, dim=1)
+            pooled = (attn_e.unsqueeze(-1) * emb).sum(dim=1)
+            e_max = eb_m.amax(dim=1)
+            e_min = eb_m.amin(dim=1)
+            e_absdiff = eb_diff.abs().mean(dim=1)
+            ctx_base_by_bit.append(torch.cat([pooled, e_max, e_min, e_absdiff], dim=-1))
+        static_feat = torch.stack(static_by_bit, dim=1)        # [B,8(bitpos),T,32]
+        expert_ctx_base = torch.stack(ctx_base_by_bit, dim=1)  # [B,8,T,ed+24]
         rel_decay = float(self.cfg["reliability_decay"])
         # default observed summary: neutral zeros / previous bits unknown
         last_obs = torch.zeros(B, 12, device=dev, dtype=dtype)
@@ -548,28 +571,45 @@ class SelfExtension(nn.Module):
         self_state_losses = []
         meta_losses = []
         mem_reads = []
-        # zero-init gate: fast path exact when gate is exactly 0 and mod finite
         gate_val = self.self_gate
+        diag_idx = torch.arange(8, device=dev)
+        eight = 8
         for t in range(T):
-            feat = torch.cat([static_feat[:, t, :], last_obs], dim=-1)
             rel_use = rel[:, :E_use, :]
-            rel_mean = rel_use.mean(dim=-1)                  # [B,E]
+            rel_mean = rel_use.mean(dim=-1)                  # [B,E] from prior bytes only
             rel_soft = torch.softmax(rel_mean, dim=1)
-            rel_bits = (rel_soft.unsqueeze(-1) * eb_use[:, :, t, :]).sum(dim=1)  # [B,8]
+            rel_bits_all = (rel_soft.unsqueeze(-1) * eb_use[:, :, t, :]).sum(dim=1)  # [B,8]
+            rel_bits_by_bit = rel_bits_all.unsqueeze(1) * prefix_matrix.unsqueeze(0)  # [B,8b,8]
             rel_max = rel_mean.amax(dim=1, keepdim=True)
             rel_wmax = rel_soft.amax(dim=1, keepdim=True)
-            ctx = torch.cat([expert_ctx_base[:, t, :], rel_bits, rel_max, rel_wmax], dim=-1)
-            # self-model predicts from the current state before update
-            h_next, pred_h, meta = self.core.step(feat, h, extra_x=self.v2_core(ctx))
+            ctx_all = torch.cat([
+                expert_ctx_base[:, :, t, :],
+                rel_bits_by_bit,
+                rel_max.unsqueeze(1).expand(-1, eight, -1),
+                rel_wmax.unsqueeze(1).expand(-1, eight, -1),
+            ], dim=-1)                                   # [B,8,ctx_dim]
+            feat_all = torch.cat([
+                static_feat[:, :, t, :],
+                last_obs.unsqueeze(1).expand(-1, eight, -1),
+            ], dim=-1)                                   # [B,8,44]
+            feat_full = feat_all[:, 7, :]
+            ctx_full = ctx_all[:, 7, :]
+            # Self-model predicts from the state before this byte; h_next is used
+            # only after the full byte has been predicted (for the next byte).
+            h_next, pred_h, meta = self.core.step(feat_full, h, extra_x=self.v2_core(ctx_full))
             mem_read, attn = self.memory.read(h, mem)
             mem2_read, attn2 = self.memory2.read(h, mem2)
-            h_mod = h + self.v2_h(ctx)
-            mod = self.mod_head(torch.cat([h_mod, mem_read, feat[:, -8:]], dim=-1))
-            mod = mod + self.plasticity.modulation(feat, fast)
-            mod = mod + self.v2_direct(ctx) + self.v2_mem_mod(mem2_read)
-            out_t = router_bits[:, t, :] + gate_val * mod
+            h_mod_all = h.unsqueeze(1).expand(-1, eight, -1) + self.v2_h(ctx_all)
+            mem_read_all = mem_read.unsqueeze(1).expand(-1, eight, -1)
+            mod_all = self.mod_head(torch.cat([h_mod_all, mem_read_all, feat_all[:, :, -8:]], dim=-1))
+            mod_all = mod_all + self.plasticity.modulation(feat_all, fast)
+            mod_all = (mod_all + self.v2_direct(ctx_all) +
+                       self.v2_mem_mod(mem2_read).unsqueeze(1).expand(-1, eight, -1))
+            # Row b / output bit b of mod_all depends only on prefix bits 0..b.
+            mod_byte = mod_all[:, diag_idx, diag_idx]    # [B,8]
+            out_t = router_bits[:, t, :] + gate_val * mod_byte
             outs.append(out_t)
-            # online observation update (causal: only affects t+1 onward)
+            # online observation update (causal: affects only t+1 onward)
             if y_bits is not None:
                 y_t = y_bits[:, t, :].to(dtype=dtype)
                 with torch.no_grad():
@@ -581,10 +621,12 @@ class SelfExtension(nn.Module):
                     mean_bce = bce_bits.mean(dim=-1, keepdim=True).clamp(0.0, 8.0) / 8.0
                     acc = (1.0 - mean_err).clamp(0.0, 1.0)
                     conf = prob.mean(dim=-1, keepdim=True)
-                    fast = self.plasticity.update_fast(fast, feat.detach(), err)
+                    fast = self.plasticity.update_fast(fast, feat_full.detach(), err)
                     err_score = mean_bce.squeeze(-1)
                     mem = self.memory.write(h.detach(), mem, err_score)
-                    bce_e = F.binary_cross_entropy_with_logits(eb_use[:, :, t, :].detach(), y_t.unsqueeze(1).expand(-1, E_use, -1), reduction="none")
+                    bce_e = F.binary_cross_entropy_with_logits(
+                        eb_use[:, :, t, :].detach(), y_t.unsqueeze(1).expand(-1, E_use, -1),
+                        reduction="none")
                     ll_e = -bce_e / math.log(2.0)
                     centered = ll_e - ll_e.mean(dim=1, keepdim=True)
                     rel_update = rel[:, :E_use, :] * rel_decay + (1.0 - rel_decay) * centered
@@ -596,15 +638,13 @@ class SelfExtension(nn.Module):
                 # learned episodic memory write (differentiable projection path)
                 mem2 = self.memory2.write(h, mem2, err_score.detach())
                 last_obs = new_last
-                # self-supervised loss on state transition (detached target)
                 self_state_losses.append(F.mse_loss(pred_h, h_next.detach()))
-                # meta target: [mean_err, mean_bce, acc, conf] from observed bits
                 meta_target = torch.cat([mean_err, mean_bce, acc, conf], dim=-1).detach()
                 meta_losses.append(F.mse_loss(meta, meta_target))
             else:
                 with torch.no_grad():
-                    fast = self.plasticity.update_fast(fast, feat.detach(), torch.zeros(B, 8, device=dev, dtype=dtype))
-                # neutral observation vector
+                    fast = self.plasticity.update_fast(fast, feat_full.detach(),
+                                                       torch.zeros(B, 8, device=dev, dtype=dtype))
                 last_obs = torch.zeros(B, 12, device=dev, dtype=dtype)
                 mem2 = self.memory2.write(h, mem2, torch.zeros(B, device=dev, dtype=dtype))
             h = h_next
