@@ -279,6 +279,22 @@ def test_new_expert_and_memory_paths_receive_gradient():
     assert "memory2" in info["state"]
 
 
+def test_batched_memory_updates_are_independent():
+    torch.manual_seed(91)
+    ext = SelfExtension(dict(DEFAULT_SELF_V6_CONFIG, d_self=16, memory_slots=8)).eval()
+    with torch.no_grad():
+        ext.self_gate.fill_(0.3)
+    router, experts, y = _inputs(T=5, B=1, E=4)
+    r4 = router.expand(4, -1, -1).clone()
+    e4 = experts.expand(4, -1, -1, -1).clone()
+    y4 = y.expand(4, -1, -1).clone()
+    y4[1:3] = 1.0 - y4[1:3]
+    out1, _ = ext.forward_bits(router, experts, y, use_persistent=False)
+    out4, _ = ext.forward_bits(r4, e4, y4, use_persistent=False)
+    assert torch.allclose(out4[0:1], out1, atol=1e-5), "batch items must not leak through memory writes"
+    assert torch.allclose(out4[3:4], out1, atol=1e-5)
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in tests:

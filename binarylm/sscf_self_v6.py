@@ -140,18 +140,26 @@ class EpisodicMemory(nn.Module):
         self.values = nn.Parameter(torch.randn(num_slots, d_self) * 0.02)
 
     def initial_slots(self, device: torch.device, dtype: torch.dtype,
-                      seed_slots: Optional[torch.Tensor] = None) -> torch.Tensor:
+                      seed_slots: Optional[torch.Tensor] = None,
+                      batch: Optional[int] = None) -> torch.Tensor:
         if seed_slots is None:
-            return self.values.to(device=device, dtype=dtype).clone()
-        return seed_slots.to(device=device, dtype=dtype).clone()
+            base = self.values.to(device=device, dtype=dtype).clone()
+        else:
+            base = seed_slots.to(device=device, dtype=dtype).clone()
+        if batch is not None and int(batch) > 1 and base.ndim == 2:
+            return base.unsqueeze(0).expand(int(batch), -1, -1).clone()
+        return base
 
     def read(self, h: torch.Tensor, slots: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Read memory for batch of self-states h [B,d] from slots [K,d] (shared)."""
+        """Read memory for batch h [B,d]; slots are [K,d] shared or [B,K,d] per-example."""
         q = F.normalize(h, dim=-1)
         k = F.normalize(self.keys.to(dtype=h.dtype), dim=-1)
         logits = (q @ k.t()) / max(self.read_temperature, 1e-6)
-        attn = torch.softmax(logits, dim=-1)
-        read = attn @ slots.to(dtype=h.dtype)
+        attn = torch.softmax(logits, dim=-1)                 # [B,K]
+        if slots.ndim == 2:
+            read = attn @ slots.to(dtype=h.dtype)
+        else:
+            read = torch.einsum("bk,bkd->bd", attn, slots.to(dtype=h.dtype))
         return read, attn
 
     def write(self, h: torch.Tensor, slots: torch.Tensor, error_score: torch.Tensor) -> torch.Tensor:
@@ -163,9 +171,14 @@ class EpisodicMemory(nn.Module):
         # strength rises with surprise/error; memory stores self-state snapshots
         strength = (0.05 + 0.95 * torch.clamp(error_score, 0.0, 2.0)).unsqueeze(-1)   # [B,1]
         value = h                                                # [B,d]
-        delta = torch.einsum("bk,bd->kd", attn, value * strength)
-        norm = delta.norm()
-        delta = delta * torch.clamp(1.0 / (norm + 1e-6), max=1.0)
+        if slots.ndim == 2:
+            delta = torch.einsum("bk,bd->kd", attn, value * strength)
+            norm = delta.norm()
+            delta = delta * torch.clamp(1.0 / (norm + 1e-6), max=1.0)
+            return slots + delta
+        delta = attn.unsqueeze(-1) * (value * strength).unsqueeze(1)   # [B,K,d]
+        norm = delta.norm(dim=(1, 2), keepdim=True).clamp_min(1e-8)
+        delta = delta * torch.clamp(1.0 / norm, max=1.0)
         return slots + delta
 
 
@@ -312,10 +325,15 @@ class AssociativeMemoryV2(nn.Module):
         self.write_logit = nn.Parameter(torch.tensor(-1.0))
 
     def initial_slots(self, device: torch.device, dtype: torch.dtype,
-                      seed_slots: Optional[torch.Tensor] = None) -> torch.Tensor:
+                      seed_slots: Optional[torch.Tensor] = None,
+                      batch: Optional[int] = None) -> torch.Tensor:
         if seed_slots is None:
-            return self.values.to(device=device, dtype=dtype).clone()
-        return seed_slots.to(device=device, dtype=dtype).clone()
+            base = self.values.to(device=device, dtype=dtype).clone()
+        else:
+            base = seed_slots.to(device=device, dtype=dtype).clone()
+        if batch is not None and int(batch) > 1 and base.ndim == 2:
+            return base.unsqueeze(0).expand(int(batch), -1, -1).clone()
+        return base
 
     def _similarity(self, q: torch.Tensor) -> torch.Tensor:
         qn = F.normalize(self.q_proj(q), dim=-1)
@@ -324,15 +342,24 @@ class AssociativeMemoryV2(nn.Module):
 
     def read(self, q: torch.Tensor, slots: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         attn = torch.softmax(self._similarity(q), dim=-1)
-        return attn @ slots.to(dtype=q.dtype), attn
+        if slots.ndim == 2:
+            read = attn @ slots.to(dtype=q.dtype)
+        else:
+            read = torch.einsum("bk,bkd->bd", attn, slots.to(dtype=q.dtype))
+        return read, attn
 
     def write(self, q: torch.Tensor, slots: torch.Tensor, error_score: torch.Tensor) -> torch.Tensor:
         attn = torch.softmax(self._similarity(q), dim=-1)
         value = self.v_proj(q)
         strength = torch.sigmoid(self.write_logit) * (0.05 + 0.95 * torch.clamp(error_score, 0.0, 2.0)).unsqueeze(-1)
-        delta = torch.einsum("bk,bd->kd", attn, value * strength)
-        norm = delta.norm()
-        delta = delta * torch.clamp(1.0 / (norm + 1e-6), max=1.0)
+        if slots.ndim == 2:
+            delta = torch.einsum("bk,bd->kd", attn, value * strength)
+            norm = delta.norm()
+            delta = delta * torch.clamp(1.0 / (norm + 1e-6), max=1.0)
+            return slots + delta
+        delta = attn.unsqueeze(-1) * (value * strength).unsqueeze(1)
+        norm = delta.norm(dim=(1, 2), keepdim=True).clamp_min(1e-8)
+        delta = delta * torch.clamp(1.0 / norm, max=1.0)
         return slots + delta
 
 
@@ -409,14 +436,22 @@ class SelfExtension(nn.Module):
         self.persistent_rel.zero_()
         self.persistent_fast.zero_()
 
+    @torch.no_grad()
+    def sync_persistent_memory_from_parameters(self) -> None:
+        """Seed persistent memory slots from current learned memory values (deployment-consistent)."""
+        self.persistent_memory.copy_(self.memory.values.detach().to(self.persistent_memory.dtype))
+        self.persistent_memory2.copy_(self.memory2.values.detach().to(self.persistent_memory2.dtype))
+
     def initial_state(self, batch: int, device: torch.device, dtype: torch.dtype,
                       use_persistent: bool = True) -> Dict[str, torch.Tensor]:
         h = self.core.initial_state(batch, device, dtype,
                                     seed_state=self.persistent_h if use_persistent else None)
         mem = self.memory.initial_slots(device, dtype,
-                                        seed_slots=self.persistent_memory if use_persistent else None)
+                                        seed_slots=self.persistent_memory if use_persistent else None,
+                                        batch=batch)
         mem2 = self.memory2.initial_slots(device, dtype,
-                                          seed_slots=self.persistent_memory2 if use_persistent else None)
+                                          seed_slots=self.persistent_memory2 if use_persistent else None,
+                                          batch=batch)
         rel = (self.persistent_rel.to(device=device, dtype=dtype).unsqueeze(0).expand(batch, -1, -1).clone()
                if use_persistent else torch.zeros(batch, self.max_experts, 8, device=device, dtype=dtype))
         fast = self.plasticity.initial_fast(batch, device, dtype,
@@ -427,9 +462,15 @@ class SelfExtension(nn.Module):
     def commit_persistent(self, state: Dict[str, torch.Tensor]) -> None:
         if state["h"].shape[0] > 0:
             self.persistent_h.copy_(state["h"][0].detach().to(self.persistent_h.dtype))
-        self.persistent_memory.copy_(state["memory"].detach().to(self.persistent_memory.dtype))
+        mem = state["memory"].detach()
+        if mem.ndim == 3:
+            mem = mem[0]
+        self.persistent_memory.copy_(mem.to(self.persistent_memory.dtype))
         if "memory2" in state:
-            self.persistent_memory2.copy_(state["memory2"].detach().to(self.persistent_memory2.dtype))
+            mem2 = state["memory2"].detach()
+            if mem2.ndim == 3:
+                mem2 = mem2[0]
+            self.persistent_memory2.copy_(mem2.to(self.persistent_memory2.dtype))
         if "rel" in state:
             self.persistent_rel.copy_(state["rel"][0].detach().to(self.persistent_rel.dtype))
         if state["fast"].shape[0] > 0:
@@ -477,7 +518,7 @@ class SelfExtension(nn.Module):
         h, mem, fast = state["h"], state["memory"], state["fast"]
         mem2 = state.get("memory2")
         if mem2 is None:
-            mem2 = self.memory2.initial_slots(dev, dtype, seed_slots=None)
+            mem2 = self.memory2.initial_slots(dev, dtype, seed_slots=None, batch=B)
         rel = state.get("rel")
         if rel is None:
             rel = torch.zeros(B, self.max_experts, 8, device=dev, dtype=dtype)
