@@ -512,7 +512,7 @@ class SelfExtension(nn.Module):
             return h
         x = torch.tanh(self.scratch_in(last_obs.to(dtype=h.dtype)))
         for _ in range(self.reasoning_steps):
-            h = h + self.scratch_norm(self.scratch_gru(x, h))
+            h = self.scratch_norm(h + self.scratch_gru(x, h))
         return h
 
     def forward_bits(self, router_bits: torch.Tensor, expert_bits: torch.Tensor,
