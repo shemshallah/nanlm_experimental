@@ -553,3 +553,34 @@ reduction is needed.  Candidate checkpoint on Thunder (not promoted):
 `/home/ubuntu/data/ckpt/sscf_unified_external_byte_v5sf_unified1.pt`.
 No panels were opened for this intermediate candidate; proxy generator and
 slow/unhelpful continuation jobs were stopped.
+
+## Integrated portable reasoning-focused unified checkpoint + generation test
+
+Option 2 was implemented in one self-contained
+`sscf-unified-external-byte-v1` checkpoint:
+`/home/ubuntu/data/ckpt/sscf_unified_external_byte_portable_reasoning_v1.pt`
+(2,293,072,257 bytes, SHA256
+`bbc8666c94134d61459811ad437a79eeb078f26190bcb247706148337c42020c`).
+It embeds the canonical 50M base, original NoTokenLM/bytem external backbones,
+and a portable static expert replacing the cached M3 `static_warm` dependency:
+the reasoning/general/Wiki-tuned bytelm checkpoint (window 64, temp 1.2,
+351,286,528 params), total **922,108,804 params**.  Portable inference and
+generation no longer require cached M3 features; the same fusion, static-fusion
+and Bayesian bit-router configuration is used by `score_segment_portable` and
+`generate_portable`.
+
+- Portable train-calib: `1.091145` (vs `1.089083` for the syn20 portable
+  surrogate — small Wiki-portable cost, but a fully portable trained expert).
+- Held-out portable reasoning/general domains (2 segments each, base syn20 ->
+  new portable static): code `0.627949 -> 0.624672`, finemath
+  `1.131879 -> 1.127680`, openwebmath `1.246357 -> 1.244346`, ultrachat
+  `0.756627 -> 0.745180`, fineweb_edu `1.022139 -> 1.016483`; mean
+  `0.956990 -> 0.951672`.
+- Causal greedy generation smoke tests from the unified checkpoint:
+  - factual: `The capital of France is located in `
+  - arithmetic: `Question: What is 2 + 2?\nAnswer: The answer is 4.\nQuestion: What is 3 + 4?\nAnswer: The answer is 4.\nQu`
+  - coding: `def add(a, b):\n    return a + b + b\n\n\ndef`
+  Generation is integrated and survives single-checkpoint reload, but reasoning
+  accuracy is still weak (second arithmetic answer wrong; factual answer not
+  Paris; code logic plausible but buggy).  Report JSON:
+  `binarylm/v6_mix146_artifacts/portable_reasoning_eval.json`.
