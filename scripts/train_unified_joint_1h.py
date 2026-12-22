@@ -442,8 +442,10 @@ def main():
     a = ap.parse_args()
 
     t0 = time.monotonic()
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    # TF32 + cuDNN GRU under bf16 autocast produced NaNs on this A6000/PyTorch
+    # build; keep TF32 disabled for numerically stable canonical GRU training.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
 
