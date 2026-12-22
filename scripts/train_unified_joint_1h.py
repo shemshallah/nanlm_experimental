@@ -445,8 +445,10 @@ def main():
     ap.add_argument("--skip-eval-graph", action="store_true")
     ap.add_argument("--resume", default="", help="optional updated unified checkpoint .pt to resume from")
     ap.add_argument("--profile", action="store_true", help="print stage-level GPU profile timings")
-    ap.add_argument("--nt-train-views", default="notokenlm_ft20,notokenlm_ft24",
+    ap.add_argument("--nt-train-views", default="notokenlm_ft24",
                     help="comma-separated NoTokenLM view ids sampled for joint updates (empty = all)")
+    ap.add_argument("--empty-cache-every", type=int, default=100,
+                    help="call torch.cuda.empty_cache every N steps (0 disables)")
     a = ap.parse_args()
 
     t0 = time.monotonic()
@@ -780,6 +782,8 @@ def main():
 
         if a.save_every > 0 and (step + 1) % a.save_every == 0:
             save_ckpt(latest_path, steps_done, best_score, "latest")
+        if a.empty_cache_every > 0 and (step + 1) % a.empty_cache_every == 0:
+            torch.cuda.empty_cache()
 
     # final save
     save_ckpt(latest_path, steps_done, best_score, "latest_final")
