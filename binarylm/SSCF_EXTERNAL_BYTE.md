@@ -614,3 +614,32 @@ Results (portable, no cached M3 features):
 - greedy generation: factual `The capital of France is located i` (10 bytes),
   coding `def add(a, b):\n    return a + b + b\n\n` (12 bytes).
 Report: `binarylm/v6_mix146_artifacts/portable_reasoning_shared_eval.json`.
+
+## Requested module trials (2 -> 3 -> 4 -> 6, then 1 last)
+
+- **2 latent reasoning scratchpad**: added causal `reasoning_steps` recurrence
+  over prior-byte summary state in `SelfExtension`; bounded LayerNorm state
+  update; causal tests pass (18/18).
+- **3 learned contextual bit fusion**: retrained strictly causal
+  `SelfExtension` (prefix-masked per-bit fusion, gate, reliability, expert
+  context) on the exact portable shared-backbone feature distribution instead
+  of proxy shards.
+- **4 learned memory**: episodic + associative memory paths trained in the
+  same extension (no separate heuristic lookup module).
+- **6 data scaling**: upgraded 85 unique Wiki shards to portable-aligned
+  features and generated 32 portable-aligned reasoning/code/math/chat/general
+  shards (117 total). Wiki-only aligned training improved portable calib
+  `1.090301 -> 1.088335`; continuing on the combined 117 shards improved to
+  **`1.087606`** (delta `0.002695`, gate `0.05349`, extension 105,344 params).
+- **1 distillation last (pilot)**: single 351M bytelm student distilled from
+  the portable ensemble on Wiki shards for 60 s; raw calib remained
+  `1.182826 -> 1.1828/1.1835` (no best saved). Needs longer/real training, not
+  a 60 s pilot win.
+
+Integrated portable checkpoint:
+`/home/ubuntu/data/ckpt/sscf_unified_external_byte_portable_reasoning_shared_ext.pt`
+(1,586,141,436 bytes, SHA256
+`f79b6e6ffd1e7a3557a7b4f1865ff21851a4d0b5abe2eaa0efa7c582ddbc9347`,
+570,927,620 total params = 570.8M original + 105,344 extension; zero extra
+static-backbone params). Verified unified portable segment-0 BPB
+`1.0660751` matches cached evaluation `1.0660750`. No panels opened.
