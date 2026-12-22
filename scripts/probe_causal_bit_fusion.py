@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def load_shards(dirs, wiki_only=False):
+def load_shards(dirs, wiki_only=False, static_proxy="original", noise_std=2.0):
     rbs, ebs, ybs = [], [], []
     for d in dirs:
         for p in sorted(glob.glob(str(Path(d) / "*.npz"))):
@@ -27,6 +27,23 @@ def load_shards(dirs, wiki_only=False):
             rbs.append(r.astype(np.float32)); ebs.append(e.astype(np.float32)); ybs.append(y.astype(np.float32))
     # [N, T, 8] and [N, E, T, 8]
     rb = np.concatenate(rbs, 0); eb = np.concatenate(ebs, 0); yb = np.concatenate(ybs, 0)
+    if static_proxy != "original":
+        from binarylm.sscf_unified import bayes_tier_router
+        rng = np.random.default_rng(123)
+        N0 = eb.shape[0]
+        if static_proxy == "canonical":
+            eb[:, 0] = eb[:, 1]
+        elif static_proxy == "noisy":
+            eb[:, 0] = eb[:, 9] + float(noise_std) * rng.standard_normal(eb[:, 9].shape).astype(np.float32)
+        elif static_proxy == "mix":
+            eb[:, 0] = 0.5 * eb[:, 1] + 0.5 * eb[:, 9] + float(noise_std) * rng.standard_normal(eb[:, 9].shape).astype(np.float32)
+        route_idx = [0, 13, 2, 12, 11, 14, 10, 9, 9, 9]
+        pr = np.zeros(10, dtype=np.float32); pr[0] = 8192.0; pr -= pr.max()
+        for n in range(N0):
+            Tn = rb.shape[1]
+            zlist = [eb[n, i].reshape(-1) for i in route_idx]
+            rb[n] = bayes_tier_router(np.stack(zlist, 0), yb[n].reshape(-1), alpha=2.0,
+                                      gamma=0.95, priors=pr).reshape(Tn, 8).astype(np.float32)
     # flatten bytes/bitpos: [N*T*8]
     N, T, _ = rb.shape; E = eb.shape[1]
     rb = rb.reshape(-1)
@@ -105,11 +122,14 @@ def main():
     ap.add_argument("--linear", action="store_true")
     ap.add_argument("--wiki-only", action="store_true")
     ap.add_argument("--mask-expert0", action="store_true")
+    ap.add_argument("--static-proxy", choices=("original", "canonical", "noisy", "mix"), default="original")
+    ap.add_argument("--noise-std", type=float, default=2.0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--seed", type=int, default=17)
     a = ap.parse_args()
     t0 = time.monotonic(); torch.manual_seed(a.seed); np.random.seed(a.seed)
-    rb, eb, yb, bitpos, meta = load_shards(a.shard_dirs, wiki_only=a.wiki_only)
+    rb, eb, yb, bitpos, meta = load_shards(a.shard_dirs, wiki_only=a.wiki_only,
+                                           static_proxy=a.static_proxy, noise_std=a.noise_std)
     E = meta[2]
     if a.mask_expert0:
         eb[:, 0] = 0.0
