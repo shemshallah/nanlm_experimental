@@ -652,6 +652,8 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
         (which only saw bytes <= j) decides whether byte j+1 starts a patch, so the open/closed state of the last patch is known at generation time."""
         T = x.shape[0]
         L = self.config.patch_max_len
+        if ent_logits.dim() == 2:
+            ent_logits = ent_logits[None]
         lp = torch.log_softmax(ent_logits[0].float(), -1)
         H = -(lp.exp() * lp).sum(-1)                                                  # (T,)
         ent_ext = torch.cat([torch.full((1,), float("inf"), device=x.device), H])      # ent_ext[j] = entropy of the belief about byte j
