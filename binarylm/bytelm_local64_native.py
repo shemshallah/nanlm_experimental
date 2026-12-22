@@ -317,7 +317,7 @@ class SlidingWindowAttention(nn.Module):
         q_pos = torch.arange(nb, device=x.device)[:, None] * W + torch.arange(W, device=x.device)[None, :]
         k_pos = (torch.arange(nb, device=x.device)[:, None] - 1) * W + torch.arange(2 * W, device=x.device)[None, :]
         diff = q_pos[:, :, None] - k_pos[:, None, :]     # [nb,W,2W]
-        allow = (diff >= 0) & (diff < width)
+        allow = (diff >= 0) & (diff < width) & (k_pos[:, None, :] >= 0)
         sc = sc.float().masked_fill(~allow[None, None], -1e30)
         att = torch.softmax(sc, dim=-1)
         if self.dropout > 0.0 and self.training:
