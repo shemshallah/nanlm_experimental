@@ -547,7 +547,7 @@ def main():
         {"name": "notokenlm", "params": [p for p in nt_model.parameters() if p.requires_grad],
          "lr": a.lr_nt, "weight_decay": a.weight_decay},
         {"name": "bytelm", "params": [p for p in system._backbones["bytelm"][1].parameters() if p.requires_grad],
-         "lr": a.lr_bytm, "weight_decay": a.weight_decay},
+         "lr": a.lr_bytelm, "weight_decay": a.weight_decay},
         {"name": "self_extension", "params": [p for p in ext.parameters() if p.requires_grad],
          "lr": a.lr_ext, "weight_decay": 1e-4},
         {"name": "bit_head", "params": [p for p in head.parameters() if p.requires_grad],
