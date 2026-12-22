@@ -163,6 +163,7 @@ class ExtEvalStatefulGraph:
     def __init__(self, ext: SelfExtension, batch: int, n_experts: int,
                  chunk: int = 256, device: str = "cuda"):
         self.ext = ext
+        self._was_training = bool(ext.training)
         self.batch = int(batch)
         self.n_experts = int(n_experts)
         self.chunk = int(chunk)
@@ -171,12 +172,16 @@ class ExtEvalStatefulGraph:
         self.rb = torch.zeros(batch, chunk, 8, device=self.device, dtype=self.dtype)
         self.eb = torch.zeros(batch, n_experts, chunk, 8, device=self.device, dtype=self.dtype)
         self.yb = torch.zeros(batch, chunk, 8, device=self.device, dtype=self.dtype)
+        ext.eval()
         init = ext.initial_state(batch, self.device, self.dtype, use_persistent=True)
         self.state_in = {k: v.detach().clone() for k, v in init.items()}
         self.graph = None
         self.out = None
         self.state_out = None
-        self._capture()
+        try:
+            self._capture()
+        finally:
+            ext.train(self._was_training)
 
     def _run_eager(self):
         with torch.no_grad():
