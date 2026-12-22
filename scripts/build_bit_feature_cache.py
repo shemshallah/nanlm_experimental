@@ -148,7 +148,8 @@ def main():
         meta = json.dumps({
             "source": src, "offset": int(off), "seed": int(a.seed),
             "proxy_router": (a.router_proxy if a.layout == "deployment15" else "syn20"),
-            "layout": a.layout, "count_memory": bool(len(exp_list) > 10),
+            "layout": a.layout,
+            "count_memory": bool(a.append_count_memory if a.layout == "deployment15" else (not a.no_count_memory)),
             "chunk_index": ci,
         })
         path = out_dir / f"shard_{ci:05d}.npz"
