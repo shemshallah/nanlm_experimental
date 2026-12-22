@@ -80,6 +80,7 @@ safetensors file loads without any renaming. The frozen entropy patcher lives un
 Only closed patches ever reach the decoder, so generation re-runs the (expensive) trunk only when a new patch closes.
 """
 import math
+import os
 from typing import List, Optional
 
 import numpy as np
