@@ -25,6 +25,28 @@ remains preserved unchanged below.
 This result uses the explicitly user-approved external backbone/new-subword
 relaxation.  No groklm dataset, kernel, branch or checkpoint was modified.
 
+## v6 self-extension (zero-initialized, built; GPU retrain pending quota refresh)
+
+`binarylm/sscf_self_v6.py` adds an optional v6 "functional self" extension
+around the v5 bit-first system, designed as a zero-initialized extension of the
+verified `0.939135283` checkpoint (`sscf_unified_external_byte_mix146.pt`):
+
+- causal persistent self-state (`SelfStateCore`, GRU-style workspace);
+- self-model + meta-cognition heads predicting next self-state and
+  confidence/error summaries;
+- episodic memory bank (`EpisodicMemory`, gated causal read/write, persistent
+  in checkpoint);
+- bounded online fast-weight plasticity (`BoundedFastPlasticity`, autonomous
+  update from observed bits with norm clipping);
+- self-conditioned per-bit residual modulation gated by scalar `self_gate`
+  initialized to `0.0`. At initialization the v6 output is bit-exact v5.
+  Unit tests: `binarylm/tests/test_sscf_self_v6.py` (9 passing). Live kernel
+  `shem42/nanlm-sscf-self-v6-zeroinit-verify` confirmed on `train_calib__0`:
+  v5 BPB `1.000334501`, v6 zero-init BPB `1.000334501`, max bit diff `0.0`.
+  Retraining from the `.939135` checkpoint with mixed Wiki replay + general
+  corpus is queued for the Dec 26 GPU quota refresh (quota 21,015 / 21,600 s
+  used at verification time).
+
 ## Result summary
 
 The primary target panel is **Wiki-clean**.  The final configuration was

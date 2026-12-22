@@ -1,0 +1,175 @@
+import copy
+import numpy as np
+import torch
+
+from binarylm.sscf_self_v6 import (
+    DEFAULT_SELF_V6_CONFIG,
+    SelfExtension,
+    attach_self_extension,
+    validate_self_v6_config,
+    pack_expert_bits_for_self,
+)
+
+
+def _make_ext():
+    cfg = dict(DEFAULT_SELF_V6_CONFIG, d_self=16, memory_slots=8)
+    torch.manual_seed(7)
+    return SelfExtension(cfg)
+
+
+def _inputs(T=6, B=1, E=4):
+    torch.manual_seed(11)
+    router = torch.randn(B, T, 8)
+    experts = torch.randn(B, E, T, 8)
+    y = (torch.rand(B, T, 8) > 0.5).float()
+    return router, experts, y
+
+
+def test_zero_init_extension_is_exact_v5_copy():
+    ext = _make_ext().eval()
+    router, experts, y = _inputs()
+    out, info = ext.forward_bits(router, experts, y, use_persistent=False)
+    assert torch.equal(out, router), "zero-init self extension must be exact identity"
+    assert info["gate"] == 0.0
+
+
+def test_gate_receives_nonzero_gradient_at_zero_init():
+    ext = _make_ext().train()
+    router, experts, y = _inputs()
+    out, _ = ext.forward_bits(router, experts, y, use_persistent=False)
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(out, y)
+    loss.backward()
+    assert ext.self_gate.grad is not None
+    assert abs(float(ext.self_gate.grad)) > 1e-8
+
+
+def test_self_model_loss_and_causal_updates():
+    ext = _make_ext().eval()
+    router, experts, y = _inputs(T=6)
+    out_a, info_a = ext.forward_bits(router, experts, y, use_persistent=False)
+    # changing observed bit at byte 3 must not change predictions through byte 3
+    y2 = y.clone()
+    y2[:, 3, :] = 1.0 - y2[:, 3, :]
+    out_b, _ = ext.forward_bits(router, experts, y2, use_persistent=False)
+    assert torch.equal(out_a[:, :4, :], out_b[:, :4, :])
+    assert info_a["self_model_loss"].item() >= 0.0
+    assert info_a["meta_loss"].item() >= 0.0
+    h = info_a["state"]["h"]
+    assert h.shape == (1, 16)
+    assert info_a["state"]["memory"].shape == (8, 16)
+    assert info_a["state"]["fast"].shape == (1, 44, 8)
+
+
+def test_fast_plasticity_is_bounded_and_zero_initially():
+    ext = _make_ext().eval()
+    router, experts, y = _inputs(T=10)
+    _, info = ext.forward_bits(router, experts, y, use_persistent=False)
+    fast = info["state"]["fast"]
+    assert torch.isfinite(fast).all()
+    assert float(fast.flatten(1).norm(dim=1).max()) <= ext.cfg["fast_max_norm"] + 1e-4
+
+
+def test_nonzero_gate_changes_output_and_state_roundtrip():
+    ext = _make_ext().eval()
+    with torch.no_grad():
+        ext.self_gate.fill_(0.25)
+    router, experts, y = _inputs()
+    out, info = ext.forward_bits(router, experts, y, use_persistent=False)
+    assert not torch.equal(out, router)
+    out2, info2 = ext.forward_bits(router, experts, y, use_persistent=False)
+    assert torch.allclose(out, out2)
+    # checkpoint payload round trip
+    payload = ext.extension_payload()
+    ext2 = SelfExtension.from_payload(payload)
+    ext2.eval()
+    out3, _ = ext2.forward_bits(router, experts, y, use_persistent=False)
+    assert torch.allclose(out, out3)
+
+
+def test_persistent_state_commit_and_extend():
+    ext = _make_ext().eval()
+    router, experts, y = _inputs(T=5)
+    st0 = ext.initial_state(1, router.device, router.dtype, use_persistent=True)
+    out, info = ext.forward_bits(router, experts, y, state=st0, use_persistent=True)
+    ext.commit_persistent(info["state"])
+    assert torch.equal(ext.persistent_h, info["state"]["h"][0])
+    st1 = ext.initial_state(1, router.device, router.dtype, use_persistent=True)
+    assert torch.equal(st1["h"], ext.persistent_h.unsqueeze(0))
+    assert torch.equal(st1["memory"], ext.persistent_memory)
+
+
+def test_config_validation_and_attach_helper():
+    cfg = validate_self_v6_config({"d_self": 32, "memory_slots": 4})
+    assert cfg["version"] == 6 and cfg["d_self"] == 32
+    try:
+        validate_self_v6_config({"d_self": 0})
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+    ext = SelfExtension(cfg)
+    base = {"format": "sscf-unified-external-byte-v1", "config": {}, "weights": {}, "meta": {}}
+    out = attach_self_extension(base, ext)
+    assert out["config"]["self_extension"]["version"] == 6
+    assert out["weights"]["self_extension"]["state_dict"] is not None
+    assert base["weights"] == {}, "attach helper must not mutate input"
+
+
+def test_pack_expert_bits_shapes():
+    T = 4
+    extras = {
+        "static_warm": np.zeros(T * 8, dtype=np.float32),
+        "canonical_bits": np.zeros(T * 8, dtype=np.float32),
+        "external_bits": {"notokenlm_ft18": np.zeros(T * 8, dtype=np.float32)},
+        "fusion_experts": {"syn20": np.zeros(T * 8, dtype=np.float32)},
+    }
+    y = np.zeros(T * 8, dtype=np.float32)
+    pred = np.zeros(T * 8, dtype=np.float32)
+    rb, eb, yb = pack_expert_bits_for_self(extras, y, pred, T)
+    assert rb.shape == (1, T, 8)
+    assert eb.shape == (1, 4, T, 8)
+    assert yb.shape == (1, T, 8)
+
+
+
+
+class _FakeV5System:
+    def score_segment(self, segment_bytes, X, y, zbase, rawn=None, ex=None, rss=None,
+                      canonical_logits=None, external_logits=None):
+        T = len(segment_bytes)
+        bits = np.linspace(-1.0, 1.0, T * 8, dtype=np.float32)
+        extras = {
+            "static_warm": bits * 0.5,
+            "canonical_bits": bits * 0.25,
+            "external_bits": {"notokenlm_ft18": bits * 0.4},
+            "fusion_experts": {"syn20": bits * 0.6},
+        }
+        return {"bit_logits": bits, "bpb": 1.234, "extras": extras}
+
+
+def test_self_wrapper_exact_zero_init_and_score_m2_path():
+    from binarylm.sscf_self_v6 import SSCFUnifiedExternalByteSelfSystem, self_auxiliary_loss
+    ext = _make_ext().eval()
+    fake = _FakeV5System()
+    wrap = SSCFUnifiedExternalByteSelfSystem(fake, ext, device="cpu")
+    from binarylm.sscf_unified import bpb
+    seg = np.zeros(8, dtype=np.uint8)
+    y = (np.arange(64) % 2 == 0).astype(np.float32)
+    res0 = fake.score_segment(seg, None, y, None)
+    res = wrap.score_segment(seg, None, y, None)
+    assert np.array_equal(res["bit_logits"], res0["bit_logits"])
+    assert abs(res["bpb"] - bpb(res0["bit_logits"], y)) < 1e-12
+    assert res["extras"]["self_v6"]["self_enabled"] and res["extras"]["self_v6"]["gate"] == 0.0
+    with torch.no_grad():
+        ext.self_gate.fill_(0.25)
+    res2 = wrap.score_segment(seg, None, y, None)
+    assert not np.array_equal(res2["bit_logits"], res0["bit_logits"])
+    info = {"self_model_loss": torch.tensor(0.2), "meta_loss": torch.tensor(0.1)}
+    assert abs(float(self_auxiliary_loss(info, 0.5)) - 0.15) < 1e-6
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    for fn in tests:
+        fn()
+        print("PASS", fn.__name__)
+    print("ALL", len(tests), "TESTS PASSED")

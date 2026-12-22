@@ -1,0 +1,533 @@
+"""SSCF v6 self-extension: persistent self-state, self-model, episodic memory and bounded online plasticity.
+
+This module is a zero-initialized extension of the verified v5
+``SSCFUnifiedExternalByteSystem``.  With the default initialization
+(``self_gate == 0`` and zero fast plasticity) the v6 model reproduces the
+v5 bit-first predictions *exactly*; all new pathways are gated so that
+training from the promoted checkpoint can activate them without an
+initial Wiki regression.
+
+Design (A + C, zero-init extension):
+  * self-state core      : causal recurrent workspace ``h_t`` over byte-level
+                           summaries of the bit-first router and experts.
+  * self-model head      : predicts its own next workspace state and
+                           meta-cognitive confidence/error signals.
+  * episodic memory      : persistent gated read/write memory slots stored in
+                           the checkpoint and carried/committed across streams.
+  * bounded plasticity   : low-norm fast-weight delta updated online from
+                           observed bits (autonomous test-time adaptation).
+  * self-conditioned head: additive per-bit logit modulation multiplied by a
+                           learnable scalar gate initialized to 0.
+
+The module deliberately avoids claiming sentience; "self" here means a
+functional, checkpointed, causally-updated self-model and adaptive workspace.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+DEFAULT_SELF_V6_CONFIG: Dict[str, Any] = {
+    "version": 6,
+    "enabled": True,
+    "d_self": 128,
+    "memory_slots": 64,
+    "fast_rank": 4,
+    "fast_lr": 0.05,
+    "fast_decay": 0.995,
+    "fast_max_norm": 8.0,
+    "gate_init": 0.0,
+    "write_gate_init": 0.0,
+    "self_model_weight": 0.05,
+    "read_temperature": 0.20,
+}
+
+
+def validate_self_v6_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    out = json.loads(json.dumps(DEFAULT_SELF_V6_CONFIG))
+    if cfg:
+        out.update({k: v for k, v in cfg.items() if k in DEFAULT_SELF_V6_CONFIG})
+    out["version"] = 6
+    out["enabled"] = bool(out["enabled"])
+    out["d_self"] = int(out["d_self"])
+    out["memory_slots"] = int(out["memory_slots"])
+    out["fast_rank"] = int(out["fast_rank"])
+    if out["d_self"] <= 0 or out["memory_slots"] <= 0 or out["fast_rank"] <= 0:
+        raise ValueError("d_self, memory_slots and fast_rank must be positive")
+    if float(out["fast_lr"]) < 0 or float(out["fast_max_norm"]) <= 0:
+        raise ValueError("invalid plasticity hyperparameters")
+    if float(out["read_temperature"]) <= 0:
+        raise ValueError("read_temperature must be positive")
+    return out
+
+
+class SelfStateCore(nn.Module):
+    """Causal gated recurrent self-state with a self-model prediction head."""
+
+    def __init__(self, feat_dim: int, d_self: int):
+        super().__init__()
+        self.feat_dim = int(feat_dim)
+        self.d_self = int(d_self)
+        self.feat_proj = nn.Linear(feat_dim, d_self)
+        self.gru_cell = nn.GRUCell(d_self, d_self)
+        self.update_gate = nn.Linear(d_self, d_self)
+        self.self_model_state = nn.Sequential(
+            nn.Linear(d_self, d_self),
+            nn.Tanh(),
+            nn.Linear(d_self, d_self),
+        )
+        self.self_model_meta = nn.Sequential(
+            nn.Linear(d_self, d_self // 2 if d_self >= 2 else d_self),
+            nn.Tanh(),
+            nn.Linear(d_self // 2 if d_self >= 2 else d_self, 4),
+        )
+
+    def initial_state(self, batch: int, device: torch.device, dtype: torch.dtype,
+                      seed_state: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if seed_state is None:
+            return torch.zeros(batch, self.d_self, device=device, dtype=dtype)
+        s = seed_state.to(device=device, dtype=dtype)
+        if s.ndim == 1:
+            s = s.unsqueeze(0)
+        return s.expand(batch, -1).clone()
+
+    def step(self, feat: torch.Tensor, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Advance the causal self-state.
+
+        Returns (h_next, predicted_h_next, meta) where ``predicted_h_next`` and
+        ``meta`` are purely self-supervised predictions from the previous state.
+        """
+        pred_h = self.self_model_state(h)
+        meta = self.self_model_meta(h)
+        x = self.feat_proj(feat)
+        cand = torch.tanh(self.gru_cell(x, h))
+        gate = torch.sigmoid(self.update_gate(x + h))
+        h_next = h + gate * (cand - h)
+        return h_next, pred_h, meta
+
+
+class EpisodicMemory(nn.Module):
+    """Small persistent episodic memory bank with gated causal read/write."""
+
+    def __init__(self, num_slots: int, d_self: int, read_temperature: float = 0.2,
+                 write_gate_init: float = 0.0):
+        super().__init__()
+        self.num_slots = int(num_slots)
+        self.d_self = int(d_self)
+        self.read_temperature = float(read_temperature)
+        self.keys = nn.Parameter(torch.randn(num_slots, d_self) * 0.02)
+        self.values = nn.Parameter(torch.randn(num_slots, d_self) * 0.02)
+
+    def initial_slots(self, device: torch.device, dtype: torch.dtype,
+                      seed_slots: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if seed_slots is None:
+            return self.values.to(device=device, dtype=dtype).clone()
+        return seed_slots.to(device=device, dtype=dtype).clone()
+
+    def read(self, h: torch.Tensor, slots: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Read memory for batch of self-states h [B,d] from slots [K,d] (shared)."""
+        q = F.normalize(h, dim=-1)
+        k = F.normalize(self.keys.to(dtype=h.dtype), dim=-1)
+        logits = (q @ k.t()) / max(self.read_temperature, 1e-6)
+        attn = torch.softmax(logits, dim=-1)
+        read = attn @ slots.to(dtype=h.dtype)
+        return read, attn
+
+    def write(self, h: torch.Tensor, slots: torch.Tensor, error_score: torch.Tensor) -> torch.Tensor:
+        """Causally write/update one memory slot after observing a byte."""
+        q = F.normalize(h, dim=-1)
+        k = F.normalize(self.keys.to(dtype=h.dtype), dim=-1)
+        logits = (q @ k.t()) / max(self.read_temperature, 1e-6)
+        attn = torch.softmax(logits, dim=-1)                 # [B,K]
+        # strength rises with surprise/error; memory stores self-state snapshots
+        strength = (0.05 + 0.95 * torch.clamp(error_score, 0.0, 2.0)).unsqueeze(-1)   # [B,1]
+        value = h                                                # [B,d]
+        delta = torch.einsum("bk,bd->kd", attn, value * strength)
+        norm = delta.norm()
+        if float(norm) > 1.0:
+            delta = delta / (norm + 1e-6)
+        return slots + delta
+
+
+class BoundedFastPlasticity(nn.Module):
+    """Zero-initialized fast-weight state updated online from observed bit errors."""
+
+    def __init__(self, feat_dim: int, bit_dim: int = 8, rank: int = 4,
+                 lr: float = 0.05, decay: float = 0.995, max_norm: float = 8.0):
+        super().__init__()
+        self.feat_dim = int(feat_dim)
+        self.bit_dim = int(bit_dim)
+        self.rank = int(rank)
+        self.lr = float(lr)
+        self.decay = float(decay)
+        self.max_norm = float(max_norm)
+        # persistent base projection (slow); zero-init fast state lives in buffers/state
+        self.slow_proj = nn.Linear(feat_dim, bit_dim)
+        nn.init.zeros_(self.slow_proj.weight)
+        nn.init.zeros_(self.slow_proj.bias)
+        self.gain = nn.Parameter(torch.zeros(1))
+
+    def initial_fast(self, batch: int, device: torch.device, dtype: torch.dtype,
+                     seed_fast: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if seed_fast is None:
+            return torch.zeros(batch, self.feat_dim, self.bit_dim, device=device, dtype=dtype)
+        s = seed_fast.to(device=device, dtype=dtype)
+        if s.ndim == 2:
+            s = s.unsqueeze(0)
+        return s.expand(batch, -1, -1).clone()
+
+    def delta(self, feat: torch.Tensor, fast: torch.Tensor) -> torch.Tensor:
+        return torch.einsum("bf,bfk->bk", feat, fast)
+
+    @torch.no_grad()
+    def update_fast(self, fast: torch.Tensor, feat: torch.Tensor,
+                    bit_error: torch.Tensor) -> torch.Tensor:
+        """Bounded online update from observed (p - y) bit error."""
+        # normalize/scale gently; keep rows bounded
+        step = self.lr * torch.einsum("bf,bk->bfk", feat, bit_error)
+        new_fast = self.decay * fast - step
+        norm = new_fast.flatten(1).norm(dim=1).clamp_min(1e-8)
+        scale = torch.clamp(self.max_norm / norm, max=1.0)
+        return new_fast * scale[:, None, None]
+
+    def modulation(self, feat: torch.Tensor, fast: torch.Tensor) -> torch.Tensor:
+        return self.gain * (self.slow_proj(feat) + self.delta(feat, fast))
+
+
+class SelfExtension(nn.Module):
+    """Byte-level causal self-extension over bit-first v5 predictions.
+
+    Inputs are bit logits already aligned as ``[batch, n_bytes, 8]`` where the
+    last dimension is the MSB-first bit order.  The zero-initialized scalar
+    ``self_gate`` multiplies the learned self-conditioned bit residual, so at
+    initialization the module returns ``router_bits`` unchanged.
+    """
+
+    def __init__(self, cfg: Optional[Dict[str, Any]] = None):
+        super().__init__()
+        self.cfg = validate_self_v6_config(cfg)
+        d = self.cfg["d_self"]
+        # router bits (8) + expert mean (8) + expert std (8) + expert range (8) + summary (4)
+        self.feat_dim = 8 * 4 + 4 + 8  # router/mean/std/range + scalar summaries + observed-bit features
+        self.core = SelfStateCore(self.feat_dim, d)
+        self.memory = EpisodicMemory(
+            self.cfg["memory_slots"], d,
+            read_temperature=float(self.cfg["read_temperature"]),
+            write_gate_init=float(self.cfg["write_gate_init"]),
+        )
+        self.plasticity = BoundedFastPlasticity(
+            self.feat_dim, bit_dim=8, rank=int(self.cfg["fast_rank"]),
+            lr=float(self.cfg["fast_lr"]), decay=float(self.cfg["fast_decay"]),
+            max_norm=float(self.cfg["fast_max_norm"]),
+        )
+        self.mod_head = nn.Sequential(
+            nn.Linear(d * 2 + 8, d),
+            nn.Tanh(),
+            nn.Linear(d, 8),
+        )
+        # Keep mod_head non-zero (small random init); self_gate=0 alone guarantees
+        # exact v5 predictions at init while giving a non-zero gradient to the gate.
+        self.self_gate = nn.Parameter(torch.tensor(float(self.cfg["gate_init"])))
+        # persistent state buffers (saved in checkpoints)
+        self.register_buffer("persistent_h", torch.zeros(d))
+        self.register_buffer("persistent_memory", self.memory.values.detach().clone())
+        self.register_buffer("persistent_fast", torch.zeros(self.feat_dim, 8))
+
+    @torch.no_grad()
+    def reset_persistent(self) -> None:
+        self.persistent_h.zero_()
+        self.persistent_memory.copy_(self.memory.values.detach())
+        self.persistent_fast.zero_()
+
+    def initial_state(self, batch: int, device: torch.device, dtype: torch.dtype,
+                      use_persistent: bool = True) -> Dict[str, torch.Tensor]:
+        h = self.core.initial_state(batch, device, dtype,
+                                    seed_state=self.persistent_h if use_persistent else None)
+        mem = self.memory.initial_slots(device, dtype,
+                                        seed_slots=self.persistent_memory if use_persistent else None)
+        fast = self.plasticity.initial_fast(batch, device, dtype,
+                                            seed_fast=self.persistent_fast if use_persistent else None)
+        return {"h": h, "memory": mem, "fast": fast}
+
+    @torch.no_grad()
+    def commit_persistent(self, state: Dict[str, torch.Tensor]) -> None:
+        if state["h"].shape[0] > 0:
+            self.persistent_h.copy_(state["h"][0].detach().to(self.persistent_h.dtype))
+        self.persistent_memory.copy_(state["memory"].detach().to(self.persistent_memory.dtype))
+        if state["fast"].shape[0] > 0:
+            self.persistent_fast.copy_(state["fast"][0].detach().to(self.persistent_fast.dtype))
+
+    def _byte_features(self, router_bits: torch.Tensor, expert_bits: torch.Tensor,
+                       last_obs: torch.Tensor) -> torch.Tensor:
+        """Build causal per-byte feature vector [B,F] from current experts + prior observation summary."""
+        e_mean = expert_bits.mean(dim=1)                  # [B,8]
+        e_std = expert_bits.std(dim=1, unbiased=False)    # [B,8]
+        e_range = expert_bits.amax(dim=1) - expert_bits.amin(dim=1)
+        summary = torch.stack([
+            last_obs[:, 0], last_obs[:, 1], last_obs[:, 2], last_obs[:, 3]
+        ], dim=-1)                                        # [B,4] error/confidence summaries
+        # last_obs[:, 4:12] are previous observed bits
+        prev_bits = last_obs[:, 4:12]
+        return torch.cat([router_bits, e_mean, e_std, e_range, summary, prev_bits], dim=-1)
+
+    def forward_bits(self, router_bits: torch.Tensor, expert_bits: torch.Tensor,
+                     y_bits: Optional[torch.Tensor] = None,
+                     state: Optional[Dict[str, torch.Tensor]] = None,
+                     use_persistent: bool = True,
+                     detach_every: int = 0) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """Apply the causal self-extension to bit logits.
+
+        Parameters
+        ----------
+        router_bits : [B,T,8] bit logits of the v5 router.
+        expert_bits : [B,E,T,8] bit logits of frozen/previous experts.
+        y_bits      : optional [B,T,8] observed bits in {0,1}, used only after
+                      predicting each byte (strictly causal).
+        state       : optional recurrent state from a previous call.
+        """
+        if router_bits.ndim != 3 or router_bits.shape[-1] != 8:
+            raise ValueError("router_bits must have shape [B,T,8]")
+        if expert_bits.ndim != 4 or expert_bits.shape[-1] != 8:
+            raise ValueError("expert_bits must have shape [B,E,T,8]")
+        B, T, _ = router_bits.shape
+        if expert_bits.shape[0] != B or expert_bits.shape[2] != T:
+            raise ValueError("expert_bits shape mismatch")
+        dev, dtype = router_bits.device, router_bits.dtype
+        if state is None:
+            state = self.initial_state(B, dev, dtype, use_persistent=use_persistent)
+        h, mem, fast = state["h"], state["memory"], state["fast"]
+        # default observed summary: neutral zeros / previous bits unknown
+        last_obs = torch.zeros(B, 12, device=dev, dtype=dtype)
+        outs = []
+        self_state_losses = []
+        meta_losses = []
+        mem_reads = []
+        # zero-init gate: fast path exact when gate is exactly 0 and mod finite
+        gate_val = self.self_gate
+        for t in range(T):
+            feat = self._byte_features(router_bits[:, t, :], expert_bits[:, :, t, :], last_obs)
+            # self-model predicts from the current state before update
+            h_next, pred_h, meta = self.core.step(feat, h)
+            mem_read, attn = self.memory.read(h, mem)
+            mod = self.mod_head(torch.cat([h, mem_read, feat[:, -8:]], dim=-1))
+            mod = mod + self.plasticity.modulation(feat, fast)
+            out_t = router_bits[:, t, :] + gate_val * mod
+            outs.append(out_t)
+            # online observation update (causal: only affects t+1 onward)
+            if y_bits is not None:
+                y_t = y_bits[:, t, :].to(dtype=dtype)
+                with torch.no_grad():
+                    prob = torch.sigmoid(out_t.detach())
+                    err = prob - y_t
+                    bce_bits = -(y_t * torch.log(prob.clamp_min(1e-6)) +
+                                 (1.0 - y_t) * torch.log((1.0 - prob).clamp_min(1e-6))) / math.log(2.0)
+                    mean_err = err.abs().mean(dim=-1, keepdim=True)
+                    mean_bce = bce_bits.mean(dim=-1, keepdim=True).clamp(0.0, 8.0) / 8.0
+                    acc = (1.0 - mean_err).clamp(0.0, 1.0)
+                    conf = prob.mean(dim=-1, keepdim=True)
+                    fast = self.plasticity.update_fast(fast, feat.detach(), err)
+                    err_score = mean_bce.squeeze(-1)
+                    mem = self.memory.write(h.detach(), mem, err_score)
+                    new_last = torch.cat([mean_err, mean_bce, acc, conf, y_t], dim=-1)
+                last_obs = new_last
+                # self-supervised loss on state transition (detached target)
+                self_state_losses.append(F.mse_loss(pred_h, h_next.detach()))
+                # meta target: [mean_err, mean_bce, acc, conf] from observed bits
+                meta_target = torch.cat([mean_err, mean_bce, acc, conf], dim=-1).detach()
+                meta_losses.append(F.mse_loss(meta, meta_target))
+            else:
+                with torch.no_grad():
+                    fast = self.plasticity.update_fast(fast, feat.detach(), torch.zeros(B, 8, device=dev, dtype=dtype))
+                # neutral observation vector
+                last_obs = torch.zeros(B, 12, device=dev, dtype=dtype)
+            h = h_next
+            mem = mem.detach() if not self.training else mem
+            h = h.detach() if (detach_every and (t + 1) % detach_every == 0) else h
+            fast = fast.detach()
+            mem_reads.append(mem_read)
+        out = torch.stack(outs, dim=1)
+        info: Dict[str, Any] = {
+            "state": {"h": h, "memory": mem, "fast": fast},
+            "self_model_loss": (torch.stack(self_state_losses).mean() if self_state_losses else torch.zeros((), device=dev, dtype=dtype)),
+            "meta_loss": (torch.stack(meta_losses).mean() if meta_losses else torch.zeros((), device=dev, dtype=dtype)),
+            "gate": float(self.self_gate.detach().item()),
+        }
+        return out, info
+
+    # ---- checkpoint helpers -------------------------------------------------
+    def extension_payload(self) -> Dict[str, Any]:
+        return {
+            "config": self.cfg,
+            "state_dict": {k: v.detach().cpu().clone() for k, v in self.state_dict().items()},
+            "persistent_state": {
+                "h": self.persistent_h.detach().cpu().clone(),
+                "memory": self.persistent_memory.detach().cpu().clone(),
+                "fast": self.persistent_fast.detach().cpu().clone(),
+            },
+        }
+
+    @classmethod
+    def from_payload(cls, payload: Dict[str, Any]) -> "SelfExtension":
+        cfg = validate_self_v6_config(payload.get("config"))
+        ext = cls(cfg)
+        sd = payload.get("state_dict") or {}
+        missing, unexpected = ext.load_state_dict(sd, strict=False)
+        if unexpected:
+            raise ValueError(f"unexpected self-extension keys: {unexpected[:4]}")
+        return ext
+
+
+def attach_self_extension(checkpoint: Dict[str, Any], ext: SelfExtension,
+                          meta_update: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Return a copy of a v5 unified checkpoint dict with a v6 self extension embedded."""
+    ck = json.loads(json.dumps(checkpoint, default=lambda x: x)) if False else dict(checkpoint)
+    ck = {
+        "format": checkpoint.get("format", "sscf-unified-external-byte-v1"),
+        "config": json.loads(json.dumps(checkpoint.get("config", {}))),
+        "weights": dict(checkpoint.get("weights", {})),
+        "meta": dict(checkpoint.get("meta", {})),
+    }
+    ck["config"]["self_extension"] = validate_self_v6_config(ext.cfg)
+    ck["weights"] = dict(ck["weights"])
+    ck["weights"]["self_extension"] = ext.extension_payload()
+    ck["meta"] = dict(ck["meta"])
+    if meta_update:
+        ck["meta"].update(meta_update)
+    return ck
+
+
+def build_self_v6_system_checkpoint(v5_checkpoint_path: str, out_path: str,
+                                    ext: Optional[SelfExtension] = None,
+                                    config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Write a v6 checkpoint from a v5 checkpoint with a zero-init self extension."""
+    ck = torch.load(v5_checkpoint_path, map_location="cpu", weights_only=False)
+    if ext is None:
+        ext = SelfExtension(config or {})
+    out = attach_self_extension(ck, ext)
+    torch.save(out, out_path)
+    return out
+
+
+def self_auxiliary_loss(info: Dict[str, Any], weight: Optional[float] = None) -> torch.Tensor:
+    """Auxiliary self-model + metacognition loss from a forward_bits info dict."""
+    if weight is None:
+        weight = float(DEFAULT_SELF_V6_CONFIG["self_model_weight"])
+    return float(weight) * (info["self_model_loss"] + info["meta_loss"])
+
+
+def pack_expert_bits_for_self(extras: Dict[str, Any], y_bits: np.ndarray,
+                              router_bits: np.ndarray, T_bytes: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert v5 bit-first extras into [E,T,8] expert-bit tensor for SelfExtension."""
+    ck = np.asarray(router_bits, dtype=np.float32).reshape(T_bytes, 8)
+    yb = np.asarray(y_bits, dtype=np.float32).reshape(T_bytes, 8)
+    arrs = []
+    for k in ("static_warm", "canonical_bits"):
+        if k in extras:
+            arrs.append(np.asarray(extras[k], dtype=np.float32).reshape(T_bytes, 8))
+    for group in ("external_bits", "fusion_experts"):
+        d = extras.get(group) or {}
+        for k in sorted(d.keys()):
+            arrs.append(np.asarray(d[k], dtype=np.float32).reshape(T_bytes, 8))
+    if not arrs:
+        arrs.append(np.zeros_like(ck))
+    expert = np.stack(arrs, axis=0)  # [E,T,8]
+    return ck[None], expert[None], yb[None]
+
+
+class SSCFUnifiedExternalByteSelfSystem:
+    """v6 wrapper around a v5 ``SSCFUnifiedExternalByteSystem`` with optional self extension."""
+
+    def __init__(self, system, ext: Optional[SelfExtension], device: str = "cuda",
+                 carry_state: bool = False):
+        self.system = system
+        self.ext = ext
+        self.device = device
+        self.carry_state = bool(carry_state)
+        self._state: Optional[Dict[str, torch.Tensor]] = None
+
+    def __getattr__(self, name):
+        return getattr(self.system, name)
+
+    @torch.no_grad()
+    def apply_self_to_prediction(self, pred: np.ndarray, extras: Dict[str, Any],
+                                 y: np.ndarray, T_bytes: int):
+        if self.ext is None:
+            return pred, {"self_enabled": False}
+        rb, eb, yb = pack_expert_bits_for_self(extras, y, pred, T_bytes)
+        rt = torch.from_numpy(rb).to(self.device)
+        et = torch.from_numpy(eb).to(self.device)
+        yt = torch.from_numpy(yb).to(self.device)
+        was_training = self.ext.training
+        self.ext.eval()
+        out, info = self.ext.forward_bits(rt, et, yt, state=self._state,
+                                          use_persistent=not self.carry_state)
+        if was_training:
+            self.ext.train()
+        if self.carry_state:
+            self._state = info["state"]
+        pred_out = out[0].detach().cpu().numpy().reshape(-1).astype(np.float32)
+        return pred_out, {
+            "self_enabled": True,
+            "gate": info["gate"],
+            "self_model_loss": float(info["self_model_loss"].detach().cpu()),
+            "meta_loss": float(info["meta_loss"].detach().cpu()),
+        }
+
+    def reset_self_state(self):
+        self._state = None
+
+    def score_segment(self, segment_bytes, X, y, zbase, rawn=None, ex=None, rss=None,
+                      canonical_logits=None, external_logits=None):
+        from binarylm.sscf_unified import bpb
+        res = self.system.score_segment(
+            segment_bytes, X, y, zbase, rawn=rawn, ex=ex, rss=rss,
+            canonical_logits=canonical_logits, external_logits=external_logits)
+        pred = np.asarray(res["bit_logits"], dtype=np.float32)
+        extras = dict(res.get("extras") or {})
+        pred2, info = self.apply_self_to_prediction(pred, extras, y, len(segment_bytes))
+        extras["self_v6"] = info
+        return {"bit_logits": pred2, "bpb": float(bpb(pred2, np.asarray(y, dtype=np.float32))),
+                "extras": extras}
+
+
+    def score_m2_bundle(self, m2_path, segment_bytes=None, prefixes=None):
+        Z = np.load(m2_path, allow_pickle=False)
+        if prefixes is None:
+            allp = [f"train_calib__{j}" for j in range(4)] + \
+                   [f"{n}__{j}" for n in ("wiki_valid_clean", "wiki_valid_noise", "dev_clean", "dev_noise") for j in (0, 1)]
+            prefixes = [p for p in allp if (p + "__y") in Z.files]
+        out = {}
+        for pref in prefixes:
+            seg = segment_bytes[pref]
+            X = np.asarray(Z[pref + "__X"], dtype=np.float32)
+            rawn = np.asarray(Z[pref + "__rawn"], dtype=np.float32)
+            y = np.asarray(Z[pref + "__y"], dtype=np.float32)
+            zb = np.asarray(Z[pref + "__zbase"], dtype=np.float32)
+            out[pref] = float(self.score_segment(seg, X, y, zb, rawn=rawn)["bpb"])
+        return out
+
+
+def load_self_v6_system(checkpoint_path: str, base_checkpoint=None, device: str = "cuda",
+                        carry_state: bool = False, cache_dir=None,
+                        external_weights_dir=None, **kwargs) -> SSCFUnifiedExternalByteSelfSystem:
+    """Load a v5 or v6 unified checkpoint; enable the embedded self extension if present."""
+    from binarylm.sscf_external_unified import SSCFUnifiedExternalByteSystem
+    raw = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    payload = None
+    if isinstance(raw, dict):
+        payload = (raw.get("weights") or {}).get("self_extension")
+    system = SSCFUnifiedExternalByteSystem(
+        checkpoint_path, base_checkpoint=base_checkpoint, device=device,
+        verbose=kwargs.pop("verbose", False), cache_dir=cache_dir, load_external=kwargs.pop("load_external", True),
+        external_weights_dir=external_weights_dir)
+    ext = SelfExtension.from_payload(payload) if payload else None
+    if ext is not None:
+        ext.to(device)
+    return SSCFUnifiedExternalByteSelfSystem(system, ext, device=device, carry_state=carry_state)
