@@ -96,7 +96,7 @@ def main():
                     p1 = ((m1 + 1e-9) / (m0 + m1 + 2e-9)).clamp(1e-7, 1.0 - 1e-7)
                     outb.append(torch.log(p1 / (1.0 - p1)).clamp(-12.0, 12.0))
                 return torch.stack(outb, 1).reshape(-1)
-            bits_batch = [bit_logits_torch(logits[bi][1:], segs[bi])[8:] for bi in range(a.batch)]
+            bits_batch = [bit_logits_torch(logits[bi][1:], segs[bi]) for bi in range(a.batch)]
             sbits = torch.stack(bits_batch, 0)
             tgt = tprob.reshape(a.batch, -1)[:, 8:]
             loss = F.binary_cross_entropy_with_logits(sbits, tgt)
