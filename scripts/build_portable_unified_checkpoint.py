@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Build a self-contained portable unified checkpoint with a portable static expert.
+
+Replaces the cached M3 static_warm dependency with an embedded portable byte
+backbone (default HashContextStream50M_v3), optionally embeds an updated bytelm
+state, and adds static-warm fusion experts in the unified router config.
+"""
+from __future__ import annotations
+import argparse, hashlib, json, os
+from pathlib import Path
+import torch
+from binarylm.sscf_external_unified import validate_external_hybrid_config
+
+
+def norm_sd(sd):
+    out = {}
+    for k, v in sd.items():
+        name = str(k)
+        while name.startswith(("_orig_mod.", "module.")):
+            name = name.split(".", 1)[1]
+        out[name] = v
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-checkpoint", required=True)
+    ap.add_argument("--portable-static-state", required=True,
+                    help="state_dict checkpoint (fp16/fp32) for HashContextStream50M_v3")
+    ap.add_argument("--bytelm-state", default="", help="optional updated bytelm state_dict")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--static-bit-temperature", type=float, default=1.0)
+    ap.add_argument("--static-fusion", action="store_true",
+                    help="add the tested static-warm fusion experts to the router config")
+    ap.add_argument("--meta-json", default="{}")
+    a = ap.parse_args()
+    ck = torch.load(a.base_checkpoint, map_location="cpu", weights_only=False)
+    ps = torch.load(a.portable_static_state, map_location="cpu", weights_only=False)
+    ps_sd = ps.get("model_state_dict", ps.get("state_dict", ps.get("weights", ps))) if isinstance(ps, dict) else ps
+    ck["weights"] = dict(ck.get("weights", {}))
+    ck["weights"]["portable_static_state_dict"] = norm_sd(ps_sd)
+    if a.bytelm_state:
+        bs = torch.load(a.bytelm_state, map_location="cpu", weights_only=False)
+        bsd = bs.get("model_state_dict", bs.get("state_dict", bs.get("weights", bs))) if isinstance(bs, dict) else bs
+        ck["weights"]["external_state_dicts"] = dict(ck["weights"].get("external_state_dicts", {}))
+        ck["weights"]["external_state_dicts"]["bytelm"] = norm_sd(bsd)
+    cfg = dict(ck.get("config", {}))
+    cfg["portable_static"] = {
+        "class": "HashContextStream50M_v3",
+        "chunk": 64,
+        "bit_temperature": float(a.static_bit_temperature),
+        "weights_key": "portable_static_state_dict",
+        "note": "portable trained byte backbone replacing cached M3 static_warm",
+    }
+    if a.static_fusion:
+        ec = json.loads(json.dumps(cfg["external_hybrid"]))
+        sf = [
+            {"name": "sf_a", "static_weight": 0.5, "terms": {"notokenlm_ft20": 0.5, "bytelm56": 0.25}},
+            {"name": "sf_a2", "static_weight": 0.5, "terms": {"notokenlm_ft20": 0.5, "bytelm56": 0.25}},
+            {"name": "sf_c", "static_weight": 0.25, "terms": {"notokenlm_ft20": 1.0}},
+        ]
+        ec["static_fusion_experts"] = sf
+        names = [e["name"] for e in sf]
+        existing = list(ec["router"]["experts"])
+        for n in names:
+            if n not in existing:
+                existing.append(n)
+        ec["router"]["experts"] = existing
+        pr = list(ec["router"].get("priors") or [0.0] * 10)
+        while len(pr) < len(existing):
+            pr.append(0.0)
+        ec["router"]["priors"] = pr[:len(existing)]
+        ec = validate_external_hybrid_config(ec)
+        cfg["external_hybrid"] = ec
+    ck["config"] = cfg
+    meta = dict(ck.get("meta", {}))
+    meta.update(json.loads(a.meta_json) if a.meta_json else {})
+    meta["portable_static"] = {
+        "source": str(a.portable_static_state),
+        "bytelm_override": str(a.bytelm_state) if a.bytelm_state else None,
+        "static_fusion": bool(a.static_fusion),
+    }
+    ck["meta"] = meta
+    out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    torch.save(ck, tmp); os.replace(tmp, out)
+    h = hashlib.sha256()
+    with open(out, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    print(json.dumps({"status": "PORTABLE_UNIFIED_CHECKPOINT_BUILT", "out": str(out),
+                      "bytes": os.path.getsize(out), "sha256": h.hexdigest()}))
+
+
+if __name__ == "__main__":
+    main()
