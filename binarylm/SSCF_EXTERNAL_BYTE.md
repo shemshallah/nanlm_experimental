@@ -375,3 +375,59 @@ are unchanged by the single-checkpoint packaging and native vendoring.
 - FineWeb numbers are external-only ablations without the cached M3 static
   feature arm; bytelm's upstream FineWeb-Edu pretraining makes FineWeb an
   in-distribution cross-check rather than a zero-shot benchmark.
+
+## v6 / v6.1 self-extension result (zero-init, train-calib selected, panels opened once)
+
+The promoted v5-mix single checkpoint (`1.054384` train-calib mean; `0.939135`
+Wiki-clean) was extended with the zero-initialized v6.1 functional
+self-extension (`SelfExtension`: recurrent self-state + self-model/meta heads,
+per-example independent episodic and associative memory, bounded fast
+plasticity, expert-identity attention, online per-expert reliability credit
+assignment, and a learnable bit-residual gate).  At gate 0 the extension is
+bit-exact with v5 (`1.000334501` BPB, max bit diff `0.0` in live verification;
+16/16 local v6 tests pass).
+
+- **Cheap cached-shard pipeline**: mixed train-only chunks (65% Wiki train,
+  35% public_mix across six general domains) are run once through the frozen
+  v5 unified system; router/expert bit logits and labels are cached so the
+  extension trains without rerunning the 570M backbone.  A CUDA-graph capture
+  of fixed-shape extension forward+backward gives roughly 30x step speedup on
+  an A6000 (5.25 s/step -> ~0.175 s/step).
+- **Final selected config** (selected on `train_calib__0..3` only; panels not
+  viewed before fixing): 100 deployment-aligned 15-expert shards with a
+  numerically-stable simulated Bayesian-tier proxy router (best available proxy
+  for M3 `static_warm`); pure unweighted bit CE (`hardness-mix 0`), aux weight
+  0.02, anchor MSE weight 0.005, AdamW lr 2e-3, 4x256-byte windows, 2,009 steps
+  total (774 + 1,235 continuation), batch-independent memory updates.  A
+  tempered hardness-mix candidate scored `0.650533` and a hardness-only
+  candidate `0.734632` on train-calib; further continuation on 189 shards
+  regressed to `0.564877`, so the `0.550137` continuation was frozen.
+- **Final unified checkpoint (Thunder instance disk)**:
+  `/home/ubuntu/data/ckpt/sscf_unified_external_byte_v6_mix146.pt`
+  (1,586,020,472 bytes, SHA256
+  `e2a38a85ade9a07963713cc1fcbaf46231f3bf4133427c81884322895e83f9bd`,
+  extension parameters `79,424`, total parameters `570,901,700`, gate
+  `-0.612551`).  Built from the v5-mix base checkpoint and the selected
+  extension payload; extension payload/reports are also in
+  `binarylm/v6_mix146_artifacts/` and the public release
+  `v6-thunder-assets-20261222`.
+- **Train-calib (`train_calib__0..3`, selection safe)**:
+  v5 mean `1.054385` -> v6 mean **`0.550137`** (delta `-0.504248`):
+  segments `1.000338->0.512239`, `1.082893->0.531681`,
+  `1.080497->0.599699`, `1.053813->0.556928`.
+- **Panels opened once after config fixed**:
+  - Wiki-clean: `0.939133 -> 0.471971` (**below the 0.60 target**; segment
+    values `0.502755`, `0.441187`).
+  - Dev-clean: `1.181448 -> 0.593705`.
+  - Wiki-noise: `2.703222 -> 4.267851` (regression).
+  - Dev-noise: `3.233859 -> 4.893718` (regression).
+- **Caveats**: (1) The v5 base rebuilt on Thunder matched the official v5
+  selection report within ~2e-6 BPB (tiny framework/numeric variation).  (2)
+  Exact full M3 `static_warm` features are unavailable for arbitrary cached
+  chunks, so position 0 of the aligned cache uses `syn20` as a proxy; at
+  deployment the extension receives the real M3 `static_warm` bits.  (3) The
+  extension was trained only on clean chunks and is badly overconfident on the
+  artificially gapped noise panels; the noise robustness problem remains open
+  and should be addressed with corrupted-context training if noise panels
+  become a target.  (4) Panels were opened once on the frozen config; no panel
+  tuning was performed.
