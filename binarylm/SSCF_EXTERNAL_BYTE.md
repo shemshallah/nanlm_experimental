@@ -468,3 +468,33 @@ lr `3e-6`, batch 2x2048, monitoring train-calib raw BPB and the six general
 valid domains.  Check `/home/ubuntu/data/bytelm_general_run1/train.log` and
 `bytelm_general_train_report.json` on Thunder; results will be integrated and
 re-evaluated only after completion.
+
+## CORRECTION — v6/v6.1 results invalidated by within-byte causal leakage
+
+An audit found a real causality bug in `SelfExtension.forward_bits`: the
+extension processes all 8 conditional-bit logits of a byte simultaneously and
+its MLPs (`expert_encoder`, context/feature projections and residual heads) mix
+across the 8 bit positions.  Conditional-bit logits for later bits of a byte
+are computed using observed prefix bits of that byte (for example bit-7 logits
+depend on bits 0..6), so allowing earlier-bit predictions to read later-bit
+logits leaks future/current label bits within the byte.  Direct test on the
+shipped payload: changing only future expert bits (positions 1..7) changes the
+bit-0 output by up to 1.356 logits, and changing only future router bits changes
+bit-0 by up to 0.714 logits.  The earlier causality test only checked that
+changing observed bits of byte 3 did not affect bytes <=3, and missed
+within-byte leakage.
+
+Therefore **all v6/v6.1 numbers above are invalid and must be discarded**:
+train-calib `0.550137`, cached-M3 panels (`wiki_valid_clean 0.471971`,
+`dev_clean 0.593705`), portable calib `0.561892`, and the portable
+general/coding table (`0.451879`, code `0.338588`, etc.) were all produced by
+the leaking extension.  The v5 numbers (train-calib `1.054384`, Wiki-clean
+`0.939135`, Dev-clean `1.181450`) remain valid because the v5 Bayesian bit
+router consumes the flattened bit stream one bit at a time.  The step-3 bytelm
+mixed backbone continuation uses standard causal next-byte CE and is unaffected;
+it can still be evaluated with a corrected causal v6 extension later.
+
+Required fix: make every bit output `out[t,b]` depend only on expert/router
+bits `0..b` of the current byte (or process bits sequentially), add a
+future-bit invariance regression test, retrain the extension, and re-evaluate
+train-calib before opening panels again.
