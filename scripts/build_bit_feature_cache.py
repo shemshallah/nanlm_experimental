@@ -46,6 +46,12 @@ def main():
     ap.add_argument("--no-external-load", action="store_true")
     ap.add_argument("--no-count-memory", action="store_true",
                     help="disable the domain-agnostic causal suffix count-memory expert bits")
+    ap.add_argument("--layout", choices=("legacy_proxy10", "deployment15"), default="legacy_proxy10",
+                    help="expert ordering: legacy 10-expert proxy or deployment-aligned 15-expert layout")
+    ap.add_argument("--router-proxy", choices=("syn20", "bayes"), default="syn20",
+                    help="proxy router bits: raw syn20 fusion or simulated bayes tier router")
+    ap.add_argument("--append-count-memory", action="store_true",
+                    help="append causal count-memory bits as a final (16th) expert in deployment15 layout")
     a = ap.parse_args()
     out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     from binarylm.sscf_external_unified import SSCFUnifiedExternalByteSystem, external_view_specs
@@ -86,19 +92,64 @@ def main():
         yb = np.unpackbits(seg).astype(np.float32).reshape(T, 8)
         canb = _bits_from_logits(can, can_temp, seg)
         view_bits = {k: _bits_from_logits(v, view_temps.get(k, 1.0), seg) for k, v in ext.items()}
-        router = np.ascontiguousarray(
-            float(syn_cfg.get("canonical_weight", 0.0)) * canb, dtype=np.float32)
-        for vid, w in (syn_cfg.get("external_weights") or {}).items():
-            router = router + float(w) * view_bits[vid]
-        exp_list = [canb] + [view_bits[k] for k in sorted(view_bits)] + [router]
-        if not a.no_count_memory:
-            gm = CausalCountMemory().forward_bits(seg)
-            exp_list.append(gm.reshape(-1).astype(np.float32))
+        fusion_bits = {}
+        for fe in fusions:
+            fname = str(fe.get("name", "wb"))
+            fb = float(fe.get("canonical_weight", 0.0)) * canb
+            for vid, w in (fe.get("external_weights") or {}).items():
+                fb = fb + float(w) * view_bits[vid]
+            fusion_bits[fname] = np.ascontiguousarray(fb, dtype=np.float32)
+        syn_bits = fusion_bits.get("syn20")
+        if syn_bits is None:
+            syn_bits = np.ascontiguousarray(
+                float(syn_cfg.get("canonical_weight", 0.0)) * canb, dtype=np.float32)
+            for vid, w in (syn_cfg.get("external_weights") or {}).items():
+                syn_bits = syn_bits + float(w) * view_bits[vid]
+        if a.layout == "deployment15":
+            # Match pack_expert_bits_for_self ordering exactly:
+            # static_warm proxy, canonical, sorted external views, sorted fusion experts.
+            st_proxy = np.ascontiguousarray(syn_bits, dtype=np.float32)  # best available proxy for static_warm
+            exp_list = [st_proxy, canb] + [view_bits[k] for k in sorted(view_bits)] + \
+                       [fusion_bits[k] for k in sorted(fusion_bits)]
+            if a.append_count_memory or (not a.no_count_memory and a.layout != "deployment15"):
+                gm = CausalCountMemory().forward_bits(seg)
+                exp_list.append(gm.reshape(-1).astype(np.float32))
+            if a.router_proxy == "bayes":
+                from binarylm.sscf_unified import bayes_tier_router
+                rcfg = system.external_config["router"]
+                zlist = []
+                for name in rcfg["experts"]:
+                    if name in ("static_warm", "st"):
+                        zlist.append(st_proxy)
+                    elif name in fusion_bits:
+                        zlist.append(fusion_bits[name])
+                    elif name in view_bits:
+                        zlist.append(view_bits[name])
+                    elif name in ("fusion", "wb"):
+                        zlist.append(fusion_bits.get("fusion", syn_bits))
+                    else:
+                        raise ValueError(f"cannot build bayes proxy for router expert {name}")
+                pr = np.asarray(rcfg.get("priors", []), dtype=np.float32)
+                if pr.size:
+                    pr = pr - np.max(pr)  # numerically stable shift; softmax invariant
+                router = bayes_tier_router(
+                    np.stack(zlist, 0), yb.reshape(-1), alpha=float(rcfg["alpha"]),
+                    gamma=float(rcfg["gamma"]), priors=(pr if pr.size else None)).astype(np.float32)
+            else:
+                router = syn_bits
+        else:
+            router = np.ascontiguousarray(syn_bits, dtype=np.float32)
+            exp_list = [canb] + [view_bits[k] for k in sorted(view_bits)] + [router]
+            if not a.no_count_memory:
+                gm = CausalCountMemory().forward_bits(seg)
+                exp_list.append(gm.reshape(-1).astype(np.float32))
         expert_bits = np.stack([x.reshape(T, 8) for x in exp_list], axis=0).astype(np.float32)
         router_bits = router.reshape(T, 8).astype(np.float32)
         meta = json.dumps({
             "source": src, "offset": int(off), "seed": int(a.seed),
-            "proxy_router": "syn20", "count_memory": (not a.no_count_memory), "chunk_index": ci,
+            "proxy_router": (a.router_proxy if a.layout == "deployment15" else "syn20"),
+            "layout": a.layout, "count_memory": bool(len(exp_list) > 10),
+            "chunk_index": ci,
         })
         path = out_dir / f"shard_{ci:05d}.npz"
         np.savez_compressed(path, router_bits=router_bits, expert_bits=expert_bits,
@@ -106,7 +157,8 @@ def main():
         written += 1
         print("SHARD", ci, src, "T", T, "E", len(exp_list), "sec", round(time.monotonic() - t0, 1), flush=True)
     report = {"status": "BIT_FEATURE_CACHE_DONE", "written": written, "out_dir": str(out_dir),
-              "proxy_router": "syn20", "count_memory": (not a.no_count_memory), "mix_prob_public": a.mix_prob_public,
+              "proxy_router": (a.router_proxy if a.layout == "deployment15" else "syn20"),
+              "layout": a.layout, "count_memory": (not a.no_count_memory), "mix_prob_public": a.mix_prob_public,
               "elapsed": time.monotonic() - t0}
     (out_dir / "cache_report.json").write_text(json.dumps(report, indent=2) + "\n")
     print("DONE", json.dumps(report), flush=True)
