@@ -282,7 +282,7 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         router_bits = r_flat.reshape(B, T, 8)
 
         slots = head.expert_slots_for_extension(static_bits, canb, ext_bits, fusion_bits)
-        slots_full = F.pad(slots, (0, 0, 8, 0))        # [B,E_slot,T,8]
+        slots_full = F.pad(slots, (0, 0, 1, 0))        # [B,E_slot,T,8]
         ext_pred = ext_eval.run_full(router_bits.contiguous(), slots_full.contiguous(), y_full.contiguous())
 
         def bpb_bits(pred: torch.Tensor, y: torch.Tensor) -> Tuple[float, List[float]]:
@@ -669,7 +669,7 @@ def main():
 
         # -------- extension branch on random 256-byte window --------
         slots = head.expert_slots_for_extension(static_bits, canb, ext_bits, fusion_bits)
-        slots_full = F.pad(slots, (0, 0, 8, 0))  # [B,E_slot,T,8]
+        slots_full = F.pad(slots, (0, 0, 1, 0))  # [B,E_slot,T,8]
         max_start = T - T_ext
         starts = torch.randint(1, max_start + 1, (B,), device="cuda")
         ar = torch.arange(T_ext, device="cuda")
