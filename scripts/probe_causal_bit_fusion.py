@@ -9,11 +9,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def load_shards(dirs):
+def load_shards(dirs, wiki_only=False):
     rbs, ebs, ybs = [], [], []
     for d in dirs:
         for p in sorted(glob.glob(str(Path(d) / "*.npz"))):
             z = np.load(p, allow_pickle=False)
+            if wiki_only and "meta" in z.files:
+                try:
+                    if json.loads(str(z["meta"])).get("source") != "wiki_train":
+                        continue
+                except Exception:
+                    pass
             r = z["router_bits"]; e = z["expert_bits"]; y = z["y_bits"]
             if r.ndim == 2: r = r[None]
             if e.ndim == 3: e = e[None]
@@ -97,11 +103,12 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--batch", type=int, default=8192)
     ap.add_argument("--linear", action="store_true")
+    ap.add_argument("--wiki-only", action="store_true")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--seed", type=int, default=17)
     a = ap.parse_args()
     t0 = time.monotonic(); torch.manual_seed(a.seed); np.random.seed(a.seed)
-    rb, eb, yb, bitpos, meta = load_shards(a.shard_dirs)
+    rb, eb, yb, bitpos, meta = load_shards(a.shard_dirs, wiki_only=a.wiki_only)
     E = meta[2]
     print("DATA", meta, "bits", len(rb), "sec", round(time.monotonic() - t0, 1), flush=True)
     x, bp, r_full = make_feats(rb, eb, bitpos, a.device)
