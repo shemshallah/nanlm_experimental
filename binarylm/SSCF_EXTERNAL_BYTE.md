@@ -431,3 +431,40 @@ bit-exact with v5 (`1.000334501` BPB, max bit diff `0.0` in live verification;
   and should be addressed with corrupted-context training if noise panels
   become a target.  (4) Panels were opened once on the frozen config; no panel
   tuning was performed.
+
+## Portable (M3-free) v6 inference and general/coding held-out baseline
+
+To run on arbitrary text without cached M3 probe features, the portable path
+replaces the cached `static_warm` expert and its Bayesian router entry with the
+reproducible `syn20` fusion expert; this matches the 15-expert ordering used in
+v6.1 cache training.  On `train_calib__0..3` this portable path gives
+v5 `1.089083` -> v6 **`0.561892`** (vs `0.550137` with cached M3 features, a
+`+0.0118` portability cost).
+
+Held-out `public_mix/valid_*` portable results (8 evenly spaced 2048-byte
+segments per domain; train-only `train_*` files used for training):
+
+| Domain | v5 portable | v6 portable | delta |
+|---|---:|---:|---:|
+| code | 0.587589 | **0.338588** | -0.249001 |
+| fineweb | 1.102126 | **0.521934** | -0.580193 |
+| fineweb_edu | 1.034512 | **0.464742** | -0.569770 |
+| finemath | 1.038176 | **0.494706** | -0.543469 |
+| openwebmath | 1.158196 | **0.576171** | -0.582025 |
+| ultrachat | 0.723852 | **0.315132** | -0.408720 |
+| **mean** | **0.940742** | **0.451879** | **-0.488863** |
+
+This is a diagnostic held-out general/coding baseline using the portable
+surrogate; the official Wiki panels remain the one-shot cached-M3 results
+above.  Report: `binarylm/v6_mix146_artifacts/v6_general_portable_eval.json`.
+
+## Step 3 in progress: mixed general/coding backbone continuation
+
+A detached 25-minute capped continuation of the 351M bytelm backbone was
+launched from the selected v5-mix state on a mixed corpus: Wiki train plus
+general/coding shards (`public_mix/train_*` + 48 MB extra CodeParrot Python
+code), 50% general sampling, Wiki-row KD anchor to the initial state, AdamW
+lr `3e-6`, batch 2x2048, monitoring train-calib raw BPB and the six general
+valid domains.  Check `/home/ubuntu/data/bytelm_general_run1/train.log` and
+`bytelm_general_train_report.json` on Thunder; results will be integrated and
+re-evaluated only after completion.
