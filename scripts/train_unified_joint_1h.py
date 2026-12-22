@@ -120,9 +120,9 @@ def canonical_logits(system: SSCFUnifiedExternalByteSystem, seg: torch.Tensor,
     ac = use_autocast and seg.is_cuda
     if ac:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            bl, hf, _ = system.base.forward_hidden(x_prev)
+            bl, hf, _ = system.base.forward_hidden(x_prev, detach_state=True)
     else:
-        bl, hf, _ = system.base.forward_hidden(x_prev)
+        bl, hf, _ = system.base.forward_hidden(x_prev, detach_state=True)
     hf32 = hf.float()
     with torch.amp.autocast("cuda", enabled=False):
         logits = bl.float() + system.wiki_shared(hf32)[0] + system.wiki_delta(hf32)[0]

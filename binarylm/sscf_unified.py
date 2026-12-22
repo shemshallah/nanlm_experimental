@@ -82,8 +82,14 @@ CAL_OFFSET = 140000000
 CAL_BITS = 65536
 
 
-def delta_rule_chunked(q, k, v, decay, beta, S, chunk=64):
-    """Exact solve-free chunkwise-parallel gated delta rule (streaming state S)."""
+def delta_rule_chunked(q, k, v, decay, beta, S, chunk=64, detach_state=False):
+    """Exact solve-free chunkwise-parallel gated delta rule (streaming state S).
+
+    ``detach_state=True`` applies truncated BPTT at chunk boundaries: the
+    forward math is identical, but recurrent state gradients do not propagate
+    across chunks.  This keeps long-context joint training numerically stable
+    without changing inference behavior.
+    """
     B, L, d = q.shape
     out_dtype = q.dtype
     with torch.amp.autocast(device_type=q.device.type, enabled=False):
@@ -119,6 +125,8 @@ def delta_rule_chunked(q, k, v, decay, beta, S, chunk=64):
             outs.append(R.to(out_dtype))
             f = df.pow(torch.arange(n - 1, -1, -1, device=q.device).float())
             Sf = (df ** n) * Sf + torch.bmm(kc.transpose(1, 2) * f[None, None, :], U)
+            if detach_state:
+                Sf = Sf.detach()
             i = j
         return torch.cat(outs, dim=1), Sf
 
@@ -161,11 +169,11 @@ class HashContextStream50M_v3(nn.Module):
             ids.append(h)
         return ids
 
-    def forward(self, x_prev, state=None):
-        logits, _, state = self.forward_hidden(x_prev, state)
+    def forward(self, x_prev, state=None, detach_state=False):
+        logits, _, state = self.forward_hidden(x_prev, state, detach_state=detach_state)
         return logits, state
 
-    def forward_hidden(self, x_prev, state=None):
+    def forward_hidden(self, x_prev, state=None, detach_state=False):
         hidden, prefix, mems = (None, None, None) if state is None else state
         ids = self.context_ids(x_prev, prefix)
         embs = [tab(idx) for tab, idx in zip(self.tables, ids)]
@@ -180,7 +188,8 @@ class HashContextStream50M_v3(nn.Module):
         v = self.v_proj(out)
         decay = 0.90 + 0.098 * torch.sigmoid(self.mem_decay)
         beta = torch.sigmoid(self.mem_beta)
-        reads, S = delta_rule_chunked(q, k, v, decay, beta, mems, chunk=self.chunk)
+        reads, S = delta_rule_chunked(q, k, v, decay, beta, mems, chunk=self.chunk,
+                                      detach_state=detach_state)
         logits = self.head(out) + self.mem_out(torch.cat((out, reads), dim=-1))
         hf = torch.cat((out, reads), dim=-1)
         return logits, hf, (hidden, new_prefix, S)
