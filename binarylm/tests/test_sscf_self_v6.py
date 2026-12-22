@@ -192,6 +192,19 @@ def test_unified_system_apply_self_extension_zero_init_hook():
     assert "self_extension" in ck2["weights"]
 
 
+
+
+def test_self_training_loss_zero_gate_and_parts():
+    from binarylm.sscf_self_v6 import self_training_loss
+    ext = _make_ext().eval()
+    router, experts, y = _inputs(T=4, B=2)
+    out, info = ext.forward_bits(router, experts, y, use_persistent=False)
+    assert torch.equal(out, router)
+    loss, parts = self_training_loss(out, router, y, info, aux_weight=0.05, anchor_weight=0.01)
+    assert torch.isfinite(loss) and float(anchor := parts["anchor"]) == 0.0
+    assert parts["ce"] > 0 and parts["aux"] >= 0
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in tests:

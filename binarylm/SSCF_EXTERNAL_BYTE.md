@@ -46,6 +46,10 @@ verified `0.939135283` checkpoint (`sscf_unified_external_byte_mix146.pt`):
   Unit tests: `binarylm/tests/test_sscf_self_v6.py` (9 passing). Live kernel
   `shem42/nanlm-sscf-self-v6-zeroinit-verify` confirmed on `train_calib__0`:
   v5 BPB `1.000334501`, v6 zero-init BPB `1.000334501`, max bit diff `0.0`.
+  CPU training driver: `scripts/train_sscf_self_v6.py` (windowed
+  truncated-recurrence trainer over cached bit-feature shards; toy CPU run
+  verified gate movement and payload save) plus `self_training_loss`
+  (bit CE + self-model/meta aux + anchor MSE to v5 router bits).
   Unified-parent verification (`shem42/nanlm-sscf-v6-unified-verify`) confirmed
   the extension loads and applies inside `SSCFUnifiedExternalByteSystem` with
   v5 `1.000334501`, v6 zero-init `1.000334501`, max bit diff `0.0`

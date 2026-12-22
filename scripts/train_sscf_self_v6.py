@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Train the v6 zero-initialized self extension from cached bit-feature shards.
+
+Each shard is an ``.npz`` file with:
+  router_bits: float32 [T,8]   (teacher/base bit logits; v5 router or fusion proxy)
+  expert_bits: float32 [E,T,8] (feeder/expert bit logits)
+  y_bits:      float32 [T,8]   (observed bit labels in {0,1})
+  meta:        optional JSON string (provenance)
+
+The v6 extension starts with ``self_gate=0`` so its initial prediction is
+bit-exact equal to ``router_bits``.  The script freezes the base model and
+trains only the extension parameters with truncated windows of the cached
+stream, saving a checkpoint-ready extension payload plus a training report.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from binarylm.sscf_self_v6 import (
+    SelfExtension,
+    self_training_loss,
+    validate_self_v6_config,
+)
+
+
+def load_shards(cache_dir: Path):
+    shards = []
+    for p in sorted(Path(cache_dir).glob("*.npz")):
+        z = np.load(p, allow_pickle=False)
+        rb = np.asarray(z["router_bits"], dtype=np.float32)
+        eb = np.asarray(z["expert_bits"], dtype=np.float32)
+        yb = np.asarray(z["y_bits"], dtype=np.float32)
+        if rb.ndim == 2 and rb.shape[-1] == 8:
+            rb = rb[None]
+        if eb.ndim == 3 and eb.shape[-1] == 8:
+            eb = eb[None]
+        if yb.ndim == 2 and yb.shape[-1] == 8:
+            yb = yb[None]
+        if not (rb.shape[-1] == 8 and eb.shape[-1] == 8 and yb.shape[-1] == 8):
+            raise ValueError(f"invalid bit feature shape in {p}: {rb.shape} {eb.shape} {yb.shape}")
+        if eb.shape[0] != rb.shape[0] or eb.shape[2] != rb.shape[1]:
+            raise ValueError(f"expert/router shape mismatch in {p}")
+        shards.append((rb, eb, yb, p.name))
+    if not shards:
+        raise FileNotFoundError(f"no .npz training shards in {cache_dir}")
+    return shards
+
+
+def sample_windows(shards, batch: int, window: int, rng: np.random.Generator):
+    rbs, ebs, ybs = [], [], []
+    for _ in range(batch):
+        rb, eb, yb, _ = shards[int(rng.integers(0, len(shards)))]
+        T = rb.shape[1]
+        if T <= window:
+            s = 0; rbw = rb[:, :T]; ebw = eb[:, :, :T]; ybw = yb[:, :T]
+        else:
+            s = int(rng.integers(0, T - window + 1))
+            rbw = rb[:, s:s + window]; ebw = eb[:, :, s:s + window]; ybw = yb[:, s:s + window]
+        rbs.append(rbw[0]); ebs.append(ebw[0]); ybs.append(ybw[0])
+    # shapes: [B,T,8], [B,E,T,8], [B,T,8]
+    return torch.from_numpy(np.stack(rbs)), torch.from_numpy(np.stack(ebs)), torch.from_numpy(np.stack(ybs))
+
+
+def evaluate_shards(ext: SelfExtension, shards, window: int, device: str = "cpu"):
+    ext.eval(); vals = []
+    with torch.no_grad():
+        for rb, eb, yb, _ in shards:
+            T = rb.shape[1]
+            for s in range(0, max(1, T - window + 1), window):
+                r = torch.from_numpy(rb[:, s:s + window]).to(device)
+                e = torch.from_numpy(eb[:, :, s:s + window]).to(device)
+                y = torch.from_numpy(yb[:, s:s + window]).to(device)
+                out, _ = ext.forward_bits(r, e, y, use_persistent=False)
+                vals.append(float(torch.nn.functional.binary_cross_entropy_with_logits(out, y).detach().cpu()) * 8.0 / math.log(2.0))
+    ext.train()
+    return float(np.mean(vals)) if vals else float("nan")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cache-dir", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--steps", type=int, default=500)
+    ap.add_argument("--batch-windows", type=int, default=4)
+    ap.add_argument("--window-bytes", type=int, default=256)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--aux-weight", type=float, default=0.05)
+    ap.add_argument("--anchor-weight", type=float, default=0.01)
+    ap.add_argument("--time-limit", type=float, default=0.0)
+    ap.add_argument("--d-self", type=int, default=64)
+    ap.add_argument("--memory-slots", type=int, default=16)
+    ap.add_argument("--seed", type=int, default=17)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a = ap.parse_args()
+    out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    shards = load_shards(Path(a.cache_dir))
+    rng = np.random.default_rng(a.seed)
+    torch.manual_seed(a.seed)
+    ext = SelfExtension({"d_self": a.d_self, "memory_slots": a.memory_slots}).to(a.device)
+    ext.train()
+    opt = torch.optim.AdamW(ext.parameters(), lr=a.lr, weight_decay=a.weight_decay)
+    t0 = time.monotonic(); hist = []; steps_done = 0
+    for step in range(a.steps):
+        if a.time_limit and time.monotonic() - t0 > a.time_limit:
+            break
+        rb, eb, yb = sample_windows(shards, a.batch_windows, a.window_bytes, rng)
+        rb = rb.to(a.device); eb = eb.to(a.device); yb = yb.to(a.device)
+        out, info = ext.forward_bits(rb, eb, yb, use_persistent=False)
+        loss, parts = self_training_loss(out, rb, yb, info, aux_weight=a.aux_weight, anchor_weight=a.anchor_weight)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(ext.parameters(), 1.0)
+        opt.step(); steps_done = step + 1
+        if step % 10 == 0 or step == 0:
+            rec = {"step": steps_done, "loss": float(loss.detach()), "gate": float(ext.self_gate.detach()), **parts}
+            hist.append(rec)
+            print("STEP", steps_done, json.dumps(rec), "sec", round(time.monotonic() - t0, 1), flush=True)
+    payload = ext.extension_payload()
+    torch.save(payload, out_dir / "sscf_self_v6_extension.pt")
+    report = {
+        "status": "SELF_V6_TRAIN_DONE",
+        "steps": steps_done,
+        "gate": float(ext.self_gate.detach()),
+        "shards": [s[3] for s in shards],
+        "history": hist,
+        "elapsed": time.monotonic() - t0,
+        "config": validate_self_v6_config({"d_self": a.d_self, "memory_slots": a.memory_slots}),
+    }
+    (out_dir / "sscf_self_v6_train_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print("DONE", json.dumps({k: report[k] for k in ("status", "steps", "gate")}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

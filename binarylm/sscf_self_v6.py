@@ -428,6 +428,21 @@ def self_auxiliary_loss(info: Dict[str, Any], weight: Optional[float] = None) ->
     return float(weight) * (info["self_model_loss"] + info["meta_loss"])
 
 
+def self_training_loss(out: torch.Tensor, router_bits: torch.Tensor, y_bits: torch.Tensor,
+                       info: Dict[str, Any], aux_weight: Optional[float] = None,
+                       anchor_weight: float = 0.01) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Joint v6 extension objective: bit CE + self-model/meta aux + v5 anchor MSE."""
+    ce = F.binary_cross_entropy_with_logits(out, y_bits)
+    aux = self_auxiliary_loss(info, aux_weight)
+    anchor = F.mse_loss(out, router_bits.detach()) if anchor_weight > 0 else out.new_zeros(())
+    loss = ce + aux + float(anchor_weight) * anchor
+    return loss, {
+        "ce": float(ce.detach().item()),
+        "aux": float(aux.detach().item()),
+        "anchor": float(anchor.detach().item()) if anchor_weight > 0 else 0.0,
+    }
+
+
 def pack_expert_bits_for_self(extras: Dict[str, Any], y_bits: np.ndarray,
                               router_bits: np.ndarray, T_bytes: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Convert v5 bit-first extras into [E,T,8] expert-bit tensor for SelfExtension."""
