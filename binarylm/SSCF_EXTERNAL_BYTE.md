@@ -643,3 +643,87 @@ Integrated portable checkpoint:
 570,927,620 total params = 570.8M original + 105,344 extension; zero extra
 static-backbone params). Verified unified portable segment-0 BPB
 `1.0660751` matches cached evaluation `1.0660750`. No panels opened.
+
+## Joint all-at-once unified GPU training + system-wide optimizations
+
+All components are now trained together through one self-contained unified
+checkpoint and one optimizer step: canonical SSCF base + wiki adapters,
+NoTokenLM shared backbone, shared bytelm backbone (dual window-56/64 views),
+differentiable conditional-bit conversion/fusion/router with trainable
+bit-head scalars, and the causal v6 self-extension (scratchpad + associative
+memory + fusion).  No separate component-only training scripts were used.
+
+### Optimizations implemented for GPU joint training
+- **NoTokenLM**: replaced the serial RWKV-7 chunk recurrence with an exact
+  `O(log n_chunks)` affine prefix-scan kernel; froze the discrete entropy
+  patcher under `no_grad`; batched encoder/trunk/decoder execution; added an
+  end-padded single-document SDPA `is_causal` fast path for trunk attention
+  (max diff vs original `~2.8e-5`).  Throughput improved from `~1.3K` bytes/s
+  (batch 1) to `~7-8K` bytes/s at batch 4 with bf16, or >5x from the original
+  implementation.
+- **bytelm-local64**: exact block-local sliding-window attention (64-key blocks)
+  replacing the dense `T x T` mask/attention for windows <=64; patch
+  transformer is shared across the window-56 and window-64 decoder views.
+  Dual-view forward+backward dropped `0.437s -> 0.198s` with max logit diff
+  `~1.4e-5` vs the original full-mask SDPA path.
+- **Bit conversion/fusion/router**: added a vectorized torch conditional-bit
+  converter matching `probs_to_bit_logits` to `~2e-7`, a fully differentiable
+  exact Bayesian tier router using a chunked weighted-prefix scan (within
+  `~2e-5` of the C router at gamma=0.95 and `~1e-3` at gamma=1), and a 34-scalar
+  trainable `JointBitHead` (view/static temperatures, fusion weights, router
+  alpha/gamma/priors) exported back into checkpoint `config` for immediate use
+  by the existing portable inference/generation path.
+- **Canonical base**: truncated BPTT across canonical delta-rule chunks
+  (`detach_state=True` during training, inference unchanged) eliminated
+  exploding/NaN recurrent gradients (max grad `~0.0026`).  TF32 was disabled
+  for the A6000 bf16 GRU build where TF32 produced NaNs.
+- **Self-extension**: CUDA-graphed 256-byte training window with full autograd
+  through the 15 expert slots and router bits (`~0.15s` replay vs `~6s` eager
+  per 256 bytes); stateful CUDA-graphed evaluation over full 2048-byte
+  segments.  Fixed expert-slot first-byte padding alignment (1 byte, not 8).
+- **Unified trainer**: `scripts/train_unified_joint_1h.py` samples one shared
+  NoTokenLM view per step (memory-safe `notokenlm_ft24`/`notokenlm_ft20`) and
+  populates all configured expert/fusion slots for the extension, while one
+  backward/optimizer step updates all 566M trainable parameters.  Train-calib
+  is evaluated with all six NoTokenLM views; incumbent initial checkpoint is
+  the best-selection baseline so a regressing run never promotes a worse file.
+
+### One-hour run result
+Recipe: batch 4, seq 2048, extension window 256, 50% Wiki replay + 50% mixed
+general/code/math/chat/web, warmup 50, time-cosine LR (`canonical 5e-6`,
+`NT 2e-6`, `bytelm 2e-6`, `extension 1e-4`, `bit-head 5e-5`).  Steady-state step
+time `~2.2-2.8s`; GPU memory peaked at `~46.2 GB` on high-patch `ft20` batches
+and the process hit OOM near step `~1090` (`~52 min` of the 3600s budget).
+Best train-calib checkpoint had already been saved at step 600; latest was
+saved at step 900.
+
+Best unified checkpoint (single file):
+`/home/ubuntu/data/ckpt/sscf_unified_external_byte_joint_hour1_best.pt`
+- 2,293,431,628 bytes; SHA256
+  `b4a7efa4667e2fe132b92728007fe247a4fa8165763672a7f31aed6e3d65f717`
+- 570,927,620 params (original budget + 105,344 extension; zero extra
+  static-backbone params; 34 trained bit-head scalars live in config).
+
+Portable train-calib (same-harness differentiable evaluator, all 6 NT views):
+- initial router BPB `1.090504 -> 1.088373` (delta `0.002131`);
+  extension BPB `1.087805 -> 1.085972` (delta `0.001833`; trainer best eval
+  `1.086002`, reload re-eval `1.085972`, matching within `3e-5`).
+  Segment extension BPBs: `1.060725, 1.095592, 1.089722, 1.097849`.
+
+Held-out general/coding domains (4 segments x 2048 bytes each; extension BPB,
+same evaluator baseline -> best):
+- code `0.600370 -> 0.565860` (`-0.034510`)
+- fineweb_edu `1.051095 -> 0.992113` (`-0.058982`)
+- finemath `1.034612 -> 0.968380` (`-0.066232`)
+- openwebmath `1.121299 -> 1.059081` (`-0.062218`)
+- ultrachat `0.811146 -> 0.746974` (`-0.064172`)
+- mean **`0.923704 -> 0.866481`** (`-0.057223`, ~6.2% relative improvement)
+
+Greedy 8-byte generation smoke from the best checkpoint: factual prompt
+`The capital of ` -> `The capital of Malaysia`; coding prompt
+`def add(a, b):\n` -> indentation-only continuation (still weak; generation
+is a smoke check, metrics above are the quantitative evidence).
+
+Summary JSON:
+`binarylm/v6_mix146_artifacts/joint_hour1_summary.json`.  No official panels
+were opened for this training run.
