@@ -303,6 +303,12 @@ class SelfExtension(nn.Module):
         if state is None:
             state = self.initial_state(B, dev, dtype, use_persistent=use_persistent)
         h, mem, fast = state["h"], state["memory"], state["fast"]
+        # Static feeder summaries are independent across bytes; compute them once
+        # outside the sequential recurrence to cut per-byte overhead.
+        e_mean_all = expert_bits.mean(dim=1)                 # [B,T,8]
+        e_std_all = expert_bits.std(dim=1, unbiased=False)   # [B,T,8]
+        e_range_all = expert_bits.amax(dim=1) - expert_bits.amin(dim=1)
+        static_feat = torch.cat([router_bits, e_mean_all, e_std_all, e_range_all], dim=-1)  # [B,T,32]
         # default observed summary: neutral zeros / previous bits unknown
         last_obs = torch.zeros(B, 12, device=dev, dtype=dtype)
         outs = []
@@ -312,7 +318,7 @@ class SelfExtension(nn.Module):
         # zero-init gate: fast path exact when gate is exactly 0 and mod finite
         gate_val = self.self_gate
         for t in range(T):
-            feat = self._byte_features(router_bits[:, t, :], expert_bits[:, :, t, :], last_obs)
+            feat = torch.cat([static_feat[:, t, :], last_obs], dim=-1)
             # self-model predicts from the current state before update
             h_next, pred_h, meta = self.core.step(feat, h)
             mem_read, attn = self.memory.read(h, mem)
