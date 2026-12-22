@@ -654,7 +654,7 @@ def main():
         # ensure bit conversion / router math runs in fp32 outside autocast
         canb = torch_logits_to_bit_logits(can_lg, tgt, head.temp("canonical"))
         ext_bits: Dict[str, torch.Tensor] = {}
-        for v in nt_views:
+        for v in nt_views_all:
             vid = str(v["id"])
             if vid == active_vid:
                 ext_bits[vid] = torch_logits_to_bit_logits(nt_lg, tgt, head.temp(vid))
