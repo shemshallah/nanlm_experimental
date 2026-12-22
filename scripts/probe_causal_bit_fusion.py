@@ -121,9 +121,9 @@ def main():
     prefs = [f"train_calib__{j}" for j in range(4)]
     calib = load_calib(a.calib_cache, prefs)
     if a.mask_expert0:
-        calib = [(p, r, e.copy(), y) for p, r, e, y in calib]
-        for p, r, e, y in calib:
-            e[0] = 0.0
+        calib = [(pp, rr, ee.copy(), yy) for pp, rr, ee, yy in calib]
+        for pp, rr, ee, yy in calib:
+            ee[0] = 0.0
     base_mean, base_vals = eval_calib(model, calib, a.device)
     print("BASE_CALIB", round(base_mean, 6), [round(v, 6) for v in base_vals], flush=True)
     n = len(rb); idx = np.arange(n)
