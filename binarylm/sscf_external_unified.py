@@ -518,11 +518,28 @@ def validate_external_hybrid_config(cfg):
         for eid in (fe.get("external_weights") or {}):
             if eid not in ids:
                 raise ValueError(f"fusion expert {name} refers to missing external expert: {eid}")
+    static_fusion_names = set()
+    static_fusions = cfg.get("static_fusion_experts") or []
+    if not isinstance(static_fusions, list):
+        raise ValueError("static_fusion_experts must be a list")
+    for sfe in static_fusions:
+        if not isinstance(sfe, dict) or not sfe.get("name"):
+            raise ValueError("each static fusion expert requires a name")
+        sname = str(sfe["name"])
+        if sname in static_fusion_names or sname in ("static_warm", "st", "fusion", "wb", "base", "online") or sname in fusion_names or sname in ids:
+            raise ValueError(f"invalid or duplicate static fusion expert name: {sname}")
+        static_fusion_names.add(sname)
+        terms = sfe.get("terms") or {}
+        if not isinstance(terms, dict):
+            raise ValueError(f"static fusion expert {sname} terms must be a dict")
+        for tname in terms:
+            if tname not in fusion_names and tname not in ids:
+                raise ValueError(f"static fusion expert {sname} refers to missing expert: {tname}")
     router = cfg.get("router") or {}
     experts_route = router.get("experts")
     if not isinstance(experts_route, list) or not experts_route:
         raise ValueError("router.experts must be a non-empty list")
-    allowed = {"static_warm", "st", "fusion", "wb", "base", "online"} | fusion_names | ids
+    allowed = {"static_warm", "st", "fusion", "wb", "base", "online"} | fusion_names | static_fusion_names | ids
     aliases = {"by": "bytelm", "byb": "bytelm"} if "bytelm" in ids else {}
     bad = [name for name in experts_route if aliases.get(name, name) not in allowed]
     if bad:
@@ -632,10 +649,23 @@ class BitFirstSymbioticHead:
     def route(self, st, fusion_bits, fusion_default, ext_bits, y,
               base_bits=None, online_bits=None):
         router = self.cfg["router"]
+        static_fusion_bits = {}
+        for sfe in (self.cfg.get("static_fusion_experts") or []):
+            fb = float(sfe.get("static_weight", 0.0)) * st
+            for tname, weight in (sfe.get("terms") or {}).items():
+                if tname in ext_bits:
+                    fb = fb + float(weight) * ext_bits[tname]
+                elif tname in fusion_bits:
+                    fb = fb + float(weight) * fusion_bits[tname]
+                else:  # pragma: no cover - validated earlier
+                    raise ValueError(f"static fusion expert {sfe['name']} refers to missing expert: {tname}")
+            static_fusion_bits[str(sfe["name"])] = np.ascontiguousarray(fb, dtype=np.float32)
         zlist = []
         for name in router["experts"]:
             if name in ("static_warm", "st"):
                 zlist.append(st)
+            elif name in static_fusion_bits:
+                zlist.append(static_fusion_bits[name])
             elif name in ("fusion", "wb"):
                 if "fusion" in fusion_bits:
                     zlist.append(fusion_bits["fusion"])
