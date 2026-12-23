@@ -31,8 +31,8 @@ torch.set_float32_matmul_precision('high')
 report('WKV_FP32_TF32',wkv_fp32,reps=5,warm=3)
 # 2) compile WKV fp32 (blocked scan uses os.environ -> constant)
 def make_wkv_fn(mode):
+ os.environ['NOTOKEN_SCAN_MODE']=mode
  def f(r,lw,k,v,kk,a,pd):
-  os.environ['NOTOKEN_SCAN_MODE']=mode
   with torch.amp.autocast('cuda',enabled=False):
    y,_=nt.wkv7_chunked(r,lw,k,v,kk,a,L,pd)
   return y
