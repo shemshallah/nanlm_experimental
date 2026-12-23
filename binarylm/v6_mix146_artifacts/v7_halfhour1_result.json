@@ -1,0 +1,27 @@
+{
+  "status": "V7_HALF_HOUR_DONE_INSTANCE_STOPPED",
+  "checkpoint": "/home/ubuntu/data/v7_halfhour1/sscf_unified_v7_best.pt",
+  "bytes": 2293658035,
+  "sha256": "15bcab9a204f065a15448a635876d6b0e4ce3151c10173091b31ac5e0fd44762",
+  "training": {
+    "steps_done": 413,
+    "time_limit_sec": 1800,
+    "elapsed_sec": 1819.2,
+    "best_step": 400,
+    "initial_bpb_protocol_aligned": 1.0991259226974401,
+    "evals_bpb": {"100": 1.089042, "200": 1.0883, "300": 1.088582, "400": 1.088054},
+    "best_bpb_protocol_aligned": 1.0880539161110374,
+    "first_byte_bpb_step400": 7.890656,
+    "gate_entropy_step400": 1.133026,
+    "gap_vs_v6_hour2_best": 0.002209,
+    "peak_memory_gb": 50.07,
+    "params_total": 570919317,
+    "experts": ["notokenlm_ft24", "notokenlm_ft20", "bytelm56", "static64"]
+  },
+  "instance": {
+    "snapshot_name": "sscf-v7-halfhour1-20261223",
+    "snapshot_id": "tiuSY2VY0g7iBYythS3L",
+    "instance_deleted": true
+  },
+  "heldout_domains_evaluated": false
+}

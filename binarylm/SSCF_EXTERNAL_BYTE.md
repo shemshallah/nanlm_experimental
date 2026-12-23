@@ -838,3 +838,20 @@ rather than keeping the fixed canonical base and tiny extension:
   views + backward recomputation).
 - Checkpoint: `/home/ubuntu/data/v7_smoke2/sscf_unified_v7_best.pt`.
   Summary: `binarylm/v6_mix146_artifacts/v7_two_nt_memory_fix.json`.
+
+### v7 30-minute four-expert run (completed; instance stopped + snapshot saved)
+- Recipe: batch 4, seq 2048, time limit 1800s, warmup 50, Wiki weight 0.5,
+  4 experts `[nt_ft24, nt_ft20, bytelm56, static64]`, EMA KD 0.3, backbone
+  aux CE `[0.20,0.20,0.15,0.15]`, NT + head gradient checkpointing.
+- Result: 413 steps in 1819s; best at step 400: protocol-aligned train-calib
+  **`1.088054`** (initial `1.099126`; delta `0.01107`). Still `0.002209`
+  behind v6 hour2 best `1.085845`. First-byte BPB `8.0 -> 7.891`; gate entropy
+  `1.249 -> 1.133`.
+- Peak memory still reached `50.07 GB` late in the half-hour despite NT
+  gradient checkpointing; investigate/fix memory growth before any longer run.
+- Best checkpoint: `/home/ubuntu/data/v7_halfhour1/sscf_unified_v7_best.pt`
+  (2,293,658,035 bytes, SHA256
+  `15bcab9a204f065a15448a635876d6b0e4ce3151c10173091b31ac5e0fd44762`).
+- Instance stopped/deleted at user request after saving snapshot
+  `sscf-v7-halfhour1-20261223` (`tiuSY2VY0g7iBYythS3L`). Summary:
+  `binarylm/v6_mix146_artifacts/v7_halfhour1_result.json`.
