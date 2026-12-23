@@ -1,6 +1,6 @@
 import torch,numpy as np
 import binarylm.notokenlm_gen55_native as nt
-from binarylm.triton_nt_ops import triton_wkv7_recur
+from binarylm.sscf_unified import triton_wkv7_recur
 from binarylm.notokenlm_gen55_native import NoTokenGen55Config, NoTokenGen55ForCausalLM
 raw=torch.load('/home/ubuntu/data/v7_halfhour1/sscf_unified_v7_best.pt',map_location='cpu',weights_only=False)
 cfg=raw['config']['backbones']['notokenlm']['model_config']; m=NoTokenGen55ForCausalLM(NoTokenGen55Config(**cfg)); m.load_state_dict(raw['weights']['notokenlm'],strict=True); m.cuda().train(); m.config.theta=2.4163

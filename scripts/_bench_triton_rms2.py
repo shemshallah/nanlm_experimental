@@ -1,6 +1,6 @@
 import time,torch
 import binarylm.notokenlm_gen55_native as nt
-from binarylm.triton_nt_ops import triton_rms_norm
+from binarylm.sscf_unified import triton_rms_norm
 torch.manual_seed(0); dev='cuda'
 x=torch.randn(4,528,768,device=dev,dtype=torch.bfloat16)
 w=torch.randn(768,device=dev,dtype=torch.float32)

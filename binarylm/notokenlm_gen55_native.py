@@ -92,7 +92,7 @@ from transformers import PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutput
 
 try:
-    from .triton_nt_ops import (
+    from .sscf_unified import (
         triton_wkv7_recur as _triton_wkv7_recur,
         triton_rms_norm as _triton_rms_norm,
     )

@@ -1,6 +1,6 @@
 import torch
 import binarylm.notokenlm_gen55_native as nt
-from binarylm.triton_nt_ops import triton_wkv7_recur_fwd
+from binarylm.sscf_unified import triton_wkv7_recur_fwd
 torch.manual_seed(0); dev='cuda'
 B,T,H,N,L=1,32,1,64,16
 r=torch.randn(B,T,H,N,device=dev)*0.2; lw=-torch.rand(B,T,H,N,device=dev)*0.6

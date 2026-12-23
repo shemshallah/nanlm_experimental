@@ -1,6 +1,6 @@
 import time,torch
 import binarylm.notokenlm_gen55_native as nt
-from binarylm.triton_nt_ops import triton_wkv7_recur_fwd
+from binarylm.sscf_unified import triton_wkv7_recur_fwd
 torch.manual_seed(0); dev='cuda'
 # parity small
 B,T,H,N,L=2,128,2,64,16

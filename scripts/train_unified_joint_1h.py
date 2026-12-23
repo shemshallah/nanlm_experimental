@@ -447,6 +447,8 @@ def main():
     ap.add_argument("--profile", action="store_true", help="print stage-level GPU profile timings")
     ap.add_argument("--nt-train-views", default="notokenlm_ft24",
                     help="comma-separated NoTokenLM view ids sampled for joint updates (empty = all)")
+    ap.add_argument("--nt-grad-checkpoint", action="store_true",
+                    help="recompute NoTokenLM trunk during backward to reduce peak GPU memory")
     ap.add_argument("--empty-cache-every", type=int, default=100,
                     help="call torch.cuda.empty_cache every N steps (0 disables)")
     a = ap.parse_args()
@@ -502,6 +504,14 @@ def main():
     ext_keys = sorted([str(v["id"]) for v in external_view_specs(cfg_ext)])
     fusion_keys = sorted([str(fe.get("name", "wb")) for fe in _fusion_experts_from_config(cfg_ext)])
     n_ext_slots = 2 + len(ext_keys) + len(fusion_keys)
+    try:
+        from binarylm import notokenlm_gen55_native as _nt_native
+        _nt_kernels = {"wkv_triton": _nt_native._triton_wkv7_recur is not None,
+                       "rmsnorm_triton": _nt_native._triton_rms_norm is not None,
+                       "nt_grad_checkpoint": bool(a.nt_grad_checkpoint)}
+    except Exception:
+        _nt_kernels = {}
+    print("NT_KERNELS", json.dumps(_nt_kernels), flush=True)
     print("JOINT_SETUP", json.dumps({
         "nt_views": [v["id"] for v in nt_views_all],
         "nt_train_views": [v["id"] for v in nt_views],
@@ -650,7 +660,15 @@ def main():
         # -------- forward (base models under bf16 autocast) --------
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             can_lg = canonical_logits(system, seg, use_autocast=False)
-            nt_lg = nt_logits(nt_model, active_nt, seg, use_autocast=False)
+            if a.nt_grad_checkpoint and torch.is_grad_enabled():
+                set_nt_view(nt_model, active_nt)
+                _seg_prev = seg[:, :-1]
+                _dummy = torch.zeros((), device=_seg_prev.device, dtype=torch.float32, requires_grad=True)
+                def _nt_ckpt_fn(inp, _d):
+                    return nt_logits(nt_model, active_nt, seg, use_autocast=False) + 0.0 * _d
+                nt_lg = torch.utils.checkpoint.checkpoint(_nt_ckpt_fn, _seg_prev, _dummy, use_reentrant=False)
+            else:
+                nt_lg = nt_logits(nt_model, active_nt, seg, use_autocast=False)
             bytm_model = system._backbones["bytelm"][1]
             windows = sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [int(static_window)]))
             dual = bytm_dual_view_logits(bytm_model, seg, windows)

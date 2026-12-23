@@ -1,6 +1,6 @@
 import time,torch
 import binarylm.notokenlm_gen55_native as nt
-from binarylm.triton_nt_ops import triton_rms_norm, triton_available
+from binarylm.sscf_unified import triton_rms_norm, triton_available
 print('triton_available',triton_available(),flush=True)
 torch.manual_seed(0); dev='cuda'
 for dt in [torch.bfloat16]:
