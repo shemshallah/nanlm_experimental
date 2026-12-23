@@ -466,10 +466,12 @@ def main():
                     action="store_false", help="decode every bytelm window every step")
     ap.add_argument("--expert-aux-weight", type=float, default=0.05,
                     help="direct byte-CE auxiliary loss weight for canonical/NT/bytelm logits")
-    ap.add_argument("--ext-reasoning-steps", type=int, default=0,
+    ap.add_argument("--ext-reasoning-steps", type=int, default=1,
                     help="enable causal latent reasoning steps in SelfExtension (uses existing scratch params)")
-    ap.add_argument("--ext-windows-per-step", type=int, default=1,
+    ap.add_argument("--ext-windows-per-step", type=int, default=2,
                     help="number of random extension training windows sampled per row per step")
+    ap.add_argument("--canonical-aux-scale", type=float, default=0.1,
+                    help="relative scale of canonical raw byte-CE inside the expert auxiliary loss")
     ap.add_argument("--empty-cache-every", type=int, default=100,
                     help="call torch.cuda.empty_cache every N steps (0 disables)")
     a = ap.parse_args()
@@ -552,6 +554,7 @@ def main():
         "expert_aux_weight": float(a.expert_aux_weight),
         "ext_reasoning_steps": int(getattr(ext, "reasoning_steps", 0)),
         "ext_windows_per_step": int(a.ext_windows_per_step),
+        "canonical_aux_scale": float(a.canonical_aux_scale),
         "params_total": system.param_count(),
         "params_base": sum(p.numel() for p in system.base.parameters()),
         "params_nt": sum(p.numel() for p in nt_model.parameters()),
@@ -775,7 +778,8 @@ def main():
             _ce_can = F.cross_entropy(can_lg.reshape(-1, 256).float(), _tg)
             _ce_nt = F.cross_entropy(nt_lg.reshape(-1, 256).float(), _tg)
             _ce_by = F.cross_entropy(dual[active_bytm_w][:, 1:].reshape(-1, 256).float(), _tg)
-            aux_expert = float(a.expert_aux_weight) * (_ce_can + _ce_nt + _ce_by) / 3.0
+            _cs = float(a.canonical_aux_scale)
+            aux_expert = float(a.expert_aux_weight) * (_cs * _ce_can + _ce_nt + _ce_by) / (2.0 + _cs)
             _ce_can_v = float(_ce_can.detach().cpu())
             _ce_nt_v = float(_ce_nt.detach().cpu())
             _ce_by_v = float(_ce_by.detach().cpu())
