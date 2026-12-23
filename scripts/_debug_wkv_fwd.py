@@ -18,6 +18,10 @@ y_tri=triton_wkv7_recur_fwd(r,lw,k,v,kk,a,reset,lens,BI=8,num_warps=2)
 print('serial-step',float((y_ref-y_step).abs().max()))
 print('tri-step',float((y_tri-y_step).abs().max()))
 print('tri-serial',float((y_tri-y_ref).abs().max()))
+d=(y_tri-y_ref).abs()[0]
+print('per_tok', [round(float(d[t].max()),5) for t in range(T)])
+print('per_feat_t20', [round(float(x),5) for x in d[20,0].tolist()[:16]])
+print('argmax tok/feat', torch.nonzero(d==d.max())[:5].tolist())
 print('step',y_step[0,0,0,:5].tolist())
 print('tri ',y_tri[0,0,0,:5].tolist())
 # with doc reset
