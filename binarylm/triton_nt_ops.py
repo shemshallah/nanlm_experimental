@@ -117,9 +117,9 @@ if _HAS_TRITON:
     @triton.jit
     def _wkv7_recur_fwd_kernel(
         r_ptr, lw_ptr, k_ptr, v_ptr, kk_ptr, a_ptr, y_ptr,
-        reset_ptr, len_ptr,
+        reset_ptr, len_ptr, chk_ptr,
         T, H,
-        N: tl.constexpr, BI: tl.constexpr,
+        N: tl.constexpr, BI: tl.constexpr, SAVE_STATES: tl.constexpr,
     ):
         pid = tl.program_id(0)
         n_ib = N // BI
@@ -135,40 +135,136 @@ if _HAS_TRITON:
         S = tl.zeros((BI, N), dtype=tl.float32)
         for t in range(length):
             off = base + t * stride_t
+            rst = tl.load(reset_ptr + b * T + t).to(tl.float32)
+            S = S * (1.0 - rst)
+            if SAVE_STATES:
+                chk_base = ((b * H + h) * T + t) * N * N
+                tl.store(chk_ptr + chk_base + i_idx[:, None] * N + n_idx[None, :], S)
             r = tl.load(r_ptr + off + n_idx).to(tl.float32)
             kk = tl.load(kk_ptr + off + n_idx).to(tl.float32)
             k = tl.load(k_ptr + off + n_idx).to(tl.float32)
             a = tl.load(a_ptr + off + n_idx).to(tl.float32)
             lw = tl.load(lw_ptr + off + n_idx).to(tl.float32)
             v_i = tl.load(v_ptr + off + i_idx).to(tl.float32)
-            rst = tl.load(reset_ptr + b * T + t).to(tl.float32)
-            S = S * (1.0 - rst)
             d = tl.exp(lw)
             bvec = kk * a
-            dot = tl.sum(S * kk[None, :], axis=1)
-            S = S * d[None, :] - dot[:, None] * bvec[None, :] + v_i[:, None] * k[None, :]
+            Q = tl.sum(S * kk[None, :], axis=1)
+            S = S * d[None, :] - Q[:, None] * bvec[None, :] + v_i[:, None] * k[None, :]
             yv = tl.sum(S * r[None, :], axis=1)
             tl.store(y_ptr + off + i_idx, yv)
 
+    @triton.jit
+    def _wkv7_recur_bwd_kernel(
+        r_ptr, lw_ptr, k_ptr, v_ptr, kk_ptr, a_ptr, dy_ptr,
+        reset_ptr, len_ptr, chk_ptr,
+        gr_ptr, glw_ptr, gk_ptr, gv_ptr, gkk_ptr, ga_ptr,
+        T, H, N: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        b = pid // H
+        h = pid % H
+        i_idx = tl.arange(0, N)[:, None]
+        j_idx = tl.arange(0, N)[None, :]
+        vec_idx = tl.arange(0, N)
+        stride_t = H * N
+        base = b * T * stride_t + h * N
+        length = tl.load(len_ptr + b)
+        chk_base_bh = (b * H + h) * T
+        G_next = tl.zeros((N, N), dtype=tl.float32)
+        for rev in range(length):
+            t = length - 1 - rev
+            off = base + t * stride_t
+            r = tl.load(r_ptr + off + vec_idx).to(tl.float32)
+            lw = tl.load(lw_ptr + off + vec_idx).to(tl.float32)
+            k = tl.load(k_ptr + off + vec_idx).to(tl.float32)
+            v = tl.load(v_ptr + off + vec_idx).to(tl.float32)
+            kk = tl.load(kk_ptr + off + vec_idx).to(tl.float32)
+            a = tl.load(a_ptr + off + vec_idx).to(tl.float32)
+            dy = tl.load(dy_ptr + off + vec_idx).to(tl.float32)
+            rst = tl.load(reset_ptr + b * T + t).to(tl.float32)
+            chk_off = (chk_base_bh + t) * N * N + i_idx * N + j_idx
+            S_pre = tl.load(chk_ptr + chk_off)
+            d = tl.exp(lw)
+            bvec = kk * a
+            Q = tl.sum(S_pre * kk[None, :], axis=1)
+            S_post = S_pre * d[None, :] - Q[:, None] * bvec[None, :] + v[:, None] * k[None, :]
+            G = G_next + dy[:, None] * r[None, :]
+            dv = tl.sum(G * k[None, :], axis=1)
+            dr = tl.sum(dy[:, None] * S_post, axis=0)
+            dQ = -tl.sum(G * bvec[None, :], axis=1)
+            db = -tl.sum(G * Q[:, None], axis=0)
+            dkk = tl.sum(dQ[:, None] * S_pre, axis=0) + db * a
+            da = db * kk
+            dk = tl.sum(G * v[:, None], axis=0)
+            dlw = d * tl.sum(G * S_pre, axis=0)
+            G_pre = G * d[None, :] + dQ[:, None] * kk[None, :]
+            G_next = G_pre * (1.0 - rst)
+            tl.store(gv_ptr + off + vec_idx, dv)
+            tl.store(gr_ptr + off + vec_idx, dr)
+            tl.store(gk_ptr + off + vec_idx, dk)
+            tl.store(gkk_ptr + off + vec_idx, dkk)
+            tl.store(ga_ptr + off + vec_idx, da)
+            tl.store(glw_ptr + off + vec_idx, dlw)
 
-def triton_wkv7_recur_fwd(r, lw, k, v, kk, a, reset, lengths, BI=16, num_warps=4):
-    """Row-parallel token recurrence forward for RWKV-7.
 
-    Inputs are contiguous fp32 (B,T,H,N) tensors (r,lw,k,v,kk,a); reset is
-    (B,T) integer/bool marking document starts; lengths is (B,) real token
-    counts (tokens beyond length are treated as padded and left unwritten).
-    Returns y (B,T,H,N) float32.
-    """
+def triton_wkv7_recur_fwd(r, lw, k, v, kk, a, reset, lengths, BI=8, num_warps=2):
+    """Standalone forward for parity tests (no checkpoint saving)."""
     if not triton_available():
         return None
     B, T, H, N = r.shape
-    assert N % BI == 0
     y = torch.zeros_like(r)
     rst = reset.to(torch.float32).contiguous()
     lens = lengths.to(torch.int32).contiguous()
+    dummy = torch.empty(0, device=r.device, dtype=torch.float32)
     grid = (B * H * (N // BI),)
     _wkv7_recur_fwd_kernel[grid](
-        r, lw, k, v, kk, a, y, rst, lens,
-        T, H, N=N, BI=BI, num_warps=num_warps,
+        r.contiguous(), lw.contiguous(), k.contiguous(), v.contiguous(),
+        kk.contiguous(), a.contiguous(), y, rst, lens, dummy,
+        T, H, N=N, BI=BI, SAVE_STATES=False, num_warps=num_warps,
     )
     return y
+
+
+class _TritonWKV7RecurFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, r, lw, k, v, kk, a, reset, lengths, save_states):
+        B, T, H, N = r.shape
+        r, lw, k, v, kk, a = (x.contiguous() for x in (r, lw, k, v, kk, a))
+        rst = reset.to(torch.float32).contiguous()
+        lens = lengths.to(torch.int32).contiguous()
+        y = torch.empty_like(r)
+        if save_states:
+            chk = torch.empty((B, H, T, N, N), device=r.device, dtype=torch.float32)
+        else:
+            chk = torch.empty(0, device=r.device, dtype=torch.float32)
+        grid = (B * H * (N // 64),)
+        _wkv7_recur_fwd_kernel[grid](
+            r, lw, k, v, kk, a, y, rst, lens, chk,
+            T, H, N=N, BI=64, SAVE_STATES=bool(save_states), num_warps=4,
+        )
+        ctx.save_for_backward(r, lw, k, v, kk, a, rst, lens, chk)
+        ctx.save_states = bool(save_states)
+        ctx.shape = (B, T, H, N)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        r, lw, k, v, kk, a, rst, lens, chk = ctx.saved_tensors
+        B, T, H, N = ctx.shape
+        dy = dy.contiguous()
+        gbuffer = torch.zeros((6, B, T, H, N), device=r.device, dtype=torch.float32)
+        gr, glw, gk, gv, gkk, ga = gbuffer[0], gbuffer[1], gbuffer[2], gbuffer[3], gbuffer[4], gbuffer[5]
+        grid = (B * H,)
+        _wkv7_recur_bwd_kernel[grid](
+            r, lw, k, v, kk, a, dy, rst, lens, chk,
+            gr, glw, gk, gv, gkk, ga,
+            T, H, N=N, num_warps=8,
+        )
+        return gr, glw, gk, gv, gkk, ga, None, None, None
+
+
+def triton_wkv7_recur(r, lw, k, v, kk, a, reset, lengths):
+    """Autograd-enabled RWKV-7 token recurrence on CUDA (N=64 fast path)."""
+    if (not triton_available()) or not r.is_cuda or r.shape[-1] != 64 or r.dtype != torch.float32:
+        return None
+    return _TritonWKV7RecurFn.apply(r, lw, k, v, kk, a, reset, lengths, torch.is_grad_enabled())
