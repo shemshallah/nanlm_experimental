@@ -106,12 +106,23 @@ def bytm_dual_view_logits(model: nn.Module, x: torch.Tensor, windows: List[int])
 def default_v7_config(nt_model_config: Optional[Dict[str, Any]] = None,
                       bytm_model_config: Optional[Dict[str, Any]] = None,
                       tokenizer_dict: Optional[Dict[str, Any]] = None,
-                      head_cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                      head_cfg: Optional[Dict[str, Any]] = None,
+                      nt_views: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     nt_cfg = dict(nt_model_config or DEFAULT_NT_MODEL_CONFIG)
     by_cfg = dict(bytm_model_config or DEFAULT_BYTM_MODEL_CONFIG)
-    hcfg = default_v7_head_config(3)
+    if not nt_views:
+        nt_views = [{"id": "notokenlm_ft24",
+                     "theta": float(nt_cfg.get("theta", 2.4163)),
+                     "patch_max_len": int(nt_cfg.get("patch_max_len", 16)),
+                     "loc_window": int(nt_cfg.get("loc_window", 32))}]
+    nt_views = [dict(v) for v in nt_views]
+    for i, v in enumerate(nt_views):
+        v.setdefault("id", f"notokenlm_{i}")
+    n_exp = len(nt_views) + 2
+    hcfg = default_v7_head_config(n_exp)
     if head_cfg:
         hcfg.update(head_cfg)
+        hcfg["n_experts"] = n_exp
     return {
         "format": V7_FORMAT,
         "version": 7,
@@ -119,16 +130,15 @@ def default_v7_config(nt_model_config: Optional[Dict[str, Any]] = None,
         "backbones": {
             "notokenlm": {
                 "model_config": nt_cfg,
-                "view": {"theta": float(nt_cfg.get("theta", 2.4163)),
-                         "patch_max_len": int(nt_cfg.get("patch_max_len", 16)),
-                         "loc_window": int(nt_cfg.get("loc_window", 32))},
+                "view": nt_views[0],
+                "views": nt_views,
             },
             "bytelm": {
                 "model_config": by_cfg,
                 "views": {"bytelm56": 56, "static64": 64},
             },
         },
-        "expert_order": ["notokenlm_ft24", "bytelm56", "static64"],
+        "expert_order": [str(v["id"]) for v in nt_views] + ["bytelm56", "static64"],
         "head": hcfg,
         "tokenizer": tokenizer_dict,
     }
@@ -174,7 +184,17 @@ class V7UnifiedSystem:
         self.head.set_gradient_checkpointing(False)
         self.nt_model.eval(); self.byt_model.eval(); self.head.eval()
         self.windows = self.config["backbones"]["bytelm"].get("views") or {"bytelm56": 56, "static64": 64}
-        self.nt_view = dict(self.config["backbones"]["notokenlm"].get("view") or {"theta": 2.4163})
+        bb_nt = self.config["backbones"]["notokenlm"]
+        raw_views = bb_nt.get("views")
+        if raw_views:
+            self.nt_views = [dict(v) for v in raw_views]
+        elif bb_nt.get("view"):
+            self.nt_views = [dict(bb_nt["view"])]
+        else:
+            self.nt_views = [{"theta": float(bb_nt.get("model_config", {}).get("theta", 2.4163))}]
+        self.nt_view = dict(self.nt_views[0])
+        self.expert_order = self.config.get("expert_order") or (
+            [str(v.get("id", f"notokenlm_{i}")) for i, v in enumerate(self.nt_views)] + ["bytelm56", "static64"])
         if verbose:
             print(f"V7UnifiedSystem loaded on {self.device}; total_params={self.param_count()} "
                   f"(nt={sum(p.numel() for p in self.nt_model.parameters())}, "
@@ -187,25 +207,29 @@ class V7UnifiedSystem:
                    sum(p.numel() for p in self.head.parameters()))
 
     def _expert_bits(self, seg: torch.Tensor) -> torch.Tensor:
-        """Compute [B,3,L,8] expert bit logits for target bytes seg[:,1:]."""
-        cfg = self.config
+        """Compute [B,E,L,8] expert bit logits for target bytes seg[:,1:]."""
         target = seg[:, 1:]
-        set_nt_view(self.nt_model, self.nt_view)
-        if seg.is_cuda:
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        bits = []
+        for idx, view in enumerate(self.nt_views):
+            set_nt_view(self.nt_model, view)
+            if seg.is_cuda:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    nt_lg = self.nt_model(input_ids=seg[:, :-1]).logits
+            else:
                 nt_lg = self.nt_model(input_ids=seg[:, :-1]).logits
-        else:
-            nt_lg = self.nt_model(input_ids=seg[:, :-1]).logits
-        nt_bits = torch_logits_to_bit_logits(nt_lg, target, self.head.expert_temp(0))
-        windows = sorted(set(int(w) for w in self.windows.values()))
+            bits.append(torch_logits_to_bit_logits(nt_lg, target, self.head.expert_temp(idx)))
+        w56 = int(self.windows.get("bytelm56", 56))
+        w64 = int(self.windows.get("static64", 64))
+        windows = sorted(set([w56, w64]))
         if seg.is_cuda:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 dual = bytm_dual_view_logits(self.byt_model, seg, windows)
         else:
             dual = bytm_dual_view_logits(self.byt_model, seg, windows)
-        by56_bits = torch_logits_to_bit_logits(dual[int(self.windows["bytelm56"])][:, 1:], target, self.head.expert_temp(1))
-        by64_bits = torch_logits_to_bit_logits(dual[int(self.windows["static64"])][:, 1:], target, self.head.expert_temp(2))
-        return torch.stack([nt_bits, by56_bits, by64_bits], dim=1)
+        n_nt = len(self.nt_views)
+        bits.append(torch_logits_to_bit_logits(dual[w56][:, 1:], target, self.head.expert_temp(n_nt)))
+        bits.append(torch_logits_to_bit_logits(dual[w64][:, 1:], target, self.head.expert_temp(n_nt + 1)))
+        return torch.stack(bits, dim=1)
 
     def features_to_device(self, feats_np: Dict[str, np.ndarray]) -> Dict[str, torch.Tensor]:
         return {k: torch.from_numpy(np.ascontiguousarray(v, dtype=np.int64)).to(self.device) for k, v in feats_np.items()}

@@ -310,6 +310,10 @@ class TokenizerFusionHead(nn.Module):
             if self.n_experts == 3:
                 init_logits = torch.tensor([-0.36, -1.61, 0.0], dtype=torch.float32)
                 last.bias[:self.n_experts].copy_(init_logits)
+            elif self.n_experts == 4:
+                # experts: nt_ft24, nt_ft20, bytelm56, static64
+                init_logits = torch.tensor([-0.70, -0.70, -1.61, 0.0], dtype=torch.float32)
+                last.bias[:self.n_experts].copy_(init_logits)
             else:
                 last.bias[:self.n_experts].fill_(0.0)
             last.bias[self.n_experts] = 0.0
