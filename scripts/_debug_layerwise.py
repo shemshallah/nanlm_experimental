@@ -12,7 +12,8 @@ def wrap(r,lw,k,v,kk,a,reset,lens):
  with torch.no_grad():
   doc=torch.cumsum(reset>0.5,1).long()-1
   masks=nt._chunk_doc_masks(doc,16)
-  ych,_=nt._wkv7_chunked_pure(r,lw,k,v,kk,a,16,masks,mode='blocked',group=4)
+  with torch.amp.autocast('cuda',enabled=False):
+   ych,_=nt._wkv7_chunked_pure(r.float(),lw.float(),k.float(),v.float(),kk.float(),a.float(),16,masks,mode='blocked',group=4)
   mask=torch.zeros_like(r,dtype=torch.bool)
   for b in range(r.shape[0]): mask[b,:int(lens[b])]=True
   d=(y-ych)[mask].abs()
