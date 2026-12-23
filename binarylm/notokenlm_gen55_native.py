@@ -79,6 +79,7 @@ safetensors file loads without any renaming. The frozen entropy patcher lives un
 
 Only closed patches ever reach the decoder, so generation re-runs the (expensive) trunk only when a new patch closes.
 """
+import contextlib
 import math
 import os
 from typing import List, Optional
@@ -470,14 +471,43 @@ def _affine_prefix_scan_blocked(A, B, group: int = 4):
     return states, S
 
 
-def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
-    """Chunk-parallel RWKV-7 with document resets and blocked affine scan."""
-    B, T, H, N = r.shape
+_EYE_CACHE = {}
+
+
+def _cached_eye(n, device, dtype):
+    key = (int(n), str(device), dtype)
+    e = _EYE_CACHE.get(key)
+    if e is None:
+        e = torch.eye(int(n), device=device, dtype=dtype)
+        _EYE_CACHE[key] = e
+    return e
+
+
+def _chunk_doc_masks(doc, L):
+    """Precompute causal/document masks for chunked RWKV (independent of layer)."""
+    B, T = doc.shape
     nC = T // L
     assert nC * L == T
+    dev = doc.device
+    dch = doc.reshape(B, nC, L)
+    dc = dch[:, None]
+    same = (dc[..., :, None] == dc[..., None, :])
+    tri = torch.tril(torch.ones(L, L, device=dev, dtype=torch.bool))
+    strict = (torch.tril(tri, diagonal=-1) & same).float()
+    incl = (tri & same).float()
+    d_in = torch.cat([torch.full((B, 1), -1, dtype=dch.dtype, device=dev), dch[:, :-1, -1]], 1)
+    d_out = dch[:, :, -1]
+    cm = (dc == d_in[:, None, :, None]).float()[..., None]
+    om = (dc == d_out[:, None, :, None]).float()[..., None]
+    keep = (d_in == d_out).float()[:, None, :, None, None]
+    return strict, incl, cm, om, keep
+
+
+def _wkv7_chunked_pure(r, lw, k, v, kk, a, L, masks, mode="blocked", group=4):
+    """Chunk-parallel RWKV-7 core (float32 math) with precomputed masks."""
+    B, T, H, N = r.shape
+    nC = T // L
     dev = r.device
-    if nC <= 1 or os.environ.get("NOTOKEN_SERIAL_WKV", "0") == "1":
-        return _wkv7_chunked_serial(r, lw, k, v, kk, a, L, doc)
 
     def rs(x):
         return x.reshape(B, nC, L, H, N).permute(0, 3, 1, 2, 4)
@@ -487,22 +517,19 @@ def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
     lg = torch.cumsum(lw, dim=3)
     lgp = lg - lw
     lgL = lg[:, :, :, -1:, :]
-    Up, Rp, Kp, Bp = u * torch.exp(lgp), r * torch.exp(lg), k * torch.exp(-lg), b * torch.exp(-lg)
-    Khat, Bhat = k * torch.exp(lgL - lg), b * torch.exp(lgL - lg)
+    Up = u * torch.exp(lgp)
+    Rp = r * torch.exp(lg)
+    Kp = k * torch.exp(-lg)
+    Bp = b * torch.exp(-lg)
+    Khat = k * torch.exp(lgL - lg)
+    Bhat = b * torch.exp(lgL - lg)
     mm = lambda A_, B_: A_ @ B_.transpose(-1, -2)
-    strict = torch.tril(torch.ones(L, L, device=dev), -1)
-    incl = torch.tril(torch.ones(L, L, device=dev))
-    dch = doc.reshape(B, nC, L)
-    dc = dch[:, None]
-    same = (dc[..., :, None] == dc[..., None, :]).float()
-    strict, incl = strict * same, incl * same
-    d_in = torch.cat([torch.full((B, 1), -1, dtype=dch.dtype, device=dev), dch[:, :-1, -1]], 1)
-    d_out = dch[:, :, -1]
-    cm = (dc == d_in[:, None, :, None]).float()[..., None]
-    om = (dc == d_out[:, None, :, None]).float()[..., None]
-    keep = (d_in == d_out).float()[:, None, :, None, None]
-    Kc, Bc, Kr, Br = mm(Up, Kp) * strict, mm(Up, Bp) * strict, mm(Rp, Kp) * incl, mm(Rp, Bp) * incl
-    I = torch.eye(L, device=dev)
+    strict, incl, cm, om, keep = masks
+    Kc = mm(Up, Kp) * strict
+    Bc = mm(Up, Bp) * strict
+    Kr = mm(Rp, Kp) * incl
+    Br = mm(Rp, Bp) * incl
+    I = _cached_eye(L, dev, Bc.dtype)
     Minv, Pw = I - Bc, Bc
     for _ in range(int(math.log2(L)) - 1):
         Pw = Pw @ Pw
@@ -512,22 +539,48 @@ def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
     Ra = Rp - Br @ Mu
     Ystat = Kr @ v - Br @ Cstat
     expL = torch.exp(lgL[:, :, :, 0, :])
-    IN = torch.eye(N, device=dev)
+    IN = _cached_eye(N, dev, Bc.dtype)
     Ach = expL[..., :, None] * IN - Mu.transpose(-1, -2) @ Bhat
     Ach = Ach * keep
     vs, Cs = v * om, Cstat * om
     Sst = vs.transpose(-1, -2) @ Khat - Cs.transpose(-1, -2) @ Bhat
-    mode = os.environ.get("NOTOKEN_SCAN_MODE", "blocked")
     if mode == "serial":
         Sstart, Sfinal = _AffineScanSerialFn.apply(Ach, Sst)
     elif mode == "parallel":
         Sstart, Sfinal = _affine_prefix_scan_parallel(Ach, Sst)
     else:
-        Sstart, Sfinal = _affine_prefix_scan_blocked(
-            Ach, Sst, group=int(os.environ.get("NOTOKEN_SCAN_GROUP", "4")))
+        Sstart, Sfinal = _affine_prefix_scan_blocked(Ach, Sst, group=group)
     Ra = Ra * cm
     Y = Ra @ Sstart.transpose(-1, -2) + Ystat
     return Y.permute(0, 2, 3, 1, 4).reshape(B, T, H, N), Sfinal
+
+
+def wkv7_chunked(r, lw, k, v, kk, a, L, doc, masks=None, mode=None, group=None, fp32=True):
+    """Chunk-parallel RWKV-7 with document resets and blocked affine scan.
+
+    Runs in pure float32 by default (disabling lower-precision autocast) which
+    is both faster (no repeated autocast casts across the many small chunk
+    matmuls) and numerically cleaner.
+    """
+    B, T, H, N = r.shape
+    nC = T // L
+    assert nC * L == T
+    dev = r.device
+    if nC <= 1 or os.environ.get("NOTOKEN_SERIAL_WKV", "0") == "1":
+        return _wkv7_chunked_serial(r, lw, k, v, kk, a, L, doc)
+    if masks is None:
+        masks = _chunk_doc_masks(doc, L)
+    if mode is None:
+        mode = os.environ.get("NOTOKEN_SCAN_MODE", "blocked")
+    if group is None:
+        group = int(os.environ.get("NOTOKEN_SCAN_GROUP", "4"))
+    ctx = torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=False) if fp32 else contextlib.nullcontext()
+    with ctx:
+        if fp32 and (r.dtype != torch.float32 or k.dtype != torch.float32 or v.dtype != torch.float32):
+            r, k, v = r.float(), k.float(), v.float()
+        if fp32:
+            lw, kk, a = lw.float(), kk.float(), a.float()
+        return _wkv7_chunked_pure(r, lw, k, v, kk, a, L, masks, mode=mode, group=group)
 
 
 def wkv7_step(S, r, lw, k, v, kk, a):
@@ -546,14 +599,14 @@ def rwkv_tmix(mx, b, x, v_first, first, xprev, wkv, cfg):
     xx = xprev - x
     xr, xw, xk, xv, xa, xg = [x + xx * g_(n).to(x.dtype) for n in ("x_r", "x_w", "x_k", "x_v", "x_a", "x_g")]
     r, k, v = xr @ g_("Wr"), xk @ g_("Wk"), xv @ g_("Wv")
-    wl = g_("w0") + torch.tanh(xw.float() @ g_("w1")) @ g_("w2")
+    wl = g_("w0") + torch.tanh(xw @ g_("w1")) @ g_("w2")
     lw = -torch.sigmoid(wl) * math.exp(-0.5)
     if first:
         v_first = v
     else:
-        v = v + (v_first - v) * torch.sigmoid(g_("v0") + (xv.float() @ g_("v1")) @ g_("v2")).to(v.dtype)
-    a = torch.sigmoid(g_("a0") + (xa.float() @ g_("a1")) @ g_("a2"))
-    g = torch.sigmoid(xg.float() @ g_("g1")) @ g_("g2")
+        v = v + (v_first - v) * torch.sigmoid(g_("v0") + (xv @ g_("v1")) @ g_("v2")).to(v.dtype)
+    a = torch.sigmoid(g_("a0") + (xa @ g_("a1")) @ g_("a2"))
+    g = torch.sigmoid(xg @ g_("g1")) @ g_("g2")
     r32, k32, v32 = r.float(), k.float(), v.float()
     kk = (k32 * g_("k_k")).reshape(B, T, H, N)
     kk = kk / torch.sqrt((kk * kk).sum(-1, keepdim=True) + 1e-24)
@@ -799,6 +852,7 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
         doc_start = torch.cat([torch.ones(1, 1, dtype=torch.bool, device=dev), pd[:, 1:] != pd[:, :-1]], 1)
         vf = torch.zeros_like(xx)
         pat = cfg.pattern
+        chunk_masks = _chunk_doc_masks(pd, cfg.chunk)
         if capture is not None:
             capture.update(S={}, xp={}, K={}, V={})
         for b in range(cfg.n_block):
@@ -815,7 +869,7 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
                     fin = {}
 
                     def wkv(r, lw, k, v, kk, a, fin=fin):
-                        y, S = wkv7_chunked(r, lw, k, v, kk, a, cfg.chunk, pd)
+                        y, S = wkv7_chunked(r, lw, k, v, kk, a, cfg.chunk, pd, masks=chunk_masks)
                         fin["S"] = S
                         return y
 
@@ -886,6 +940,7 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
                                pd[:, 1:] != pd[:, :-1]], 1)
         vf = torch.zeros_like(xx)
         pat = cfg.pattern
+        chunk_masks = _chunk_doc_masks(pd, cfg.chunk)
         for b in range(cfg.n_block):
             for j, kind in enumerate(pat):
                 Lr = self.trunk[f"l{j}"]
@@ -898,7 +953,7 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
                                         F.pad(h, (0, 0, 1, 0))[:, :-1])
 
                     def wkv(r, lw, k, v, kk, a):
-                        y, S = wkv7_chunked(r, lw, k, v, kk, a, cfg.chunk, pd)
+                        y, S = wkv7_chunked(r, lw, k, v, kk, a, cfg.chunk, pd, masks=chunk_masks)
                         return y
 
                     y, vf = rwkv_tmix(Lr.mix, b, h, vf, (b == 0 and j == 0), xprev, wkv, cfg)
