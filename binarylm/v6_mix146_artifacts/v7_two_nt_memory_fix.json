@@ -1,0 +1,23 @@
+{
+  "status": "V7_TWO_NT_AND_MEMORY_FIX_IMPLEMENTED",
+  "changes": {
+    "second_nt_view": ["notokenlm_ft24", "notokenlm_ft20"],
+    "experts": ["notokenlm_ft24", "notokenlm_ft20", "bytelm56", "static64"],
+    "head_n_experts": 4,
+    "head_params": 50770121,
+    "total_params": 570919317,
+    "original_budget": 570927620,
+    "aux_ce_weights": [0.20, 0.20, 0.15, 0.15],
+    "memory_fix": "full-graph gradient checkpointing for both NoTokenLM view forwards (config set inside checkpointed closure for correct theta recomputation), plus head gradient checkpointing and periodic empty_cache"
+  },
+  "smoke_2_steps": {
+    "initial_bpb_protocol_aligned": 1.0991259226974401,
+    "expert_bpb": {"notokenlm_ft24": 1.1244734782, "notokenlm_ft20": 1.1137261964, "bytelm56": 1.1960008907, "static64": 1.1972274710},
+    "eval_step1": 1.097611,
+    "eval_step2": 1.094115272658046,
+    "reload_eval": 1.0941161325713005,
+    "step1_sec": 3.988,
+    "peak_memory_gb": 24.06,
+    "checkpoint": "/home/ubuntu/data/v7_smoke2/sscf_unified_v7_best.pt"
+  }
+}

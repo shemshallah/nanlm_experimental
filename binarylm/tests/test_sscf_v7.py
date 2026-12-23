@@ -54,7 +54,8 @@ def test_v7_head_causal_within_byte_prefix_mask():
 
 
 def test_v7_param_budget():
-    head = TokenizerFusionHead(default_v7_head_config(3))
-    total = head.param_count() + 168_862_668 + 351_286_528
-    assert total <= 570_927_620
-    assert head.param_count() > 50_000_000
+    for n_exp in (3, 4):
+        head = TokenizerFusionHead(default_v7_head_config(n_exp))
+        total = head.param_count() + 168_862_668 + 351_286_528
+        assert total <= 570_927_620
+        assert head.param_count() > 50_000_000

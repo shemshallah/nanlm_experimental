@@ -819,3 +819,22 @@ rather than keeping the fixed canonical base and tiny extension:
 - Probe best copied to `/home/ubuntu/data/ckpt/sscf_unified_v7_probe15_best.pt`
   (`546851aa6e051b4c35d6d38a4f93c98a3922f46b46834e1f7931e659db46a23c`).
   Summary: `binarylm/v6_mix146_artifacts/v7_probe15_result.json`.
+
+### v7 memory fix + second NoTokenLM view (implemented and smoke-tested)
+- Added a second NoTokenLM view (`notokenlm_ft20` alongside `notokenlm_ft24`),
+  so v7 now routes/fuses four experts: `[nt_ft24, nt_ft20, bytelm56, static64]`.
+  Expert BPBs on calib: NT ft24 `1.12447`, NT ft20 `1.11373` (stronger than
+  ft24 alone), bytelm56 `1.19600`, static64 `1.19723`.
+- Parameter budget: head grows to `50,770,121`; total `570,919,317` (still
+  under original `570,927,620`).
+- Memory fix: both NT view forwards are wrapped in full-graph
+  `torch.utils.checkpoint` (view config is re-applied inside the closure so
+  recomputation uses the correct theta); head already uses per-block gradient
+  checkpointing. In a two-step GPU smoke, peak memory was **`24.1 GB`** vs
+  `44.7 GB` in the earlier v7 probe and `~49 GB` in v6 hour1.
+- Smoke numbers (protocol-aligned; head freshly initialized on v6 backbones):
+  initial `1.099126 -> step1 1.097611 -> step2 1.094115`; reload matches
+  `1.094116`. Peak memory `24.1 GB`; step time ~`4.0 s` (two checkpointed NT
+  views + backward recomputation).
+- Checkpoint: `/home/ubuntu/data/v7_smoke2/sscf_unified_v7_best.pt`.
+  Summary: `binarylm/v6_mix146_artifacts/v7_two_nt_memory_fix.json`.
