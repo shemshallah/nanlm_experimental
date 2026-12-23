@@ -237,10 +237,11 @@ class _TritonWKV7RecurFn(torch.autograd.Function):
             chk = torch.empty((B, H, T, N, N), device=r.device, dtype=torch.float32)
         else:
             chk = torch.empty(0, device=r.device, dtype=torch.float32)
-        grid = (B * H * (N // 64),)
+        BI = 8
+        grid = (B * H * (N // BI),)
         _wkv7_recur_fwd_kernel[grid](
             r, lw, k, v, kk, a, y, rst, lens, chk,
-            T, H, N=N, BI=64, SAVE_STATES=bool(save_states), num_warps=4,
+            T, H, N=N, BI=BI, SAVE_STATES=bool(save_states), num_warps=2,
         )
         ctx.save_for_backward(r, lw, k, v, kk, a, rst, lens, chk)
         ctx.save_states = bool(save_states)
