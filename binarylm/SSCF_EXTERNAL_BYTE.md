@@ -981,3 +981,25 @@ To eliminate the slow NoTokenLM bottleneck and avoid replay-cache overfitting:
   encoder `~38 ms`, host embed/ROSA/hash `~43 ms`) are candidates for next
   fusion/compile pass; full v8 run should use `--no-nt-grad-checkpoint` on the
   48 GB A6000 (fits comfortably at batch 4).
+
+### Unified trainer positive run with optimized NT kernels
+- Consolidated the Triton RWKV-7 recurrence and RMSNorm kernels into the
+  unified file `binarylm/sscf_unified.py` and pointed the shared NT model at it
+  (removed separate `triton_nt_ops.py`). Added `--nt-grad-checkpoint` and
+  kernel-status logging to `scripts/train_unified_joint_1h.py`.
+- Resumed unified joint training from the best unified checkpoint
+  `/home/ubuntu/data/ckpt/sscf_unified_external_byte_joint_hour2_best.pt`
+  using the existing single-file trainer, batch 4, seq 2048, view
+  `notokenlm_ft24`, hour2 LRs (`canonical 3e-6`, `NT 1e-6`, `bytelm 1e-6`,
+  `ext 1e-4`, `head 5e-5`).
+- **Positive training confirmed**: train-calib extension BPB
+  `1.0859998 -> 1.0858077` at step 50 (delta `-0.0001921`), router BPB
+  `1.0883370 -> 1.0881341` (delta `-0.0002029`). This also beats the historical
+  hour2 best `1.085845`. Peak memory `~29.1 GB` (down from ~48.8 GB), steady
+  step `~2.0-2.5 s`; best checkpoint saved at step 50.
+- Unified best checkpoint:
+  `/home/ubuntu/data/ckpt/sscf_unified_positive_run1/sscf_unified_external_byte_joint_best.pt`
+  SHA256 `53a3838399ec0292d491452b02510ce8733b1e155b18a08b4ee79d70f5c8fa39`.
+  Preserved in snapshot `sscf-unified-pos50-20261223`
+  (`iE4Lkem9hbVUBGLHx9vt`); GPU instance deleted after snapshot completion.
+- Summary: `binarylm/v6_mix146_artifacts/unified_positive_run1.json`.
