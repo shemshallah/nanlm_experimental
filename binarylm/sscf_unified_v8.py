@@ -121,28 +121,31 @@ def default_v8_config(byt_model_config: Dict[str, Any],
                       fast_cfg: Optional[Dict[str, Any]] = None,
                       tokenizer_dict: Optional[Dict[str, Any]] = None,
                       head_cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """v8 config: one shared full bytelm backbone exposed through 4 fast window views.
+
+    ``fast_cfg`` is accepted for API compatibility but not used; the slow
+    NoTokenLM backbone is replaced by shared-weight bytelm decoder windows,
+    avoiding both the slow NT cost and layer-pruning quality collapse.
+    """
     byt_cfg = copy.deepcopy(byt_model_config)
-    fast = copy.deepcopy(fast_cfg) if fast_cfg else default_fast_backbone_config(byt_cfg)
     hcfg = default_v7_head_config(4)
     if head_cfg:
         hcfg.update(head_cfg)
         hcfg["n_experts"] = 4
+    windows = [32, 44, 56, 64]
     return {
         "format": V8_FORMAT,
         "version": 8,
-        "name": "SSCF Unified v8 fast-backbone replacement",
+        "name": "SSCF Unified v8 fast shared-bytelm multi-view replacement",
         "backbones": {
-            "fast": {"model_config": fast, "src_layers": list(FAST_SRC_LAYERS_11),
-                     "kind": "bytelm_local64"},
             "bytelm": {"model_config": byt_cfg, "kind": "bytelm_local64"},
         },
         "experts": [
-            {"id": "fast56", "backbone": "fast", "local_window": 56},
-            {"id": "fast64", "backbone": "fast", "local_window": 64},
-            {"id": "bytelm56", "backbone": "bytelm", "local_window": 56},
-            {"id": "static64", "backbone": "bytelm", "local_window": 64},
+            {"id": f"bytwin{w}", "backbone": "bytelm", "local_window": w}
+            for w in windows
         ],
-        "expert_order": ["fast56", "fast64", "bytelm56", "static64"],
+        "expert_order": [f"bytwin{w}" for w in windows],
+        "windows": windows,
         "head": hcfg,
         "tokenizer": tokenizer_dict,
     }
@@ -150,18 +153,16 @@ def default_v8_config(byt_model_config: Dict[str, Any],
 
 def build_v8_models_from_config(config: Dict[str, Any], device: str = "cuda"):
     from binarylm.bytelm_local64_native import ContinuousPool4LM
-    fast_cfg = dict(config["backbones"]["fast"]["model_config"])
     byt_cfg = dict(config["backbones"]["bytelm"]["model_config"])
-    fast = ContinuousPool4LM(fast_cfg)
     byt = ContinuousPool4LM(byt_cfg)
     head = TokenizerFusionHead(config.get("head") or default_v7_head_config(4))
     tok = StreamingSubwordTokenizer.from_dict(config["tokenizer"])
-    fast.to(device); byt.to(device); head.to(device)
-    return fast, byt, head, tok
+    byt.to(device); head.to(device)
+    return byt, head, tok
 
 
 class V8UnifiedSystem:
-    """Single-file v8 checkpoint loader and portable scorer."""
+    """Single-file v8 checkpoint loader and portable scorer (shared bytelm views)."""
 
     FORMAT = V8_FORMAT
 
@@ -175,42 +176,44 @@ class V8UnifiedSystem:
         self.raw = raw
         self.config = raw["config"]
         self.meta = raw.get("meta", {})
-        self.fast_model, self.byt_model, self.head, self.tokenizer = build_v8_models_from_config(self.config, str(self.device))
+        self.byt_model, self.head, self.tokenizer = build_v8_models_from_config(self.config, str(self.device))
         w = raw["weights"]
-        self.fast_model.load_state_dict(norm_sd(w["fast"]), strict=True)
         self.byt_model.load_state_dict(norm_sd(w["bytelm"]), strict=True)
         missing, unexpected = self.head.load_state_dict(norm_sd(w["head"]), strict=False)
         if unexpected or (set(missing) - {"first_byte_logits"}):
             raise RuntimeError(f"v8 head state mismatch: missing={missing[:5]} unexpected={unexpected[:5]}")
-        self.fast_model.eval(); self.byt_model.eval(); self.head.eval()
-        self.windows = {"fast56": 56, "fast64": 64, "bytelm56": 56, "static64": 64}
+        self.byt_model.eval(); self.head.eval()
+        self.windows = [int(x) for x in (self.config.get("windows") or [32, 44, 56, 64])]
+        # Backward compatibility with first v8 fast-sliced checkpoint
+        self.fast_model = None
+        if "fast" in w:
+            from binarylm.bytelm_local64_native import ContinuousPool4LM
+            fcfg = dict(self.config["backbones"]["fast"]["model_config"])
+            self.fast_model = ContinuousPool4LM(fcfg)
+            self.fast_model.load_state_dict(norm_sd(w["fast"]), strict=True)
+            self.fast_model.to(self.device).eval()
         if verbose:
+            fparams = sum(p.numel() for p in self.fast_model.parameters()) if self.fast_model is not None else 0
             print(f"V8UnifiedSystem loaded on {self.device}; total_params={self.param_count()} "
-                  f"(fast={sum(p.numel() for p in self.fast_model.parameters())}, "
-                  f"bytelm={sum(p.numel() for p in self.byt_model.parameters())}, "
-                  f"head={sum(p.numel() for p in self.head.parameters())})", flush=True)
+                  f"(bytelm={sum(p.numel() for p in self.byt_model.parameters())}, "
+                  f"fast={fparams}, head={sum(p.numel() for p in self.head.parameters())})", flush=True)
 
     def param_count(self) -> int:
-        return int(sum(p.numel() for p in self.fast_model.parameters()) +
-                   sum(p.numel() for p in self.byt_model.parameters()) +
-                   sum(p.numel() for p in self.head.parameters()))
+        n = sum(p.numel() for p in self.byt_model.parameters()) + sum(p.numel() for p in self.head.parameters())
+        if getattr(self, "fast_model", None) is not None:
+            n += sum(p.numel() for p in self.fast_model.parameters())
+        return int(n)
 
     def _expert_bits(self, seg: torch.Tensor) -> torch.Tensor:
         target = seg[:, 1:]
-        windows = sorted(set([int(w) for w in self.windows.values()]))
+        ws = sorted(set(self.windows))
         if seg.is_cuda:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                dfast = bytm_dual_view_logits(self.fast_model, seg, windows)
-                dbyt = bytm_dual_view_logits(self.byt_model, seg, windows)
+                dview = bytm_dual_view_logits(self.byt_model, seg, ws)
         else:
-            dfast = bytm_dual_view_logits(self.fast_model, seg, windows)
-            dbyt = bytm_dual_view_logits(self.byt_model, seg, windows)
-        bits = [
-            torch_logits_to_bit_logits(dfast[56][:, 1:], target, self.head.expert_temp(0)),
-            torch_logits_to_bit_logits(dfast[64][:, 1:], target, self.head.expert_temp(1)),
-            torch_logits_to_bit_logits(dbyt[56][:, 1:], target, self.head.expert_temp(2)),
-            torch_logits_to_bit_logits(dbyt[64][:, 1:], target, self.head.expert_temp(3)),
-        ]
+            dview = bytm_dual_view_logits(self.byt_model, seg, ws)
+        bits = [torch_logits_to_bit_logits(dview[w][:, 1:], target, self.head.expert_temp(i))
+                for i, w in enumerate(self.windows)]
         return torch.stack(bits, dim=1)
 
     @torch.no_grad()
@@ -242,7 +245,7 @@ class V8UnifiedSystem:
         return self.score_segments_np(np.asarray(seg_np, dtype=np.uint8)[None, :])
 
 
-def save_v8_checkpoint(path: str, config: Dict[str, Any], fast_model: nn.Module,
+def save_v8_checkpoint(path: str, config: Dict[str, Any], fast_model: Optional[nn.Module],
                        byt_model: nn.Module, head: nn.Module,
                        meta: Optional[Dict[str, Any]] = None) -> None:
     def sd_fp32(mod: nn.Module):
@@ -251,12 +254,10 @@ def save_v8_checkpoint(path: str, config: Dict[str, Any], fast_model: nn.Module,
     hcfg = cfg.setdefault("head", {})
     hcfg.update(head.cfg)
     hcfg["gradient_checkpointing"] = False
-    ck = {
-        "format": V8_FORMAT,
-        "config": cfg,
-        "weights": {"fast": sd_fp32(fast_model), "bytelm": sd_fp32(byt_model), "head": sd_fp32(head)},
-        "meta": dict(meta or {}),
-    }
+    weights = {"bytelm": sd_fp32(byt_model), "head": sd_fp32(head)}
+    if fast_model is not None:
+        weights["fast"] = sd_fp32(fast_model)
+    ck = {"format": V8_FORMAT, "config": cfg, "weights": weights, "meta": dict(meta or {})}
     out = Path(path); out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + ".tmp")
     torch.save(ck, tmp)

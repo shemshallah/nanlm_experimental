@@ -42,26 +42,23 @@ LN2 = math.log(2.0)
 
 
 @torch.no_grad()
-def evaluate_v8(fast: nn.Module, byt: nn.Module, head: TokenizerFusionHead,
+def evaluate_v8(byt: nn.Module, head: TokenizerFusionHead,
                 tokenizer: StreamingSubwordTokenizer, calib_np: np.ndarray,
-                device: str = "cuda") -> Dict[str, Any]:
-    was = [fast.training, byt.training, head.training]
-    fast.eval(); byt.eval(); head.eval()
+                windows: List[int], device: str = "cuda") -> Dict[str, Any]:
+    was = [byt.training, head.training]
+    byt.eval(); head.eval()
     try:
         feats_np = tokenizer.encode_features(calib_np)
         feats = {k: torch.from_numpy(np.ascontiguousarray(v, dtype=np.int64)).to(device)
                  for k, v in feats_np.items()}
         seg = torch.from_numpy(calib_np.astype(np.int64)).to(device)
         target = seg[:, 1:]
-        windows = [56, 64]
+        ws = sorted(set(int(w) for w in windows))
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            dfast = bytm_dual_view_logits(fast, seg, windows)
-            dbyt = bytm_dual_view_logits(byt, seg, windows)
+            dview = bytm_dual_view_logits(byt, seg, ws)
         experts = torch.stack([
-            torch_logits_to_bit_logits(dfast[56][:, 1:], target, head.expert_temp(0)),
-            torch_logits_to_bit_logits(dfast[64][:, 1:], target, head.expert_temp(1)),
-            torch_logits_to_bit_logits(dbyt[56][:, 1:], target, head.expert_temp(2)),
-            torch_logits_to_bit_logits(dbyt[64][:, 1:], target, head.expert_temp(3)),
+            torch_logits_to_bit_logits(dview[int(w)][:, 1:], target, head.expert_temp(i))
+            for i, w in enumerate(windows)
         ], dim=1)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out, aux = head(experts, feats, return_aux=True)
@@ -75,13 +72,13 @@ def evaluate_v8(fast: nn.Module, byt: nn.Module, head: TokenizerFusionHead,
         per = [float(F.binary_cross_entropy_with_logits(full_out[j], y_full[j]).item() / LN2 * 8.0)
                for j in range(B)]
         ex_per = [float(F.binary_cross_entropy_with_logits(experts[:, e].float(), y).item() / LN2 * 8.0)
-                  for e in range(4)]
+                  for e in range(experts.shape[1])]
         return {"bpb": float(np.mean(per)), "segments": per, "expert_bpb": ex_per,
                 "first_byte_bpb": float(F.binary_cross_entropy_with_logits(first_bits, y_full[:, :1]).item() / LN2 * 8.0),
                 "gate_weights_mean": [float(x) for x in aux["gate_weights_mean"].cpu().tolist()],
                 "gate_entropy": float(aux["gate_entropy"].cpu())}
     finally:
-        fast.train(was[0]); byt.train(was[1]); head.train(was[2])
+        byt.train(was[0]); head.train(was[1])
 
 
 def main():
@@ -128,8 +125,9 @@ def main():
 
     if a.resume_v8:
         sysv = V8UnifiedSystem(a.resume_v8, device=device, verbose=True)
-        fast, byt, head, tok = sysv.fast_model, sysv.byt_model, sysv.head, sysv.tokenizer
+        byt, head, tok = sysv.byt_model, sysv.head, sysv.tokenizer
         config = copy.deepcopy(sysv.config)
+        fast = None
     else:
         raw = torch.load(a.init_v7, map_location="cpu", weights_only=False)
         v7cfg = raw["config"]
@@ -138,18 +136,18 @@ def main():
         byt = ContinuousPool4LM(by_cfg)
         by_sd = raw["weights"]["bytelm"]
         byt.load_state_dict(norm_sd(by_sd), strict=True)
-        fast_cfg = default_fast_backbone_config(by_cfg, FAST_N_LAYERS)
-        fast = load_fast_from_bytelm(byt, by_sd, fast_cfg, src_layers=FAST_SRC_LAYERS_11)
         head_cfg = default_v7_head_config(4)
         head = TokenizerFusionHead(head_cfg)
         hm, hu = head.load_state_dict(norm_sd(raw["weights"]["head"]), strict=False)
         if hu or (set(hm) - {"first_byte_logits"}):
             raise RuntimeError(f"v7 head mismatch when init v8: missing={hm[:5]} unexpected={hu[:5]}")
-        config = default_v8_config(by_cfg, fast_cfg, tok.to_dict(), head.cfg)
-        byt.to(device); fast.to(device); head.to(device)
+        config = default_v8_config(by_cfg, None, tok.to_dict(), head.cfg)
+        byt.to(device); head.to(device)
+        fast = None
+    windows = [int(w) for w in (config.get("windows") or [32, 44, 56, 64])]
 
     head.set_gradient_checkpointing(not bool(a.no_head_grad_checkpoint))
-    for mod in (fast, byt, head):
+    for mod in ([byt, head] if fast is None else [fast, byt, head]):
         mod.train()
         for p in mod.parameters():
             p.requires_grad_(True)
@@ -157,18 +155,18 @@ def main():
     aux_w = [float(x) for x in str(a.aux_ce_weights).split(",") if x.strip()]
     if len(aux_w) != 4:
         raise ValueError("aux-ce-weights must have 4 values")
-    params_total = sum(p.numel() for p in fast.parameters()) + sum(p.numel() for p in byt.parameters()) + sum(p.numel() for p in head.parameters())
+    params_total = sum(p.numel() for p in byt.parameters()) + sum(p.numel() for p in head.parameters())
     if params_total > 570_927_620:
         raise RuntimeError(f"v8 exceeds original parameter budget: {params_total}")
     print("V8_SETUP", json.dumps({
-        "params_total": params_total, "params_fast": sum(p.numel() for p in fast.parameters()),
+        "params_total": params_total,
         "params_bytelm": sum(p.numel() for p in byt.parameters()),
         "params_head": sum(p.numel() for p in head.parameters()),
-        "orig_budget": 570927620, "fast_layers": int(config["backbones"]["fast"]["model_config"]["n_layers"]),
-        "fast_src_layers": config["backbones"]["fast"].get("src_layers"),
-        "experts": config.get("expert_order"),
+        "orig_budget": 570927620,
+        "experts": config.get("expert_order"), "windows": windows,
+        "backbone_mode": "shared full bytelm multi-window replacement",
         "tokenizer_vocab": tok.n_vocab,
-        "lrs": {"head": a.lr_head, "fast": a.lr_fast, "bytelm": a.lr_bytelm},
+        "lrs": {"head": a.lr_head, "bytelm": a.lr_bytelm},
     }), flush=True)
 
     ema_head = copy.deepcopy(head).to(device).eval()
@@ -185,7 +183,7 @@ def main():
     eval_report: Dict[str, Any] = {}
     if not a.skip_init_eval:
         te = time.monotonic()
-        ev0 = evaluate_v8(fast, byt, head, tok, calib_np, device=device)
+        ev0 = evaluate_v8(byt, head, tok, calib_np, windows, device=device)
         ev0["sec"] = time.monotonic() - te
         eval_report["initial"] = ev0
         print("INIT_EVAL", json.dumps(ev0), flush=True)
@@ -196,8 +194,6 @@ def main():
     opt = torch.optim.AdamW([
         {"name": "head", "params": [p for p in head.parameters() if p.requires_grad],
          "lr": a.lr_head, "weight_decay": a.weight_decay_head},
-        {"name": "fast", "params": [p for p in fast.parameters() if p.requires_grad],
-         "lr": a.lr_fast, "weight_decay": a.weight_decay_backbone},
         {"name": "bytelm", "params": [p for p in byt.parameters() if p.requires_grad],
          "lr": a.lr_bytelm, "weight_decay": a.weight_decay_backbone},
     ], betas=(0.9, 0.95), eps=1e-8, fused=True)
@@ -248,14 +244,12 @@ def main():
         target = seg[:, 1:]
         y = bytes_to_bits(target)
         B, T = seg.shape
+        ws = sorted(set(int(w) for w in windows))
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            dfast = bytm_dual_view_logits(fast, seg, [56, 64])
-            dbyt = bytm_dual_view_logits(byt, seg, [56, 64])
+            dview = bytm_dual_view_logits(byt, seg, ws)
         experts = torch.stack([
-            torch_logits_to_bit_logits(dfast[56][:, 1:], target, head.expert_temp(0)),
-            torch_logits_to_bit_logits(dfast[64][:, 1:], target, head.expert_temp(1)),
-            torch_logits_to_bit_logits(dbyt[56][:, 1:], target, head.expert_temp(2)),
-            torch_logits_to_bit_logits(dbyt[64][:, 1:], target, head.expert_temp(3)),
+            torch_logits_to_bit_logits(dview[int(w)][:, 1:], target, head.expert_temp(i))
+            for i, w in enumerate(windows)
         ], dim=1)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out_bits, aux = head(experts, feats, return_aux=True)
@@ -306,11 +300,11 @@ def main():
                   "gw", [round(x, 3) for x in rec["gate_weights"]],
                   "gn", {k: round(v, 3) for k, v in grad_norms.items()}, flush=True)
             write_report("RUNNING")
-        del seg_cpu, seg_np, feats_np, feats, seg, target, y, dfast, dbyt, experts
+        del seg_cpu, seg_np, feats_np, feats, seg, target, y, dview, experts
         del out_bits, ce, aux_ce, teacher_bits, teacher_prob, kd, exp_kd, loss, aux, first_bits
         if a.eval_every > 0 and (step + 1) % a.eval_every == 0:
             te = time.monotonic()
-            ev = evaluate_v8(fast, byt, head, tok, calib_np, device=device)
+            ev = evaluate_v8(byt, head, tok, calib_np, windows, device=device)
             ev["step"] = steps_done; ev["sec"] = time.monotonic() - te
             eval_report[f"step_{steps_done}"] = ev
             score = float(ev["bpb"])
