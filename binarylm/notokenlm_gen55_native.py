@@ -361,6 +361,44 @@ def _wkv7_chunked_serial(r, lw, k, v, kk, a, L, doc):
     return Y.permute(0, 2, 3, 1, 4).reshape(B, T, H, N), S                           # S: state after the last token
 
 
+class _AffineScanSerialFn(torch.autograd.Function):
+    """Serial affine recurrence S_{c+1}=S_c A_c+B_c with hand-written backward.
+
+    Forward: nC batched N x N matmuls; backward: 2*nC batched matmuls, no large
+    autograd graph/intermediate P/Q tensors.
+    """
+    @staticmethod
+    def forward(ctx, A, B):
+        Bn, H, nC, N, _ = A.shape
+        dev, dt = A.device, A.dtype
+        states = torch.empty(Bn, H, nC, N, N, device=dev, dtype=dt)
+        S = torch.zeros(Bn, H, N, N, device=dev, dtype=dt)
+        for c in range(nC):
+            states[:, :, c] = S
+            S = S @ A[:, :, c] + B[:, :, c]
+        ctx.save_for_backward(A, states)
+        return states, S
+
+    @staticmethod
+    def backward(ctx, grad_states, grad_final):
+        A, states = ctx.saved_tensors
+        Bn, H, nC, N, _ = A.shape
+        dev, dt = A.device, A.dtype
+        if grad_final is None:
+            G = torch.zeros(Bn, H, N, N, device=dev, dtype=dt)
+        else:
+            G = grad_final
+        if grad_states is None:
+            grad_states = torch.zeros(Bn, H, nC, N, N, device=dev, dtype=dt)
+        dA = torch.empty_like(A)
+        dB = torch.empty(Bn, H, nC, N, N, device=dev, dtype=dt)
+        for c in range(nC - 1, -1, -1):
+            dB[:, :, c] = G
+            dA[:, :, c] = states[:, :, c].transpose(-1, -2) @ G
+            G = G @ A[:, :, c].transpose(-1, -2) + grad_states[:, :, c]
+        return dA, dB
+
+
 def _affine_prefix_scan_blocked(A, B, group: int = 4):
     """Blocked affine prefix scan for S_{c+1}=S_c A_c + B_c.
 
@@ -460,8 +498,11 @@ def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
     Ach = Ach * keep
     vs, Cs = v * om, Cstat * om
     Sst = vs.transpose(-1, -2) @ Khat - Cs.transpose(-1, -2) @ Bhat
-    Sstart, Sfinal = _affine_prefix_scan_blocked(
-        Ach, Sst, group=int(os.environ.get("NOTOKEN_SCAN_GROUP", "4")))
+    if os.environ.get("NOTOKEN_SCAN_MODE", "blocked") == "serial":
+        Sstart, Sfinal = _AffineScanSerialFn.apply(Ach, Sst)
+    else:
+        Sstart, Sfinal = _affine_prefix_scan_blocked(
+            Ach, Sst, group=int(os.environ.get("NOTOKEN_SCAN_GROUP", "4")))
     Ra = Ra * cm
     Y = Ra @ Sstart.transpose(-1, -2) + Ystat
     return Y.permute(0, 2, 3, 1, 4).reshape(B, T, H, N), Sfinal

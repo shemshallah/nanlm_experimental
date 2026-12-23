@@ -28,6 +28,16 @@ def scan_fb_reset():
  A.grad=None; Bm.grad=None
  st,S=scan_fwd(); (st.sum()+S.sum()).backward()
 timed('SCAN_FB',scan_fb_reset,reps=5)
+def scan_ser_fwd(): return nt._AffineScanSerialFn.apply(A,Bm)
+def scan_ser_fb():
+ global A,Bm
+ A.grad=None; Bm.grad=None
+ st,S=scan_ser_fwd(); st.sum().backward()
+timed('SCAN_SERIAL_FWD',scan_ser_fwd,reps=5)
+timed('SCAN_SERIAL_FB',scan_ser_fb,reps=5)
+os.environ['NOTOKEN_SCAN_MODE']='serial'
+timed('WKV_SERIALCUSTOM_FB',wkv_fb,reps=3)
+os.environ['NOTOKEN_SCAN_MODE']='blocked'
 # serial fallback
 os.environ['NOTOKEN_SERIAL_WKV']='1'
 timed('WKV_SERIAL_FB',wkv_fb,reps=2)
