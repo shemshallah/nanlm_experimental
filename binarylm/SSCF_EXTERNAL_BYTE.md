@@ -804,3 +804,18 @@ rather than keeping the fixed canonical base and tiny extension:
   Architecture/pilot summary: `binarylm/v6_mix146_artifacts/v7_architecture_pilot.json`.
   No official panels opened; no long v7 GPU run launched (saving Thunder
   compute until architecture/eval alignment is accepted).
+
+### v7 15-minute probe (resumed from pilot; protocol-aligned first-byte eval)
+- 539 steps in 900s; best at step 400: **1.092515** BPB (initial
+  `1.094480`; v6 hour2 best `1.085845`, gap `0.00667`).
+- First-byte BPB dropped `8.0 -> 7.862`; gate entropy `0.904 -> 0.852`.
+- Held-out general domains at probe best (protocol-aligned):
+  code `0.575025`, fineweb_edu `0.983267`, finemath `0.965690`,
+  openwebmath `1.056707`, ultrachat `0.751179`, mean **`0.866374`** vs v6
+  hour2 best `0.865518` (v7 already wins fineweb_edu/finemath/openwebmath;
+  trails code/ultrachat; mean only `0.00086` behind).
+- Peak memory reached `44.7 GB` by end of the 15-minute probe, so memory
+  margin must be fixed (or batch lowered) before an hour-long v7 run.
+- Probe best copied to `/home/ubuntu/data/ckpt/sscf_unified_v7_probe15_best.pt`
+  (`546851aa6e051b4c35d6d38a4f93c98a3922f46b46834e1f7931e659db46a23c`).
+  Summary: `binarylm/v6_mix146_artifacts/v7_probe15_result.json`.
