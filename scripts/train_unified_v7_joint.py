@@ -95,14 +95,20 @@ def evaluate_v7(nt: nn.Module, by: nn.Module, head: TokenizerFusionHead,
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out, aux = head(experts, feats, return_aux=True)
         out = out.float()
+        B, T = seg.shape
+        first_lg = head.first_byte_logits.view(1, 1, 256).expand(B, 1, 256)
+        first_bits = torch_logits_to_bit_logits(first_lg, seg[:, :1], 1.0)
+        full_out = torch.cat([first_bits, out], dim=1)
+        y_full = bytes_to_bits(seg)
         y = bytes_to_bits(target)
         per = []
-        for j in range(seg.shape[0]):
-            per.append(float(F.binary_cross_entropy_with_logits(out[j], y[j]).item() / LN2 * 8.0))
+        for j in range(B):
+            per.append(float(F.binary_cross_entropy_with_logits(full_out[j], y_full[j]).item() / LN2 * 8.0))
         ex_per = []
         for e in range(3):
             ex_per.append(float(F.binary_cross_entropy_with_logits(experts[:, e].float(), y).item() / LN2 * 8.0))
         return {"bpb": float(np.mean(per)), "segments": per, "expert_bpb": ex_per,
+                "first_byte_bpb": float(F.binary_cross_entropy_with_logits(first_bits, y_full[:, :1]).item() / LN2 * 8.0),
                 "gate_weights_mean": [float(x) for x in aux["gate_weights_mean"].cpu().tolist()],
                 "gate_entropy": float(aux["gate_entropy"].cpu())}
     finally:
@@ -293,7 +299,7 @@ def main():
         out_bits = out_bits.float()
         ce = F.binary_cross_entropy_with_logits(out_bits, y)
         # protocol-aligned first-byte unconditional distribution (byte 0 has no prefix)
-        first_lg = head.first_byte_logits.view(1, 1, 256)
+        first_lg = head.first_byte_logits.view(1, 1, 256).expand(seg.shape[0], 1, 256)
         first_bits = torch_logits_to_bit_logits(first_lg, seg[:, :1], 1.0)
         y_first = bytes_to_bits(seg[:, :1])
         ce_first = F.binary_cross_entropy_with_logits(first_bits, y_first)
