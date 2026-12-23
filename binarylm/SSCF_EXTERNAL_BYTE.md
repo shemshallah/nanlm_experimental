@@ -855,3 +855,26 @@ rather than keeping the fixed canonical base and tiny extension:
 - Instance stopped/deleted at user request after saving snapshot
   `sscf-v7-halfhour1-20261223` (`tiuSY2VY0g7iBYythS3L`). Summary:
   `binarylm/v6_mix146_artifacts/v7_halfhour1_result.json`.
+
+## Structured 10x replay trainer (implemented; needs one GPU smoke)
+Restructured `scripts/train_unified_v7_joint.py` to separate the slow
+NoTokenLM cost from the bulk of fusion/tokenizer learning while keeping every
+component updated in the same optimizer step:
+
+- **Live branch every step**: NoTokenLM one shared-weight view (alternating
+  `ft24`/`ft20` across steps) + bytelm dual views on a small live batch
+  (`--batch 2` recommended), producing gradients to all backbones via final
+  CE + auxiliary CE + expert KD.
+- **Rolling CPU feature cache**: each live step appends detached expert bit
+  logits, tokenizer features and target bits to an 8192-row ring buffer.
+- **Head-heavy replay**: each step also feeds `--cached-batch 24` sampled
+  cached rows through the tokenizer/fusion head with CE + EMA KD; the head
+  therefore trains on ~13x more rows per step, while every component still
+  updates every optimizer step.
+- Recommended throughput command (after restoring snapshot):
+  `--batch 2 --cached-batch 24 --cache-capacity 8192 --alternate-nt-views
+  --no-nt-grad-checkpoint`
+  Expected effective head throughput `~27-35 KB/s` (~13-17x prior v7 ~2 KB/s)
+  at lower memory; requires GPU smoke to confirm exact step time/memory.
+- Flags added: `--cached-batch`, `--cache-capacity`, `--alternate-nt-views`.
+  Summary: `binarylm/v6_mix146_artifacts/v7_replay_10x_structure.json`.

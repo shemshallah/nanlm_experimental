@@ -42,6 +42,54 @@ from scripts.train_unified_joint_1h import CorpusSampler, atomic_json
 LN2 = math.log(2.0)
 
 
+class CachedFeatureStore:
+    """CPU ring buffer of detached backbone expert bits + tokenizer features.
+
+    Used by the structured 10x replay trainer: backbones are live-updated on a
+    small live batch every step, while the large tokenizer/fusion head also
+    trains on many cached rows per step (head-heavy replay).
+    """
+
+    def __init__(self, capacity: int, seq_len: int, n_experts: int,
+                 feat_keys: List[str], device: str = "cuda"):
+        self.capacity = int(capacity)
+        self.seq_len = int(seq_len)
+        self.n_experts = int(n_experts)
+        self.feat_keys = list(feat_keys)
+        self.device = device
+        self.experts = torch.empty(self.capacity, n_experts, self.seq_len, 8, dtype=torch.float16)
+        self.feats = {k: torch.empty(self.capacity, self.seq_len, dtype=torch.int32) for k in self.feat_keys}
+        self.y = torch.empty(self.capacity, self.seq_len, 8, dtype=torch.uint8)
+        self.size = 0
+        self.ptr = 0
+
+    @torch.no_grad()
+    def append(self, experts_gpu: torch.Tensor, feats_gpu: Dict[str, torch.Tensor],
+               y_bits_gpu: torch.Tensor) -> None:
+        ex = experts_gpu.detach().half().cpu()
+        fe = {k: feats_gpu[k].detach().to(torch.int32).cpu() for k in self.feat_keys}
+        yy = y_bits_gpu.detach().to(torch.uint8).cpu()
+        B = ex.shape[0]
+        for i in range(B):
+            pos = self.ptr
+            self.experts[pos].copy_(ex[i])
+            for k in self.feat_keys:
+                self.feats[k][pos].copy_(fe[k][i])
+            self.y[pos].copy_(yy[i])
+            self.ptr = (self.ptr + 1) % self.capacity
+            self.size = min(self.size + 1, self.capacity)
+
+    @torch.no_grad()
+    def sample(self, batch: int):
+        if self.size <= 0 or batch <= 0:
+            return None
+        idx = torch.randint(0, self.size, (min(int(batch), self.size),))
+        ex = self.experts[idx].to(self.device).float()
+        fe = {k: self.feats[k][idx].to(self.device).long() for k in self.feat_keys}
+        yy = self.y[idx].to(self.device).float()
+        return ex, fe, yy
+
+
 def load_backbones_from_v6(path: str, device: str = "cuda"):
     from binarylm.notokenlm_gen55_native import NoTokenGen55Config, NoTokenGen55ForCausalLM
     from binarylm.bytelm_local64_native import ContinuousPool4LM
@@ -176,6 +224,12 @@ def main():
     ap.add_argument("--empty-cache-every", type=int, default=100)
     ap.add_argument("--seed", type=int, default=7207)
     ap.add_argument("--skip-init-eval", action="store_true")
+    ap.add_argument("--cached-batch", type=int, default=0,
+                    help="structured 10x replay: extra cached rows sent through the fusion head each step")
+    ap.add_argument("--cache-capacity", type=int, default=8192,
+                    help="CPU ring-buffer capacity in rows for cached replay")
+    ap.add_argument("--alternate-nt-views", action="store_true",
+                    help="run one shared-weight NT view per live step and fill other NT slots detached")
     a = ap.parse_args()
 
     t0 = time.monotonic()
@@ -300,6 +354,12 @@ def main():
 
     ema_params = list(ema_head.parameters())
     head_params = list(head.parameters())
+    feat_keys = ["prev_byte", "partial_id", "partial_len", "last_tok1", "last_tok2"]
+    cache = None
+    if a.cached_batch > 0:
+        cache = CachedFeatureStore(a.cache_capacity, a.seq - 1, len(nt_views) + 2, feat_keys, device=device)
+        print("REPLAY_CACHE_ENABLED", json.dumps({"cached_batch": a.cached_batch,
+              "capacity": a.cache_capacity, "alternate_nt_views": bool(a.alternate_nt_views)}), flush=True)
 
     for step in range(a.steps):
         if a.time_limit > 0 and time.monotonic() - t0 > a.time_limit:
@@ -311,13 +371,19 @@ def main():
         feats = {k: torch.from_numpy(np.ascontiguousarray(v, dtype=np.int64)).to(device) for k, v in feats_np.items()}
         seg = seg_cpu.to(device)
         target = seg[:, 1:]
+        L = int(target.shape[1])
         y = bytes_to_bits(target)
+        B_live = int(seg.shape[0])
+        n_nt = len(nt_views)
+        E = n_nt + 2
 
         nt_bits_list = []
         nt_ckpt = not bool(a.no_nt_grad_checkpoint)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             dual = bytm_dual_view_logits(by, seg, windows)
-        for idx, view in enumerate(nt_views):
+        if a.alternate_nt_views and n_nt > 1:
+            active_idx = step % n_nt
+            view = nt_views[active_idx]
             if nt_ckpt:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     nt_lg = nt_logits_checkpointed(nt, view, seg[:, :-1], True)
@@ -325,18 +391,46 @@ def main():
                 set_nt_view(nt, view)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     nt_lg = nt(input_ids=seg[:, :-1]).logits
-            nt_bits_list.append(torch_logits_to_bit_logits(nt_lg, target, head.expert_temp(idx)))
-        n_nt = len(nt_views)
+            for idx in range(n_nt):
+                if idx == active_idx:
+                    nt_bits_list.append(torch_logits_to_bit_logits(nt_lg, target, head.expert_temp(idx)))
+                else:
+                    with torch.no_grad():
+                        nt_bits_list.append(torch_logits_to_bit_logits(nt_lg.detach(), target, head.expert_temp(idx).detach()))
+        else:
+            for idx, view in enumerate(nt_views):
+                if nt_ckpt:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        nt_lg = nt_logits_checkpointed(nt, view, seg[:, :-1], True)
+                else:
+                    set_nt_view(nt, view)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        nt_lg = nt(input_ids=seg[:, :-1]).logits
+                nt_bits_list.append(torch_logits_to_bit_logits(nt_lg, target, head.expert_temp(idx)))
         by56_bits = torch_logits_to_bit_logits(dual[windows[0]][:, 1:], target, head.expert_temp(n_nt))
         by64_bits = torch_logits_to_bit_logits(dual[windows[1]][:, 1:], target, head.expert_temp(n_nt + 1))
         experts = torch.stack(nt_bits_list + [by56_bits, by64_bits], dim=1)
 
+        # Optional structured 10x replay: sample detached cached rows for the head
+        cached = cache.sample(a.cached_batch) if (cache is not None) else None
+        B_cached = 0
+        if cached is not None:
+            ex_c, feats_c, y_c = cached
+            B_cached = int(ex_c.shape[0])
+            experts_all = torch.cat([experts, ex_c], dim=0)
+            feats_all = {k: torch.cat([feats[k], feats_c[k]], dim=0) for k in feat_keys}
+            y_all = torch.cat([y, y_c], dim=0)
+        else:
+            experts_all = experts
+            feats_all = feats
+            y_all = y
+
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            out_bits, aux = head(experts, feats, return_aux=True)
+            out_bits, aux = head(experts_all, feats_all, return_aux=True)
         out_bits = out_bits.float()
-        ce = F.binary_cross_entropy_with_logits(out_bits, y)
+        ce = F.binary_cross_entropy_with_logits(out_bits, y_all)
         # protocol-aligned first-byte unconditional distribution (byte 0 has no prefix)
-        first_lg = head.first_byte_logits.view(1, 1, 256).expand(seg.shape[0], 1, 256)
+        first_lg = head.first_byte_logits.view(1, 1, 256).expand(B_live, 1, 256)
         first_bits = torch_logits_to_bit_logits(first_lg, seg[:, :1], 1.0)
         y_first = bytes_to_bits(seg[:, :1])
         ce_first = F.binary_cross_entropy_with_logits(first_bits, y_first)
@@ -346,13 +440,17 @@ def main():
         # EMA teacher (head-only forward on detached expert bits/features)
         with torch.no_grad():
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                teacher_bits = ema_head(experts.detach(), feats)
+                teacher_bits = ema_head(experts_all.detach(), feats_all)
             teacher_bits = teacher_bits.float()
             teacher_prob = torch.sigmoid(teacher_bits)
         kd = F.binary_cross_entropy_with_logits(out_bits, teacher_prob)
-        exp_kd = sum(F.binary_cross_entropy_with_logits(experts[:, e].float(), teacher_prob)
-                     for e in range(experts.shape[1])) / float(experts.shape[1])
+        teacher_prob_live = teacher_prob[:B_live]
+        exp_kd = sum(F.binary_cross_entropy_with_logits(experts[:, e].float(), teacher_prob_live)
+                     for e in range(E)) / float(E)
         loss = ce + aux_ce + float(a.kd_weight) * kd + float(a.expert_kd_weight) * exp_kd
+        # append live rows to replay cache after use (detached CPU copies)
+        if cache is not None:
+            cache.append(experts, feats, y)
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -381,7 +479,10 @@ def main():
                 "gate_weights": [float(x) for x in aux["gate_weights_mean"].detach().cpu().tolist()],
                 "lr_scale": scale, "sec": dt, "elapsed": time.monotonic() - t0,
                 "mem_gb": torch.cuda.max_memory_allocated() / 1e9,
-                "expert_temps": [float(head.expert_temp(e).detach().cpu()) for e in range(experts.shape[1])],
+                "live_rows": B_live, "cached_rows": B_cached,
+                "cache_size": int(cache.size) if cache is not None else 0,
+                "eff_bytes_per_sec": float((B_live + B_cached) * L * 8) / max(dt, 1e-6),
+                "expert_temps": [float(head.expert_temp(e).detach().cpu()) for e in range(E)],
             }
             history.append(rec)
             print("STEP", step, json.dumps({k: (round(v, 6) if isinstance(v, float) else v) for k, v in rec.items() if k != "gate_weights"}),
@@ -392,6 +493,10 @@ def main():
         del seg_cpu, seg_np, feats_np, feats, seg, target, y, nt_lg, dual
         del nt_bits_list, by56_bits, by64_bits, experts, out_bits, ce, aux_ce, teacher_bits, teacher_prob
         del kd, exp_kd, loss, aux
+        if cached is not None:
+            del experts_all, feats_all, y_all, ex_c, feats_c, y_c, teacher_prob_live
+        else:
+            del experts_all, feats_all, y_all
 
         if a.eval_every > 0 and (step + 1) % a.eval_every == 0:
             te = time.monotonic()
