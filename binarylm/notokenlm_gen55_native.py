@@ -92,9 +92,13 @@ from transformers import PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutput
 
 try:
-    from .triton_nt_ops import triton_wkv7_recur as _triton_wkv7_recur
+    from .triton_nt_ops import (
+        triton_wkv7_recur as _triton_wkv7_recur,
+        triton_rms_norm as _triton_rms_norm,
+    )
 except Exception:  # pragma: no cover
     _triton_wkv7_recur = None
+    _triton_rms_norm = None
 
 
 EOD = 0
@@ -107,6 +111,8 @@ def _P(*shape):
 
 # ============================================================================= small utilities
 def rms_norm(x, w, eps=1e-6):
+    if _triton_rms_norm is not None and x.is_cuda:
+        return _triton_rms_norm(x, w, eps)
     x32 = x.float()
     y = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps) * w.float()
     return y.to(x.dtype)

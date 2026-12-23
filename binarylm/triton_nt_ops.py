@@ -74,23 +74,24 @@ class _TritonRMSNormFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, eps):
         D = x.shape[-1]
-        x2 = x.contiguous()
-        rows = x2.numel() // D
+        x2 = x.contiguous().view(-1, D)
+        rows = x2.shape[0]
         y = torch.empty_like(x2)
         rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
         BLOCK = triton.next_power_of_2(D)
         _rms_fwd_kernel[(rows,)](x2, w, y, rstd, D, eps, BLOCK=BLOCK,
                                  num_warps=4)
         ctx.save_for_backward(x2, w, rstd)
+        ctx.orig_shape = x.shape
         ctx.D = D
         ctx.rows = rows
-        return y.view_as(x)
+        return y.view(x.shape)
 
     @staticmethod
     def backward(ctx, dy):
         x, w, rstd = ctx.saved_tensors
         D, rows = ctx.D, ctx.rows
-        dy2 = dy.contiguous()
+        dy2 = dy.contiguous().view(-1, D)
         dx = torch.empty_like(x)
         BLOCK = triton.next_power_of_2(D)
         _rms_bwd_dx_kernel[(rows,)](x, w, dy2, rstd, dx, D, BLOCK=BLOCK,
@@ -101,15 +102,20 @@ class _TritonRMSNormFn(torch.autograd.Function):
         grid = (triton.cdiv(D, BD), triton.cdiv(rows, BR))
         _rms_bwd_dw_kernel[grid](x, dy2, rstd, dw, rows, D, BD=BD, BR=BR,
                                  num_warps=4)
-        return dx.view_as(dy), dw, None
+        return dx.view(ctx.orig_shape), dw, None
+
+
+def _rms_norm_fallback(x, w, eps=1e-6):
+    x32 = x.float()
+    y = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps) * w.float()
+    return y.to(x.dtype)
 
 
 def triton_rms_norm(x, w, eps=1e-6):
-    if (not triton_available()) or x.dim() != 3 or x.shape[-1] > 4096 or \
+    if (not triton_available()) or x.shape[-1] > 4096 or \
        not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16, torch.float32) or \
-       w.dtype != torch.float32 or w.stride(-1) != 1:
-        from .notokenlm_gen55_native import rms_norm as _fallback
-        return _fallback(x, w, eps)
+       w.dtype != torch.float32 or w.stride(-1) != 1 or w.numel() != x.shape[-1]:
+        return _rms_norm_fallback(x, w, eps)
     return _TritonRMSNormFn.apply(x, w, eps)
 
 
