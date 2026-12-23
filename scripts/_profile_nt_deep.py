@@ -74,22 +74,26 @@ h0=torch.randn(B,max_pad,m.config.d,device=dev,dtype=torch.bfloat16,requires_gra
 b=2;j=0; Lr=m.trunk[f'l{j}']; s=m._lscale(b,j)
 def rwkv_layer_fb():
  hh=h0.detach().clone().requires_grad_(True)
- h=rms_norm(hh,Lr.n1[b])*s
- vf=torch.zeros_like(h); xprev=F.pad(h,(0,0,1,0))[:,:-1]
- def wk(r,lw,k,v,kk,a): return wkv7_chunked(r,lw,k,v,kk,a,m.config.chunk,pd_b)[0]
- y,vf=rwkv_tmix(Lr.mix,b,h,vf,False,xprev,wk,m.config)
- h2=rms_norm(h+y,Lr.n2[b])*s
- out=F.silu(h2@Lr.ffn.w1[b])*(h2@Lr.ffn.w3[b])@Lr.ffn.w2[b]
- (h+y+out).sum().backward()
+ with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+  h=rms_norm(hh,Lr.n1[b])*s
+  vf=torch.zeros_like(h); xprev=F.pad(h,(0,0,1,0))[:,:-1]
+  def wk(r,lw,k,v,kk,a): return wkv7_chunked(r,lw,k,v,kk,a,m.config.chunk,pd_b)[0]
+  y,vf=rwkv_tmix(Lr.mix,b,h,vf,False,xprev,wk,m.config)
+  h2=rms_norm(h+y,Lr.n2[b])*s
+  out=F.silu(h2@Lr.ffn.w1[b])*(h2@Lr.ffn.w3[b])@Lr.ffn.w2[b]
+  z=h+y+out
+ z.sum().backward()
 timed('RWKV_LAYER_FB',rwkv_layer_fb)
 b=2;j=1; Lr=m.trunk[f'l{j}']; s=m._lscale(b,j)
 def attn_layer_fb():
  hh=h0.detach().clone().requires_grad_(True)
- h=rms_norm(hh,Lr.n1[b])*s
- y,k,v=trunk_attention(Lr.mix,b,h,pd_b,val_b,m.config,use_sdpa=True)
- h2=rms_norm(h+y,Lr.n2[b])*s
- out=F.silu(h2@Lr.ffn.w1[b])*(h2@Lr.ffn.w3[b])@Lr.ffn.w2[b]
- (h+y+out).sum().backward()
+ with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+  h=rms_norm(hh,Lr.n1[b])*s
+  y,k,v=trunk_attention(Lr.mix,b,h,pd_b,val_b,m.config,use_sdpa=True)
+  h2=rms_norm(h+y,Lr.n2[b])*s
+  out=F.silu(h2@Lr.ffn.w1[b])*(h2@Lr.ffn.w3[b])@Lr.ffn.w2[b]
+  z=h+y+out
+ z.sum().backward()
 timed('ATTN_LAYER_FB',attn_layer_fb)
 # pure wkv function fwd+bwd
 B2,H,N,L=4,m.config.d//m.config.head_dim,m.config.head_dim,m.config.chunk
@@ -104,7 +108,9 @@ timed('WKV_FUNC_FB',wkv_fb)
 # decoder/head
 def dec_fb():
  u=torch.randn(B,T,cfg['d_loc'],device=dev,dtype=torch.bfloat16,requires_grad=True)
- ub=u
- for Lb in m.dec: ub=Lb(ub,docs,x)
- lg=rms_norm(ub,m.dec_nf)@m.head; lg.sum().backward()
+ with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+  ub=u
+  for Lb in m.dec: ub=Lb(ub,docs,x)
+  lg=rms_norm(ub,m.dec_nf)@m.head
+ lg.float().sum().backward()
 timed('DEC_HEAD_FB',dec_fb)
