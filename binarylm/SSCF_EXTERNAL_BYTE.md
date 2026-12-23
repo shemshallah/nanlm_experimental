@@ -923,3 +923,21 @@ To eliminate the slow NoTokenLM bottleneck and avoid replay-cache overfitting:
   v7 `1.088` because removing NT/canonical loses strong expert information.
 - Test instance deleted as requested. Summary:
   `binarylm/v6_mix146_artifacts/v8_fast_backbone_gpu_test.json`.
+
+### v8 budget-safe strong NT + alternating views (implemented; pending GPU smoke)
+- Restored the full pretrained NoTokenLM expert (`168,862,668`) within the
+  original budget; experts are `[notokenlm_ft24, notokenlm_ft20, bytwin56,
+  static64]` with full bytelm shared-window views and the 50.77M head.
+  Total params **`570,919,317`** <= `570,927,620`.
+- NT view alternation: each step runs one shared-weight NT theta view live
+  (`ft24`/`ft20`); the inactive NT expert slot is filled detached from the same
+  logits.  This approximately halves NT forward/backward cost while still
+  updating the shared NT weights and both head expert slots.  Can be disabled
+  with `--no-alternate-nt-views`.
+- NT gradient checkpointing default-on; `--no-nt-grad-checkpoint --batch 2`
+  available for speed-first low-memory runs.  Head/bytelm live every step with
+  CE + first-byte CE + aux CE `[0.20,0.20,0.15,0.15]` + EMA KD 0.3 + expert KD
+  0.05.  Initialized from v7 halfhour best backbones/head.
+- Files updated: `binarylm/sscf_unified_v8.py`,
+  `scripts/train_unified_v8_joint.py`; summary
+  `binarylm/v6_mix146_artifacts/v8_strong_nt_alternating.json`.

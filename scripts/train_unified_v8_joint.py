@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
-"""SSCF v8 joint trainer with fast backbone replacement (no slow NoTokenLM).
+"""SSCF v8 joint trainer: strong NoTokenLM + fast shared-bytelm views.
 
-Replaces the slow NoTokenLM expert with a fast 11-layer bytelm-style backbone
-initialized from the pretrained 26-layer bytelm layers.  One optimizer step
-jointly trains:
-  * fast backbone (dual window-56/64 views)
-  * full bytelm backbone (dual window-56/64 views; shared transformer)
-  * 50.77M tokenizer-aware causal fusion head
-using full-sequence CE + per-backbone auxiliary CE + EMA-teacher head KD +
-backbone-to-EMA KD.  All four expert slots remain live every step, with no
-replay cache and no slow NoTokenLM path.
+Restores the pretrained NoTokenLM expert inside the original 570.9M budget and
+supports alternating its two theta views (ft24 / ft20): one live NT view per
+step updates the shared NT weights; the inactive NT expert slot is filled
+detached from the same logits.  Bytelm dual windows (56/64) and the 50.8M
+tokenizer/fusion head are live every step.
 """
 from __future__ import annotations
-import argparse, copy, gc, json, math, os, time
+import argparse, copy, json, math, os, time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -23,16 +19,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from binarylm.bytelm_local64_native import ContinuousPool4LM
+from binarylm.notokenlm_gen55_native import NoTokenGen55Config, NoTokenGen55ForCausalLM
 from binarylm.sscf_v7 import StreamingSubwordTokenizer, TokenizerFusionHead, default_v7_head_config
-from binarylm.sscf_unified_v7 import bytm_dual_view_logits, norm_sd
+from binarylm.sscf_unified_v7 import bytm_dual_view_logits, norm_sd, set_nt_view
 from binarylm.sscf_unified_v8 import (
-    FAST_N_LAYERS,
-    FAST_SRC_LAYERS_11,
+    DEFAULT_NT_VIEWS,
     V8_FORMAT,
     V8UnifiedSystem,
-    default_fast_backbone_config,
     default_v8_config,
-    load_fast_from_bytelm,
     save_v8_checkpoint,
 )
 from binarylm.sscf_joint_diff import bytes_to_bits, torch_logits_to_bit_logits
@@ -41,25 +35,44 @@ from scripts.train_unified_joint_1h import CorpusSampler, atomic_json
 LN2 = math.log(2.0)
 
 
+def nt_logits_checkpointed(nt: nn.Module, view: Dict[str, Any], seg_prev: torch.Tensor,
+                           gradient_checkpointing: bool = True) -> torch.Tensor:
+    def fn(inp, dummy):
+        set_nt_view(nt, view)
+        if inp.is_cuda:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                return nt(input_ids=inp).logits + 0.0 * dummy
+        return nt(input_ids=inp).logits + 0.0 * dummy
+    if gradient_checkpointing and torch.is_grad_enabled():
+        dummy = torch.zeros((), device=seg_prev.device, dtype=torch.float32, requires_grad=True)
+        return torch.utils.checkpoint.checkpoint(fn, seg_prev, dummy, use_reentrant=False)
+    set_nt_view(nt, view)
+    return nt(input_ids=seg_prev).logits
+
+
 @torch.no_grad()
-def evaluate_v8(byt: nn.Module, head: TokenizerFusionHead,
+def evaluate_v8(nt: nn.Module, byt: nn.Module, head: TokenizerFusionHead,
                 tokenizer: StreamingSubwordTokenizer, calib_np: np.ndarray,
-                windows: List[int], device: str = "cuda") -> Dict[str, Any]:
-    was = [byt.training, head.training]
-    byt.eval(); head.eval()
+                nt_views: List[Dict[str, Any]], device: str = "cuda") -> Dict[str, Any]:
+    was = [nt.training, byt.training, head.training]
+    nt.eval(); byt.eval(); head.eval()
     try:
         feats_np = tokenizer.encode_features(calib_np)
         feats = {k: torch.from_numpy(np.ascontiguousarray(v, dtype=np.int64)).to(device)
                  for k, v in feats_np.items()}
         seg = torch.from_numpy(calib_np.astype(np.int64)).to(device)
         target = seg[:, 1:]
-        ws = sorted(set(int(w) for w in windows))
+        bits = []
+        for idx, view in enumerate(nt_views[:2]):
+            set_nt_view(nt, view)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                nt_lg = nt(input_ids=seg[:, :-1]).logits
+            bits.append(torch_logits_to_bit_logits(nt_lg, target, head.expert_temp(idx)))
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            dview = bytm_dual_view_logits(byt, seg, ws)
-        experts = torch.stack([
-            torch_logits_to_bit_logits(dview[int(w)][:, 1:], target, head.expert_temp(i))
-            for i, w in enumerate(windows)
-        ], dim=1)
+            dbyt = bytm_dual_view_logits(byt, seg, [56, 64])
+        bits.append(torch_logits_to_bit_logits(dbyt[56][:, 1:], target, head.expert_temp(2)))
+        bits.append(torch_logits_to_bit_logits(dbyt[64][:, 1:], target, head.expert_temp(3)))
+        experts = torch.stack(bits, dim=1)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out, aux = head(experts, feats, return_aux=True)
         out = out.float()
@@ -72,13 +85,13 @@ def evaluate_v8(byt: nn.Module, head: TokenizerFusionHead,
         per = [float(F.binary_cross_entropy_with_logits(full_out[j], y_full[j]).item() / LN2 * 8.0)
                for j in range(B)]
         ex_per = [float(F.binary_cross_entropy_with_logits(experts[:, e].float(), y).item() / LN2 * 8.0)
-                  for e in range(experts.shape[1])]
+                  for e in range(4)]
         return {"bpb": float(np.mean(per)), "segments": per, "expert_bpb": ex_per,
                 "first_byte_bpb": float(F.binary_cross_entropy_with_logits(first_bits, y_full[:, :1]).item() / LN2 * 8.0),
                 "gate_weights_mean": [float(x) for x in aux["gate_weights_mean"].cpu().tolist()],
                 "gate_entropy": float(aux["gate_entropy"].cpu())}
     finally:
-        byt.train(was[0]); head.train(was[1])
+        nt.train(was[0]); byt.train(was[1]); head.train(was[2])
 
 
 def main():
@@ -90,29 +103,32 @@ def main():
     ap.add_argument("--general-dir", default="/home/ubuntu/data/general_train")
     ap.add_argument("--steps", type=int, default=3000)
     ap.add_argument("--time-limit", type=float, default=0.0)
-    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--seq", type=int, default=2048)
     ap.add_argument("--wiki-weight", type=float, default=0.5)
     ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
     ap.add_argument("--cal-lo", type=int, default=17_500_000)
     ap.add_argument("--cal-hi", type=int, default=17_508_192)
     ap.add_argument("--lr-head", type=float, default=1e-4)
-    ap.add_argument("--lr-fast", type=float, default=5e-6)
+    ap.add_argument("--lr-nt", type=float, default=2e-6)
     ap.add_argument("--lr-bytelm", type=float, default=2e-6)
     ap.add_argument("--min-lr-frac", type=float, default=0.1)
     ap.add_argument("--warmup", type=int, default=50)
     ap.add_argument("--weight-decay-head", type=float, default=0.01)
     ap.add_argument("--weight-decay-backbone", type=float, default=0.01)
-    ap.add_argument("--aux-ce-weights", default="0.20,0.20,0.10,0.10")
+    ap.add_argument("--aux-ce-weights", default="0.20,0.20,0.15,0.15")
     ap.add_argument("--kd-weight", type=float, default=0.3)
     ap.add_argument("--expert-kd-weight", type=float, default=0.05)
     ap.add_argument("--ema-decay", type=float, default=0.995)
     ap.add_argument("--no-head-grad-checkpoint", action="store_true")
+    ap.add_argument("--no-nt-grad-checkpoint", action="store_true")
+    ap.add_argument("--alternate-nt-views", dest="alternate_nt_views", action="store_true", default=True)
+    ap.add_argument("--no-alternate-nt-views", dest="alternate_nt_views", action="store_false")
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--save-every", type=int, default=200)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--empty-cache-every", type=int, default=100)
-    ap.add_argument("--seed", type=int, default=8107)
+    ap.add_argument("--seed", type=int, default=8207)
     ap.add_argument("--skip-init-eval", action="store_true")
     a = ap.parse_args()
 
@@ -125,48 +141,60 @@ def main():
 
     if a.resume_v8:
         sysv = V8UnifiedSystem(a.resume_v8, device=device, verbose=True)
-        byt, head, tok = sysv.byt_model, sysv.head, sysv.tokenizer
+        nt, byt, head, tok = sysv.nt_model, sysv.byt_model, sysv.head, sysv.tokenizer
         config = copy.deepcopy(sysv.config)
-        fast = None
+        nt_views = [dict(v) for v in sysv.nt_views[:2]]
     else:
         raw = torch.load(a.init_v7, map_location="cpu", weights_only=False)
         v7cfg = raw["config"]
         tok = StreamingSubwordTokenizer.from_dict(v7cfg["tokenizer"])
-        by_cfg = dict(v7cfg["backbones"]["bytelm"]["model_config"])
-        byt = ContinuousPool4LM(by_cfg)
-        by_sd = raw["weights"]["bytelm"]
-        byt.load_state_dict(norm_sd(by_sd), strict=True)
+        nt_cfg_path = dict(v7cfg["backbones"]["notokenlm"]["model_config"])
+        by_cfg_path = dict(v7cfg["backbones"]["bytelm"]["model_config"])
+        nt = NoTokenGen55ForCausalLM(NoTokenGen55Config(**nt_cfg_path))
+        byt = ContinuousPool4LM(by_cfg_path)
+        nt.load_state_dict(norm_sd(raw["weights"]["notokenlm"]), strict=True)
+        byt.load_state_dict(norm_sd(raw["weights"]["bytelm"]), strict=True)
+        nt_views = [dict(v) for v in (v7cfg["backbones"]["notokenlm"].get("views") or DEFAULT_NT_VIEWS)]
+        by_id = {str(v.get("id")): v for v in nt_views}
+        nt_views = []
+        for vid in ("notokenlm_ft24", "notokenlm_ft20"):
+            if vid in by_id:
+                nt_views.append({"id": vid, "theta": float(by_id[vid].get("theta", 2.4163 if vid.endswith("24") else 2.0)),
+                                 "patch_max_len": int(by_id[vid].get("patch_max_len", 16)),
+                                 "loc_window": int(by_id[vid].get("loc_window", 32))})
+        if not nt_views:
+            nt_views = copy.deepcopy(DEFAULT_NT_VIEWS)
         head_cfg = default_v7_head_config(4)
         head = TokenizerFusionHead(head_cfg)
         hm, hu = head.load_state_dict(norm_sd(raw["weights"]["head"]), strict=False)
         if hu or (set(hm) - {"first_byte_logits"}):
             raise RuntimeError(f"v7 head mismatch when init v8: missing={hm[:5]} unexpected={hu[:5]}")
-        config = default_v8_config(by_cfg, None, tok.to_dict(), head.cfg)
-        byt.to(device); head.to(device)
-        fast = None
-    windows = [int(w) for w in (config.get("windows") or [32, 44, 56, 64])]
+        config = default_v8_config(nt_cfg_path, by_cfg_path, nt_views, tok.to_dict(), head.cfg)
+        nt.to(device); byt.to(device); head.to(device)
 
     head.set_gradient_checkpointing(not bool(a.no_head_grad_checkpoint))
-    for mod in ([byt, head] if fast is None else [fast, byt, head]):
+    for mod in (nt, byt, head):
         mod.train()
         for p in mod.parameters():
             p.requires_grad_(True)
+    for p in nt.patcher.parameters():
+        p.requires_grad_(False); p.grad = None
 
     aux_w = [float(x) for x in str(a.aux_ce_weights).split(",") if x.strip()]
     if len(aux_w) != 4:
         raise ValueError("aux-ce-weights must have 4 values")
-    params_total = sum(p.numel() for p in byt.parameters()) + sum(p.numel() for p in head.parameters())
+    params_total = sum(p.numel() for p in nt.parameters()) + sum(p.numel() for p in byt.parameters()) + sum(p.numel() for p in head.parameters())
     if params_total > 570_927_620:
         raise RuntimeError(f"v8 exceeds original parameter budget: {params_total}")
     print("V8_SETUP", json.dumps({
-        "params_total": params_total,
+        "params_total": params_total, "params_nt": sum(p.numel() for p in nt.parameters()),
         "params_bytelm": sum(p.numel() for p in byt.parameters()),
-        "params_head": sum(p.numel() for p in head.parameters()),
-        "orig_budget": 570927620,
-        "experts": config.get("expert_order"), "windows": windows,
-        "backbone_mode": "shared full bytelm multi-window replacement",
+        "params_head": sum(p.numel() for p in head.parameters()), "orig_budget": 570927620,
+        "nt_views": nt_views, "experts": config.get("expert_order"),
+        "alternate_nt_views": bool(a.alternate_nt_views),
+        "nt_grad_checkpoint": not bool(a.no_nt_grad_checkpoint),
         "tokenizer_vocab": tok.n_vocab,
-        "lrs": {"head": a.lr_head, "bytelm": a.lr_bytelm},
+        "lrs": {"head": a.lr_head, "nt": a.lr_nt, "bytelm": a.lr_bytelm},
     }), flush=True)
 
     ema_head = copy.deepcopy(head).to(device).eval()
@@ -174,7 +202,6 @@ def main():
         p.requires_grad_(False); p.grad = None
     ema_params = list(ema_head.parameters())
     head_params = list(head.parameters())
-
     sam = SimpleNamespace(seq=a.seq, wiki_weight=a.wiki_weight, seed=a.seed,
                           wiki_train=a.wiki_train, general_dir=a.general_dir,
                           cal_lo=a.cal_lo, cal_hi=a.cal_hi, holdout_bytes=a.holdout_bytes)
@@ -183,7 +210,7 @@ def main():
     eval_report: Dict[str, Any] = {}
     if not a.skip_init_eval:
         te = time.monotonic()
-        ev0 = evaluate_v8(byt, head, tok, calib_np, windows, device=device)
+        ev0 = evaluate_v8(nt, byt, head, tok, calib_np, nt_views, device=device)
         ev0["sec"] = time.monotonic() - te
         eval_report["initial"] = ev0
         print("INIT_EVAL", json.dumps(ev0), flush=True)
@@ -194,6 +221,8 @@ def main():
     opt = torch.optim.AdamW([
         {"name": "head", "params": [p for p in head.parameters() if p.requires_grad],
          "lr": a.lr_head, "weight_decay": a.weight_decay_head},
+        {"name": "notokenlm", "params": [p for p in nt.parameters() if p.requires_grad],
+         "lr": a.lr_nt, "weight_decay": a.weight_decay_backbone},
         {"name": "bytelm", "params": [p for p in byt.parameters() if p.requires_grad],
          "lr": a.lr_bytelm, "weight_decay": a.weight_decay_backbone},
     ], betas=(0.9, 0.95), eps=1e-8, fused=True)
@@ -228,7 +257,7 @@ def main():
         meta = {"step": step, "tag": tag, "score_train_calib_bpb": score,
                 "elapsed_sec": time.monotonic() - t0, "params_total": params_total,
                 "format": V8_FORMAT}
-        save_v8_checkpoint(str(path), config, fast, byt, head, meta)
+        save_v8_checkpoint(str(path), config, nt, byt, head, meta)
         print("SAVED", tag, str(path), "step", step, "sec", round(time.monotonic() - ts, 1), flush=True)
 
     for step in range(a.steps):
@@ -244,13 +273,41 @@ def main():
         target = seg[:, 1:]
         y = bytes_to_bits(target)
         B, T = seg.shape
-        ws = sorted(set(int(w) for w in windows))
+        nt_ckpt = not bool(a.no_nt_grad_checkpoint)
+        nt_bits = []
+        active_vid = None
+        if a.alternate_nt_views and len(nt_views) > 1:
+            active_idx = step % len(nt_views)
+            view = nt_views[active_idx]
+            active_vid = str(view.get("id", active_idx))
+            if nt_ckpt:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    nt_lg = nt_logits_checkpointed(nt, view, seg[:, :-1], True)
+            else:
+                set_nt_view(nt, view)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    nt_lg = nt(input_ids=seg[:, :-1]).logits
+            for idx in range(len(nt_views)):
+                if idx == active_idx:
+                    nt_bits.append(torch_logits_to_bit_logits(nt_lg, target, head.expert_temp(idx)))
+                else:
+                    with torch.no_grad():
+                        nt_bits.append(torch_logits_to_bit_logits(nt_lg.detach(), target, head.expert_temp(idx).detach()))
+        else:
+            for idx, view in enumerate(nt_views):
+                if nt_ckpt:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        nt_lg = nt_logits_checkpointed(nt, view, seg[:, :-1], True)
+                else:
+                    set_nt_view(nt, view)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        nt_lg = nt(input_ids=seg[:, :-1]).logits
+                nt_bits.append(torch_logits_to_bit_logits(nt_lg, target, head.expert_temp(idx)))
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            dview = bytm_dual_view_logits(byt, seg, ws)
-        experts = torch.stack([
-            torch_logits_to_bit_logits(dview[int(w)][:, 1:], target, head.expert_temp(i))
-            for i, w in enumerate(windows)
-        ], dim=1)
+            dbyt = bytm_dual_view_logits(byt, seg, [56, 64])
+        byt56 = torch_logits_to_bit_logits(dbyt[56][:, 1:], target, head.expert_temp(2))
+        byt64 = torch_logits_to_bit_logits(dbyt[64][:, 1:], target, head.expert_temp(3))
+        experts = torch.stack(nt_bits + [byt56, byt64], dim=1)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out_bits, aux = head(experts, feats, return_aux=True)
         out_bits = out_bits.float()
@@ -291,7 +348,8 @@ def main():
                    "kd": float(kd.detach().cpu()), "exp_kd": float(exp_kd.detach().cpu()),
                    "gate_entropy": float(aux["gate_entropy"].detach().cpu()),
                    "gate_weights": [float(x) for x in aux["gate_weights_mean"].detach().cpu().tolist()],
-                   "lr_scale": scale, "sec": dt, "elapsed": time.monotonic() - t0,
+                   "active_nt": active_vid, "lr_scale": scale, "sec": dt,
+                   "elapsed": time.monotonic() - t0,
                    "mem_gb": torch.cuda.max_memory_allocated() / 1e9,
                    "bytes_per_sec": float(B * T) / max(dt, 1e-6),
                    "expert_temps": [float(head.expert_temp(e).detach().cpu()) for e in range(4)]}
@@ -300,11 +358,11 @@ def main():
                   "gw", [round(x, 3) for x in rec["gate_weights"]],
                   "gn", {k: round(v, 3) for k, v in grad_norms.items()}, flush=True)
             write_report("RUNNING")
-        del seg_cpu, seg_np, feats_np, feats, seg, target, y, dview, experts
-        del out_bits, ce, aux_ce, teacher_bits, teacher_prob, kd, exp_kd, loss, aux, first_bits
+        del seg_cpu, seg_np, feats_np, feats, seg, target, y, nt_lg, nt_bits, dbyt, byt56, byt64
+        del experts, out_bits, ce, aux_ce, teacher_bits, teacher_prob, kd, exp_kd, loss, aux, first_bits
         if a.eval_every > 0 and (step + 1) % a.eval_every == 0:
             te = time.monotonic()
-            ev = evaluate_v8(byt, head, tok, calib_np, windows, device=device)
+            ev = evaluate_v8(nt, byt, head, tok, calib_np, nt_views, device=device)
             ev["step"] = steps_done; ev["sec"] = time.monotonic() - te
             eval_report[f"step_{steps_done}"] = ev
             score = float(ev["bpb"])
