@@ -1003,3 +1003,28 @@ To eliminate the slow NoTokenLM bottleneck and avoid replay-cache overfitting:
   Preserved in snapshot `sscf-unified-pos50-20261223`
   (`iE4Lkem9hbVUBGLHx9vt`); GPU instance deleted after snapshot completion.
 - Summary: `binarylm/v6_mix146_artifacts/unified_positive_run1.json`.
+
+### 30-minute code-heavy diverse unified training run
+- Ran the unified trainer for the full 30-minute budget (704 steps, 1813 s,
+  batch 4, seq 2048, optimized Triton NT kernels, peak `41.2 GB`).
+- Code-heavy diverse mix: `wiki 0.35` + general weights
+  `code_extra 0.30, code 0.22, openwebmath 0.09, finemath 0.09,
+  ultrachat 0.07, fineweb_edu 0.07, fineweb 0.04` (~38% code overall).
+- Train-calib curve (`extension_bpb`, step 0 -> 700):
+  `1.085808 -> 1.085915 (50) -> 1.086232 (100) -> 1.086779 (200) ->
+  1.086689 (300) -> 1.087093 (400) -> 1.086872 (500) -> 1.086792 (600) ->
+  1.086851 (700)` (wiki-calib tradeoff; no new train-calib best).
+- Held-out 4x2048B domain BPBs improved on every domain:
+  code `0.564714 -> 0.561886` (`-0.002828`), fineweb_edu
+  `0.991062 -> 0.986736` (`-0.004326`), finemath
+  `0.967366 -> 0.961276` (`-0.006090`), openwebmath
+  `1.057670 -> 1.052475` (`-0.005194`), ultrachat
+  `0.744781 -> 0.738939` (`-0.005842`); mean
+  `0.865119 -> 0.860262` (`-0.004856`).
+- Final unified checkpoint (single file):
+  `/home/ubuntu/data/ckpt/sscf_unified_30m_code/sscf_unified_external_byte_joint_latest.pt`
+  SHA256 `f03b17e291cf5d56e393455531727933682df933ce6669fbc68b645151d39281`;
+  curve JSONL and domain reports in same directory; preserved in snapshot
+  `sscf-unified-30m-code-20261223` (`gPbE9ckCBZ01LCdoEJzs`). Instance deleted
+  after snapshot completion. Summary:
+  `binarylm/v6_mix146_artifacts/unified_30m_code_run.json`.
