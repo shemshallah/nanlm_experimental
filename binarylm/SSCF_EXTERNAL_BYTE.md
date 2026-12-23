@@ -953,3 +953,31 @@ To eliminate the slow NoTokenLM bottleneck and avoid replay-cache overfitting:
   is enabled; speed-first mode needs `--no-nt-grad-checkpoint --batch 2` or
   further NT kernel optimization. Summary:
   `binarylm/v6_mix146_artifacts/v8_strong_nt_gpu_test.json`.
+
+### Deep NoTokenLM kernel optimization (Triton RWKV-7 recurrence + fp32 cleanup)
+- Refactored `binarylm/notokenlm_gen55_native.py`: WKV chunk kernel now runs
+  pure fp32 with precomputed per-batch document masks and cached identity
+  matrices; removed redundant bf16->fp32->bf16 casts in RWKV low-rank gates.
+  Pure fp32 matches serial reference exactly (max diff `2.3e-5`), and chunk32
+  matches chunk16 (`5.2e-5` max logits diff, `1.4e-6` mean).
+- Implemented `binarylm/triton_nt_ops.py`: exact row-parallel Triton RWKV-7
+  token-recurrence forward + custom backward kernels with document resets and
+  per-row real patch lengths (skips padding), plus fused Triton RMSNorm with
+  graceful PyTorch fallback. Forward parity `1.2e-7`; real-input gradient
+  relative norm error `~1e-6` across all six input gradients.
+- Microbenchmark (batch 4, T=528 patches, H=12, N=64): chunked WKV forward
+  `7.0 ms -> 1.09 ms` (6.4x); WKV fwd+bwd `19.8 ms -> 4.97 ms` (4.0x; old
+  autocast path was `25.4 ms`). Standalone NT step `~0.84-0.98 s -> ~0.53-0.63 s`
+  (`~1.5-1.7x`), peak memory `~12.1 -> 12.7 GB`.
+- v8 strong-NT smoke with `--no-nt-grad-checkpoint` (batch 4, seq 2048):
+  steps `2.97 s / 2.64 s` (`2.76-3.11 KB/s`) vs previous `3.74-4.41 s`
+  (`~2.2 KB/s`); peak memory `30.8 GB`; all components receive grads
+  (`head 0.016`, `nt 0.032`, `bytelm 0.042`). Initial protocol BPB
+  `1.088276` (vs `1.088054` before fp32 kernel precision change; bf16
+  boundary-flip sensitivity verified by perturbation test); first-byte BPB
+  `7.8907`, gate entropy `1.1330`. No panel opened; canonical artifacts
+  untouched. Summary: `binarylm/v6_mix146_artifacts/nt_kernel_optimization_20261223.json`.
+- Remaining NT hot spots (trunk non-WKV ~`365 ms`/step, decoder/head `~57 ms`,
+  encoder `~38 ms`, host embed/ROSA/hash `~43 ms`) are candidates for next
+  fusion/compile pass; full v8 run should use `--no-nt-grad-checkpoint` on the
+  48 GB A6000 (fits comfortably at batch 4).
