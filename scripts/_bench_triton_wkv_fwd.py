@@ -7,7 +7,7 @@ B,T,H,N,L=2,128,2,64,16
 r=torch.randn(B,T,H,N,device=dev)*0.2; lw=-torch.rand(B,T,H,N,device=dev)*0.6
 k=torch.randn(B,T,H,N,device=dev)*0.2; v=torch.randn(B,T,H,N,device=dev)*0.2
 kk=torch.randn(B,T,H,N,device=dev)*0.2; kk=kk/torch.sqrt((kk*kk).sum(-1,keepdim=True)+1e-24); a=torch.sigmoid(torch.randn(B,T,H,N,device=dev))
-doc=torch.zeros(B,T,dtype=torch.long); doc[0,37:]=1; doc[1,80:]=2
+doc=torch.zeros(B,T,dtype=torch.long,device=dev); doc[0,37:]=1; doc[1,80:]=2
 y_ref,_=nt._wkv7_chunked_serial(r,lw,k,v,kk,a,L,doc)
 reset=torch.cat([torch.ones(B,1,dtype=torch.bool,device=dev),doc[:,1:]!=doc[:,:-1]],1)
 lens=torch.full((B,),T,dtype=torch.int32,device=dev)
