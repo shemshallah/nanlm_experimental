@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Learning-optimized v7 unified joint trainer (single checkpoint).
+
+Reallocates the old canonical 50M base + v6 extension budget into a 50.76M
+tokenizer-aware causal fusion/router head while keeping the NoTokenLM and
+bytelm backbones.  One optimizer step trains backbones + tokenizer/fusion
+head together with:
+  * full-sequence fused bit CE
+  * per-backbone auxiliary bit CE (direct backbone learning)
+  * EMA-teacher bit KD (cheap head-only teacher on the same expert bits)
+  * backbone-to-EMA-teacher KD
+"""
+from __future__ import annotations
+import argparse, copy, gc, json, math, os, time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from binarylm.sscf_v7 import (
+    StreamingSubwordTokenizer,
+    TokenizerFusionHead,
+    default_v7_head_config,
+)
+from binarylm.sscf_unified_v7 import (
+    V7_FORMAT,
+    V7UnifiedSystem,
+    build_v7_models_from_config,
+    bytm_dual_view_logits,
+    default_v7_config,
+    norm_sd,
+    save_v7_checkpoint,
+    set_nt_view,
+)
+from binarylm.sscf_joint_diff import bytes_to_bits, torch_logits_to_bit_logits
+from scripts.train_unified_joint_1h import CorpusSampler, atomic_json
+
+LN2 = math.log(2.0)
+
+
+def load_backbones_from_v6(path: str, device: str = "cuda"):
+    from binarylm.notokenlm_gen55_native import NoTokenGen55Config, NoTokenGen55ForCausalLM
+    from binarylm.bytelm_local64_native import ContinuousPool4LM
+    raw = torch.load(path, map_location="cpu", weights_only=False)
+    ec = raw["config"]["external_hybrid"]
+    bbs = ec["backbones"]
+    nt_bb = next(b for b in bbs if b["kind"] == "notokenlm")
+    by_bb = next(b for b in bbs if b["kind"] == "bytelm_local64")
+    nt_cfg = dict(nt_bb["model_config"])
+    by_cfg = dict(by_bb["model_config"])
+    # use the lowest-patch-count NT view (theta 2.4163 / ft24) for compute/memory efficiency
+    nt_view = None
+    for v in nt_bb.get("views", []):
+        if str(v.get("id")) == "notokenlm_ft24":
+            nt_view = dict(v)
+    if nt_view is None:
+        nt_view = {"theta": float(nt_cfg.get("theta", 2.4163)),
+                   "patch_max_len": int(nt_cfg.get("patch_max_len", 16)),
+                   "loc_window": int(nt_cfg.get("loc_window", 32))}
+    nt_view = {"theta": float(nt_view.get("theta", 2.4163)),
+               "patch_max_len": int(nt_view.get("patch_max_len", 16)),
+               "loc_window": int(nt_view.get("loc_window", 32))}
+    nt = NoTokenGen55ForCausalLM(NoTokenGen55Config(**nt_cfg))
+    by = ContinuousPool4LM(by_cfg)
+    sd = raw["weights"]["external_state_dicts"]
+    nt.load_state_dict(norm_sd(sd["notokenlm"]), strict=True)
+    by.load_state_dict(norm_sd(sd["bytelm"]), strict=True)
+    nt.to(device); by.to(device)
+    return nt, by, nt_cfg, by_cfg, nt_view
+
+
+@torch.no_grad()
+def evaluate_v7(nt: nn.Module, by: nn.Module, head: TokenizerFusionHead,
+                tokenizer: StreamingSubwordTokenizer, calib_np: np.ndarray,
+                nt_view: Dict[str, Any], windows: List[int], device: str = "cuda") -> Dict[str, Any]:
+    was = [nt.training, by.training, head.training]
+    nt.eval(); by.eval(); head.eval()
+    try:
+        feats_np = tokenizer.encode_features(calib_np)
+        feats = {k: torch.from_numpy(np.ascontiguousarray(v, dtype=np.int64)).to(device) for k, v in feats_np.items()}
+        seg = torch.from_numpy(calib_np.astype(np.int64)).to(device)
+        target = seg[:, 1:]
+        set_nt_view(nt, nt_view)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            nt_lg = nt(input_ids=seg[:, :-1]).logits
+            dual = bytm_dual_view_logits(by, seg, windows)
+        nt_bits = torch_logits_to_bit_logits(nt_lg, target, head.expert_temp(0))
+        by56 = torch_logits_to_bit_logits(dual[int(windows[0])][:, 1:], target, head.expert_temp(1))
+        by64 = torch_logits_to_bit_logits(dual[int(windows[1])][:, 1:], target, head.expert_temp(2))
+        experts = torch.stack([nt_bits, by56, by64], dim=1)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out, aux = head(experts, feats, return_aux=True)
+        out = out.float()
+        y = bytes_to_bits(target)
+        per = []
+        for j in range(seg.shape[0]):
+            per.append(float(F.binary_cross_entropy_with_logits(out[j], y[j]).item() / LN2 * 8.0))
+        ex_per = []
+        for e in range(3):
+            ex_per.append(float(F.binary_cross_entropy_with_logits(experts[:, e].float(), y).item() / LN2 * 8.0))
+        return {"bpb": float(np.mean(per)), "segments": per, "expert_bpb": ex_per,
+                "gate_weights_mean": [float(x) for x in aux["gate_weights_mean"].cpu().tolist()],
+                "gate_entropy": float(aux["gate_entropy"].cpu())}
+    finally:
+        nt.train(was[0]); by.train(was[1]); head.train(was[2])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--v6-checkpoint", default="/home/ubuntu/data/ckpt/sscf_unified_external_byte_joint_hour2_best.pt")
+    ap.add_argument("--tokenizer", default="/home/ubuntu/data/v7_tokenizer.json")
+    ap.add_argument("--resume-v7", default="")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--wiki-train", default="/home/ubuntu/data/v3data/wiki.train.raw")
+    ap.add_argument("--general-dir", default="/home/ubuntu/data/general_train")
+    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--time-limit", type=float, default=0.0)
+    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--seq", type=int, default=2048)
+    ap.add_argument("--wiki-weight", type=float, default=0.5)
+    ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
+    ap.add_argument("--cal-lo", type=int, default=17_500_000)
+    ap.add_argument("--cal-hi", type=int, default=17_508_192)
+    ap.add_argument("--lr-head", type=float, default=3e-4)
+    ap.add_argument("--lr-nt", type=float, default=2e-6)
+    ap.add_argument("--lr-bytelm", type=float, default=2e-6)
+    ap.add_argument("--min-lr-frac", type=float, default=0.1)
+    ap.add_argument("--warmup", type=int, default=50)
+    ap.add_argument("--weight-decay-head", type=float, default=0.01)
+    ap.add_argument("--weight-decay-backbone", type=float, default=0.01)
+    ap.add_argument("--aux-ce-weights", default="0.25,0.15,0.15")
+    ap.add_argument("--kd-weight", type=float, default=0.3)
+    ap.add_argument("--expert-kd-weight", type=float, default=0.05)
+    ap.add_argument("--ema-decay", type=float, default=0.995)
+    ap.add_argument("--no-head-grad-checkpoint", action="store_true")
+    ap.add_argument("--eval-every", type=int, default=100)
+    ap.add_argument("--save-every", type=int, default=200)
+    ap.add_argument("--log-every", type=int, default=10)
+    ap.add_argument("--empty-cache-every", type=int, default=100)
+    ap.add_argument("--seed", type=int, default=7207)
+    ap.add_argument("--skip-init-eval", action="store_true")
+    a = ap.parse_args()
+
+    t0 = time.monotonic()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(a.seed); np.random.seed(a.seed)
+    out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    device = "cuda"
+
+    if a.resume_v7:
+        sysv = V7UnifiedSystem(a.resume_v7, device=device, verbose=True)
+        nt, by, head, tok = sysv.nt_model, sysv.byt_model, sysv.head, sysv.tokenizer
+        config = copy.deepcopy(sysv.config)
+        nt_view = dict(sysv.nt_view)
+        windows = sorted(int(w) for w in sysv.windows.values())
+        nt_cfg = config["backbones"]["notokenlm"]["model_config"]
+        by_cfg = config["backbones"]["bytelm"]["model_config"]
+    else:
+        nt, by, nt_cfg, by_cfg, nt_view = load_backbones_from_v6(a.v6_checkpoint, device=device)
+        tok = StreamingSubwordTokenizer.from_json(a.tokenizer)
+        hcfg = default_v7_head_config(3)
+        hcfg["gradient_checkpointing"] = not bool(a.no_head_grad_checkpoint)
+        head = TokenizerFusionHead(hcfg).to(device)
+        windows = [56, 64]
+        config = default_v7_config(nt_cfg, by_cfg, tok.to_dict(), hcfg)
+        config["backbones"]["notokenlm"]["view"] = dict(nt_view)
+
+    head.set_gradient_checkpointing(not bool(a.no_head_grad_checkpoint))
+    # Enable joint training of all components; NT discrete patcher stays frozen.
+    for mod in (nt, by, head):
+        mod.train()
+        for p in mod.parameters():
+            p.requires_grad_(True)
+    for p in nt.patcher.parameters():
+        p.requires_grad_(False); p.grad = None
+
+    aux_w = [float(x) for x in str(a.aux_ce_weights).split(",") if x.strip()]
+    if len(aux_w) != 3:
+        raise ValueError("aux-ce-weights must have 3 comma-separated values")
+    print("V7_SETUP", json.dumps({
+        "params_total": sum(p.numel() for p in nt.parameters()) + sum(p.numel() for p in by.parameters()) + sum(p.numel() for p in head.parameters()),
+        "params_nt": sum(p.numel() for p in nt.parameters()),
+        "params_bytelm": sum(p.numel() for p in by.parameters()),
+        "params_head": sum(p.numel() for p in head.parameters()),
+        "orig_budget": 570927620,
+        "nt_view": nt_view, "windows": windows,
+        "tokenizer_vocab": tok.n_vocab,
+        "grad_checkpoint_head": head.gradient_checkpointing,
+        "ema_decay": a.ema_decay,
+        "aux_ce_weights": aux_w,
+        "kd_weight": a.kd_weight,
+        "expert_kd_weight": a.expert_kd_weight,
+        "lrs": {"head": a.lr_head, "nt": a.lr_nt, "bytelm": a.lr_bytelm},
+    }), flush=True)
+
+    # EMA teacher of the (cheap) fusion head: same expert bits/features, no extra backbone forward.
+    ema_head = copy.deepcopy(head).to(device)
+    ema_head.eval()
+    for p in ema_head.parameters():
+        p.requires_grad_(False)
+    for p in ema_head.parameters():
+        p.grad = None
+
+    sam = SimpleNamespace(seq=a.seq, wiki_weight=a.wiki_weight, seed=a.seed,
+                          wiki_train=a.wiki_train, general_dir=a.general_dir,
+                          cal_lo=a.cal_lo, cal_hi=a.cal_hi, holdout_bytes=a.holdout_bytes)
+    sampler = CorpusSampler(sam)
+    calib_np = sampler.calib.astype(np.uint8)
+    eval_report: Dict[str, Any] = {}
+    if not a.skip_init_eval:
+        te = time.monotonic()
+        ev0 = evaluate_v7(nt, by, head, tok, calib_np, nt_view, windows, device=device)
+        ev0["sec"] = time.monotonic() - te
+        eval_report["initial"] = ev0
+        print("INIT_EVAL", json.dumps(ev0), flush=True)
+    init_ev = eval_report.get("initial")
+    best_score = float(init_ev["bpb"]) if init_ev is not None else None
+    best_step = 0 if init_ev is not None else -1
+
+    opt = torch.optim.AdamW([
+        {"name": "head", "params": [p for p in head.parameters() if p.requires_grad],
+         "lr": a.lr_head, "weight_decay": a.weight_decay_head},
+        {"name": "notokenlm", "params": [p for p in nt.parameters() if p.requires_grad],
+         "lr": a.lr_nt, "weight_decay": a.weight_decay_backbone},
+        {"name": "bytelm", "params": [p for p in by.parameters() if p.requires_grad],
+         "lr": a.lr_bytelm, "weight_decay": a.weight_decay_backbone},
+    ], betas=(0.9, 0.95), eps=1e-8, fused=True)
+    base_lrs = {g["name"]: float(g["lr"]) for g in opt.param_groups}
+
+    def lr_scale(step: int) -> float:
+        if step < a.warmup:
+            return float(step + 1) / float(max(1, a.warmup))
+        if a.time_limit > 0:
+            prog = min(1.0, max(0.0, (time.monotonic() - t0) / max(1.0, a.time_limit)))
+        else:
+            prog = min(1.0, max(0.0, (step - a.warmup) / max(1, a.steps - a.warmup)))
+        return float(a.min_lr_frac + (1.0 - a.min_lr_frac) * 0.5 * (1.0 + math.cos(math.pi * prog)))
+
+    history: List[Dict[str, Any]] = []
+    latest_path = out_dir / "sscf_unified_v7_latest.pt"
+    best_path = out_dir / "sscf_unified_v7_best.pt"
+    report_path = out_dir / "v7_train_report.json"
+    steps_done = 0
+
+    def write_report(status: str):
+        rep = {"status": status, "out_dir": str(out_dir), "best_score": best_score,
+               "best_step": best_step, "steps_done": steps_done, "batch": a.batch, "seq": a.seq,
+               "time_limit": a.time_limit, "lrs": base_lrs, "eval": eval_report,
+               "history": history[-200:], "elapsed": time.monotonic() - t0,
+               "best_checkpoint": str(best_path) if best_path.exists() else None,
+               "latest_checkpoint": str(latest_path) if latest_path.exists() else None}
+        atomic_json(rep, report_path)
+
+    def save_ckpt(path: Path, step: int, score: Optional[float], tag: str):
+        ts = time.monotonic()
+        meta = {"step": step, "tag": tag, "score_train_calib_bpb": score,
+                "elapsed_sec": time.monotonic() - t0, "params_total": None,
+                "format": V7_FORMAT}
+        save_v7_checkpoint(str(path), config, nt, by, head, meta)
+        print("SAVED", tag, str(path), "step", step, "sec", round(time.monotonic() - ts, 1), flush=True)
+
+    ema_params = list(ema_head.parameters())
+    head_params = list(head.parameters())
+
+    for step in range(a.steps):
+        if a.time_limit > 0 and time.monotonic() - t0 > a.time_limit:
+            print("TIME_LIMIT step", step, flush=True); break
+        ts = time.monotonic()
+        seg_cpu, wflags = sampler.sample_batch(a.batch)
+        seg_np = seg_cpu.numpy().astype(np.uint8)
+        feats_np = tok.encode_features(seg_np)
+        feats = {k: torch.from_numpy(np.ascontiguousarray(v, dtype=np.int64)).to(device) for k, v in feats_np.items()}
+        seg = seg_cpu.to(device)
+        target = seg[:, 1:]
+        y = bytes_to_bits(target)
+
+        set_nt_view(nt, nt_view)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            nt_lg = nt(input_ids=seg[:, :-1]).logits
+            dual = bytm_dual_view_logits(by, seg, windows)
+        nt_bits = torch_logits_to_bit_logits(nt_lg, target, head.expert_temp(0))
+        by56_bits = torch_logits_to_bit_logits(dual[windows[0]][:, 1:], target, head.expert_temp(1))
+        by64_bits = torch_logits_to_bit_logits(dual[windows[1]][:, 1:], target, head.expert_temp(2))
+        experts = torch.stack([nt_bits, by56_bits, by64_bits], dim=1)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_bits, aux = head(experts, feats, return_aux=True)
+        out_bits = out_bits.float()
+        ce = F.binary_cross_entropy_with_logits(out_bits, y)
+        aux_ce = sum(w * F.binary_cross_entropy_with_logits(experts[:, e].float(), y) for e, w in enumerate(aux_w))
+
+        # EMA teacher (head-only forward on detached expert bits/features)
+        with torch.no_grad():
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                teacher_bits = ema_head(experts.detach(), feats)
+            teacher_bits = teacher_bits.float()
+            teacher_prob = torch.sigmoid(teacher_bits)
+        kd = F.binary_cross_entropy_with_logits(out_bits, teacher_prob)
+        exp_kd = sum(F.binary_cross_entropy_with_logits(experts[:, e].float(), teacher_prob)
+                     for e in range(3)) / 3.0
+        loss = ce + aux_ce + float(a.kd_weight) * kd + float(a.expert_kd_weight) * exp_kd
+
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        grad_norms = {}
+        for g in opt.param_groups:
+            gn = torch.nn.utils.clip_grad_norm_(g["params"], 1.0)
+            grad_norms[g["name"]] = float(gn.detach().cpu()) if torch.is_tensor(gn) else float(gn)
+        scale = lr_scale(step)
+        for g in opt.param_groups:
+            g["lr"] = base_lrs[g["name"]] * scale
+        opt.step()
+        # EMA update (head only, ~50M params)
+        with torch.no_grad():
+            d = float(a.ema_decay)
+            for pe, p in zip(ema_params, head_params):
+                pe.mul_(d).add_(p, alpha=1.0 - d)
+        steps_done = step + 1
+        dt = time.monotonic() - ts
+
+        if step % a.log_every == 0 or step == 0:
+            rec = {
+                "step": steps_done, "loss": float(loss.detach().cpu()),
+                "ce": float(ce.detach().cpu()), "aux_ce": float(aux_ce.detach().cpu()),
+                "kd": float(kd.detach().cpu()), "exp_kd": float(exp_kd.detach().cpu()),
+                "gate_entropy": float(aux["gate_entropy"].detach().cpu()),
+                "gate_weights": [float(x) for x in aux["gate_weights_mean"].detach().cpu().tolist()],
+                "lr_scale": scale, "sec": dt, "elapsed": time.monotonic() - t0,
+                "mem_gb": torch.cuda.max_memory_allocated() / 1e9,
+                "expert_temps": [float(head.expert_temp(e).detach().cpu()) for e in range(3)],
+            }
+            history.append(rec)
+            print("STEP", step, json.dumps({k: (round(v, 6) if isinstance(v, float) else v) for k, v in rec.items() if k != "gate_weights"}),
+                  "gw", [round(x, 3) for x in rec["gate_weights"]],
+                  "gn", {k: round(v, 3) for k, v in grad_norms.items()}, flush=True)
+            write_report("RUNNING")
+
+        del seg_cpu, seg_np, feats_np, feats, seg, target, y, nt_lg, dual
+        del nt_bits, by56_bits, by64_bits, experts, out_bits, ce, aux_ce, teacher_bits, teacher_prob
+        del kd, exp_kd, loss, aux
+
+        if a.eval_every > 0 and (step + 1) % a.eval_every == 0:
+            te = time.monotonic()
+            ev = evaluate_v7(nt, by, head, tok, calib_np, nt_view, windows, device=device)
+            ev["step"] = steps_done; ev["sec"] = time.monotonic() - te
+            eval_report[f"step_{steps_done}"] = ev
+            score = float(ev["bpb"])
+            improved = best_score is None or score < best_score - 2e-5
+            if improved:
+                best_score = score; best_step = steps_done
+                save_ckpt(best_path, steps_done, score, "best")
+            print("EVAL", steps_done, json.dumps({k: (round(v, 6) if isinstance(v, float) else v)
+                                                  for k, v in ev.items() if not isinstance(v, list)}),
+                  "best", round(best_score, 6), flush=True)
+            write_report("RUNNING")
+        if a.save_every > 0 and (step + 1) % a.save_every == 0:
+            save_ckpt(latest_path, steps_done, best_score, "latest")
+        if a.empty_cache_every > 0 and (step + 1) % a.empty_cache_every == 0:
+            torch.cuda.empty_cache()
+
+    save_ckpt(latest_path, steps_done, best_score, "latest_final")
+    write_report("V7_JOINT_TRAIN_DONE")
+    print("DONE", json.dumps({"status": "V7_JOINT_TRAIN_DONE", "steps_done": steps_done,
+                              "best_score": best_score, "best_step": best_step,
+                              "elapsed": time.monotonic() - t0,
+                              "best_checkpoint": str(best_path) if best_path.exists() else None,
+                              "latest_checkpoint": str(latest_path)}), flush=True)
+
+
+if __name__ == "__main__":
+    main()
