@@ -232,7 +232,7 @@ class _TritonWKV7RecurFn(torch.autograd.Function):
         r, lw, k, v, kk, a = (x.contiguous() for x in (r, lw, k, v, kk, a))
         rst = reset.to(torch.float32).contiguous()
         lens = lengths.to(torch.int32).contiguous()
-        y = torch.empty_like(r)
+        y = torch.zeros_like(r)
         if save_states:
             chk = torch.empty((B, H, T, N, N), device=r.device, dtype=torch.float32)
         else:
