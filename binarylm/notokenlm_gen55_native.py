@@ -399,6 +399,25 @@ class _AffineScanSerialFn(torch.autograd.Function):
         return dA, dB
 
 
+def _affine_prefix_scan_parallel(A, B):
+    """Hillis-Steele parallel affine prefix scan S_{c+1}=S_c A_c + B_c.
+
+    Inclusive per-chunk transformations: P_c, Q_c.  Returns state before each
+    chunk and the final state.
+    """
+    Bn, H, nC, N, _ = A.shape
+    P, Q = A, B
+    d = 1
+    while d < nC:
+        P_old, Q_old = P, Q
+        P = torch.cat([P_old[:, :, :d], P_old[:, :, :-d] @ P_old[:, :, d:]], dim=2)
+        Q = torch.cat([Q_old[:, :, :d],
+                       Q_old[:, :, :-d] @ P_old[:, :, d:] + Q_old[:, :, d:]], dim=2)
+        d *= 2
+    Sstart = torch.cat([torch.zeros_like(Q[:, :, :1]), Q[:, :, :-1]], dim=2)
+    return Sstart, Q[:, :, -1]
+
+
 def _affine_prefix_scan_blocked(A, B, group: int = 4):
     """Blocked affine prefix scan for S_{c+1}=S_c A_c + B_c.
 
@@ -498,8 +517,11 @@ def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
     Ach = Ach * keep
     vs, Cs = v * om, Cstat * om
     Sst = vs.transpose(-1, -2) @ Khat - Cs.transpose(-1, -2) @ Bhat
-    if os.environ.get("NOTOKEN_SCAN_MODE", "blocked") == "serial":
+    mode = os.environ.get("NOTOKEN_SCAN_MODE", "blocked")
+    if mode == "serial":
         Sstart, Sfinal = _AffineScanSerialFn.apply(Ach, Sst)
+    elif mode == "parallel":
+        Sstart, Sfinal = _affine_prefix_scan_parallel(Ach, Sst)
     else:
         Sstart, Sfinal = _affine_prefix_scan_blocked(
             Ach, Sst, group=int(os.environ.get("NOTOKEN_SCAN_GROUP", "4")))
