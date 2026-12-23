@@ -364,6 +364,14 @@ class CorpusSampler:
         self.general = []
         weights = {"code_extra": 0.14, "code": 0.10, "openwebmath": 0.11, "finemath": 0.11,
                    "ultrachat": 0.07, "fineweb_edu": 0.07, "fineweb": 0.05}
+        dw = str(getattr(args, "domain_weights", "") or "").strip()
+        if dw:
+            weights = {}
+            for part in dw.split(","):
+                if not part.strip():
+                    continue
+                name, val = part.split(":")
+                weights[name.strip()] = float(val)
         for name, wt in weights.items():
             fp = Path(args.general_dir) / f"train_{name}.raw"
             if fp.exists():
@@ -424,6 +432,8 @@ def main():
     ap.add_argument("--seq", type=int, default=2048)
     ap.add_argument("--ext-window", type=int, default=256)
     ap.add_argument("--wiki-weight", type=float, default=0.35)
+    ap.add_argument("--domain-weights", default="",
+                    help="optional comma-separated general-domain sampling weights name:weight,...")
     ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
     ap.add_argument("--cal-lo", type=int, default=17_500_000)
     ap.add_argument("--cal-hi", type=int, default=17_508_192)
@@ -519,6 +529,7 @@ def main():
         "static_window": static_window,
         "fusion_experts": fusion_keys,
         "n_ext_slots": n_ext_slots,
+        "domain_weights": str(a.domain_weights or ""),
         "params_total": system.param_count(),
         "params_base": sum(p.numel() for p in system.base.parameters()),
         "params_nt": sum(p.numel() for p in nt_model.parameters()),
@@ -563,6 +574,12 @@ def main():
         init_eval["sec"] = time.monotonic() - te
         eval_report["initial"] = init_eval
         print("INIT_EVAL", json.dumps(init_eval), flush=True)
+        with open(out_dir / "curve.jsonl", "a") as _cf:
+            _cf.write(json.dumps({"step": 0, "elapsed": time.monotonic() - t0,
+                                  "extension_bpb": init_eval["extension_bpb"],
+                                  "router_bpb": init_eval["router_bpb"],
+                                  "extension_segments": init_eval["extension_segments"],
+                                  "router_segments": init_eval["router_segments"]}) + "\n")
     elif not a.skip_init_eval:
         print("INIT_EVAL skipped (no eval graph)", flush=True)
 
@@ -796,6 +813,12 @@ def main():
             print("EVAL", steps_done, json.dumps({k: (round(v, 6) if isinstance(v, float) else v)
                                                   for k, v in ev.items() if not isinstance(v, list)}),
                   "best", round(best_score, 6), flush=True)
+            with open(out_dir / "curve.jsonl", "a") as _cf:
+                _cf.write(json.dumps({"step": steps_done, "elapsed": time.monotonic() - t0,
+                                      "extension_bpb": ev["extension_bpb"],
+                                      "router_bpb": ev["router_bpb"],
+                                      "extension_segments": ev["extension_segments"],
+                                      "router_segments": ev["router_segments"]}) + "\n")
             write_report("RUNNING")
 
         if a.save_every > 0 and (step + 1) % a.save_every == 0:
