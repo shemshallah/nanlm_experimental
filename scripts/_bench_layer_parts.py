@@ -12,10 +12,11 @@ with torch.amp.autocast('cuda',dtype=torch.bfloat16):
  print('autocast fp32 matmul out dtype', (a@b).dtype, flush=True)
 # steady raw matmul timing, long warmup
 w1=torch.randn(768,1792,device='cuda',dtype=torch.float32,requires_grad=True)
+w2=torch.randn(1792,768,device='cuda',dtype=torch.float32,requires_grad=True)
 def raw_gemm():
  x=x0.detach().requires_grad_(True)
  with torch.amp.autocast('cuda',dtype=torch.bfloat16):
-  y=F.silu(x@w1)*x
+  y=(F.silu(x@w1)*(x@w1))@w2
  y.sum().backward()
 for _ in range(30): raw_gemm()
 torch.cuda.synchronize(); t=time.monotonic()
