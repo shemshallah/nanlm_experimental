@@ -19,7 +19,7 @@ for M in [2112, 8192, 16384]:
  def f():
   x.grad=None; W.grad=None
   with torch.amp.autocast('cuda',dtype=torch.bfloat16):
-   y=F.linear(x,W)
+   y=x@W
   y.sum().backward()
  bench('RAW_GEMM_M%d_fb'%M,f,reps=10,warm=5)
 # FFN only at T
