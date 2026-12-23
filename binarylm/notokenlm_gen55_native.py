@@ -91,6 +91,11 @@ import torch.nn.functional as F
 from transformers import PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutput
 
+try:
+    from .triton_nt_ops import triton_wkv7_recur as _triton_wkv7_recur
+except Exception:  # pragma: no cover
+    _triton_wkv7_recur = None
+
 
 EOD = 0
 BIG_DOC = 1 << 28
@@ -941,6 +946,10 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
         vf = torch.zeros_like(xx)
         pat = cfg.pattern
         chunk_masks = _chunk_doc_masks(pd, cfg.chunk)
+        reset_f = doc_start.to(torch.float32)
+        lens_i = valid.to(torch.int32).sum(1)
+        use_triton_wkv = (_triton_wkv7_recur is not None and pv.is_cuda
+                          and cfg.head_dim == 64)
         for b in range(cfg.n_block):
             for j, kind in enumerate(pat):
                 Lr = self.trunk[f"l{j}"]
@@ -953,6 +962,10 @@ class NoTokenGen55ForCausalLM(NoTokenGen55PreTrainedModel):
                                         F.pad(h, (0, 0, 1, 0))[:, :-1])
 
                     def wkv(r, lw, k, v, kk, a):
+                        if use_triton_wkv:
+                            yy = _triton_wkv7_recur(r, lw, k, v, kk, a, reset_f, lens_i)
+                            if yy is not None:
+                                return yy
                         y, S = wkv7_chunked(r, lw, k, v, kk, a, cfg.chunk, pd, masks=chunk_masks)
                         return y
 
