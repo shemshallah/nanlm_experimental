@@ -910,3 +910,16 @@ To eliminate the slow NoTokenLM bottleneck and avoid replay-cache overfitting:
 - Why step-200 of the 10x replay run was worse than step 0: the replay cache
   only saw a 2-row live stream and the head repeatedly overfit that small
   rolling cache; the v6/v8-style live training path avoids that failure mode.
+
+### v8 fast-backbone GPU test (revised and instance deleted)
+- First attempt (11-layer layer-subsampled bytelm) failed quality: fast expert
+  BPB ~`3.08` due residual-depth mismatch; discarded.
+- Revised v8 uses **one shared full bytelm backbone exposed through four fast
+  decoder window views** `[32,44,56,64]` + the 50.77M tokenizer/fusion head:
+  total `402,056,649` params (under budget), no slow NT, no replay cache.
+- GPU smoke (batch 8, seq 2048): step time `~1.09 s`, effective throughput
+  `~15 KB/s` (~7.5x v7; higher with larger batch), peak memory `~22 GB`.
+  Initial protocol-aligned BPB `1.1869` (experts ~`1.185`), still far behind
+  v7 `1.088` because removing NT/canonical loses strong expert information.
+- Test instance deleted as requested. Summary:
+  `binarylm/v6_mix146_artifacts/v8_fast_backbone_gpu_test.json`.
