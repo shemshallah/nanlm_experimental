@@ -292,6 +292,12 @@ def main():
             out_bits, aux = head(experts, feats, return_aux=True)
         out_bits = out_bits.float()
         ce = F.binary_cross_entropy_with_logits(out_bits, y)
+        # protocol-aligned first-byte unconditional distribution (byte 0 has no prefix)
+        first_lg = head.first_byte_logits.view(1, 1, 256)
+        first_bits = torch_logits_to_bit_logits(first_lg, seg[:, :1], 1.0)
+        y_first = bytes_to_bits(seg[:, :1])
+        ce_first = F.binary_cross_entropy_with_logits(first_bits, y_first)
+        ce = ce + 0.05 * ce_first
         aux_ce = sum(w * F.binary_cross_entropy_with_logits(experts[:, e].float(), y) for e, w in enumerate(aux_w))
 
         # EMA teacher (head-only forward on detached expert bits/features)

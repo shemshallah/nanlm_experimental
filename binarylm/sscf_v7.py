@@ -298,6 +298,10 @@ class TokenizerFusionHead(nn.Module):
             nn.GELU(),
             nn.Linear(H, self.n_experts + 1),
         )
+        # no-context first-byte distribution (needed for protocol-aligned BPB
+        # which includes byte 0; conditional bits depend only on earlier bits
+        # of this same byte)
+        self.first_byte_logits = nn.Parameter(torch.zeros(256))
         last = self.gate_net[-1]
         nn.init.normal_(last.weight, mean=0.0, std=1e-3)
         with torch.no_grad():

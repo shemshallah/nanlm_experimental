@@ -168,7 +168,9 @@ class V7UnifiedSystem:
         w = raw["weights"]
         self.nt_model.load_state_dict(norm_sd(w["notokenlm"]), strict=True)
         self.byt_model.load_state_dict(norm_sd(w["bytelm"]), strict=True)
-        self.head.load_state_dict(norm_sd(w["head"]), strict=True)
+        missing, unexpected = self.head.load_state_dict(norm_sd(w["head"]), strict=False)
+        if unexpected or (set(missing) - {"first_byte_logits"}):
+            raise RuntimeError(f"v7 head state mismatch: missing={missing[:5]} unexpected={unexpected[:5]}")
         self.head.set_gradient_checkpointing(False)
         self.nt_model.eval(); self.byt_model.eval(); self.head.eval()
         self.windows = self.config["backbones"]["bytelm"].get("views") or {"bytelm56": 56, "static64": 64}
@@ -219,13 +221,19 @@ class V7UnifiedSystem:
         seg = torch.from_numpy(segs_np.astype(np.int64)).to(self.device)
         expert_bits = self._expert_bits(seg)
         out = self.head(expert_bits, feats).float()
-        y = bytes_to_bits(seg[:, 1:])
+        B, T = seg.shape
+        first_lg = self.head.first_byte_logits.view(1, 1, 256).expand(B, 1, 256)
+        first_bits = torch_logits_to_bit_logits(first_lg, seg[:, :1], 1.0)
+        full_out = torch.cat([first_bits, out], dim=1)              # [B,T,8]
+        y_full = bytes_to_bits(seg)
+        y = y_full[:, 1:]
         per = []
-        for j in range(segs_np.shape[0]):
-            per.append(float(F.binary_cross_entropy_with_logits(out[j], y[j]).item() / LN2 * 8.0))
+        for j in range(B):
+            per.append(float(F.binary_cross_entropy_with_logits(full_out[j], y_full[j]).item() / LN2 * 8.0))
         return {"bpb": float(np.mean(per)), "segments": per,
                 "expert_bpb": [float(F.binary_cross_entropy_with_logits(expert_bits[:, e], y).item() / LN2 * 8.0)
-                               for e in range(expert_bits.shape[1])]}
+                               for e in range(expert_bits.shape[1])],
+                "first_byte_bpb": float(F.binary_cross_entropy_with_logits(first_bits, y_full[:, :1]).item() / LN2 * 8.0)}
 
     @torch.no_grad()
     def score_segment_np(self, seg_np: np.ndarray) -> Dict[str, Any]:
