@@ -563,10 +563,10 @@ def main():
     # ---------------- extension CUDA graphs ----------------
     B, T = int(a.batch), int(a.seq)
     T_ext = int(a.ext_window)
-    if T_ext > T - 2:
-        raise ValueError("ext window too large for seq")
     K_ext = max(1, int(a.ext_windows_per_step))
     B_ext = B * K_ext
+    if T_ext > T - 2:
+        raise ValueError("ext window too large for seq")
     rb_s = torch.zeros(B_ext, T_ext, 8, device="cuda", requires_grad=True)
     eb_s = torch.zeros(B_ext, n_ext_slots, T_ext, 8, device="cuda", requires_grad=True)
     yb_s = torch.zeros(B_ext, T_ext, 8, device="cuda")
