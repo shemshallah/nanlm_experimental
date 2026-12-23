@@ -111,3 +111,64 @@ def triton_rms_norm(x, w, eps=1e-6):
         from .notokenlm_gen55_native import rms_norm as _fallback
         return _fallback(x, w, eps)
     return _TritonRMSNormFn.apply(x, w, eps)
+
+
+if _HAS_TRITON:
+    @triton.jit
+    def _wkv7_recur_fwd_kernel(
+        r_ptr, lw_ptr, k_ptr, v_ptr, kk_ptr, a_ptr, y_ptr,
+        reset_ptr, len_ptr,
+        T, H,
+        N: tl.constexpr, BI: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        n_ib = N // BI
+        hb = pid // n_ib
+        ib = pid % n_ib
+        b = hb // H
+        h = hb % H
+        i_idx = ib * BI + tl.arange(0, BI)
+        n_idx = tl.arange(0, N)
+        stride_t = H * N
+        base = b * T * stride_t + h * N
+        length = tl.load(len_ptr + b)
+        S = tl.zeros((BI, N), dtype=tl.float32)
+        for t in range(length):
+            off = base + t * stride_t
+            r = tl.load(r_ptr + off + n_idx).to(tl.float32)
+            kk = tl.load(kk_ptr + off + n_idx).to(tl.float32)
+            k = tl.load(k_ptr + off + n_idx).to(tl.float32)
+            a = tl.load(a_ptr + off + n_idx).to(tl.float32)
+            lw_i = tl.load(lw_ptr + off + i_idx).to(tl.float32)
+            v_i = tl.load(v_ptr + off + i_idx).to(tl.float32)
+            rst = tl.load(reset_ptr + b * T + t).to(tl.float32)
+            S = S * (1.0 - rst)
+            d_i = tl.exp(lw_i)
+            bvec = kk * a
+            dot = tl.sum(S * kk[None, :], axis=1)
+            S = S * d_i[:, None] - dot[:, None] * bvec[None, :] + v_i[:, None] * k[None, :]
+            yv = tl.sum(S * r[None, :], axis=1)
+            tl.store(y_ptr + off + i_idx, yv)
+
+
+def triton_wkv7_recur_fwd(r, lw, k, v, kk, a, reset, lengths, BI=16, num_warps=4):
+    """Row-parallel token recurrence forward for RWKV-7.
+
+    Inputs are contiguous fp32 (B,T,H,N) tensors (r,lw,k,v,kk,a); reset is
+    (B,T) integer/bool marking document starts; lengths is (B,) real token
+    counts (tokens beyond length are treated as padded and left unwritten).
+    Returns y (B,T,H,N) float32.
+    """
+    if not triton_available():
+        return None
+    B, T, H, N = r.shape
+    assert N % BI == 0
+    y = torch.zeros_like(r)
+    rst = reset.to(torch.float32).contiguous()
+    lens = lengths.to(torch.int32).contiguous()
+    grid = (B * H * (N // BI),)
+    _wkv7_recur_fwd_kernel[grid](
+        r, lw, k, v, kk, a, y, rst, lens,
+        T, H, N=N, BI=BI, num_warps=num_warps,
+    )
+    return y
