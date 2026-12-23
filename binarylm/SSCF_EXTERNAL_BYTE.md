@@ -727,3 +727,29 @@ is a smoke check, metrics above are the quantitative evidence).
 Summary JSON:
 `binarylm/v6_mix146_artifacts/joint_hour1_summary.json`.  No official panels
 were opened for this training run.
+
+## Hour2 memory-safe joint continuation (from hour1 best)
+
+Continuation recipe: resume hour1 best, `nt-train-views notokenlm_ft24` only,
+`empty-cache-every 100`, batch 4, seq 2048, Wiki weight 0.5, warmup 50,
+LRs canonical `3e-6`, NT `1e-6`, bytelm `1e-6`, extension `1e-4`, head `5e-5`.
+Completed the full 3600s budget: **1313 steps**, no OOM (peak `~48.8 GB` close
+to the 48 GB card limit; future runs should lower batch or add activation
+checkpointing to widen margin).
+
+Best train-calib checkpoint: step 100, reload portable train-calib extension
+BPB **`1.085845`** (hour1 best `1.085972`; router `1.088184`).  Checkpoint:
+`/home/ubuntu/data/ckpt/sscf_unified_external_byte_joint_hour2_best.pt`
+(2,293,431,564 bytes, SHA256
+`491295f9e79493db25d99b75c9884407da9494b0ce5c6b09442a5a9770620e1a`,
+570,927,620 params).
+
+Held-out general/coding domains (4x2048B extension BPB):
+- hour2 best mean **`0.865518`** (hour1 best `0.866481`) — improves both Wiki
+  calibration and reasoning domains simultaneously.
+- hour2 latest (step 1313, not selected because train-calib was `1.08605`):
+  mean `0.860839`, showing a small calib-vs-general tradeoff later in the hour.
+  Per-domain hour2 best: code `0.565199`, fineweb_edu `0.991233`, finemath
+  `0.967712`, openwebmath `1.058207`, ultrachat `0.745237`.
+Summary: `binarylm/v6_mix146_artifacts/joint_hour2_summary.json`.  No panels
+opened.
