@@ -380,11 +380,14 @@ def _affine_prefix_scan_blocked(A, B, group: int = 4):
         B = torch.cat([B, torch.zeros(Bn, H, pad, N, N, device=dev, dtype=dt)], dim=2)
     Ar = A.reshape(Bn, H, nG, G, N, N)
     Br = B.reshape(Bn, H, nG, G, N, N)
-    P = torch.eye(N, device=dev, dtype=dt).view(1, 1, 1, N, N).expand(Bn, H, nG, N, N).clone()
-    Q = torch.zeros(Bn, H, nG, N, N, device=dev, dtype=dt)
-    Ps = []
-    Qs = []
-    for k in range(G):
+    # state transition/offset before chunk k within each group
+    Ieye = torch.eye(N, device=dev, dtype=dt).view(1, 1, 1, N, N).expand(Bn, H, nG, N, N)
+    zero = torch.zeros(Bn, H, nG, N, N, device=dev, dtype=dt)
+    Ps = [Ieye]
+    Qs = [zero]
+    P = Ar[:, :, :, 0]
+    Q = Br[:, :, :, 0]
+    for k in range(1, G):
         Ps.append(P)
         Qs.append(Q)
         Ak = Ar[:, :, :, k]
@@ -401,8 +404,12 @@ def _affine_prefix_scan_blocked(A, B, group: int = 4):
         Gs_list.append(S)
         S = S @ P[:, :, g] + Q[:, :, g]
     Gstart = torch.stack(Gs_list, dim=2)         # [B,H,nG,N,N]
-    states = Gstart.unsqueeze(3) @ P_loc + Q_loc  # [B,H,nG,G,N,N]
-    states = states.reshape(Bn, H, npad, N, N)[:, :, :nC]
+    if G == 1:
+        states = Gstart
+    else:
+        states = Gstart.unsqueeze(3) @ P_loc + Q_loc  # [B,H,nG,G,N,N]
+        states = states.reshape(Bn, H, npad, N, N)
+    states = states[:, :, :nC]
     return states, S
 
 
