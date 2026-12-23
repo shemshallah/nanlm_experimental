@@ -10,12 +10,12 @@ x=torch.from_numpy(np.stack(segs).astype(np.int64)).cuda()
 with torch.no_grad():
  os.environ['NOTOKEN_SERIAL_WKV']='1'; m.eval(); ref=m(input_ids=x).logits.detach().float()
  os.environ['NOTOKEN_SERIAL_WKV']='0'
- for g in [2,4,8,16]:
+ for g in [1,2,4,8]:
   os.environ['NOTOKEN_SCAN_GROUP']=str(g); out=m(input_ids=x).logits.detach().float(); print('EQ',g,float((out-ref).abs().max()),flush=True)
 m.train()
-for tf32 in [False,True]:
+for tf32 in [False]:
  torch.backends.cuda.matmul.allow_tf32=tf32; torch.backends.cudnn.allow_tf32=tf32
- for g in [2,4,8,16]:
+ for g in [1,2,4,8]:
   os.environ['NOTOKEN_SCAN_GROUP']=str(g); m.zero_grad(set_to_none=True)
   def step():
    m.zero_grad(set_to_none=True)
