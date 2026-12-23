@@ -38,9 +38,9 @@ for T in [8,32]:
   print('  grad',name,'refmax',float(gr.abs().max()),'tmax',float(gt.abs().max()),'diff',float((gr-gt).abs().max()),'rel',float(((gr-gt).abs()/(gr.abs()+1e-5)).max()),flush=True)
 # speed realistic B4 T528 H12 N64
 B,T,H,N=4,528,12,64
-r=torch.randn(B,T,H,N,device=dev,requires_grad=True)*0.2; lw=(-torch.rand(B,T,H,N,device=dev)*0.6).requires_grad_(True)
-k=torch.randn(B,T,H,N,device=dev,requires_grad=True)*0.2; v=torch.randn(B,T,H,N,device=dev,requires_grad=True)*0.2
-kk0=torch.randn(B,T,H,N,device=dev)*0.2; kk=(kk0/torch.sqrt((kk0*kk0).sum(-1,keepdim=True)+1e-24)).requires_grad_(True); a=torch.sigmoid(torch.randn(B,T,H,N,device=dev)).requires_grad_(True)
+r=(torch.randn(B,T,H,N,device=dev)*0.2).requires_grad_(True); lw=(-torch.rand(B,T,H,N,device=dev)*0.6).requires_grad_(True)
+k=(torch.randn(B,T,H,N,device=dev)*0.2).requires_grad_(True); v=(torch.randn(B,T,H,N,device=dev)*0.2).requires_grad_(True)
+kk0=torch.randn(B,T,H,N,device=dev)*0.2; kk=(kk0/torch.sqrt((kk0*kk0).sum(-1,keepdim=True)+1e-24)).detach().requires_grad_(True); a=torch.sigmoid(torch.randn(B,T,H,N,device=dev)).detach().requires_grad_(True)
 reset=torch.zeros(B,T,device=dev); reset[:,0]=1
 lens=torch.tensor([512,480,450,520],dtype=torch.int32,device=dev)
 def fb():
