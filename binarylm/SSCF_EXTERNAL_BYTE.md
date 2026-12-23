@@ -891,3 +891,22 @@ stopped at ~220 steps (~383s) to save compute and the restored Thunder instance
 was deleted as requested.  A real 10x structure needs a large precomputed/diverse
 feature cache (or much larger live batches), not replay of the live stream.
 Summary: `binarylm/v6_mix146_artifacts/v7_10x_replay_run1_result.json`.
+
+## v8 fast backbone replacement (implemented; pending GPU smoke)
+To eliminate the slow NoTokenLM bottleneck and avoid replay-cache overfitting:
+- Replaced NoTokenLM-Gen-5.5 (168.9M) with an **11-layer fast bytelm-style
+  byte-patch transformer** initialized by layer-subsampling the pretrained
+  26-layer bytelm (`[0,3,5,8,10,13,15,18,20,23,25]`), keeping the same patch
+  encoder and sliding-window byte decoder.
+- Experts are now `[fast56, fast64, bytelm56, static64]`; every expert and the
+  50.77M tokenizer/fusion head are live on every optimizer step (no replay
+  cache, no slow NT path).
+- Parameter budget: fast `162,404,608` + full bytelm `351,286,528` + head
+  `50,770,121` = **`564,461,257`**, below the `570,927,620` original budget.
+- New files: `binarylm/sscf_unified_v8.py`, `scripts/train_unified_v8_joint.py`.
+  Tiny local weight-slicing/forward test passed; full GPU smoke/training is
+  pending (instance is stopped; init source is the half-hour v7 checkpoint in
+  snapshot `sscf-v7-halfhour1-20261223`).
+- Why step-200 of the 10x replay run was worse than step 0: the replay cache
+  only saw a 2-row live stream and the head repeatedly overfit that small
+  rolling cache; the v6/v8-style live training path avoids that failure mode.
