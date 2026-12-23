@@ -49,7 +49,7 @@ def run(fn_=rwkv_fn, reset=True):
     xx=x.detach().requires_grad_(True)
     with torch.amp.autocast('cuda',enabled=False):
         o,vfo=fn_(xx,keep_prev,masks,vf.detach(),params,scale_t,False)
-    torch.autograd.backward([o,vfo],[g,torch.zeros_like(vfo)])
+    o.backward(g)
     return o.detach(), xx.grad
 eo,eg=run(); torch.cuda.synchronize()
 for _ in range(3): run()
@@ -69,7 +69,7 @@ try:
         xx=x.detach().requires_grad_(True)
         with torch.amp.autocast('cuda',enabled=False):
             o,vfo=cf_e(xx,keep_prev,masks,vf.detach(),params,scale_t,False)
-        torch.autograd.backward([o,vfo],[g,torch.zeros_like(vfo)])
+        o.backward(g)
         return o.detach(), xx.grad
     co,cg=run_ce(); torch.cuda.synchronize()
     print('DYNAMO_EAGER_PARITY',float((eo-co).abs().max()),float((eg-cg).abs().max()),flush=True)
