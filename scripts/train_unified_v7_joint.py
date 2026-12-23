@@ -481,7 +481,7 @@ def main():
                 "mem_gb": torch.cuda.max_memory_allocated() / 1e9,
                 "live_rows": B_live, "cached_rows": B_cached,
                 "cache_size": int(cache.size) if cache is not None else 0,
-                "eff_bytes_per_sec": float((B_live + B_cached) * L * 8) / max(dt, 1e-6),
+                "eff_bytes_per_sec": float((B_live + B_cached) * (L + 1)) / max(dt, 1e-6),
                 "expert_temps": [float(head.expert_temp(e).detach().cpu()) for e in range(E)],
             }
             history.append(rec)
