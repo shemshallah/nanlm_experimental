@@ -21,6 +21,9 @@ ntmod._triton_wkv7_recur=orig
 r,lw,k,v,kk,a,reset,lens,y=cap['r'],cap['lw'],cap['k'],cap['v'],cap['kk'],cap['a'],cap['reset'],cap['lens'],cap['y']
 print('shapes',r.shape,lw.shape,k.shape,v.shape,kk.shape,a.shape,'dtypes',r.dtype,lw.dtype,k.dtype,v.dtype,kk.dtype,a.dtype,'contig',[t.is_contiguous() for t in (r,lw,k,v,kk,a)],flush=True)
 print('reset',reset.shape,reset.dtype,'lens',lens.tolist(),'reset_true_counts',[int(reset[b].sum()) for b in range(reset.shape[0])],flush=True)
+for b in range(reset.shape[0]):
+ idx=(reset[b]>0.5).nonzero().flatten()
+ print('row',b,'reset_idx',idx.tolist(),'vals',reset[b,idx].tolist(),flush=True)
 doc=torch.cumsum(reset > 0.5, 1).long() - (reset > 0.5).long()
 print('doc unique per row',[doc[b].unique().tolist() for b in range(doc.shape[0])],flush=True)
 masks=ntmod._chunk_doc_masks(doc,16)
