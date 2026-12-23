@@ -19,9 +19,13 @@ def run(fn):
   with torch.amp.autocast('cuda',dtype=torch.bfloat16): lg=m(input_ids=x).logits
  return lg.detach().float()
 base=run(chunked_ref)
+base2=run(chunked_ref)
+print('repeat chunked max/mean',float((base-base2).abs().max()),float((base-base2).abs().mean()),flush=True)
+none=run(None)
+print('chunked_ref vs model_none max/mean',float((base-none).abs().max()),float((base-none).abs().mean()),flush=True)
 tri=run(orig)
 print('chunked vs tri logits max/mean',float((base-tri).abs().max()),float((base-tri).abs().mean()),flush=True)
-for eps in [1e-7,1e-6,1e-5,1e-4]:
+for eps in [0.0,1e-7,1e-6,1e-5,1e-4]:
  torch.manual_seed(0)
  def noisy(r,lw,k,v,kk,a,reset,lens,eps=eps):
   y=chunked_ref(r,lw,k,v,kk,a,reset,lens)
