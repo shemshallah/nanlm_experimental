@@ -455,10 +455,21 @@ def main():
     ap.add_argument("--skip-eval-graph", action="store_true")
     ap.add_argument("--resume", default="", help="optional updated unified checkpoint .pt to resume from")
     ap.add_argument("--profile", action="store_true", help="print stage-level GPU profile timings")
-    ap.add_argument("--nt-train-views", default="notokenlm_ft24",
-                    help="comma-separated NoTokenLM view ids sampled for joint updates (empty = all)")
+    ap.add_argument("--nt-train-views", default="all",
+                    help="comma-separated NoTokenLM view ids sampled for joint updates ('all' or empty = all)")
     ap.add_argument("--nt-grad-checkpoint", action="store_true",
                     help="recompute NoTokenLM trunk during backward to reduce peak GPU memory")
+    ap.add_argument("--bytm-alternate-windows", dest="bytm_alternate_windows",
+                    action="store_true", default=True,
+                    help="train one bytelm decoder window per step and share detached logits across slots")
+    ap.add_argument("--no-bytm-alternate-windows", dest="bytm_alternate_windows",
+                    action="store_false", help="decode every bytelm window every step")
+    ap.add_argument("--expert-aux-weight", type=float, default=0.05,
+                    help="direct byte-CE auxiliary loss weight for canonical/NT/bytelm logits")
+    ap.add_argument("--ext-reasoning-steps", type=int, default=0,
+                    help="enable causal latent reasoning steps in SelfExtension (uses existing scratch params)")
+    ap.add_argument("--ext-windows-per-step", type=int, default=1,
+                    help="number of random extension training windows sampled per row per step")
     ap.add_argument("--empty-cache-every", type=int, default=100,
                     help="call torch.cuda.empty_cache every N steps (0 disables)")
     a = ap.parse_args()
@@ -479,6 +490,11 @@ def main():
     if system.self_extension is None:
         raise RuntimeError("unified checkpoint lacks embedded self_extension payload")
     ext = system.self_extension
+    if int(a.ext_reasoning_steps) > 0:
+        rs = min(8, max(0, int(a.ext_reasoning_steps)))
+        ext.reasoning_steps = rs
+        ext.cfg["reasoning_steps"] = rs
+        print("EXT_REASONING_STEPS", rs, flush=True)
 
     # Enable all differentiable components.
     disable_patcher = ("patcher",)
@@ -505,11 +521,13 @@ def main():
     bytm_views = [dict(v) for v in external_view_specs(cfg_ext) if v.get("kind") == "bytelm_local64"]
     if not nt_views_all:
         raise RuntimeError("no NoTokenLM views in checkpoint config")
-    sel_ids = [x.strip() for x in str(a.nt_train_views).split(",") if x.strip()]
+    _sel_raw = str(a.nt_train_views).strip()
+    sel_ids = [] if _sel_raw.lower() in ("", "all") else [x.strip() for x in _sel_raw.split(",") if x.strip()]
     nt_views = [v for v in nt_views_all if str(v["id"]) in sel_ids] if sel_ids else list(nt_views_all)
     if not nt_views:
         nt_views = list(nt_views_all)
     static_window = int(portable_cfg.get("local_window", 64))
+    bytm_windows_all = sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [int(static_window)]))
     # derive expert slot count in exact pack_expert_bits_for_self order
     ext_keys = sorted([str(v["id"]) for v in external_view_specs(cfg_ext)])
     fusion_keys = sorted([str(fe.get("name", "wb")) for fe in _fusion_experts_from_config(cfg_ext)])
@@ -530,6 +548,10 @@ def main():
         "fusion_experts": fusion_keys,
         "n_ext_slots": n_ext_slots,
         "domain_weights": str(a.domain_weights or ""),
+        "bytm_alternate_windows": bool(a.bytm_alternate_windows),
+        "expert_aux_weight": float(a.expert_aux_weight),
+        "ext_reasoning_steps": int(getattr(ext, "reasoning_steps", 0)),
+        "ext_windows_per_step": K_ext,
         "params_total": system.param_count(),
         "params_base": sum(p.numel() for p in system.base.parameters()),
         "params_nt": sum(p.numel() for p in nt_model.parameters()),
@@ -543,9 +565,11 @@ def main():
     T_ext = int(a.ext_window)
     if T_ext > T - 2:
         raise ValueError("ext window too large for seq")
-    rb_s = torch.zeros(B, T_ext, 8, device="cuda", requires_grad=True)
-    eb_s = torch.zeros(B, n_ext_slots, T_ext, 8, device="cuda", requires_grad=True)
-    yb_s = torch.zeros(B, T_ext, 8, device="cuda")
+    K_ext = max(1, int(a.ext_windows_per_step))
+    B_ext = B * K_ext
+    rb_s = torch.zeros(B_ext, T_ext, 8, device="cuda", requires_grad=True)
+    eb_s = torch.zeros(B_ext, n_ext_slots, T_ext, 8, device="cuda", requires_grad=True)
+    yb_s = torch.zeros(B_ext, T_ext, 8, device="cuda")
     wrapper = ExtTrainWrapper(ext)
     tg0 = time.monotonic()
     ext_train_graph = torch.cuda.make_graphed_callables(
@@ -675,6 +699,7 @@ def main():
         active_vid = str(active_nt["id"])
 
         # -------- forward (base models under bf16 autocast) --------
+        active_bytm_w = None
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             can_lg = canonical_logits(system, seg, use_autocast=False)
             if a.nt_grad_checkpoint and torch.is_grad_enabled():
@@ -687,8 +712,14 @@ def main():
             else:
                 nt_lg = nt_logits(nt_model, active_nt, seg, use_autocast=False)
             bytm_model = system._backbones["bytelm"][1]
-            windows = sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [int(static_window)]))
-            dual = bytm_dual_view_logits(bytm_model, seg, windows)
+            if a.bytm_alternate_windows and len(bytm_windows_all) > 1:
+                active_bytm_w = bytm_windows_all[step % len(bytm_windows_all)]
+                _d = bytm_dual_view_logits(bytm_model, seg, [active_bytm_w])
+                _active = _d[active_bytm_w]
+                dual = {w: (_active if w == active_bytm_w else _active.detach()) for w in bytm_windows_all}
+            else:
+                dual = bytm_dual_view_logits(bytm_model, seg, bytm_windows_all)
+                active_bytm_w = static_window if static_window in dual else bytm_windows_all[0]
         if a.profile:
             torch.cuda.synchronize(); t_base = time.monotonic()
         # ensure bit conversion / router math runs in fp32 outside autocast
@@ -723,17 +754,29 @@ def main():
         slots = head.expert_slots_for_extension(static_bits, canb, ext_bits, fusion_bits)
         slots_full = F.pad(slots, (0, 0, 1, 0))  # [B,E_slot,T,8]
         max_start = T - T_ext
-        starts = torch.randint(1, max_start + 1, (B,), device="cuda")
+        starts = torch.randint(1, max_start + 1, (B, K_ext), device="cuda")
         ar = torch.arange(T_ext, device="cuda")
-        idx = starts[:, None] + ar[None, :]
-        rb_sl = torch.gather(router_bits, 1, idx[:, :, None].expand(-1, -1, 8)).contiguous()
-        y_sl = torch.gather(y_full, 1, idx[:, :, None].expand(-1, -1, 8)).contiguous()
-        eb_idx = idx[:, None, :, None].expand(B, slots_full.shape[1], T_ext, 8)
-        eb_sl = torch.gather(slots_full, 2, eb_idx).contiguous()
+        idx = starts[:, :, None] + ar[None, None, :]
+        idx_flat = idx.reshape(B, K_ext * T_ext)
+        rb_g = torch.gather(router_bits, 1, idx_flat[:, :, None].expand(-1, -1, 8))
+        rb_sl = rb_g.reshape(B_ext, T_ext, 8).contiguous()
+        y_g = torch.gather(y_full, 1, idx_flat[:, :, None].expand(-1, -1, 8))
+        y_sl = y_g.reshape(B_ext, T_ext, 8).contiguous()
+        eb_idx = idx_flat[:, None, :, None].expand(B, slots_full.shape[1], K_ext * T_ext, 8)
+        eb_g = torch.gather(slots_full, 2, eb_idx)
+        eb_sl = eb_g.reshape(B, slots_full.shape[1], K_ext, T_ext, 8).permute(0, 2, 1, 3, 4).reshape(
+            B_ext, slots_full.shape[1], T_ext, 8).contiguous()
         out_ext, aux_loss = ext_train_graph(rb_sl, eb_sl, y_sl)
         ce_ext = F.binary_cross_entropy_with_logits(out_ext, y_sl)
+        aux_expert = torch.zeros((), device="cuda", dtype=torch.float32)
+        if float(a.expert_aux_weight) > 0:
+            _tg = tgt.reshape(-1)
+            _ce_can = F.cross_entropy(can_lg.reshape(-1, 256).float(), _tg)
+            _ce_nt = F.cross_entropy(nt_lg.reshape(-1, 256).float(), _tg)
+            _ce_by = F.cross_entropy(dual[active_bytm_w][:, 1:].reshape(-1, 256).float(), _tg)
+            aux_expert = float(a.expert_aux_weight) * (_ce_can + _ce_nt + _ce_by) / 3.0
         loss = (float(a.router_loss_weight) * ce_router +
-                float(a.ext_loss_weight) * ce_ext + aux_loss)
+                float(a.ext_loss_weight) * ce_ext + aux_loss + aux_expert)
         if a.profile:
             torch.cuda.synchronize(); t_extf = time.monotonic()
 
@@ -772,6 +815,9 @@ def main():
                 "ce_router": float(ce_router.detach().cpu()),
                 "ce_ext": float(ce_ext.detach().cpu()),
                 "aux": float(aux_loss.detach().cpu()),
+                "aux_expert": float(aux_expert.detach().cpu()),
+                "active_bytm_window": active_bytm_w,
+                "ext_windows": K_ext,
                 "active_nt": active_vid,
                 "lr_scale": scale,
                 "sec": dt,
@@ -795,7 +841,7 @@ def main():
         del seg_cpu, seg, tgt, y_full, y_flat, can_lg, nt_lg, dual, canb, ext_bits
         del static_bits, fusion_bits, fusion_default, static_fusion_bits, z, z_flat, z_full
         del r_flat, router_bits, ce_router, slots, slots_full, rb_sl, y_sl, eb_sl
-        del out_ext, aux_loss, ce_ext, loss
+        del out_ext, aux_loss, ce_ext, aux_expert, loss
 
         if a.eval_every > 0 and ext_eval_graph is not None and (step + 1) % a.eval_every == 0:
             te = time.monotonic()
