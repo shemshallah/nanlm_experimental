@@ -551,7 +551,7 @@ def main():
         "bytm_alternate_windows": bool(a.bytm_alternate_windows),
         "expert_aux_weight": float(a.expert_aux_weight),
         "ext_reasoning_steps": int(getattr(ext, "reasoning_steps", 0)),
-        "ext_windows_per_step": K_ext,
+        "ext_windows_per_step": int(a.ext_windows_per_step),
         "params_total": system.param_count(),
         "params_base": sum(p.numel() for p in system.base.parameters()),
         "params_nt": sum(p.numel() for p in nt_model.parameters()),
