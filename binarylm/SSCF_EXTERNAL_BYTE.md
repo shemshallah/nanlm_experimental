@@ -941,3 +941,15 @@ To eliminate the slow NoTokenLM bottleneck and avoid replay-cache overfitting:
 - Files updated: `binarylm/sscf_unified_v8.py`,
   `scripts/train_unified_v8_joint.py`; summary
   `binarylm/v6_mix146_artifacts/v8_strong_nt_alternating.json`.
+
+### v8 strong-NT alternating-view GPU smoke (instance deleted)
+- Exact v7 baseline restored: initial protocol-aligned BPB
+  `1.0880539`; active NT view alternated `ft24` on step 1 and `ft20` on step 2.
+- All components received nonzero gradients (`head 0.016`, `nt 0.032`,
+  `bytelm 0.042`); step time `~3.7-4.4 s` at batch 4 with NT gradient
+  checkpointing (`~2.2 KB/s`), peak memory `~23.5 GB`; checkpoint saved and
+  instance deleted as requested.
+- Alternation alone did not improve speed much while NT checkpointing/recompute
+  is enabled; speed-first mode needs `--no-nt-grad-checkpoint --batch 2` or
+  further NT kernel optimization. Summary:
+  `binarylm/v6_mix146_artifacts/v8_strong_nt_gpu_test.json`.
