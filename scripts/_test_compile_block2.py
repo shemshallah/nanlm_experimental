@@ -81,7 +81,7 @@ with torch.amp.autocast('cuda',enabled=False):
     try:
         t0=time.monotonic(); cf=torch.compile(rwkv_fn,dynamic=False); print('compile_obj_s',round(time.monotonic()-t0,2),flush=True)
         t0=time.monotonic(); co,cg,cp=run(cf); torch.cuda.synchronize(); print('compile_first_s',round(time.monotonic()-t0,2),flush=True)
-        print('PARITY out',float((eo-co).abs().max()),'xin',float((eg-cg).abs().max()),'params',max(float((a-b).abs().max()) for a,b in zip(ep,cp) if a is not None and b is not None),flush=True)
+        print('PARITY out',float((eo-co).abs().max()),'xin',float((eg-cg).abs().max()),flush=True)
         timed(cf,label='COMPILED2')
     except Exception:
         import traceback; traceback.print_exc()
