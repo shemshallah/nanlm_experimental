@@ -24,7 +24,7 @@ print('reset',reset.shape,reset.dtype,'lens',lens.tolist(),'reset_true_counts',[
 for b in range(reset.shape[0]):
  idx=(reset[b]>0.5).nonzero().flatten()
  print('row',b,'reset_idx',idx.tolist(),'vals',reset[b,idx].tolist(),flush=True)
-doc=torch.cumsum(reset > 0.5, 1).long() - (reset > 0.5).long()
+doc=torch.cumsum(reset > 0.5, 1).long() - 1
 print('doc unique per row',[doc[b].unique().tolist() for b in range(doc.shape[0])],flush=True)
 masks=ntmod._chunk_doc_masks(doc,16)
 with torch.no_grad():
