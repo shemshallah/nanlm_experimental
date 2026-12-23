@@ -139,14 +139,14 @@ if _HAS_TRITON:
             kk = tl.load(kk_ptr + off + n_idx).to(tl.float32)
             k = tl.load(k_ptr + off + n_idx).to(tl.float32)
             a = tl.load(a_ptr + off + n_idx).to(tl.float32)
-            lw_i = tl.load(lw_ptr + off + i_idx).to(tl.float32)
+            lw = tl.load(lw_ptr + off + n_idx).to(tl.float32)
             v_i = tl.load(v_ptr + off + i_idx).to(tl.float32)
             rst = tl.load(reset_ptr + b * T + t).to(tl.float32)
             S = S * (1.0 - rst)
-            d_i = tl.exp(lw_i)
+            d = tl.exp(lw)
             bvec = kk * a
             dot = tl.sum(S * kk[None, :], axis=1)
-            S = S * d_i[:, None] - dot[:, None] * bvec[None, :] + v_i[:, None] * k[None, :]
+            S = S * d[None, :] - dot[:, None] * bvec[None, :] + v_i[:, None] * k[None, :]
             yv = tl.sum(S * r[None, :], axis=1)
             tl.store(y_ptr + off + i_idx, yv)
 
