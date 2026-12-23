@@ -361,13 +361,53 @@ def _wkv7_chunked_serial(r, lw, k, v, kk, a, L, doc):
     return Y.permute(0, 2, 3, 1, 4).reshape(B, T, H, N), S                           # S: state after the last token
 
 
-def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
-    """Chunk-parallel RWKV-7 with document resets using an O(log nC) affine prefix scan.
+def _affine_prefix_scan_blocked(A, B, group: int = 4):
+    """Blocked affine prefix scan for S_{c+1}=S_c A_c + B_c.
 
-    Mathematically equivalent to the serial chunk recurrence but avoids the
-    Python loop over all chunks, replacing it with batched matrix compositions
-    for much lower CUDA kernel-launch overhead on GPU training/inference.
+    Returns state before each chunk c (shape [B,H,nC,N,N]) and final state
+    after all chunks.  Reduces matmul count from O(nC log nC) (full parallel
+    scan) to ~3*nC while keeping only a short Python loop (group steps).
     """
+    Bn, H, nC, N, _ = A.shape
+    G = int(group)
+    nG = (nC + G - 1) // G
+    npad = nG * G
+    dev, dt = A.device, A.dtype
+    if npad > nC:
+        pad = npad - nC
+        eye = torch.eye(N, device=dev, dtype=dt).view(1, 1, 1, N, N).expand(Bn, H, pad, N, N)
+        A = torch.cat([A, eye], dim=2)
+        B = torch.cat([B, torch.zeros(Bn, H, pad, N, N, device=dev, dtype=dt)], dim=2)
+    Ar = A.reshape(Bn, H, nG, G, N, N)
+    Br = B.reshape(Bn, H, nG, G, N, N)
+    P = torch.eye(N, device=dev, dtype=dt).view(1, 1, 1, N, N).expand(Bn, H, nG, N, N).clone()
+    Q = torch.zeros(Bn, H, nG, N, N, device=dev, dtype=dt)
+    Ps = []
+    Qs = []
+    for k in range(G):
+        Ps.append(P)
+        Qs.append(Q)
+        Ak = Ar[:, :, :, k]
+        Bk = Br[:, :, :, k]
+        Q = Q @ Ak + Bk
+        P = P @ Ak
+    P_loc = torch.stack(Ps, dim=3)               # [B,H,nG,G,N,N]
+    Q_loc = torch.stack(Qs, dim=3)
+    # scan group transitions (nG is small; serial loop over groups is cheap
+    # because the batch of groups is small but matrix dims are the same)
+    Gs_list = []
+    S = torch.zeros(Bn, H, N, N, device=dev, dtype=dt)
+    for g in range(nG):
+        Gs_list.append(S)
+        S = S @ P[:, :, g] + Q[:, :, g]
+    Gstart = torch.stack(Gs_list, dim=2)         # [B,H,nG,N,N]
+    states = Gstart.unsqueeze(3) @ P_loc + Q_loc  # [B,H,nG,G,N,N]
+    states = states.reshape(Bn, H, npad, N, N)[:, :, :nC]
+    return states, S
+
+
+def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
+    """Chunk-parallel RWKV-7 with document resets and blocked affine scan."""
     B, T, H, N = r.shape
     nC = T // L
     assert nC * L == T
@@ -385,7 +425,7 @@ def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
     lgL = lg[:, :, :, -1:, :]
     Up, Rp, Kp, Bp = u * torch.exp(lgp), r * torch.exp(lg), k * torch.exp(-lg), b * torch.exp(-lg)
     Khat, Bhat = k * torch.exp(lgL - lg), b * torch.exp(lgL - lg)
-    mm = lambda A, Bm: A @ Bm.transpose(-1, -2)
+    mm = lambda A_, B_: A_ @ B_.transpose(-1, -2)
     strict = torch.tril(torch.ones(L, L, device=dev), -1)
     incl = torch.tril(torch.ones(L, L, device=dev))
     dch = doc.reshape(B, nC, L)
@@ -408,22 +448,16 @@ def wkv7_chunked(r, lw, k, v, kk, a, L, doc):
     Ra = Rp - Br @ Mu
     Ystat = Kr @ v - Br @ Cstat
     expL = torch.exp(lgL[:, :, :, 0, :])
-    Ach = expL[..., :, None] * torch.eye(N, device=dev) - torch.einsum("...ln,...lm->...nm", Mu, Bhat)
-    vs, Cs = v * om, Cstat * om
-    Sst = torch.einsum("...lv,...lk->...vk", vs, Khat) - torch.einsum("...lv,...lk->...vk", Cs, Bhat)
+    IN = torch.eye(N, device=dev)
+    Ach = expL[..., :, None] * IN - Mu.transpose(-1, -2) @ Bhat
     Ach = Ach * keep
-    # Inclusive affine prefix scan over chunks: state after chunk c = S0 @ P_c + Q_c.
-    P, Q = Ach, Sst
-    d = 1
-    while d < nC:
-        P_old, Q_old = P, Q
-        P = torch.cat([P_old[:, :, :d], P_old[:, :, :-d] @ P_old[:, :, d:]], dim=2)
-        Q = torch.cat([Q_old[:, :, :d], Q_old[:, :, :-d] @ P_old[:, :, d:] + Q_old[:, :, d:]], dim=2)
-        d *= 2
-    Sstart = torch.cat([torch.zeros_like(Q[:, :, :1]), Q[:, :, :-1]], dim=2)
+    vs, Cs = v * om, Cstat * om
+    Sst = vs.transpose(-1, -2) @ Khat - Cs.transpose(-1, -2) @ Bhat
+    Sstart, Sfinal = _affine_prefix_scan_blocked(
+        Ach, Sst, group=int(os.environ.get("NOTOKEN_SCAN_GROUP", "4")))
     Ra = Ra * cm
-    Y = torch.einsum("...lk,...vk->...lv", Ra, Sstart) + Ystat
-    return Y.permute(0, 2, 3, 1, 4).reshape(B, T, H, N), Q[:, :, -1]
+    Y = Ra @ Sstart.transpose(-1, -2) + Ystat
+    return Y.permute(0, 2, 3, 1, 4).reshape(B, T, H, N), Sfinal
 
 
 def wkv7_step(S, r, lw, k, v, kk, a):
