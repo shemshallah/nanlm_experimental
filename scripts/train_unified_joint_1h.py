@@ -769,12 +769,16 @@ def main():
         out_ext, aux_loss = ext_train_graph(rb_sl, eb_sl, y_sl)
         ce_ext = F.binary_cross_entropy_with_logits(out_ext, y_sl)
         aux_expert = torch.zeros((), device="cuda", dtype=torch.float32)
+        _ce_can_v = _ce_nt_v = _ce_by_v = 0.0
         if float(a.expert_aux_weight) > 0:
             _tg = tgt.reshape(-1)
             _ce_can = F.cross_entropy(can_lg.reshape(-1, 256).float(), _tg)
             _ce_nt = F.cross_entropy(nt_lg.reshape(-1, 256).float(), _tg)
             _ce_by = F.cross_entropy(dual[active_bytm_w][:, 1:].reshape(-1, 256).float(), _tg)
             aux_expert = float(a.expert_aux_weight) * (_ce_can + _ce_nt + _ce_by) / 3.0
+            _ce_can_v = float(_ce_can.detach().cpu())
+            _ce_nt_v = float(_ce_nt.detach().cpu())
+            _ce_by_v = float(_ce_by.detach().cpu())
         loss = (float(a.router_loss_weight) * ce_router +
                 float(a.ext_loss_weight) * ce_ext + aux_loss + aux_expert)
         if a.profile:
@@ -816,6 +820,7 @@ def main():
                 "ce_ext": float(ce_ext.detach().cpu()),
                 "aux": float(aux_loss.detach().cpu()),
                 "aux_expert": float(aux_expert.detach().cpu()),
+                "ce_can": _ce_can_v, "ce_nt": _ce_nt_v, "ce_bytm": _ce_by_v,
                 "active_bytm_window": active_bytm_w,
                 "ext_windows": K_ext,
                 "active_nt": active_vid,
