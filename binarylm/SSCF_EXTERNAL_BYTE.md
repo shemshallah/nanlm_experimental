@@ -753,3 +753,54 @@ Held-out general/coding domains (4x2048B extension BPB):
   `0.967712`, openwebmath `1.058207`, ultrachat `0.745237`.
 Summary: `binarylm/v6_mix146_artifacts/joint_hour2_summary.json`.  No panels
 opened.
+
+## v7 learning-optimized architecture (reallocation + tokenizer + KD/EMA) — implemented and piloted
+
+To escape the v6 plateau, the parameter budget was reallocated for learning
+rather than keeping the fixed canonical base and tiny extension:
+
+- **Parameter reallocation** (570.91M total; original budget 570.93M):
+  - Removed the 50M canonical HashContextStream base + wiki adapters and the
+    105K v6 self-extension from the v7 checkpoint (original immutable canonical
+    artifacts remain untouched and loadable for old checkpoints).
+  - Retained both large byte backbones: NoTokenLM 168,862,668 and bytelm-local64
+    351,286,528 params.
+  - Reallocated ~50.76M params to a new `TokenizerFusionHead`
+    (`binarylm/sscf_v7.py`): 10-layer causal transformer context encoder
+    (d=512, 8 heads, ffn=2048), 16K streaming-token/partial-token embeddings,
+    byte/length embeddings, and a per-bit dynamic expert router/gate
+    (hidden 1280) over three experts (`notokenlm_ft24`, `bytelm56`,
+    `static64`). Gate inputs are prefix-masked per bit so output bit b only
+    sees expert bits 0..b (strict within-byte causality); context transformer
+    is causal over prior bytes only. Checkpoint format:
+    `sscf-unified-external-byte-v7` (`binarylm/sscf_unified_v7.py`).
+- **Better tokenization**: trained a 16,372-token byte-level BPE vocabulary on
+  train-only Wiki + general data (`scripts/train_v7_tokenizer.py`, output
+  `/home/ubuntu/data/v7_tokenizer.json`), converted to a strictly causal
+  streaming trie tokenizer (`StreamingSubwordTokenizer`). Feature state at
+  target byte t depends only on prefix bytes <t; future-byte invariance is
+  tested in `binarylm/tests/test_sscf_v7.py`.
+- **Stronger joint objective**: full-sequence fused bit CE + per-backbone
+  auxiliary bit CE (weights 0.25/0.15/0.15) + **EMA teacher head KL/KD**
+  (head-only teacher on same detached expert bits/features, decay 0.995,
+  weight 0.3) + backbone-to-EMA KD (0.05) + learned first-byte distribution.
+  No extra backbone forward is needed for the EMA teacher (saves compute).
+- **Compute savings**: v7 removes canonical forward/backward and extension
+  per-byte graph; training step ~`1.3-1.5 s` (vs ~2.2-2.8 s v6) and peak
+  memory ~`32 GB` in pilot (vs ~49 GB v6) at batch 4/seq 2048; eval ~`0.5 s`.
+
+### Pilot (120 steps, ~5.5 min including saves; not a promotion)
+- v7 train-calib bytes-1.. BPB: `1.107891 -> 1.093457 (30) -> 1.093242 (60)
+  -> 1.091994 (90) -> 1.091107 (120)`. (Pilot checkpoint predates the
+  first-byte predictor; uniform first byte adds ~`0.0039` BPB, so aligned
+  approx `1.0950`, still behind v6 `1.0858` after only 120 steps.)
+- Held-out general domains at step 120 (including uniform first byte):
+  code `0.576942`, fineweb_edu `0.985559`, finemath `0.974063`,
+  openwebmath `1.059646`, ultrachat `0.757149`, mean `0.870672` — already
+  close to hour2 v6 (`0.865518`) after very short training.
+- Reload validation passed with `V7UnifiedSystem`; strict causal tokenizer/head
+  tests pass manually (pytest unavailable in this environment).
+- Pilot checkpoint: `/home/ubuntu/data/v7_pilot1/sscf_unified_v7_best.pt`.
+  Architecture/pilot summary: `binarylm/v6_mix146_artifacts/v7_architecture_pilot.json`.
+  No official panels opened; no long v7 GPU run launched (saving Thunder
+  compute until architecture/eval alignment is accepted).
