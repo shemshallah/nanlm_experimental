@@ -446,10 +446,13 @@ extern "C" int sscf_corpus_context_scan(
                 uint32_t tot = 0; for (int k = 0; k < 256; k++) tot += cnt[k];
                 if (tot == 0) continue;
                 size_t idx = (size_t)b * T + i;
+                int dist = 0;
+                for (int v = 0; v < 256; v++) if (cnt[v]) dist++;
                 for (int c = 0; c < n_alphas; c++) {
                     float* p = &probs[c][idx * 256];
-                    double inv = 1.0 / ((double)tot + alphas[c]);
-                    for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + alphas[c] * (double)p[v]) * inv);
+                    double al = alphas[c] < 0.0 ? (-alphas[c]) * (double)dist : alphas[c];
+                    double inv = 1.0 / ((double)tot + al);
+                    for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + al * (double)p[v]) * inv);
                 }
                 uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
                 meta[idx] = (int32_t)((L << 24) | cval);
@@ -688,6 +691,206 @@ extern "C" int sscf_corpus_word_bigram_scan(
     for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
     return 0;
 }
+
+// ---------- word prefix / bigram / trigram hierarchical scanner (v2) ----------
+static inline uint64_t sscf_v2_mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+struct SscfV2WState {
+    uint64_t cur = 0, prev1 = 0, prev2 = 0;
+    int tok_len = 0;
+    long long cur_start = 0, prev1_start = 0, prev2_start = 0;
+    bool has_prev1 = false, has_prev2 = false;
+    void step(uint8_t c, long long pos, int K) {
+        if (sscf_is_bnd(c)) {
+            if (tok_len > 0) {
+                prev2 = prev1; prev2_start = prev1_start; has_prev2 = has_prev1;
+                prev1 = cur; prev1_start = cur_start; has_prev1 = true;
+                cur = 0; tok_len = 0;
+            }
+        } else {
+            if (tok_len == 0) cur_start = pos;
+            if (tok_len < K) {
+                cur = cur * 257ULL + (uint64_t)c + 1ULL;
+                tok_len++;
+            }
+        }
+    }
+    bool key_prefix(uint64_t& key, long long& start) const {
+        if (tok_len == 0) return false;
+        key = cur; start = cur_start; return true;
+    }
+    bool key_bigram(uint64_t& key, long long& start) const {
+        if (tok_len == 0 && !has_prev1) return false;
+        key = sscf_v2_mix64(prev1 + 0x517cc1b727220a95ULL) ^
+              (sscf_v2_mix64(cur + 0x9e3779b97f4a7c15ULL) + ((prev1 << 6) ^ (cur >> 2)));
+        start = has_prev1 ? prev1_start : cur_start;
+        return true;
+    }
+    bool key_trigram(uint64_t& key, long long& start) const {
+        if (tok_len == 0 && !has_prev1 && !has_prev2) return false;
+        uint64_t h2 = sscf_v2_mix64(prev2 + 0x2545f4914f6cdd1dULL);
+        uint64_t h1 = sscf_v2_mix64(prev1 + 0x517cc1b727220a95ULL);
+        uint64_t h0 = sscf_v2_mix64(cur + 0x9e3779b97f4a7c15ULL);
+        key = sscf_v2_mix64(h2 ^ (h1 * 0x9e3779b97f4a7c15ULL) ^ (h0 + ((h2 << 7) ^ (h1 >> 3))));
+        start = has_prev2 ? prev2_start : (has_prev1 ? prev1_start : cur_start);
+        return true;
+    }
+};
+struct SscfV2Counts {
+    vector<int> qid;
+    vector<uint32_t> counts;
+    vector<int> tot, dist;
+    int nk = 0;
+};
+extern "C" int sscf_corpus_wordngram_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries, int K,
+    int n_models, const double* model_params,
+    float* out_bits, int* out_meta) {
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<uint8_t> corpus(clen);
+    fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    vector<uint8_t> calib(queries, queries + (size_t)N * T);
+    long long NB = (long long)N * T;
+    long long limit = clen - holdout;
+    if (K <= 0) K = 1; if (K > 64) K = 64;
+    vector<vector<uint64_t>> qkeys(3, vector<uint64_t>(NB, 0));
+    vector<vector<uint8_t>> qvalid(3, vector<uint8_t>(NB, 0));
+    vector<uint8_t> q_len((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        SscfV2WState st;
+        const uint8_t* s = &calib[(size_t)b * T];
+        for (int i = 0; i < T; i++) {
+            size_t idx = (size_t)b * T + i;
+            uint64_t key; long long start;
+            if (st.key_prefix(key, start)) { qkeys[0][idx] = key; qvalid[0][idx] = 1; }
+            if (st.key_bigram(key, start)) { qkeys[1][idx] = key; qvalid[1][idx] = 1; }
+            if (st.key_trigram(key, start)) { qkeys[2][idx] = key; qvalid[2][idx] = 1; }
+            q_len[idx] = (uint8_t)min(K, st.tok_len);
+            st.step(s[i], i, K);
+        }
+    }
+    vector<SscfV2Counts> CT(3);
+    for (int ti = 0; ti < 3; ti++) {
+        SscfV2Counts ct;
+        ct.qid.assign(NB, -1);
+        unordered_map<uint64_t, int> mp; mp.reserve((size_t)NB * 2);
+        for (long long idx = 0; idx < NB; idx++) {
+            if (!qvalid[ti][idx]) continue;
+            uint64_t key = qkeys[ti][idx];
+            auto it = mp.find(key); int id;
+            if (it == mp.end()) { id = (int)mp.size(); mp.emplace(key, id); } else id = it->second;
+            ct.qid[idx] = id;
+        }
+        int nk = (int)mp.size(); ct.nk = nk;
+        ct.counts.assign((size_t)nk * 256, 0);
+        if (nk > 0) {
+            const uint32_t BM = (1u << 23);
+            vector<uint64_t> bloom((BM + 63) / 64, 0);
+            auto bh = [&](uint64_t x) { return (uint32_t)(sscf_v2_mix64(x) & (BM - 1)); };
+            for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+            SscfV2WState st;
+            for (long long pos = 0; pos < limit; pos++) {
+                uint64_t key; long long start = pos; bool valid = false;
+                if (ti == 0) valid = st.key_prefix(key, start);
+                else if (ti == 1) valid = st.key_bigram(key, start);
+                else valid = st.key_trigram(key, start);
+                if (valid) {
+                    bool bad = (pos >= ex_lo && pos < ex_hi) || (pos > ex_lo && start < ex_hi);
+                    if (!bad) {
+                        uint32_t x = bh(key);
+                        if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                            auto it = mp.find(key);
+                            if (it != mp.end()) ct.counts[(size_t)it->second * 256 + corpus[pos]]++;
+                        }
+                    }
+                }
+                st.step(corpus[pos], pos, K);
+            }
+        }
+        ct.tot.assign(nk, 0); ct.dist.assign(nk, 0);
+        for (int id = 0; id < nk; id++) {
+            uint32_t* cnt = &ct.counts[(size_t)id * 256];
+            uint32_t tot = 0; int dist = 0;
+            for (int k = 0; k < 256; k++) { tot += cnt[k]; if (cnt[k]) dist++; }
+            ct.tot[id] = (int)tot; ct.dist[id] = dist;
+        }
+        CT[ti] = std::move(ct);
+    }
+    vector<float> unigram(256);
+    {
+        vector<double> ug(256, 0.5);
+        for (long long pos = 0; pos < limit; pos++) {
+            bool bad = (pos >= ex_lo && pos < ex_hi);
+            if (!bad) ug[corpus[pos]] += 1.0;
+        }
+        double s = 0; for (double v : ug) s += v;
+        for (int v = 0; v < 256; v++) unigram[v] = (float)(ug[v] / s);
+    }
+    vector<int32_t> meta((size_t)NB, 0);
+    vector<float> p(256);
+    for (int b = 0; b < N; b++) {
+        for (int i = 0; i < T; i++) {
+            size_t idx = (size_t)b * T + i;
+            if (i == 0) {
+                for (int mi = 0; mi < n_models; mi++)
+                    for (int bit = 0; bit < 8; bit++)
+                        out_bits[(size_t)mi * NB * 8 + idx * 8 + bit] = 0.0f;
+                continue;
+            }
+            for (int v = 0; v < 256; v++) p[v] = unigram[v];
+            uint32_t best_cnt = 0;
+            int nsnap = min(3, max(1, n_models));
+            vector<vector<float>> snap(nsnap, vector<float>(256));
+            for (int mi = 0; mi < nsnap; mi++) for (int v = 0; v < 256; v++) snap[mi][v] = p[v];
+            for (int ti = 0; ti < 3; ti++) {
+                const SscfV2Counts& ct = CT[ti];
+                int id = ct.qid[idx];
+                if (id >= 0) {
+                    int tot = ct.tot[id];
+                    if (tot > 0) {
+                        int dist = ct.dist[id];
+                        const uint32_t* cnt = &ct.counts[(size_t)id * 256];
+                        double prm = (model_params && ti < n_models) ? model_params[ti] : -4.0;
+                        double al = prm < 0.0 ? (-prm) * (double)dist : prm;
+                        double inv = 1.0 / ((double)tot + al);
+                        for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + al * (double)p[v]) * inv);
+                        best_cnt = (uint32_t)tot;
+                    }
+                }
+                if (ti < nsnap) for (int v = 0; v < 256; v++) snap[ti][v] = p[v];
+            }
+            int y = calib[idx];
+            for (int mi = 0; mi < n_models; mi++) {
+                const vector<float>& q = snap[min(mi, nsnap - 1)];
+                double cs[257]; cs[0] = 0; for (int v = 0; v < 256; v++) cs[v + 1] = cs[v] + (double)q[v];
+                int pfx = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int width = 1 << (8 - bit); int lo = pfx * width;
+                    int mid = lo + (width >> 1), hi = lo + width;
+                    double m0 = cs[mid] - cs[lo], m1 = cs[hi] - cs[mid];
+                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1.0 - 1e-7) p1 = 1.0 - 1e-7;
+                    double full = log(p1 / (1.0 - p1));
+                    if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
+                    out_bits[(size_t)mi * NB * 8 + idx * 8 + bit] = (float)full;
+                    pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+            uint32_t cval = best_cnt > 0xffffff ? 0xffffff : best_cnt;
+            meta[idx] = (int32_t)(((int)q_len[idx] << 24) | cval);
+        }
+    }
+    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
+    return 0;
+}
 '''
 _CORPUS_MEMORY_LIB = None
 
@@ -728,6 +931,11 @@ def _get_corpus_memory_lib():
         ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
         ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.sscf_corpus_wordngram_scan.restype = ctypes.c_int
+    lib.sscf_corpus_wordngram_scan.argtypes = [
+        ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     _CORPUS_MEMORY_LIB = ("c", lib)
     return _CORPUS_MEMORY_LIB
 
@@ -746,7 +954,8 @@ class CausalCorpusMemory:
                  exclude_span=(17_500_000, 17_508_192), holdout_bytes=2_000_000,
                  cache_dir=None, extra_corpus_paths=None,
                  long_orders=None, long_alpha=0.05,
-                 word_bigram_betas=None):
+                 word_bigram_betas=None,
+                 v2_orders=None, v2_ctx_alphas=None, v2_word_models=None):
         self.corpus_path = str(corpus_path)
         self.orders = tuple(int(x) for x in orders)
         self.alphas = tuple(float(x) for x in alphas)
@@ -759,6 +968,9 @@ class CausalCorpusMemory:
         self.long_orders = tuple(int(x) for x in (long_orders or ()))
         self.long_alpha = float(long_alpha)
         self.word_bigram_betas = tuple(float(x) for x in (word_bigram_betas or ()))
+        self.v2_orders = tuple(int(x) for x in (v2_orders or (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,32)))
+        self.v2_ctx_alphas = tuple(float(x) for x in (v2_ctx_alphas or (-32.0, -16.0, -64.0)))
+        self.v2_word_models = tuple(float(x) for x in (v2_word_models or (-4.0, -4.0, -2.0)))
         self._mem = {}
         self._combined_path = None
         if self.cache_dir is not None:
@@ -926,6 +1138,74 @@ class CausalCorpusMemory:
         ctx_bits, _cm, _wb, _wm = self.scan(segments)
         idx = self.alphas.index(1.0) if 1.0 in self.alphas else 0
         return ctx_bits[idx]
+
+    def _v2_cache_key(self, segs: np.ndarray) -> str:
+        h = hashlib.sha256()
+        h.update(b"v2:")
+        h.update(self.corpus_path.encode())
+        try:
+            h.update(f"{os.path.getsize(self.corpus_path)}".encode())
+        except OSError:
+            pass
+        h.update(f"{self._extra_cfg_sig()}:{self.v2_orders}:{self.v2_ctx_alphas}:{self.word_K}:{self.v2_word_models}:{self.exclude_span}:{self.holdout_bytes}".encode())
+        h.update(segs.tobytes())
+        return h.hexdigest()
+
+    def scan_v2(self, segments, use_cache=True):
+        """Improved multi-channel char WB + word prefix/bigram/trigram memory scan."""
+        segs = self._segments_array(segments)
+        N, T = segs.shape
+        key = self._v2_cache_key(segs)
+        if use_cache and key in self._mem:
+            return self._mem[key]
+        cache_path = (self.cache_dir / f"v2_{key}.npz") if self.cache_dir is not None else None
+        if use_cache and cache_path is not None and cache_path.exists():
+            z = np.load(cache_path)
+            out = (np.asarray(z["ctx_bits"], dtype=np.float32),
+                   np.asarray(z["ctx_meta"], dtype=np.int32),
+                   np.asarray(z["word_bits"], dtype=np.float32),
+                   np.asarray(z["word_meta"], dtype=np.int32))
+            if (out[0].shape == (len(self.v2_ctx_alphas), N, T, 8) and
+                    out[1].shape == (N, T) and
+                    out[2].shape == (len(self.v2_word_models), N, T, 8) and
+                    out[3].shape == (N, T)):
+                self._mem[key] = out
+                return out
+        kind, lib = _get_corpus_memory_lib()
+        if kind != "c":
+            raise RuntimeError("corpus memory requires a C++ compiler (g++/clang++) for the embedded scanner")
+        import ctypes
+        cpath, ex_span, holdout = self._active_corpus()
+        orders = np.asarray(self.v2_orders, dtype=np.int32)
+        alphas = np.asarray(self.v2_ctx_alphas, dtype=np.float64)
+        ctx_bits = np.zeros((len(self.v2_ctx_alphas), N, T, 8), dtype=np.float32)
+        ctx_meta = np.zeros((N, T), dtype=np.int32)
+        rc = lib.sscf_corpus_context_scan(
+            cpath.encode(), ctypes.c_longlong(ex_span[0]), ctypes.c_longlong(ex_span[1]),
+            ctypes.c_longlong(holdout), int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+            int(len(orders)), ctypes.c_void_p(orders.ctypes.data),
+            int(len(alphas)), ctypes.c_void_p(alphas.ctypes.data),
+            ctypes.c_void_p(ctx_bits.ctypes.data), ctypes.c_void_p(ctx_meta.ctypes.data))
+        if rc != 0:
+            raise RuntimeError(f"corpus context v2 scan failed with code {rc}")
+        word_models = np.asarray(self.v2_word_models, dtype=np.float64)
+        word_bits = np.zeros((len(self.v2_word_models), N, T, 8), dtype=np.float32)
+        word_meta = np.zeros((N, T), dtype=np.int32)
+        rc2 = lib.sscf_corpus_wordngram_scan(
+            cpath.encode(), ctypes.c_longlong(ex_span[0]), ctypes.c_longlong(ex_span[1]),
+            ctypes.c_longlong(holdout), int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+            int(self.word_K), int(len(word_models)), ctypes.c_void_p(word_models.ctypes.data),
+            ctypes.c_void_p(word_bits.ctypes.data), ctypes.c_void_p(word_meta.ctypes.data))
+        if rc2 != 0:
+            raise RuntimeError(f"corpus wordngram v2 scan failed with code {rc2}")
+        out = (ctx_bits, ctx_meta, word_bits, word_meta)
+        if use_cache:
+            self._mem[key] = out
+            if cache_path is not None:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(cache_path, ctx_bits=ctx_bits, ctx_meta=ctx_meta,
+                                    word_bits=word_bits, word_meta=word_meta)
+        return out
 
     def _segments_array(self, segments):
         segs = np.asarray(segments, dtype=np.uint8)
