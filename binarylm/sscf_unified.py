@@ -927,6 +927,44 @@ class CausalCorpusMemory:
         idx = self.alphas.index(1.0) if 1.0 in self.alphas else 0
         return ctx_bits[idx]
 
+    def scan_stream(self, segments, use_cache=True):
+        """Scan contiguous segments as one causal stream (cross-segment context).
+
+        The corpus-memory scanner treats a 2-D array as independent rows.  For
+        contiguous stream segments we flatten to one row so retrieval contexts,
+        word prefixes and query-side suffix matching can cross segment
+        boundaries, then reshape channel outputs back to ``[channels, N, T, 8]``.
+        """
+        segs = self._segments_array(segments)
+        N, T = segs.shape
+        if N <= 1:
+            return self.scan(segs, use_cache=use_cache)
+        flat = np.ascontiguousarray(segs.reshape(1, N * T))
+        ctx_bits, ctx_meta, word_bits, word_meta = self.scan(flat, use_cache=use_cache)
+        return (np.ascontiguousarray(ctx_bits.reshape(ctx_bits.shape[0], N, T, 8)),
+                np.ascontiguousarray(ctx_meta.reshape(N, T)),
+                np.ascontiguousarray(word_bits.reshape(word_bits.shape[0], N, T, 8)),
+                np.ascontiguousarray(word_meta.reshape(N, T)))
+
+    def scan_long_stream(self, segments, use_cache=True):
+        segs = self._segments_array(segments)
+        N, T = segs.shape
+        if N <= 1:
+            return self.scan_long(segs, use_cache=use_cache)
+        flat = np.ascontiguousarray(segs.reshape(1, N * T))
+        bits, meta = self.scan_long(flat, use_cache=use_cache)
+        return np.ascontiguousarray(bits.reshape(N, T, 8)), np.ascontiguousarray(meta.reshape(N, T))
+
+    def scan_word_bigram_stream(self, segments, use_cache=True):
+        segs = self._segments_array(segments)
+        N, T = segs.shape
+        if N <= 1:
+            return self.scan_word_bigram(segs, use_cache=use_cache)
+        flat = np.ascontiguousarray(segs.reshape(1, N * T))
+        bits, meta = self.scan_word_bigram(flat, use_cache=use_cache)
+        return (np.ascontiguousarray(bits.reshape(bits.shape[0], N, T, 8)),
+                np.ascontiguousarray(meta.reshape(N, T)))
+
     def _segments_array(self, segments):
         segs = np.asarray(segments, dtype=np.uint8)
         if segs.ndim == 1:
@@ -1098,6 +1136,10 @@ DEFAULT_BACKBONE_STREAM_CONTEXT_CONFIG = {
     "notokenlm": 1024,
     "bytelm": 256,
     "bytelm_local": 128,
+    "canonical_state_carry": False,
+    "notokenlm_full_stream": False,
+    "full_stream_retrieval": False,
+    "full_byte_alignment": False,
 }
 
 
@@ -1111,6 +1153,8 @@ def normalize_backbone_stream_context_config(cfg=None):
     out["enabled"] = bool(out.get("enabled", False))
     for k in ("canonical", "notokenlm", "bytelm", "bytelm_local"):
         out[k] = max(0, int(out.get(k, DEFAULT_BACKBONE_STREAM_CONTEXT_CONFIG[k])))
+    for k in ("canonical_state_carry", "notokenlm_full_stream", "full_stream_retrieval", "full_byte_alignment"):
+        out[k] = bool(out.get(k, False))
     return out
 
 
@@ -1122,6 +1166,13 @@ DEFAULT_ONLINE_ADAPTATION_CONFIG = {
     "strategy_gamma": 0.995,
     "base_prior": 2.0,
     "use_bias_strategy": True,
+    "use_feature_strategy": False,
+    "feature_lr": 0.05,
+    "feature_eps": 1.0,
+    "per_bit": False,
+    "update_rule": "sgd",
+    "accumulate_grad": False,
+    "rms_decay": 0.95,
     "max_grad_norm": 1.0,
     "temperature_grid": (0.92, 1.08),
     "update_every": 1,
@@ -1139,6 +1190,16 @@ def normalize_online_adaptation_config(cfg=None):
     out["strategy_gamma"] = float(out.get("strategy_gamma", 0.995))
     out["base_prior"] = float(out.get("base_prior", 2.0))
     out["use_bias_strategy"] = bool(out.get("use_bias_strategy", True))
+    out["use_feature_strategy"] = bool(out.get("use_feature_strategy", False))
+    out["feature_lr"] = float(out.get("feature_lr", 0.05))
+    out["feature_eps"] = float(out.get("feature_eps", 1.0))
+    out["per_bit"] = bool(out.get("per_bit", False))
+    rule = str(out.get("update_rule", "sgd")).strip().lower()
+    if rule not in ("sgd", "adagrad", "rmsprop"):
+        raise ValueError("online adaptation update_rule must be sgd/adagrad/rmsprop")
+    out["update_rule"] = rule
+    out["accumulate_grad"] = bool(out.get("accumulate_grad", False))
+    out["rms_decay"] = float(out.get("rms_decay", 0.95))
     out["max_grad_norm"] = float(out.get("max_grad_norm", 1.0))
     out["temperature_grid"] = tuple(float(x) for x in (out.get("temperature_grid") or ()))
     out["update_every"] = max(1, int(out.get("update_every", 1)))
@@ -1148,6 +1209,8 @@ def normalize_online_adaptation_config(cfg=None):
         raise ValueError("online adaptation strategy_gamma must be in (0,1]")
     if out["strategy_alpha"] < 0:
         raise ValueError("online adaptation strategy_alpha must be non-negative")
+    if out["feature_lr"] < 0 or out["feature_eps"] <= 0:
+        raise ValueError("online feature adaptation lr must be >=0 and eps >0")
     return out
 
 
@@ -1169,16 +1232,16 @@ class CausalRetrievalFusionHead(torch.nn.Module):
     def forward_online(self, x_bits, r_bits, y_bits, cfg=None):
         """Strictly causal test-time adaptation without offline training.
 
-        Adapts the final linear layer of the fusion head per example using only
-        already-observed bytes, and combines base / adapted / temperature
-        strategies with a causal discounted Bayesian log-loss mixture.  Output
-        for byte t is produced before observing y_bits[:, t]; all updates from
-        byte t affect only t+1 onward.  Byte 0 keeps the router's first-byte
-        prediction unchanged.
+        Adapts the fusion head during the observed stream using only already-seen
+        bytes.  Supports the original shared last-layer SGD adapter, optional
+        per-bit last-layer weights, AdaGrad/RMSprop update rules, accumulated
+        gradients over ``update_every`` bytes, and an optional online per-bit
+        feature adapter.  Output for byte t is produced before observing
+        y_bits[:, t]; updates from byte t affect only t+1 onward.
         """
         cfg = normalize_online_adaptation_config(cfg)
         dev = x_bits.device
-        B, T, _bits, _ = x_bits.shape
+        B, T, _bits, fin = x_bits.shape
         with torch.no_grad():
             h = x_bits.float()
             for layer in list(self.net)[:-1]:
@@ -1190,32 +1253,98 @@ class CausalRetrievalFusionHead(torch.nn.Module):
             y = y_bits.float()
             z_base = r + base_resid
             use_bias = bool(cfg["use_bias_strategy"])
+            use_feat = bool(cfg["use_feature_strategy"])
+            per_bit = bool(cfg["per_bit"])
+            rule = str(cfg["update_rule"])
+            accum = bool(cfg["accumulate_grad"])
             temps = tuple(cfg["temperature_grid"])
-            n_strat = 2 + (1 if use_bias else 0) + len(temps)
+            n_strat = 2 + (1 if use_bias else 0) + (1 if use_feat else 0) + len(temps)
             lw = torch.zeros((B, n_strat), device=dev, dtype=torch.float32)
             lw[:, 0] = float(cfg["base_prior"])
             m = lw.max(dim=-1, keepdim=True).values
             lw = lw - (m + torch.log2(torch.exp2(lw - m).sum(dim=-1, keepdim=True)))
-            w_full = w_prior.unsqueeze(0).expand(B, -1).clone()
-            b_full = b_prior.expand(B).clone()
+            if per_bit:
+                w_full = w_prior.view(1, 1, -1).expand(B, 8, -1).clone()
+                b_full = b_prior.view(1, 1).expand(B, 8).clone()
+            else:
+                w_full = w_prior.unsqueeze(0).expand(B, -1).clone()
+                b_full = b_prior.expand(B).clone()
             b_bias = b_prior.expand(B).clone()
+            w_ref = w_full.clone()
+            b_ref = b_full.clone()
+            H = w_prior.numel()
+            if rule == "adagrad":
+                agw = torch.full_like(w_full, float(cfg.get("eps", 1e-3)) if cfg.get("eps") else 1e-3)
+                agb = torch.ones_like(b_full) * 1e-3
+                if per_bit:
+                    agw = torch.full_like(w_full, 1e-3); agb = torch.full_like(b_full, 1e-3)
+                else:
+                    agw = torch.full_like(w_full, 1e-3); agb = torch.full_like(b_full, 1e-3)
+            elif rule == "rmsprop":
+                agw = torch.full_like(w_full, 1e-3); agb = torch.full_like(b_full, 1e-3)
+            else:
+                agw = agb = None
+            if use_feat:
+                wf = torch.zeros((B, 8, fin), device=dev, dtype=torch.float32)
+                bf = torch.zeros((B, 8), device=dev, dtype=torch.float32)
+                agf = torch.full((B, 8, fin), float(cfg["feature_eps"]), device=dev, dtype=torch.float32)
+                agfb = torch.full((B, 8), float(cfg["feature_eps"]), device=dev, dtype=torch.float32)
+            else:
+                wf = bf = agf = agfb = None
             outs = []
             lr = float(cfg["lr"])
             wd = float(cfg["weight_decay"])
-            alpha = float(cfg["strategy_alpha"])
-            gamma = float(cfg["strategy_gamma"])
+            strat_alpha = float(cfg["strategy_alpha"])
+            strat_gamma = float(cfg["strategy_gamma"])
             max_gn = float(cfg["max_grad_norm"])
             upd = int(cfg["update_every"])
+            feat_lr = float(cfg["feature_lr"])
             inv_ln2 = 1.4426950408889634
+            if accum:
+                g_w_acc = torch.zeros_like(w_full)
+                g_b_acc = torch.zeros_like(b_full)
+                g_f_acc = torch.zeros_like(wf) if use_feat else None
+                g_fb_acc = torch.zeros_like(bf) if use_feat else None
+                g_count = 0
+            def _apply_update(gw, gb, agw_, agb_, w, b, ref_w, ref_b, upd_lr):
+                if rule == "adagrad":
+                    agw_.addcmul_(gw, gw)
+                    agb_.addcmul_(gb, gb)
+                    gw = gw / (agw_.sqrt() + 1e-8)
+                    gb = gb / (agb_.sqrt() + 1e-8)
+                elif rule == "rmsprop":
+                    dec = float(cfg["rms_decay"])
+                    agw_.mul_(dec).addcmul_(gw, gw, value=1.0 - dec)
+                    agb_.mul_(dec).addcmul_(gb, gb, value=1.0 - dec)
+                    gw = gw / (agw_.sqrt() + 1e-8)
+                    gb = gb / (agb_.sqrt() + 1e-8)
+                if max_gn > 0:
+                    if gw.ndim == 3:
+                        gn = gw.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                        gw = gw * torch.minimum(torch.ones_like(gn), max_gn / gn)
+                    else:
+                        gn = gw.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                        gw = gw * torch.minimum(torch.ones_like(gn), max_gn / gn)
+                    gb = torch.clamp(gb, -max_gn, max_gn)
+                w.mul_(1.0 - upd_lr * wd).add_(ref_w, alpha=upd_lr * wd).add_(gw, alpha=-upd_lr)
+                b.mul_(1.0 - upd_lr * wd).add_(ref_b, alpha=upd_lr * wd).add_(gb, alpha=-upd_lr)
             for t in range(T):
                 h_t = h[:, t]                     # [B,8,H]
                 r_t = r[:, t]                     # [B,8]
                 z0 = z_base[:, t]                 # [B,8]
-                zf = r_t + torch.einsum("bhd,bd->bh", h_t, w_full) + b_full[:, None]
+                if per_bit:
+                    zf = r_t + (h_t * w_full).sum(dim=-1) + b_full
+                else:
+                    zf = r_t + torch.einsum("bhd,bd->bh", h_t, w_full) + b_full[:, None]
                 z_bias = z0 + (b_bias - b_prior)[:, None]
+                if use_feat:
+                    x_t = x_bits[:, t].float()
+                    z_feat = r_t + torch.einsum("bhf,bhf->bh", x_t, wf) + bf
                 zs = [z0, zf]
                 if use_bias:
                     zs.append(z_bias)
+                if use_feat:
+                    zs.append(z_feat)
                 for temp in temps:
                     zs.append(float(temp) * z0)
                 zs = torch.stack(zs, dim=1)       # [B,S,8]
@@ -1234,22 +1363,45 @@ class CausalRetrievalFusionHead(torch.nn.Module):
                 ps = torch.sigmoid(zs.clamp(-30.0, 30.0))
                 ll = (y_t.unsqueeze(1) * torch.log(ps.clamp_min(1e-7)) +
                       (1.0 - y_t.unsqueeze(1)) * torch.log((1.0 - ps).clamp_min(1e-7))).sum(dim=-1) * inv_ln2
-                lw = lw + alpha * ll
+                lw = lw + strat_alpha * ll
                 lm = lw.max(dim=-1, keepdim=True).values
                 lw = lw - (lm + torch.log2(torch.exp2(lw - lm).sum(dim=-1, keepdim=True).clamp_min(1e-30)))
-                lw = lw * gamma
+                lw = lw * strat_gamma
                 lm = lw.max(dim=-1, keepdim=True).values
                 lw = lw - (lm + torch.log2(torch.exp2(lw - lm).sum(dim=-1, keepdim=True).clamp_min(1e-30)))
-                if ((t + 1) % upd == 0) or (t == T - 1):
-                    pf = torch.sigmoid(zf.clamp(-30.0, 30.0))
-                    err = pf - y_t
+                # hidden last-layer gradient (causal: uses current observed y_t only)
+                pf = torch.sigmoid(zf.clamp(-30.0, 30.0))
+                err = pf - y_t
+                if per_bit:
+                    gw = err.unsqueeze(-1) * h_t
+                    gb = err
+                else:
                     gw = torch.einsum("bh,bhd->bd", err, h_t) / 8.0
                     gb = err.mean(dim=-1)
-                    if max_gn > 0:
-                        gn = gw.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-                        gw = gw * torch.minimum(torch.ones_like(gn), max_gn / gn)
-                    w_full = w_full - lr * gw - lr * wd * (w_full - w_prior)
-                    b_full = b_full - lr * gb - lr * wd * (b_full - b_prior)
+                if use_feat:
+                    pef = torch.sigmoid(z_feat.clamp(-30.0, 30.0))
+                    errf = pef - y_t
+                    gf = errf.unsqueeze(-1) * x_t
+                    gfb = errf
+                if accum:
+                    g_w_acc.add_(gw); g_b_acc.add_(gb); g_count += 1
+                    if use_feat:
+                        g_f_acc.add_(gf); g_fb_acc.add_(gfb)
+                do_update = ((t + 1) % upd == 0) or (t == T - 1)
+                if do_update:
+                    if accum:
+                        scale = 1.0 / max(1, g_count)
+                        cur_gw = g_w_acc * scale; cur_gb = g_b_acc * scale
+                        if use_feat:
+                            cur_gf = g_f_acc * scale; cur_gfb = g_fb_acc * scale
+                        g_w_acc.zero_(); g_b_acc.zero_(); g_count = 0
+                        if use_feat:
+                            g_f_acc.zero_(); g_fb_acc.zero_()
+                    else:
+                        cur_gw, cur_gb = gw, gb
+                        if use_feat:
+                            cur_gf, cur_gfb = gf, gfb
+                    _apply_update(cur_gw, cur_gb, agw, agb, w_full, b_full, w_ref, b_ref, lr)
                     if use_bias:
                         pb = torch.sigmoid(z_bias.clamp(-30.0, 30.0))
                         eb = pb - y_t
@@ -1257,6 +1409,13 @@ class CausalRetrievalFusionHead(torch.nn.Module):
                         if max_gn > 0:
                             gbb = torch.clamp(gbb, -max_gn, max_gn)
                         b_bias = b_bias - (2.0 * lr) * gbb - lr * wd * (b_bias - b_prior)
+                    if use_feat:
+                        agf.addcmul_(cur_gf, cur_gf)
+                        agfb.addcmul_(cur_gfb, cur_gfb)
+                        wf = wf - feat_lr * cur_gf / (agf.sqrt() + 1e-8)
+                        bf = bf - feat_lr * cur_gfb / (agfb.sqrt() + 1e-8)
+                        if wd > 0:
+                            wf = wf * (1.0 - feat_lr * wd * 0.01)
             return torch.stack(outs, dim=1)
 
     @staticmethod
@@ -1302,6 +1461,76 @@ class CausalRetrievalFusionHead(torch.nn.Module):
                   (word0 * (wlen_i >= 6).float()).unsqueeze(-1),
                   (word0 * (wcnt_i < 100).float()).unsqueeze(-1)]
         return torch.cat(feats, -1).contiguous()
+
+
+class CausalBitSequenceFusionHead(torch.nn.Module):
+    """Causal bit-level recurrent sequence fusion head.
+
+    Consumes the cached feature slice of each bit position together with the
+    already-observed previous byte's bits and a bit-position embedding.  Eight
+    bit streams are processed independently per byte (shared GRU weights), so
+    output for bit ``b`` never sees features for later bits of the same byte;
+    the only cross-byte state is the causal GRU recurrence over earlier bytes.
+    """
+
+    is_sequence_head = True
+    kind = "bit_sequence_gru"
+
+    def __init__(self, fin=39, hid=96, num_layers=1, dropout=0.0):
+        super().__init__()
+        self.fin = int(fin)
+        self.hid = int(hid)
+        self.num_layers = int(num_layers)
+        self.dropout = float(dropout)
+        dim_in = self.fin + 8 + 8
+        self.inp = torch.nn.Sequential(
+            torch.nn.Linear(dim_in, self.hid), torch.nn.GELU(),
+            torch.nn.Dropout(self.dropout),
+            torch.nn.Linear(self.hid, self.hid), torch.nn.GELU(),
+        )
+        self.gru = torch.nn.GRU(self.hid, self.hid, num_layers=self.num_layers,
+                                batch_first=True, dropout=self.dropout if self.num_layers > 1 else 0.0)
+        self.out = torch.nn.Linear(self.hid, 1)
+        torch.nn.init.zeros_(self.out.weight)
+        torch.nn.init.zeros_(self.out.bias)
+
+    def _seq_forward(self, x, prev_bits):
+        # x [B,T,8,F]; prev_bits [B,T,8] -> residual [B,T,8]
+        B, T, _, Fdim = x.shape
+        dev = x.device
+        eye = torch.eye(8, device=dev, dtype=x.dtype).view(1, 1, 8, 8).expand(B, T, 8, 8)
+        prev = prev_bits.unsqueeze(2).expand(B, T, 8, 8)
+        z = torch.cat([x, prev, eye], dim=-1)                     # [B,T,8,F+16]
+        z = self.inp(z).reshape(B * 8, T, self.hid)
+        out, _state = self.gru(z)
+        out = self.out(out).reshape(B, 8, T).permute(0, 2, 1)     # [B,T,8]
+        return out
+
+    def forward(self, x, r, y_bits=None, stream_carry=False):
+        """Return full byte-bit logits [B,T,8] with causal GRU correction."""
+        B, T, _, Fdim = x.shape
+        dev = x.device
+        if stream_carry and B > 1:
+            xs = x.reshape(1, B * T, 8, Fdim)
+            rs = r.reshape(1, B * T, 8)
+            ys = y_bits.reshape(1, B * T, 8) if y_bits is not None else None
+            if ys is None:
+                raise ValueError("sequence head requires observed bit labels for previous-byte state")
+            prev = torch.zeros_like(ys)
+            if B * T > 1:
+                prev[:, 1:, :] = ys[:, :-1, :].float()
+            out = self._seq_forward(xs.float(), prev)
+            return (rs.float() + out).reshape(B, T, 8)
+        xf = x.float()
+        if y_bits is None:
+            prev = torch.zeros((B, T, 8), device=dev, dtype=torch.float32)
+        else:
+            yf = y_bits.float()
+            prev = torch.zeros_like(yf)
+            if T > 1:
+                prev[:, 1:, :] = yf[:, :-1, :]
+        out = self._seq_forward(xf, prev)
+        return r.float() + out
 
 
 DEFAULT_CONTEXT_ROUTER_CONFIG = {

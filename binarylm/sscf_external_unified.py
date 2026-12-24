@@ -842,8 +842,15 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         cf_sd = (raw.get("weights") or {}).get("cached_fusion_head")
         cf_cfg = self.external_config.get("cached_fusion_head") or {}
         if cf_sd is not None and cf_cfg.get("enabled", True):
-            from binarylm.sscf_unified import CausalRetrievalFusionHead
-            cfh = CausalRetrievalFusionHead(int(cf_cfg.get("fin", 39)), int(cf_cfg.get("hid", 128)))
+            head_kind = str(cf_cfg.get("kind", "mlp")).strip().lower()
+            if head_kind in ("bit_sequence_gru", "sequence_gru", "causal_sequence", "gru"):
+                from binarylm.sscf_unified import CausalBitSequenceFusionHead
+                cfh = CausalBitSequenceFusionHead(
+                    int(cf_cfg.get("fin", 39)), int(cf_cfg.get("hid", 96)),
+                    int(cf_cfg.get("num_layers", 1)), float(cf_cfg.get("dropout", 0.0)))
+            else:
+                from binarylm.sscf_unified import CausalRetrievalFusionHead
+                cfh = CausalRetrievalFusionHead(int(cf_cfg.get("fin", 39)), int(cf_cfg.get("hid", 128)))
             cfh.load_state_dict(_normalize_state_dict_keys(cf_sd), strict=True)
             cfh.to(self.device).eval()
             for p in cfh.parameters():
@@ -1110,8 +1117,13 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 blk.attn.window = int(window)
 
     @torch.no_grad()
-    def _bytelm_context_logits(self, model, windows, seq, P_bt, L_bt):
-        """Bytelm logits with optional prefix patches and position-preserving local decode."""
+    def _bytelm_context_logits(self, model, windows, seq, P_bt, L_bt, full_align=False):
+        """Bytelm logits with optional prefix patches and position-preserving local decode.
+
+        Returns logits aligned to the T target bytes of the row (bytes 1..T-1 by
+        default, or full bytes 0..T-1 with ``full_align=True`` using the causal
+        prefix for byte 0 and the learned start-token prior when no prefix exists).
+        """
         dev = seq.device
         p = int(getattr(model, "pool_factor", 4))
         bsz, length = seq.shape
@@ -1136,12 +1148,18 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             self._set_bytm_window_runtime(model, w)
             if P_bt <= 0:
                 out = dec.decode(cond_bytes, seq)
-                out_map[int(w)] = out[:, 1:T, :].float().contiguous()
+                if full_align:
+                    out_map[int(w)] = out[:, :T, :].float().contiguous()
+                else:
+                    out_map[int(w)] = out[:, 1:T, :].float().contiguous()
                 continue
             L = min(int(L_bt), int(P_bt))
             if L <= 0:
                 out = dec.decode(cond_bytes, seq)
-                out_map[int(w)] = out[:, P_bt + 1:P_bt + T, :].float().contiguous()
+                if full_align:
+                    out_map[int(w)] = out[:, P_bt:P_bt + T, :].float().contiguous()
+                else:
+                    out_map[int(w)] = out[:, P_bt + 1:P_bt + T, :].float().contiguous()
                 continue
             dec_seq = seq[:, P_bt - L:]
             dec_cond = cond_bytes[:, P_bt - L:]
@@ -1161,7 +1179,10 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             finally:
                 dec.pos.pe = old_pe
                 dec.pos.forward = old_fwd
-            out_map[int(w)] = out[:, L + 1:L + T, :].float().contiguous()
+            if full_align:
+                out_map[int(w)] = out[:, L:L + T, :].float().contiguous()
+            else:
+                out_map[int(w)] = out[:, L + 1:L + T, :].float().contiguous()
         return out_map
 
     @torch.no_grad()
@@ -1170,11 +1191,15 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         """Strictly causal backbone logits with contiguous-stream prefix context.
 
         ``segments`` is [B,T] uint8 and represents B contiguous segments.  Row j
-        may attend to up to its configured prefix length drawn from the bytes of
-        earlier rows (and optional ``prior_stream`` bytes before row 0).  Returns
-        byte logits [B,T-1,256] aligned to seg[:,1:].
+        may attend only to bytes from earlier rows (and optional ``prior_stream``
+        bytes before row 0).  By default returns logits aligned to bytes
+        ``seg[:, 1:]`` (length T-1).  With ``full_byte_alignment`` enabled it
+        returns length-T logits aligned to all bytes ``seg[:, 0:]``: byte 0 of
+        each row is predicted from the causal prefix when one exists (row 0 has
+        no in-window prefix so its byte 0 uses the backbone prior/zero).
         """
         cfg = getattr(self, "backbone_stream_context", None) or {}
+        full_align = bool(cfg.get("full_byte_alignment", False))
         if torch.is_tensor(segments):
             seg_np = segments.detach().cpu().numpy().astype(np.uint8)
         else:
@@ -1188,6 +1213,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         base_off = int(prior.size)
         dev = self.device
         extra_views = list(extra_views or [])
+        out_len = T if full_align else T - 1
 
         def prefix_for(j, P):
             if P <= 0:
@@ -1201,28 +1227,85 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 return seg_np[j]
             return np.concatenate([pref, seg_np[j]])
 
+        def align_prefixed(logits, P, rows, T_rows, row_stride=1):
+            """Extract aligned logits from concatenated prefix+row forward output.
+
+            ``logits`` has shape [K, P+T-1, 256] predicting concat bytes 1..P+T-1
+            (teacher-forced next-byte logits for seq[:, :-1]).  Returns length
+            T_rows (full align) or T_rows-1 logits per selected row.
+            """
+            out = [None] * len(rows)
+            if full_align:
+                if P > 0:
+                    sl = logits[:, P - 1:P + T_rows - 1, :].float().contiguous()
+                    for k, j in enumerate(rows):
+                        out[k] = sl[k:k + 1]
+                else:
+                    sl = logits[:, :T_rows - 1, :].float().contiguous()
+                    zero = torch.zeros((1, 1, 256), device=logits.device, dtype=torch.float32)
+                    for k, j in enumerate(rows):
+                        out[k] = torch.cat([zero, sl[k:k + 1]], dim=1)
+            else:
+                sl = logits[:, P:P + T_rows - 1, :].float().contiguous()
+                for k, j in enumerate(rows):
+                    out[k] = sl[k:k + 1]
+            return out
+
         # canonical
         P_can_cfg = int(cfg.get("canonical", 0))
-        can_lens = [min(P_can_cfg, base_off + j * T) for j in range(B)]
-        can_rows = [None] * B
-        groups = {}
-        for j, P in enumerate(can_lens):
-            groups.setdefault(P, []).append(j)
-        for P, rows in groups.items():
-            seqs = np.stack([build_seq(j, P) for j in rows], 0)
-            seq_t = torch.from_numpy(seqs.astype(np.int64)).to(dev)
-            x_prev = seq_t[:, :-1]
-            if dev.type == "cuda":
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        if bool(cfg.get("canonical_state_carry", False)):
+            state = None
+            prefix_last = None
+            if prior.size > 0:
+                x_prior = torch.from_numpy(prior.astype(np.int64))[None].to(dev)
+                if dev.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        _bl, _hf, state = self.base.forward_hidden(x_prior, state=state, detach_state=True)
+                        _lgp = _bl.float() + self.wiki_shared(_hf.float())[0] + self.wiki_delta(_hf.float())[0]
+                else:
+                    _bl, _hf, state = self.base.forward_hidden(x_prior, state=state, detach_state=True)
+                    _lgp = _bl.float() + self.wiki_shared(_hf.float())[0] + self.wiki_delta(_hf.float())[0]
+                prefix_last = _lgp[:, -1, :].float()
+            can_rows = [None] * B
+            for j in range(B):
+                seq_t = torch.from_numpy(seg_np[j].astype(np.int64))[None].to(dev)
+                if dev.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        bl, hf, state = self.base.forward_hidden(seq_t, state=state, detach_state=True)
+                        lg = bl.float() + self.wiki_shared(hf.float())[0] + self.wiki_delta(hf.float())[0]
+                else:
+                    bl, hf, state = self.base.forward_hidden(seq_t, state=state, detach_state=True)
+                    lg = bl.float() + self.wiki_shared(hf.float())[0] + self.wiki_delta(hf.float())[0]
+                if full_align:
+                    if j == 0:
+                        first = prefix_last if prefix_last is not None else torch.zeros((1, 256), device=dev)
+                    else:
+                        first = prev_last
+                    can_rows[j] = torch.cat([first[:, None, :], lg[:, :T - 1, :]], dim=1).float().contiguous()
+                else:
+                    can_rows[j] = lg[:, :T - 1, :].float().contiguous()
+                prev_last = lg[:, -1, :].float()
+        else:
+            can_lens = [min(P_can_cfg, base_off + j * T) for j in range(B)]
+            can_rows = [None] * B
+            groups = {}
+            for j, P in enumerate(can_lens):
+                groups.setdefault(P, []).append(j)
+            for P, rows in groups.items():
+                seqs = np.stack([build_seq(j, P) for j in rows], 0)
+                seq_t = torch.from_numpy(seqs.astype(np.int64)).to(dev)
+                x_prev = seq_t[:, :-1]
+                if dev.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        bl, hf, _ = self.base.forward_hidden(x_prev, detach_state=True)
+                        lg = bl.float() + self.wiki_shared(hf.float())[0] + self.wiki_delta(hf.float())[0]
+                else:
                     bl, hf, _ = self.base.forward_hidden(x_prev, detach_state=True)
                     lg = bl.float() + self.wiki_shared(hf.float())[0] + self.wiki_delta(hf.float())[0]
-            else:
-                bl, hf, _ = self.base.forward_hidden(x_prev, detach_state=True)
-                lg = bl.float() + self.wiki_shared(hf.float())[0] + self.wiki_delta(hf.float())[0]
-            lg = lg[:, P:P + T - 1, :].float().contiguous()
-            for k, j in enumerate(rows):
-                can_rows[j] = lg[k:k + 1]
-        can_logits = torch.cat(can_rows, 0) if B > 0 else torch.zeros((0, T - 1, 256), device=dev)
+                aligned = align_prefixed(lg, P, rows, T)
+                for k, j in enumerate(rows):
+                    can_rows[j] = aligned[k]
+        can_logits = torch.cat(can_rows, 0) if B > 0 else torch.zeros((0, out_len, 256), device=dev)
 
         # NoTokenLM views (configured + extra inference-only NT views)
         nt_model = self._backbones["notokenlm"][1]
@@ -1230,37 +1313,62 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         extra_nt_views = [v for v in extra_views if str(v.get("kind")) == "notokenlm"]
         all_nt = nt_view_list + extra_nt_views
         P_nt_cfg = int(cfg.get("notokenlm", 0))
-        nt_lens = [min(P_nt_cfg, base_off + j * T) for j in range(B)]
         nt_rows = {str(v["id"]): [None] * B for v in all_nt}
-        groups = {}
-        for j, P in enumerate(nt_lens):
-            groups.setdefault(P, []).append(j)
-        seqs_by_P = {}
-        for P, rows in groups.items():
-            seqs = np.stack([build_seq(j, P) for j in rows], 0)
-            seqs_by_P[P] = torch.from_numpy(seqs.astype(np.int64)).to(dev)
         mcfg = nt_model.config
         orig_theta = getattr(mcfg, "theta", None)
         orig_pml = getattr(mcfg, "patch_max_len", None)
         orig_lw = getattr(mcfg, "loc_window", None)
         nt_mods = list(nt_model.enc) + list(nt_model.dec)
         orig_wins = [getattr(m, "window", None) for m in nt_mods]
+        full_nt = bool(cfg.get("notokenlm_full_stream", False))
+        if full_nt:
+            if flat.size < 2:
+                raise ValueError("full NoTokenLM stream too short")
+            x_full = torch.from_numpy(flat[:-1].astype(np.int64))[None].to(dev)
+        else:
+            nt_lens = [min(P_nt_cfg, base_off + j * T) for j in range(B)]
+            groups = {}
+            for j, P in enumerate(nt_lens):
+                groups.setdefault(P, []).append(j)
+            seqs_by_P = {}
+            for P, rows in groups.items():
+                seqs = np.stack([build_seq(j, P) for j in rows], 0)
+                seqs_by_P[P] = torch.from_numpy(seqs.astype(np.int64)).to(dev)
         try:
             for v in all_nt:
                 vid = str(v["id"])
                 vv = dict(v)
                 vv["kind"] = "notokenlm"
                 self._apply_external_view(nt_model, vv)
-                for P, rows in groups.items():
-                    x_prev = seqs_by_P[P][:, :-1]
+                if full_nt:
                     if dev.type == "cuda":
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                            out = nt_model(input_ids=x_prev).logits
+                            out = nt_model(input_ids=x_full).logits
                     else:
-                        out = nt_model(input_ids=x_prev).logits
-                    out = out[:, P:P + T - 1, :].float().contiguous()
-                    for k, j in enumerate(rows):
-                        nt_rows[vid][j] = out[k:k + 1]
+                        out = nt_model(input_ids=x_full).logits
+                    full_logits = out.float()
+                    for j in range(B):
+                        rj = base_off + j * T
+                        if full_align:
+                            if rj > 0:
+                                first = full_logits[:, rj - 1:rj, :]
+                            else:
+                                first = torch.zeros((1, 1, 256), device=dev, dtype=torch.float32)
+                            rest = full_logits[:, rj:rj + T - 1, :]
+                            nt_rows[vid][j] = torch.cat([first, rest], dim=1).contiguous()
+                        else:
+                            nt_rows[vid][j] = full_logits[:, rj:rj + T - 1, :].contiguous()
+                else:
+                    for P, rows in groups.items():
+                        x_prev = seqs_by_P[P][:, :-1]
+                        if dev.type == "cuda":
+                            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                out = nt_model(input_ids=x_prev).logits
+                        else:
+                            out = nt_model(input_ids=x_prev).logits
+                        aligned = align_prefixed(out.float(), P, rows, T)
+                        for k, j in enumerate(rows):
+                            nt_rows[vid][j] = aligned[k]
         finally:
             if orig_theta is not None:
                 mcfg.theta = orig_theta
@@ -1294,9 +1402,9 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             seq_t = torch.from_numpy(seqs.astype(np.int64)).to(dev)
             if dev.type == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    outs = self._bytelm_context_logits(by_model, windows, seq_t, P, min(L_bt_cfg, P))
+                    outs = self._bytelm_context_logits(by_model, windows, seq_t, P, min(L_bt_cfg, P), full_align=full_align)
             else:
-                outs = self._bytelm_context_logits(by_model, windows, seq_t, P, min(L_bt_cfg, P))
+                outs = self._bytelm_context_logits(by_model, windows, seq_t, P, min(L_bt_cfg, P), full_align=full_align)
             for w in windows:
                 arr = outs[int(w)].float().contiguous()
                 for k, j in enumerate(rows):
@@ -1686,8 +1794,9 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         return np.asarray(probs_to_bit_logits(probs, seg), dtype=np.float32).reshape(-1)
 
     @torch.no_grad()
-    def apply_cached_fusion_head_torch(self, router_bits, slots_full, retrieval_pack, y_full, stream_carry=False):
-        """Apply checkpointed cached-feature residual head to full router bits [B,T,8]."""
+    def apply_cached_fusion_head_torch(self, router_bits, slots_full, retrieval_pack, y_full,
+                                       stream_carry=False, full_alignment=False):
+        """Apply checkpointed cached-feature fusion head to router bits [B,T,8]."""
         if self.cached_fusion_head is None:
             return router_bits
         from binarylm.sscf_unified import CausalRetrievalFusionHead
@@ -1698,8 +1807,21 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         ctx_meta = torch.as_tensor(ctx_meta_np, device=dev, dtype=torch.int64)
         word_meta = torch.as_tensor(word_meta_np, device=dev, dtype=torch.int64)
         X = CausalRetrievalFusionHead.build_features(
-            router_bits.float(), slots_full.float().to(dev), ctx_bits, ctx_meta, word_bits, word_meta, y_full.float().to(dev))
+            router_bits.float(), slots_full.float().to(dev), ctx_bits, ctx_meta,
+            word_bits, word_meta, y_full.float().to(dev))
         B, T, _ = router_bits.shape
+        if getattr(self.cached_fusion_head, "is_sequence_head", False):
+            out_full = self.cached_fusion_head(
+                X, router_bits.float(), y_full.float().to(dev), stream_carry=stream_carry)
+            pred = router_bits.clone()
+            if full_alignment:
+                pred[:, :, :] = out_full.to(dtype=router_bits.dtype)
+            else:
+                pred[:, 1:, :] = out_full[:, 1:, :].to(dtype=router_bits.dtype)
+            if getattr(self, "online_adaptation", {}).get("enabled", False):
+                # Optional causal post-adaptation over raw features (zero-initialized residual).
+                pass
+            return pred
         pred = router_bits.clone()
         if getattr(self, "online_adaptation", {}).get("enabled", False):
             if stream_carry and B > 1:
@@ -1711,13 +1833,22 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             else:
                 out_full = self.cached_fusion_head.forward_online(
                     X, router_bits.float(), y_full.float().to(dev), self.online_adaptation)
-            pred[:, 1:, :] = out_full[:, 1:, :].to(dtype=router_bits.dtype)
+            if full_alignment:
+                pred[:, :, :] = out_full.to(dtype=router_bits.dtype)
+            else:
+                pred[:, 1:, :] = out_full[:, 1:, :].to(dtype=router_bits.dtype)
         else:
             fin = self.cached_fusion_head.fin
-            xflat = X[:, 1:, :, :].reshape(-1, fin)
-            rflat = router_bits[:, 1:, :].reshape(-1).float()
-            out = self.cached_fusion_head(xflat, rflat).reshape(B, T - 1, 8)
-            pred[:, 1:, :] = out.to(dtype=router_bits.dtype)
+            if full_alignment:
+                xflat = X.reshape(-1, fin)
+                rflat = router_bits.reshape(-1).float()
+                out = self.cached_fusion_head(xflat, rflat).reshape(B, T, 8)
+                pred[:, :, :] = out.to(dtype=router_bits.dtype)
+            else:
+                xflat = X[:, 1:, :, :].reshape(-1, fin)
+                rflat = router_bits[:, 1:, :].reshape(-1).float()
+                out = self.cached_fusion_head(xflat, rflat).reshape(B, T - 1, 8)
+                pred[:, 1:, :] = out.to(dtype=router_bits.dtype)
         return pred
 
     def corpus_memory_bits_for_segments(self, segments):

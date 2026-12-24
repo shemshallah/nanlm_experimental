@@ -472,7 +472,6 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         seg = calib_seg
         B, T = seg.shape
         L = T - 1
-        tgt = seg[:, 1:]
         y_full = bytes_to_bits(seg)
 
         dyn_cfg = getattr(system, "dynamic_eval", None)
@@ -482,6 +481,8 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         extra_views = getattr(system, "extra_router_views", None) or []
         stream_cfg = getattr(system, "backbone_stream_context", None) or {}
         stream_enabled = bool(stream_cfg.get("enabled", False))
+        stream_align = bool(stream_enabled and stream_cfg.get("full_byte_alignment", False))
+        tgt = seg if stream_align else seg[:, 1:]
         dyn_out = None
         if dyn_cfg and dyn_cfg.get("enabled") and dyn_cfg.get("modules"):
             dyn_out = _collect_dynamic_backbone_logits(system, seg, nt_views, bytm_views, static_window, dyn_cfg)
@@ -523,7 +524,7 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
                 if extra_stream_lgs is not None:
                     lg = extra_stream_lgs.get(vid)
                     if lg is None:
-                        lg = torch.zeros((B, T - 1, 256), dtype=torch.float32, device=seg.device)
+                        lg = torch.zeros((B, tgt.shape[1], 256), dtype=torch.float32, device=seg.device)
                     else:
                         lg = lg.to(seg.device)
                 else:
@@ -531,7 +532,7 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
                     for j in range(B):
                         arr = eo_rows[j].get(vid)
                         if arr is None or len(arr) == 0:
-                            rows_j.append(torch.zeros((T - 1, 256), dtype=torch.float32))
+                            rows_j.append(torch.zeros((tgt.shape[1], 256), dtype=torch.float32))
                         else:
                             rows_j.append(torch.from_numpy(np.asarray(arr, dtype=np.float32)))
                     lg = torch.stack(rows_j, 0).to(seg.device)
@@ -545,30 +546,41 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         retr_names = [str(n) for n in cm_experts if str(n).startswith("corpus_memory")]
         if system.corpus_memory is not None and (retr_names or system.cached_fusion_head is not None):
             calib_np = calib_seg.detach().cpu().numpy()
-            retrieval_pack = system.corpus_memory.scan(calib_np)
+            stream_retr = bool(stream_cfg.get("full_stream_retrieval", False)) and stream_enabled and B > 1
+            if stream_retr:
+                retrieval_pack = system.corpus_memory.scan_stream(calib_np)
+            else:
+                retrieval_pack = system.corpus_memory.scan(calib_np)
+            retr_slice = slice(None) if stream_align else slice(1, None)
             if retr_names:
+                def _expert_bits_stream(nm):
+                    if nm == "corpus_memory":
+                        idx_a = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
+                        return retrieval_pack[0][idx_a]
+                    if stream_retr and nm == "corpus_memory_long":
+                        bits, _ = system.corpus_memory.scan_long_stream(calib_np)
+                        return bits
+                    if stream_retr and nm == "corpus_memory_word_bigram":
+                        bits, _ = system.corpus_memory.scan_word_bigram_stream(calib_np)
+                        return bits[0]
+                    return system.corpus_memory.router_expert_bits(calib_np, nm)
                 if len(retr_names) == 1 and retr_names[0] == "corpus_memory":
-                    idx_a = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
-                    rb_np = retrieval_pack[0][idx_a]
-                    retrieval_arg = torch.from_numpy(np.asarray(rb_np[:, 1:, :], dtype=np.float32)).to(seg.device)
+                    rb_np = _expert_bits_stream("corpus_memory")
+                    retrieval_arg = torch.from_numpy(np.asarray(rb_np[:, retr_slice, :], dtype=np.float32)).to(seg.device)
                 else:
                     rd = {}
                     for nm in retr_names:
-                        if nm == "corpus_memory":
-                            idx_a = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
-                            rb_np = retrieval_pack[0][idx_a]
-                        else:
-                            rb_np = system.corpus_memory.router_expert_bits(calib_np, nm)
-                        rd[nm] = torch.from_numpy(np.asarray(rb_np[:, 1:, :], dtype=np.float32)).to(seg.device)
+                        rb_np = _expert_bits_stream(nm)
+                        rd[nm] = torch.from_numpy(np.asarray(rb_np[:, retr_slice, :], dtype=np.float32)).to(seg.device)
                     retrieval_arg = rd
         elif retr_names:
             raise RuntimeError("router uses corpus_memory but checkpoint has no enabled corpus_memory config")
 
         z = head.router_expert_stack(static_bits, fusion_bits, fusion_default,
                                      static_fusion_bits, router_ext_bits, canb,
-                                     retrieval_bits=retrieval_arg)  # [B,E,T-1,8]
+                                     retrieval_bits=retrieval_arg)  # [B,E,T-1 or T,8]
         E = z.shape[1]
-        z_bits_full = F.pad(z, (0, 0, 1, 0))  # [B,E,T,8]
+        z_bits_full = z if stream_align else F.pad(z, (0, 0, 1, 0))  # [B,E,T,8]
         if bool(getattr(system, "stream_state_carry", False)) and B > 1:
             z_stream = z_bits_full.permute(1, 0, 2, 3).reshape(1, E, B * T, 8)
             y_stream = y_full.reshape(1, B * T, 8)
@@ -580,7 +592,7 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
             router_bits = r_flat.reshape(B, T, 8)
 
         slots = head.expert_slots_for_extension(static_bits, canb, ext_bits, fusion_bits)
-        slots_full = F.pad(slots, (0, 0, 1, 0))  # [B,E_slot,T,8]
+        slots_full = slots if stream_align else F.pad(slots, (0, 0, 1, 0))  # [B,E_slot,T,8]
 
         def bpb_bits(pred: torch.Tensor, y: torch.Tensor) -> Tuple[float, List[float]]:
             per = []
@@ -594,7 +606,8 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
             base_router_bpb, base_router_seg = bpb_bits(router_bits, y_full)
             router_bits = system.apply_cached_fusion_head_torch(
                 router_bits, slots_full, retrieval_pack, y_full,
-                stream_carry=bool(getattr(system, "stream_state_carry", False)))
+                stream_carry=bool(getattr(system, "stream_state_carry", False)),
+                full_alignment=stream_align)
         if bool(getattr(system, "stream_state_carry", False)) and hasattr(ext_eval, "run_full_stream"):
             ext_pred = ext_eval.run_full_stream(router_bits.contiguous(), slots_full.contiguous(), y_full.contiguous())
         else:
