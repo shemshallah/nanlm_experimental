@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -30,10 +31,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from binarylm.bitfirst_unified import (
     BitFirstUnifiedLM,
     bytes_to_bits_torch,
     evaluate_train_calib_bpb,
+    load_unified_checkpoint,
     new_bitfirst_model_from_noise,
     param_count,
     save_unified_checkpoint,
@@ -124,6 +128,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wiki-train", default="/home/ubuntu/data/v3data/wiki.train.raw")
     ap.add_argument("--out", default="/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt")
+    ap.add_argument("--resume", default="", help="optional existing single checkpoint to continue corpus-bit training")
     ap.add_argument("--cal-lo", type=int, default=17_500_000)
     ap.add_argument("--cal-hi", type=int, default=17_508_192)
     ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
@@ -165,10 +170,16 @@ def main():
     use_bf16 = not bool(a.no_bf16)
 
     cfg = build_model_cfg(a)
-    model = new_bitfirst_model_from_noise(cfg).to(device)
+    existing_meta = {}
+    if a.resume:
+        model, existing_meta = load_unified_checkpoint(a.resume, device=device)
+        model = model.to(device)
+    else:
+        model = new_bitfirst_model_from_noise(cfg).to(device)
     n_params = param_count(model)
     print("MODEL", json.dumps({"config": model.config, "params": n_params,
-                               "checkpoint_format": "sscf-bitfirst-unified-v1"}),
+                               "checkpoint_format": "sscf-bitfirst-unified-v1",
+                               "resume": str(a.resume or "")}),
           flush=True)
 
     decay, no_decay = [], []
@@ -200,15 +211,17 @@ def main():
     out_path = Path(a.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    global_step = 0
-    stage1_hist = {"steps": 0, "bit_acc": None, "exact_acc": None,
-                   "threshold_bit_acc": a.stage1_bit_acc,
-                   "threshold_exact_acc": a.stage1_exact_acc,
-                   "source": "random noise bytes under x_{t+1}=bit_reverse(x_t)"}
-    best_bpb = float("inf")
-    best_segments = None
-    best_step = -1
-    best_stage2_step = -1
+    global_step = int(existing_meta.get("step", 0)) if a.resume else 0
+    stage1_hist = dict(existing_meta.get("stage1") or {
+        "steps": 0, "bit_acc": None, "exact_acc": None,
+        "threshold_bit_acc": a.stage1_bit_acc,
+        "threshold_exact_acc": a.stage1_exact_acc,
+        "source": "random noise bytes under x_{t+1}=bit_reverse(x_t)",
+    })
+    best_bpb = float(existing_meta.get("train_calib_bpb", float("inf"))) if a.resume else float("inf")
+    best_segments = existing_meta.get("train_calib_segments") if a.resume else None
+    best_step = int(existing_meta.get("best_step", existing_meta.get("step", -1))) if a.resume else -1
+    best_stage2_step = int(existing_meta.get("stage2_step", -1)) if a.resume else -1
     meta_common = {
         "single_weight_set": True,
         "symbiotic_joint_weights": True,
@@ -218,8 +231,7 @@ def main():
         "corpus_ingestion": "raw bytes -> MSB-first 8-bit stream via bytes_to_bits_torch",
         "loss": "single conditional-bit BPB (BCE with logits) jointly over all layers",
         "train_calib_eval": "contiguous 4x2048 train-calib bytes; byte0 uniform 8-bit prior; bit-first causal",
-        "seed": int(a.seed),
-        "seed_stage2": int(a.seed + 1),
+        "seed": int(existing_meta.get("seed", a.seed)),
         "params": int(n_params),
         "model_config": dict(model.config),
         "train_corpus": str(a.wiki_train),
@@ -230,57 +242,62 @@ def main():
     # ------------------------------------------------------------------
     # Stage 1: from-noise mirroring warmup (all layers jointly trained)
     # ------------------------------------------------------------------
-    ema_bit = 0.0
-    ema_exact = 0.0
-    stage1_done = False
-    for s1_step in range(int(a.stage1_max_steps)):
-        warm = min(20, max(1, int(a.stage1_max_steps)))
-        lr = base_lr * float(min(1.0, (s1_step + 1) / warm))
-        for g in opt.param_groups:
-            g["lr"] = lr
-        inp, tgt = make_noise_mirror_batch(a.batch, a.seq, noise_rng, device)
-        opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                enabled=use_bf16):
-            logits = train_model.forward_bits(inp, tgt)
-        loss = F.binary_cross_entropy_with_logits(logits.float(), tgt)
-        loss.backward()
-        gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(a.grad_clip))
-        opt.step()
-        global_step += 1
-        with torch.no_grad():
-            pred = (logits.detach() > 0).float()
-            bit_acc = float((pred == tgt).float().mean().item())
-            exact_acc = float((pred == tgt).all(dim=-1).float().mean().item())
-            if s1_step == 0:
-                ema_bit, ema_exact = bit_acc, exact_acc
-            else:
-                ema_bit = 0.8 * ema_bit + 0.2 * bit_acc
-                ema_exact = 0.8 * ema_exact + 0.2 * exact_acc
-        if s1_step % int(a.log_every) == 0 or bit_acc >= a.stage1_bit_acc:
-            print("S1", json.dumps({
-                "step": s1_step + 1, "loss_bpb": round(float(loss.item()) / LN2 * 8.0, 5),
-                "bit_acc": round(bit_acc, 5), "exact_acc": round(exact_acc, 5),
-                "ema_bit": round(ema_bit, 5), "ema_exact": round(ema_exact, 5),
-                "lr": lr, "grad_norm": round(float(gn), 4),
-            }), flush=True)
-        if ((s1_step + 1) % int(a.stage1_check_every) == 0
-                and bit_acc >= a.stage1_bit_acc
-                and exact_acc >= a.stage1_exact_acc):
-            stage1_done = True
-            stage1_hist.update({"steps": s1_step + 1,
+    if not a.resume:
+        ema_bit = 0.0
+        ema_exact = 0.0
+        stage1_done = False
+        bit_acc = exact_acc = 0.0
+        for s1_step in range(int(a.stage1_max_steps)):
+            warm = min(20, max(1, int(a.stage1_max_steps)))
+            lr = base_lr * float(min(1.0, (s1_step + 1) / warm))
+            for g in opt.param_groups:
+                g["lr"] = lr
+            inp, tgt = make_noise_mirror_batch(a.batch, a.seq, noise_rng, device)
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                    enabled=use_bf16):
+                logits = train_model.forward_bits(inp, tgt)
+            loss = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(a.grad_clip))
+            opt.step()
+            global_step += 1
+            with torch.no_grad():
+                pred = (logits.detach() > 0).float()
+                bit_acc = float((pred == tgt).float().mean().item())
+                exact_acc = float((pred == tgt).all(dim=-1).float().mean().item())
+                if s1_step == 0:
+                    ema_bit, ema_exact = bit_acc, exact_acc
+                else:
+                    ema_bit = 0.8 * ema_bit + 0.2 * bit_acc
+                    ema_exact = 0.8 * ema_exact + 0.2 * exact_acc
+            if s1_step % int(a.log_every) == 0 or bit_acc >= a.stage1_bit_acc:
+                print("S1", json.dumps({
+                    "step": s1_step + 1, "loss_bpb": round(float(loss.item()) / LN2 * 8.0, 5),
+                    "bit_acc": round(bit_acc, 5), "exact_acc": round(exact_acc, 5),
+                    "ema_bit": round(ema_bit, 5), "ema_exact": round(ema_exact, 5),
+                    "lr": lr, "grad_norm": round(float(gn), 4),
+                }), flush=True)
+            if ((s1_step + 1) % int(a.stage1_check_every) == 0
+                    and bit_acc >= a.stage1_bit_acc
+                    and exact_acc >= a.stage1_exact_acc):
+                stage1_done = True
+                stage1_hist.update({"steps": s1_step + 1,
+                                    "bit_acc": bit_acc, "exact_acc": exact_acc,
+                                    "ema_bit": ema_bit, "ema_exact": ema_exact})
+                break
+        if not stage1_done:
+            stage1_hist.update({"steps": int(a.stage1_max_steps),
                                 "bit_acc": bit_acc, "exact_acc": exact_acc,
-                                "ema_bit": ema_bit, "ema_exact": ema_exact})
-            break
-    if not stage1_done:
-        stage1_hist.update({"steps": int(a.stage1_max_steps),
-                            "bit_acc": bit_acc, "exact_acc": exact_acc,
-                            "ema_bit": ema_bit, "ema_exact": ema_exact,
-                            "hit_threshold": False})
-        print("S1_MAX_NO_THRESHOLD", json.dumps(stage1_hist), flush=True)
+                                "ema_bit": ema_bit, "ema_exact": ema_exact,
+                                "hit_threshold": False})
+            print("S1_MAX_NO_THRESHOLD", json.dumps(stage1_hist), flush=True)
+        else:
+            stage1_hist.update({"hit_threshold": True})
+            print("STAGE1_MIRRORING_ACHIEVED", json.dumps(stage1_hist), flush=True)
     else:
-        stage1_hist.update({"hit_threshold": True})
-        print("STAGE1_MIRRORING_ACHIEVED", json.dumps(stage1_hist), flush=True)
+        print("RESUME_CORPUS_BITS", json.dumps({"path": a.resume, "step": global_step,
+                                                "best_train_calib_bpb": best_bpb}), flush=True)
     print("STAGE2_CORPUS_BITS_START", flush=True)
 
     # ------------------------------------------------------------------
