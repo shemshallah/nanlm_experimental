@@ -37,11 +37,11 @@ Rbase=bayes_router_torch(zb_stack,Y.reshape(B,-1),torch.tensor(r['alpha'],device
 def bp(zb): return float(F.binary_cross_entropy_with_logits(zb,Y).item()/LN2*8)
 print('Rbase full',bp(Rbase),'Rnew full',bp(Rnew),'tail',float(F.binary_cross_entropy_with_logits(Rnew[:,1:],Y[:,1:]).item()/LN2*8),flush=True)
 # features per [B,T,8] tail use t>=1
-R=Rnew[:,1:].float(); C=ctx_full[:,1:].float(); W=word_full[:,1:].float()
-od=order.unsqueeze(-1).expand(-1,-1,8); ct=torch.log1p(count).unsqueeze(-1).expand(-1,-1,8)
-wl=wlen.unsqueeze(-1).expand(-1,-1,8)
-hw=(wlen>=4).float().unsqueeze(-1)
-feats=[torch.ones_like(R), R, C, C*(od>=8).float(), C*(od>=12).float(), C*(od>=16).float(), C*(count==1).float().unsqueeze(-1), C*((count>=2)&(count<10)).float().unsqueeze(-1), C*(count>=10).float().unsqueeze(-1),
+R=Rnew[:,1:].float(); C=ctx_full[:,1:].float().to(dev); W=word_full[:,1:].float().to(dev)
+od=order.unsqueeze(-1).expand(-1,-1,8).to(dev); ct=torch.log1p(count).unsqueeze(-1).expand(-1,-1,8).to(dev)
+wl=wlen.unsqueeze(-1).expand(-1,-1,8).to(dev)
+hw=(wlen>=4).float().unsqueeze(-1).to(dev)
+feats=[torch.ones_like(R), R, C, C*(od>=8).float(), C*(od>=12).float(), C*(od>=16).float(), C*(count==1).float().unsqueeze(-1).to(dev), C*((count>=2)&(count<10)).float().unsqueeze(-1).to(dev), C*(count>=10).float().unsqueeze(-1).to(dev),
        torch.log1p(torch.abs(C)), W*hw, W*(wl>=6).float()]
 X=torch.stack(feats,-1).to(dev); Yt=Y[:,1:].float().to(dev)
 print('X',X.shape,flush=True)
