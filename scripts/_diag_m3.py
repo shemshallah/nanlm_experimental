@@ -18,7 +18,7 @@ with torch.no_grad(), torch.amp.autocast('cuda',dtype=torch.bfloat16):
  can=canonical_logits(sys,seg,use_autocast=False)
  lgs={str(v['id']):nt_logits(nt,v,seg,use_autocast=False) for v in nt_views}
  dual=bytm_dual_view_logits(by,seg,[56,64])
-can_np=can[0].float().cpu().numpy() # old scorer expects single segment? score_segment calls compute_bits_and_pred segment_bytes 1D; need per row
+can_np=can.float().cpu().numpy()
 ext_all={}
 for v in nt_views:
  vid=str(v['id']); ext_all[vid]=lgs[vid].float().cpu().numpy()
