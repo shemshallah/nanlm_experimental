@@ -44,6 +44,7 @@ def main():
     ap.add_argument("--retrieval-v2-config", default="", help="JSON config for v2 retrieval params")
     ap.add_argument("--head-state", default="", help="optional cached fusion head state dict override")
     ap.add_argument("--head-config", default="", help="JSON config for cached fusion head (fin/hid)")
+    ap.add_argument("--add-router-experts", default="", help="comma-separated extra router expert names")
     a = ap.parse_args()
     if a.backbone_ctx_config:
         os.environ["SSCF_BACKBONE_CTX_CONFIG"] = a.backbone_ctx_config
@@ -115,18 +116,32 @@ def main():
         print("RETRIEVAL_V2_ENABLED", cm.v2_orders, cm.v2_ctx_alphas, cm.v2_word_models, flush=True)
     if a.head_state:
         import json
-        from binarylm.sscf_unified import CausalRetrievalFusionHead
+        from binarylm.sscf_unified import CausalRetrievalFusionHead, CausalRetrievalFusionHeadV2
         hcfg = json.loads(a.head_config) if a.head_config else {}
         st = torch.load(a.head_state, map_location="cpu", weights_only=False)
+        meta_in = st if isinstance(st, dict) else {}
         sd = st.get("state_dict", st)
-        fin = int(hcfg.get("fin", st.get("fin", 39) if isinstance(st, dict) else 39))
-        hid = int(hcfg.get("hid", st.get("hid", 128) if isinstance(st, dict) else 128))
+        ver = int(hcfg.get("version", meta_in.get("version", 1)))
+        fin = int(hcfg.get("fin", meta_in.get("fin", 109 if ver >= 2 else 39)))
+        hid = int(hcfg.get("hid", meta_in.get("hid", 256 if ver >= 2 else 128)))
+        drop = float(hcfg.get("dropout", meta_in.get("dropout", 0.1)))
         sd = {str(k).replace("_orig_mod.", ""): (v.float() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in sd.items()}
-        cfh = CausalRetrievalFusionHead(fin=fin, hid=hid)
+        cfh = CausalRetrievalFusionHeadV2(fin=fin, hid=hid, dropout=drop) if ver >= 2 else CausalRetrievalFusionHead(fin=fin, hid=hid)
         cfh.load_state_dict(sd, strict=True)
         system.cached_fusion_head = cfh.to(system.device).eval()
-        system.external_config["cached_fusion_head"] = {"enabled": True, "fin": fin, "hid": hid}
-        print("LOADED_HEAD_STATE", a.head_state, fin, hid, flush=True)
+        system.external_config["cached_fusion_head"] = {"enabled": True, "version": ver, "fin": fin, "hid": hid, "dropout": drop}
+        print("LOADED_HEAD_STATE", a.head_state, ver, fin, hid, flush=True)
+    if a.add_router_experts:
+        rcfg = system.external_config.setdefault("router", {})
+        ex = list(rcfg.get("experts") or [])
+        pr = list(rcfg.get("priors") or [0.0] * len(ex))
+        if len(pr) != len(ex):
+            pr = [0.0] * len(ex)
+        for nm in [x.strip() for x in a.add_router_experts.split(",") if x.strip()]:
+            if nm not in ex:
+                ex.append(nm); pr.append(0.0)
+        rcfg["experts"] = ex; rcfg["priors"] = pr
+        print("ADDED_ROUTER_EXPERTS", ex, pr, flush=True)
     head = JointBitHead(system.external_config, system.portable_static_config).cuda().eval()
     cfg = system.external_config
     nt_views = [dict(v) for v in external_view_specs(cfg) if v.get("kind") == "notokenlm"]

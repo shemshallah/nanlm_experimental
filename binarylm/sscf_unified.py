@@ -1619,6 +1619,98 @@ class CausalRetrievalFusionHead(torch.nn.Module):
         return torch.cat(feats, -1).contiguous()
 
 
+class CausalRetrievalFusionHeadV2(CausalRetrievalFusionHead):
+    """Richer cached-feature fusion head (individual experts + causal byte context)."""
+    def __init__(self, fin=99, hid=256, dropout=0.1):
+        torch.nn.Module.__init__(self)
+        self.fin = int(fin); self.hid = int(hid)
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(self.fin, self.hid), torch.nn.GELU(), torch.nn.Dropout(float(dropout)),
+            torch.nn.Linear(self.hid, self.hid), torch.nn.GELU(), torch.nn.Dropout(float(dropout)),
+            torch.nn.Linear(self.hid, 1))
+        torch.nn.init.zeros_(self.net[-1].weight)
+        torch.nn.init.zeros_(self.net[-1].bias)
+
+    @staticmethod
+    def build_features(router, experts, ctx_bits, ctx_meta, word_bits, word_meta, y):
+        router = router.float()
+        ctx_bits = [c.float() for c in ctx_bits]
+        word_bits = [w.float() for w in word_bits]
+        experts = experts.float()
+        yf = y.float()
+        N, T, _ = router.shape
+        dev = router.device
+        # base features (same semantics as v1)
+        base = CausalRetrievalFusionHead.build_features(
+            router, experts, ctx_bits, ctx_meta, word_bits, word_meta, y)
+        order = ((ctx_meta >> 24) & 0xFF).float() / 16.0
+        count = (ctx_meta & 0xFFFFFF).float()
+        wlen = ((word_meta >> 24) & 0xFF).float() / 16.0
+        wcount = (word_meta & 0xFFFFFF).float()
+        order_b = order[:, :, None].expand(-1, -1, 8)
+        count_b = count[:, :, None].expand(-1, -1, 8)
+        wlen_b = wlen[:, :, None].expand(-1, -1, 8)
+        wcount_b = wcount[:, :, None].expand(-1, -1, 8)
+        # individual expert bits [N,T,8,E]
+        e = experts.permute(0, 2, 3, 1).contiguous()   # [N,T,8,E]
+        # retrieval summary stats across channels
+        def chan_stats(arrs):
+            if not arrs:
+                z = torch.zeros((N, T, 8, 4), device=dev)
+                return z
+            s = torch.stack(arrs, 0)
+            return torch.stack([s.mean(0), s.std(0, unbiased=False), s.amax(0), s.amin(0)], -1)
+        ctx_stats = chan_stats(ctx_bits)
+        word_stats = chan_stats(word_bits)
+        # causal previous-byte bits/classes
+        yb = (yf > 0.5)
+        shifts = torch.arange(7, -1, -1, device=dev, dtype=torch.long)
+        byte_val = (yb.long() << shifts).sum(-1)  # [N,T]
+        def shift_prev(x, k):
+            if k <= 0:
+                return x
+            z = torch.zeros_like(x[:, :k])
+            return torch.cat([z, x[:, :-k]], dim=1)
+        prev1_bits = shift_prev(yb.float(), 1)
+        prev2_bits = shift_prev(yb.float(), 2)
+        prev1_byte = shift_prev(byte_val, 1)
+        prev2_byte = shift_prev(byte_val, 2)
+        def byte_class(bv):
+            is_space = (bv == 32)
+            is_nl = (bv == 10) | (bv == 13) | (bv == 9)
+            is_digit = (bv >= 48) & (bv <= 57)
+            is_upper = (bv >= 65) & (bv <= 90)
+            is_lower = (bv >= 97) & (bv <= 122)
+            is_punct = (~(is_space | is_nl | is_digit | is_upper | is_lower)) & ((bv < 128) & (bv != 0))
+            is_utf8 = (bv >= 128)
+            is_other = ~(is_space | is_nl | is_digit | is_upper | is_lower | is_punct | is_utf8)
+            return torch.stack([is_space, is_nl, is_digit, is_upper, is_lower, is_punct, is_utf8, is_other], -1).float()
+        prev1_cls = byte_class(prev1_byte)[:, :, None, :].expand(-1, -1, 8, -1)
+        prev2_cls = byte_class(prev2_byte)[:, :, None, :].expand(-1, -1, 8, -1)
+        prev1_bits_b = prev1_bits[:, :, None, :].expand(-1, -1, 8, -1)
+        prev2_bits_b = prev2_bits[:, :, None, :].expand(-1, -1, 8, -1)
+        flags = torch.stack([
+            (prev1_byte == 32).float(), (prev2_byte == 32).float(),
+            ((prev1_byte == 10) | (prev1_byte == 13)).float(),
+            (prev1_byte == 0).float(),
+        ], -1)[:, :, None, :].expand(-1, -1, 8, -1)
+        c0 = ctx_bits[0] if ctx_bits else router
+        c0_order = (c0 * (order_b >= 8).float()).unsqueeze(-1)
+        c0_order12 = (c0 * (order_b >= 12).float()).unsqueeze(-1)
+        c0_lowcnt = (c0 * (count_b < 10).float()).unsqueeze(-1)
+        c0_hicnt = (c0 * (count_b >= 100).float()).unsqueeze(-1)
+        w_gates = []
+        for wi in range(min(3, len(word_bits))):
+            w = word_bits[wi]
+            w_gates.append((w * (wlen_b >= 4).float()).unsqueeze(-1))
+            w_gates.append((w * (wlen_b >= 6).float()).unsqueeze(-1))
+            if wi == 2:
+                w_gates.append((w * (wcount_b < 100).float()).unsqueeze(-1))
+        extra = [e, ctx_stats, word_stats, prev1_bits_b, prev2_bits_b, prev1_cls, prev2_cls, flags,
+                 c0_order, c0_order12, c0_lowcnt, c0_hicnt] + w_gates
+        return torch.cat([base] + extra, -1).contiguous()
+
+
 DEFAULT_CONTEXT_ROUTER_CONFIG = {
     "enabled": False,
     "alpha_bucket": 1.0,

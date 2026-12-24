@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from binarylm.sscf_unified import CausalRetrievalFusionHead
+from binarylm.sscf_unified import CausalRetrievalFusionHead, CausalRetrievalFusionHeadV2
 
 LN2 = math.log(2.0)
 
@@ -24,6 +24,9 @@ def main():
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--seed", type=int, default=77)
+    ap.add_argument("--head-version", type=int, default=1)
+    ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--val-frac", type=float, default=0.0)
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
@@ -46,8 +49,9 @@ def main():
 
     def feats(idxs):
         Xs = []
+        cls = CausalRetrievalFusionHeadV2 if a.head_version >= 2 else CausalRetrievalFusionHead
         for i in idxs:
-            X = CausalRetrievalFusionHead.build_features(
+            X = cls.build_features(
                 router[i:i + 1], slots[i:i + 1],
                 [c[i:i + 1] for c in ctx_bits], ctx_meta[i:i + 1],
                 [w[i:i + 1] for w in word_bits], word_meta[i:i + 1],
@@ -69,7 +73,7 @@ def main():
     Xva_f = Xva.reshape(-1, fin).cuda(); Rva_f = Rva.reshape(-1).cuda(); Yva_f = Yva.reshape(-1).cuda()
     base_tr = bpb(Rtr_f, Ytr_f); base_va = bpb(Rva_f, Yva_f)
     print("BASE train", round(base_tr, 6), "val", round(base_va, 6), flush=True)
-    model = CausalRetrievalFusionHead(fin=fin, hid=a.hid).cuda()
+    model = (CausalRetrievalFusionHeadV2(fin=fin, hid=a.hid, dropout=a.dropout) if a.head_version >= 2 else CausalRetrievalFusionHead(fin=fin, hid=a.hid)).cuda()
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
     best = (base_va, 0, None)
     for s in range(a.steps):
@@ -87,14 +91,14 @@ def main():
             if vv < best[0]:
                 best = (vv, s + 1, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
                 torch.save({"state_dict": best[2], "fin": fin, "hid": a.hid, "step": s + 1,
-                            "val_bpb": vv, "base_val_bpb": base_va}, out_dir / "head_best.pt")
+                            "val_bpb": vv, "base_val_bpb": base_va, "version": a.head_version, "dropout": a.dropout}, out_dir / "head_best.pt")
     if best[2] is not None:
         torch.save({"state_dict": best[2], "fin": fin, "hid": a.hid, "step": best[1],
-                    "val_bpb": best[0], "base_val_bpb": base_va}, out_dir / "head_best.pt")
+                    "val_bpb": best[0], "base_val_bpb": base_va, "version": a.head_version, "dropout": a.dropout}, out_dir / "head_best.pt")
     with torch.no_grad():
         last_va = bpb(model(Xva_f, Rva_f), Yva_f)
     torch.save({"state_dict": model.state_dict(), "fin": fin, "hid": a.hid, "step": a.steps,
-                "val_bpb": last_va, "base_val_bpb": base_va}, out_dir / "head_last.pt")
+                "val_bpb": last_va, "base_val_bpb": base_va, "version": a.head_version, "dropout": a.dropout}, out_dir / "head_last.pt")
     print("BEST", best[0], "step", best[1], "last_val", round(last_va, 6), flush=True)
 
 

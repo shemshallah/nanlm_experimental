@@ -848,8 +848,14 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         cf_sd = (raw.get("weights") or {}).get("cached_fusion_head")
         cf_cfg = self.external_config.get("cached_fusion_head") or {}
         if cf_sd is not None and cf_cfg.get("enabled", True):
-            from binarylm.sscf_unified import CausalRetrievalFusionHead
-            cfh = CausalRetrievalFusionHead(int(cf_cfg.get("fin", 39)), int(cf_cfg.get("hid", 128)))
+            from binarylm.sscf_unified import CausalRetrievalFusionHead, CausalRetrievalFusionHeadV2
+            cf_ver = int(cf_cfg.get("version", 1))
+            if cf_ver >= 2:
+                cfh = CausalRetrievalFusionHeadV2(
+                    int(cf_cfg.get("fin", 109)), int(cf_cfg.get("hid", 256)),
+                    dropout=float(cf_cfg.get("dropout", 0.1)))
+            else:
+                cfh = CausalRetrievalFusionHead(int(cf_cfg.get("fin", 39)), int(cf_cfg.get("hid", 128)))
             cfh.load_state_dict(_normalize_state_dict_keys(cf_sd), strict=True)
             cfh.to(self.device).eval()
             for p in cfh.parameters():
@@ -1696,14 +1702,13 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         """Apply checkpointed cached-feature residual head to full router bits [B,T,8]."""
         if self.cached_fusion_head is None:
             return router_bits
-        from binarylm.sscf_unified import CausalRetrievalFusionHead
         dev = router_bits.device
         ctx_bits_np, ctx_meta_np, word_bits_np, word_meta_np = retrieval_pack
         ctx_bits = [torch.as_tensor(ctx_bits_np[i], device=dev, dtype=torch.float32) for i in range(ctx_bits_np.shape[0])]
         word_bits = [torch.as_tensor(word_bits_np[i], device=dev, dtype=torch.float32) for i in range(word_bits_np.shape[0])]
         ctx_meta = torch.as_tensor(ctx_meta_np, device=dev, dtype=torch.int64)
         word_meta = torch.as_tensor(word_meta_np, device=dev, dtype=torch.int64)
-        X = CausalRetrievalFusionHead.build_features(
+        X = type(self.cached_fusion_head).build_features(
             router_bits.float(), slots_full.float().to(dev), ctx_bits, ctx_meta, word_bits, word_meta, y_full.float().to(dev))
         B, T, _ = router_bits.shape
         pred = router_bits.clone()
