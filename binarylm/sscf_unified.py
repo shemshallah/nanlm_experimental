@@ -384,7 +384,6 @@ _CORPUS_MEMORY_CXX = r'''
 #include <cstdint>
 #include <cstdio>
 #include <cstddef>
-#include <omp.h>
 using namespace std;
 extern "C" int sscf_corpus_context_scan(
     const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
@@ -405,77 +404,56 @@ extern "C" int sscf_corpus_context_scan(
     vector<uint64_t> pow257(256); pow257[0] = 1;
     for (int i = 1; i < 256; i++) pow257[i] = pow257[i-1] * 257ULL;
     long long limit = clen - holdout;
-    struct OrderData {
-        int L = 0, nk = 0;
-        vector<int> qid;
-        vector<uint32_t> counts;
-        vector<int> tot, dist;
-    };
-    vector<OrderData> OD(n_orders);
-    #pragma omp parallel for schedule(dynamic)
     for (int oi = 0; oi < n_orders; oi++) {
         int L = orders[oi];
-        OrderData od; od.L = L;
-        if (L <= 0 || L >= T) { OD[oi] = std::move(od); continue; }
-        od.qid.assign((size_t)NB, -1);
+        if (L <= 0 || L >= T) continue;
         unordered_map<uint64_t, int> mp; mp.reserve((size_t)N * (T - L) + 10);
+        vector<int> qid((size_t)NB, -1);
         for (int b = 0; b < N; b++) {
             uint64_t h = 0; const uint8_t* s = &calib[(size_t)b * T];
             for (int i = 0; i < L; i++) h = h * 257ULL + s[i];
             for (int i = L; i < T; i++) {
                 auto it = mp.find(h); int id;
                 if (it == mp.end()) { id = (int)mp.size(); mp.emplace(h, id); } else id = it->second;
-                od.qid[(size_t)b * T + i] = id;
+                qid[(size_t)b * T + i] = id;
                 if (i + 1 < T) h = (h - (uint64_t)s[i-L] * pow257[L-1]) * 257ULL + s[i];
             }
         }
-        int nk = (int)mp.size(); od.nk = nk;
-        if (nk > 0) {
-            const uint32_t BM = (1u << 23);
-            vector<uint64_t> bloom((BM + 63) / 64, 0);
-            auto bh = [&](uint64_t x) { return (uint32_t)((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL & (BM - 1)); };
-            for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
-            od.counts.assign((size_t)nk * 256, 0);
-            if (limit > L) {
-                uint64_t h = 0; for (int i = 0; i < L; i++) h = h * 257ULL + corpus[i];
-                for (long long pos = L; pos < limit; pos++) {
-                    bool bad = (pos >= ex_lo && (pos - L) < ex_hi);
-                    if (!bad) {
-                        uint32_t x = bh(h);
-                        if (bloom[x >> 6] & (1ULL << (x & 63))) {
-                            auto it = mp.find(h);
-                            if (it != mp.end()) od.counts[(size_t)it->second * 256 + corpus[pos]]++;
-                        }
+        int nk = (int)mp.size(); if (nk == 0) continue;
+        const uint32_t BM = (1u << 23);
+        vector<uint64_t> bloom((BM + 63) / 64, 0);
+        auto bh = [&](uint64_t x) { return (uint32_t)((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL & (BM - 1)); };
+        for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+        vector<uint32_t> counts((size_t)nk * 256, 0);
+        if (limit > L) {
+            uint64_t h = 0; for (int i = 0; i < L; i++) h = h * 257ULL + corpus[i];
+            for (long long pos = L; pos < limit; pos++) {
+                bool bad = (pos >= ex_lo && (pos - L) < ex_hi);
+                if (!bad) {
+                    uint32_t x = bh(h);
+                    if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                        auto it = mp.find(h);
+                        if (it != mp.end()) counts[(size_t)it->second * 256 + corpus[pos]]++;
                     }
-                    if (pos + 1 < limit) h = (h - (uint64_t)corpus[pos-L] * pow257[L-1]) * 257ULL + corpus[pos];
                 }
-            }
-            od.tot.assign(nk, 0); od.dist.assign(nk, 0);
-            for (int id = 0; id < nk; id++) {
-                uint32_t* cnt = &od.counts[(size_t)id * 256];
-                uint32_t tot = 0; int dist = 0;
-                for (int k = 0; k < 256; k++) { tot += cnt[k]; if (cnt[k]) dist++; }
-                od.tot[id] = (int)tot; od.dist[id] = dist;
+                if (pos + 1 < limit) h = (h - (uint64_t)corpus[pos-L] * pow257[L-1]) * 257ULL + corpus[pos];
             }
         }
-        OD[oi] = std::move(od);
-    }
-    for (int oi = 0; oi < n_orders; oi++) {
-        OrderData& od = OD[oi];
-        int L = od.L; if (od.nk == 0) continue;
-        for (long long idx = 0; idx < NB; idx++) {
-            int id = od.qid[idx]; if (id < 0) continue;
-            uint32_t* cnt = &od.counts[(size_t)id * 256];
-            uint32_t tot = (uint32_t)od.tot[id]; if (tot == 0) continue;
-            int dist = od.dist[id];
-            for (int c = 0; c < n_alphas; c++) {
-                float* p = &probs[c][idx * 256];
-                double al = alphas[c] < 0.0 ? (-alphas[c]) * (double)dist : alphas[c];
-                double inv = 1.0 / ((double)tot + al);
-                for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + al * (double)p[v]) * inv);
+        for (int b = 0; b < N; b++) {
+            for (int i = L; i < T; i++) {
+                int id = qid[(size_t)b * T + i]; if (id < 0) continue;
+                uint32_t* cnt = &counts[(size_t)id * 256];
+                uint32_t tot = 0; for (int k = 0; k < 256; k++) tot += cnt[k];
+                if (tot == 0) continue;
+                size_t idx = (size_t)b * T + i;
+                for (int c = 0; c < n_alphas; c++) {
+                    float* p = &probs[c][idx * 256];
+                    double inv = 1.0 / ((double)tot + alphas[c]);
+                    for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + alphas[c] * (double)p[v]) * inv);
+                }
+                uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
+                meta[idx] = (int32_t)((L << 24) | cval);
             }
-            uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
-            meta[idx] = (int32_t)((L << 24) | cval);
         }
     }
     size_t ob = 0;
@@ -710,210 +688,6 @@ extern "C" int sscf_corpus_word_bigram_scan(
     for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
     return 0;
 }
-
-// ---------- word prefix / bigram / trigram hierarchical scanner (v2) ----------
-static inline uint64_t sscf_v2_mix64(uint64_t x) {
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-}
-static inline bool sscf_v2_is_sep(uint8_t c) {
-    return c == ' ' || c == '\n' || c == '\r' || c == '\t';
-}
-struct SscfV2WState {
-    uint64_t cur = 0, prev1 = 0, prev2 = 0;
-    int tok_len = 0;
-    long long cur_start = 0, prev1_start = 0, prev2_start = 0;
-    bool has_prev1 = false, has_prev2 = false;
-    void step(uint8_t c, long long pos, int K) {
-        if (sscf_v2_is_sep(c)) {
-            if (tok_len > 0) {
-                prev2 = prev1; prev2_start = prev1_start; has_prev2 = has_prev1;
-                prev1 = cur; prev1_start = cur_start; has_prev1 = true;
-                cur = 0; tok_len = 0;
-            }
-        } else {
-            if (tok_len == 0) cur_start = pos;
-            if (tok_len < K) {
-                cur = cur * 257ULL + (uint64_t)c + 1ULL;
-                tok_len++;
-            }
-        }
-    }
-    bool key_prefix(uint64_t& key, long long& start) const {
-        if (tok_len == 0) return false;
-        key = cur; start = cur_start; return true;
-    }
-    bool key_bigram(uint64_t& key, long long& start) const {
-        if (tok_len == 0 && !has_prev1) return false;
-        key = sscf_v2_mix64(prev1 + 0x517cc1b727220a95ULL) ^
-              (sscf_v2_mix64(cur + 0x9e3779b97f4a7c15ULL) + ((prev1 << 6) ^ (cur >> 2)));
-        start = has_prev1 ? prev1_start : cur_start;
-        return true;
-    }
-    bool key_trigram(uint64_t& key, long long& start) const {
-        if (tok_len == 0 && !has_prev1 && !has_prev2) return false;
-        uint64_t h2 = sscf_v2_mix64(prev2 + 0x2545f4914f6cdd1dULL);
-        uint64_t h1 = sscf_v2_mix64(prev1 + 0x517cc1b727220a95ULL);
-        uint64_t h0 = sscf_v2_mix64(cur + 0x9e3779b97f4a7c15ULL);
-        key = sscf_v2_mix64(h2 ^ (h1 * 0x9e3779b97f4a7c15ULL) ^ (h0 + ((h2 << 7) ^ (h1 >> 3))));
-        start = has_prev2 ? prev2_start : (has_prev1 ? prev1_start : cur_start);
-        return true;
-    }
-};
-struct SscfV2Counts {
-    vector<int> qid;
-    vector<uint32_t> counts;
-    vector<int> tot, dist;
-    int nk = 0;
-};
-extern "C" int sscf_corpus_wordngram_scan(
-    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
-    int N, int T, const unsigned char* queries, int K,
-    int n_models, const double* model_params,
-    float* out_bits, int* out_meta) {
-    ifstream fc(corpus_path, ios::binary | ios::ate);
-    if (!fc) return 1;
-    long long clen = fc.tellg(); fc.seekg(0);
-    vector<uint8_t> corpus(clen);
-    fc.read((char*)corpus.data(), clen);
-    if (!fc) return 2;
-    vector<uint8_t> calib(queries, queries + (size_t)N * T);
-    long long NB = (long long)N * T;
-    long long limit = clen - holdout;
-    if (K <= 0) K = 1; if (K > 64) K = 64;
-    vector<vector<uint64_t>> qkeys(3, vector<uint64_t>(NB, 0));
-    vector<vector<uint8_t>> qvalid(3, vector<uint8_t>(NB, 0));
-    vector<uint8_t> q_len((size_t)NB, 0);
-    for (int b = 0; b < N; b++) {
-        SscfV2WState st;
-        const uint8_t* s = &calib[(size_t)b * T];
-        for (int i = 0; i < T; i++) {
-            size_t idx = (size_t)b * T + i;
-            uint64_t key; long long start;
-            if (st.key_prefix(key, start)) { qkeys[0][idx] = key; qvalid[0][idx] = 1; }
-            if (st.key_bigram(key, start)) { qkeys[1][idx] = key; qvalid[1][idx] = 1; }
-            if (st.key_trigram(key, start)) { qkeys[2][idx] = key; qvalid[2][idx] = 1; }
-            q_len[idx] = (uint8_t)min(K, st.tok_len);
-            st.step(s[i], i, K);
-        }
-    }
-    vector<SscfV2Counts> CT(3);
-    #pragma omp parallel for schedule(dynamic)
-    for (int ti = 0; ti < 3; ti++) {
-        SscfV2Counts ct;
-        ct.qid.assign(NB, -1);
-        unordered_map<uint64_t, int> mp; mp.reserve((size_t)NB * 2);
-        for (long long idx = 0; idx < NB; idx++) {
-            if (!qvalid[ti][idx]) continue;
-            uint64_t key = qkeys[ti][idx];
-            auto it = mp.find(key); int id;
-            if (it == mp.end()) { id = (int)mp.size(); mp.emplace(key, id); } else id = it->second;
-            ct.qid[idx] = id;
-        }
-        int nk = (int)mp.size(); ct.nk = nk;
-        ct.counts.assign((size_t)nk * 256, 0);
-        if (nk > 0) {
-            const uint32_t BM = (1u << 23);
-            vector<uint64_t> bloom((BM + 63) / 64, 0);
-            auto bh = [&](uint64_t x) { return (uint32_t)(sscf_v2_mix64(x) & (BM - 1)); };
-            for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
-            SscfV2WState st;
-            for (long long pos = 0; pos < limit; pos++) {
-                uint64_t key; long long start = pos; bool valid = false;
-                if (ti == 0) valid = st.key_prefix(key, start);
-                else if (ti == 1) valid = st.key_bigram(key, start);
-                else valid = st.key_trigram(key, start);
-                if (valid) {
-                    bool bad = (pos >= ex_lo && pos < ex_hi) || (pos > ex_lo && start < ex_hi);
-                    if (!bad) {
-                        uint32_t x = bh(key);
-                        if (bloom[x >> 6] & (1ULL << (x & 63))) {
-                            auto it = mp.find(key);
-                            if (it != mp.end()) ct.counts[(size_t)it->second * 256 + corpus[pos]]++;
-                        }
-                    }
-                }
-                st.step(corpus[pos], pos, K);
-            }
-        }
-        ct.tot.assign(nk, 0); ct.dist.assign(nk, 0);
-        for (int id = 0; id < nk; id++) {
-            uint32_t* cnt = &ct.counts[(size_t)id * 256];
-            uint32_t tot = 0; int dist = 0;
-            for (int k = 0; k < 256; k++) { tot += cnt[k]; if (cnt[k]) dist++; }
-            ct.tot[id] = (int)tot; ct.dist[id] = dist;
-        }
-        CT[ti] = std::move(ct);
-    }
-    vector<float> unigram(256);
-    {
-        vector<double> ug(256, 0.5);
-        for (long long pos = 0; pos < limit; pos++) {
-            bool bad = (pos >= ex_lo && pos < ex_hi);
-            if (!bad) ug[corpus[pos]] += 1.0;
-        }
-        double s = 0; for (double v : ug) s += v;
-        for (int v = 0; v < 256; v++) unigram[v] = (float)(ug[v] / s);
-    }
-    vector<int32_t> meta((size_t)NB, 0);
-    vector<float> p(256);
-    for (int b = 0; b < N; b++) {
-        for (int i = 0; i < T; i++) {
-            size_t idx = (size_t)b * T + i;
-            if (i == 0) {
-                for (int mi = 0; mi < n_models; mi++)
-                    for (int bit = 0; bit < 8; bit++)
-                        out_bits[(size_t)mi * NB * 8 + idx * 8 + bit] = 0.0f;
-                continue;
-            }
-            for (int v = 0; v < 256; v++) p[v] = unigram[v];
-            uint32_t best_cnt = 0;
-            int nsnap = min(3, max(1, n_models));
-            vector<vector<float>> snap(nsnap, vector<float>(256));
-            for (int mi = 0; mi < nsnap; mi++) for (int v = 0; v < 256; v++) snap[mi][v] = p[v];
-            for (int ti = 0; ti < 3; ti++) {
-                const SscfV2Counts& ct = CT[ti];
-                int id = ct.qid[idx];
-                if (id >= 0) {
-                    int tot = ct.tot[id];
-                    if (tot > 0) {
-                        int dist = ct.dist[id];
-                        const uint32_t* cnt = &ct.counts[(size_t)id * 256];
-                        double prm = (model_params && ti < n_models) ? model_params[ti] : -4.0;
-                        double al = prm < 0.0 ? (-prm) * (double)dist : prm;
-                        double inv = 1.0 / ((double)tot + al);
-                        for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + al * (double)p[v]) * inv);
-                        best_cnt = (uint32_t)tot;
-                    }
-                }
-                if (ti < nsnap) for (int v = 0; v < 256; v++) snap[ti][v] = p[v];
-            }
-            int y = calib[idx];
-            for (int mi = 0; mi < n_models; mi++) {
-                const vector<float>& q = snap[min(mi, nsnap - 1)];
-                double cs[257]; cs[0] = 0; for (int v = 0; v < 256; v++) cs[v + 1] = cs[v] + (double)q[v];
-                int pfx = 0;
-                for (int bit = 0; bit < 8; bit++) {
-                    int width = 1 << (8 - bit); int lo = pfx * width;
-                    int mid = lo + (width >> 1), hi = lo + width;
-                    double m0 = cs[mid] - cs[lo], m1 = cs[hi] - cs[mid];
-                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
-                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1.0 - 1e-7) p1 = 1.0 - 1e-7;
-                    double full = log(p1 / (1.0 - p1));
-                    if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
-                    out_bits[(size_t)mi * NB * 8 + idx * 8 + bit] = (float)full;
-                    pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
-                }
-            }
-            uint32_t cval = best_cnt > 0xffffff ? 0xffffff : best_cnt;
-            meta[idx] = (int32_t)(((int)q_len[idx] << 24) | cval);
-        }
-    }
-    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
-    return 0;
-}
 '''
 _CORPUS_MEMORY_LIB = None
 
@@ -929,7 +703,7 @@ def _get_corpus_memory_lib():
     built = False
     for cc in ("g++", "clang++", "c++"):
         try:
-            subprocess.run([cc, "-O3", "-std=c++17", "-fopenmp", "-shared", "-fPIC", str(src), "-o", str(so)],
+            subprocess.run([cc, "-O3", "-std=c++17", "-shared", "-fPIC", str(src), "-o", str(so)],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             built = True; break
         except Exception:
@@ -954,11 +728,6 @@ def _get_corpus_memory_lib():
         ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
         ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    lib.sscf_corpus_wordngram_scan.restype = ctypes.c_int
-    lib.sscf_corpus_wordngram_scan.argtypes = [
-        ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
-        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
-        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     _CORPUS_MEMORY_LIB = ("c", lib)
     return _CORPUS_MEMORY_LIB
 
@@ -977,9 +746,7 @@ class CausalCorpusMemory:
                  exclude_span=(17_500_000, 17_508_192), holdout_bytes=2_000_000,
                  cache_dir=None, extra_corpus_paths=None,
                  long_orders=None, long_alpha=0.05,
-                 word_bigram_betas=None,
-                 v2_orders=None, v2_ctx_alphas=None, v2_word_models=None,
-                 retrieval_v2=False):
+                 word_bigram_betas=None):
         self.corpus_path = str(corpus_path)
         self.orders = tuple(int(x) for x in orders)
         self.alphas = tuple(float(x) for x in alphas)
@@ -992,10 +759,6 @@ class CausalCorpusMemory:
         self.long_orders = tuple(int(x) for x in (long_orders or ()))
         self.long_alpha = float(long_alpha)
         self.word_bigram_betas = tuple(float(x) for x in (word_bigram_betas or ()))
-        self.v2_orders = tuple(int(x) for x in (v2_orders or (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,32)))
-        self.v2_ctx_alphas = tuple(float(x) for x in (v2_ctx_alphas or (-32.0, -16.0, -64.0)))
-        self.v2_word_models = tuple(float(x) for x in (v2_word_models or (-4.0, -4.0, -2.0)))
-        self.retrieval_v2 = bool(retrieval_v2)
         self._mem = {}
         self._combined_path = None
         if self.cache_dir is not None:
@@ -1098,8 +861,6 @@ class CausalCorpusMemory:
         return out
 
     def scan(self, segments, use_cache=True):
-        if self.retrieval_v2:
-            return self.scan_v2(segments, use_cache=use_cache)
         segs = np.asarray(segments, dtype=np.uint8)
         if segs.ndim == 1:
             segs = segs[None, :]
@@ -1161,80 +922,10 @@ class CausalCorpusMemory:
         return out
 
     def bits_for_segments(self, segments):
-        """Return context bit logits for the primary context expert."""
+        """Return context bit logits for the primary alpha=1.0 expert."""
         ctx_bits, _cm, _wb, _wm = self.scan(segments)
-        if self.retrieval_v2:
-            return ctx_bits[0]
         idx = self.alphas.index(1.0) if 1.0 in self.alphas else 0
         return ctx_bits[idx]
-
-    def _v2_cache_key(self, segs: np.ndarray) -> str:
-        h = hashlib.sha256()
-        h.update(b"v2b:")
-        h.update(self.corpus_path.encode())
-        try:
-            h.update(f"{os.path.getsize(self.corpus_path)}".encode())
-        except OSError:
-            pass
-        h.update(f"{self._extra_cfg_sig()}:{self.v2_orders}:{self.v2_ctx_alphas}:{self.word_K}:{self.v2_word_models}:{self.exclude_span}:{self.holdout_bytes}".encode())
-        h.update(segs.tobytes())
-        return h.hexdigest()
-
-    def scan_v2(self, segments, use_cache=True):
-        """Improved multi-channel char WB + word prefix/bigram/trigram memory scan."""
-        segs = self._segments_array(segments)
-        N, T = segs.shape
-        key = self._v2_cache_key(segs)
-        if use_cache and key in self._mem:
-            return self._mem[key]
-        cache_path = (self.cache_dir / f"v2b_{key}.npz") if self.cache_dir is not None else None
-        if use_cache and cache_path is not None and cache_path.exists():
-            z = np.load(cache_path)
-            out = (np.asarray(z["ctx_bits"], dtype=np.float32),
-                   np.asarray(z["ctx_meta"], dtype=np.int32),
-                   np.asarray(z["word_bits"], dtype=np.float32),
-                   np.asarray(z["word_meta"], dtype=np.int32))
-            if (out[0].shape == (len(self.v2_ctx_alphas), N, T, 8) and
-                    out[1].shape == (N, T) and
-                    out[2].shape == (len(self.v2_word_models), N, T, 8) and
-                    out[3].shape == (N, T)):
-                self._mem[key] = out
-                return out
-        kind, lib = _get_corpus_memory_lib()
-        if kind != "c":
-            raise RuntimeError("corpus memory requires a C++ compiler (g++/clang++) for the embedded scanner")
-        import ctypes
-        cpath, ex_span, holdout = self._active_corpus()
-        orders = np.asarray(self.v2_orders, dtype=np.int32)
-        alphas = np.asarray(self.v2_ctx_alphas, dtype=np.float64)
-        ctx_bits = np.zeros((len(self.v2_ctx_alphas), N, T, 8), dtype=np.float32)
-        ctx_meta = np.zeros((N, T), dtype=np.int32)
-        rc = lib.sscf_corpus_context_scan(
-            cpath.encode(), ctypes.c_longlong(ex_span[0]), ctypes.c_longlong(ex_span[1]),
-            ctypes.c_longlong(holdout), int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
-            int(len(orders)), ctypes.c_void_p(orders.ctypes.data),
-            int(len(alphas)), ctypes.c_void_p(alphas.ctypes.data),
-            ctypes.c_void_p(ctx_bits.ctypes.data), ctypes.c_void_p(ctx_meta.ctypes.data))
-        if rc != 0:
-            raise RuntimeError(f"corpus context v2 scan failed with code {rc}")
-        word_models = np.asarray(self.v2_word_models, dtype=np.float64)
-        word_bits = np.zeros((len(self.v2_word_models), N, T, 8), dtype=np.float32)
-        word_meta = np.zeros((N, T), dtype=np.int32)
-        rc2 = lib.sscf_corpus_wordngram_scan(
-            cpath.encode(), ctypes.c_longlong(ex_span[0]), ctypes.c_longlong(ex_span[1]),
-            ctypes.c_longlong(holdout), int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
-            int(self.word_K), int(len(word_models)), ctypes.c_void_p(word_models.ctypes.data),
-            ctypes.c_void_p(word_bits.ctypes.data), ctypes.c_void_p(word_meta.ctypes.data))
-        if rc2 != 0:
-            raise RuntimeError(f"corpus wordngram v2 scan failed with code {rc2}")
-        out = (ctx_bits, ctx_meta, word_bits, word_meta)
-        if use_cache:
-            self._mem[key] = out
-            if cache_path is not None:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                np.savez_compressed(cache_path, ctx_bits=ctx_bits, ctx_meta=ctx_meta,
-                                    word_bits=word_bits, word_meta=word_meta)
-        return out
 
     def _segments_array(self, segments):
         segs = np.asarray(segments, dtype=np.uint8)
@@ -1313,12 +1004,6 @@ class CausalCorpusMemory:
         if name == "corpus_memory_word_bigram":
             bits, _meta = self.scan_word_bigram(segments)
             return bits[0]
-        if name.startswith("corpus_memory_v2_ctx"):
-            idx = int(name.rsplit("ctx", 1)[-1])
-            return self.scan_v2(segments)[0][idx]
-        if name.startswith("corpus_memory_v2_word"):
-            idx = int(name.rsplit("word", 1)[-1])
-            return self.scan_v2(segments)[2][idx]
         raise ValueError(f"unknown corpus memory expert: {name}")
 
 
@@ -1617,98 +1302,6 @@ class CausalRetrievalFusionHead(torch.nn.Module):
                   (word0 * (wlen_i >= 6).float()).unsqueeze(-1),
                   (word0 * (wcnt_i < 100).float()).unsqueeze(-1)]
         return torch.cat(feats, -1).contiguous()
-
-
-class CausalRetrievalFusionHeadV2(CausalRetrievalFusionHead):
-    """Richer cached-feature fusion head (individual experts + causal byte context)."""
-    def __init__(self, fin=99, hid=256, dropout=0.1):
-        torch.nn.Module.__init__(self)
-        self.fin = int(fin); self.hid = int(hid)
-        self.net = torch.nn.Sequential(
-            torch.nn.Linear(self.fin, self.hid), torch.nn.GELU(), torch.nn.Dropout(float(dropout)),
-            torch.nn.Linear(self.hid, self.hid), torch.nn.GELU(), torch.nn.Dropout(float(dropout)),
-            torch.nn.Linear(self.hid, 1))
-        torch.nn.init.zeros_(self.net[-1].weight)
-        torch.nn.init.zeros_(self.net[-1].bias)
-
-    @staticmethod
-    def build_features(router, experts, ctx_bits, ctx_meta, word_bits, word_meta, y):
-        router = router.float()
-        ctx_bits = [c.float() for c in ctx_bits]
-        word_bits = [w.float() for w in word_bits]
-        experts = experts.float()
-        yf = y.float()
-        N, T, _ = router.shape
-        dev = router.device
-        # base features (same semantics as v1)
-        base = CausalRetrievalFusionHead.build_features(
-            router, experts, ctx_bits, ctx_meta, word_bits, word_meta, y)
-        order = ((ctx_meta >> 24) & 0xFF).float() / 16.0
-        count = (ctx_meta & 0xFFFFFF).float()
-        wlen = ((word_meta >> 24) & 0xFF).float() / 16.0
-        wcount = (word_meta & 0xFFFFFF).float()
-        order_b = order[:, :, None].expand(-1, -1, 8)
-        count_b = count[:, :, None].expand(-1, -1, 8)
-        wlen_b = wlen[:, :, None].expand(-1, -1, 8)
-        wcount_b = wcount[:, :, None].expand(-1, -1, 8)
-        # individual expert bits [N,T,8,E]
-        e = experts.permute(0, 2, 3, 1).contiguous()   # [N,T,8,E]
-        # retrieval summary stats across channels
-        def chan_stats(arrs):
-            if not arrs:
-                z = torch.zeros((N, T, 8, 4), device=dev)
-                return z
-            s = torch.stack(arrs, 0)
-            return torch.stack([s.mean(0), s.std(0, unbiased=False), s.amax(0), s.amin(0)], -1)
-        ctx_stats = chan_stats(ctx_bits)
-        word_stats = chan_stats(word_bits)
-        # causal previous-byte bits/classes
-        yb = (yf > 0.5)
-        shifts = torch.arange(7, -1, -1, device=dev, dtype=torch.long)
-        byte_val = (yb.long() << shifts).sum(-1)  # [N,T]
-        def shift_prev(x, k):
-            if k <= 0:
-                return x
-            z = torch.zeros_like(x[:, :k])
-            return torch.cat([z, x[:, :-k]], dim=1)
-        prev1_bits = shift_prev(yb.float(), 1)
-        prev2_bits = shift_prev(yb.float(), 2)
-        prev1_byte = shift_prev(byte_val, 1)
-        prev2_byte = shift_prev(byte_val, 2)
-        def byte_class(bv):
-            is_space = (bv == 32)
-            is_nl = (bv == 10) | (bv == 13) | (bv == 9)
-            is_digit = (bv >= 48) & (bv <= 57)
-            is_upper = (bv >= 65) & (bv <= 90)
-            is_lower = (bv >= 97) & (bv <= 122)
-            is_punct = (~(is_space | is_nl | is_digit | is_upper | is_lower)) & ((bv < 128) & (bv != 0))
-            is_utf8 = (bv >= 128)
-            is_other = ~(is_space | is_nl | is_digit | is_upper | is_lower | is_punct | is_utf8)
-            return torch.stack([is_space, is_nl, is_digit, is_upper, is_lower, is_punct, is_utf8, is_other], -1).float()
-        prev1_cls = byte_class(prev1_byte)[:, :, None, :].expand(-1, -1, 8, -1)
-        prev2_cls = byte_class(prev2_byte)[:, :, None, :].expand(-1, -1, 8, -1)
-        prev1_bits_b = prev1_bits[:, :, None, :].expand(-1, -1, 8, -1)
-        prev2_bits_b = prev2_bits[:, :, None, :].expand(-1, -1, 8, -1)
-        flags = torch.stack([
-            (prev1_byte == 32).float(), (prev2_byte == 32).float(),
-            ((prev1_byte == 10) | (prev1_byte == 13)).float(),
-            (prev1_byte == 0).float(),
-        ], -1)[:, :, None, :].expand(-1, -1, 8, -1)
-        c0 = ctx_bits[0] if ctx_bits else router
-        c0_order = (c0 * (order_b >= 8).float()).unsqueeze(-1)
-        c0_order12 = (c0 * (order_b >= 12).float()).unsqueeze(-1)
-        c0_lowcnt = (c0 * (count_b < 10).float()).unsqueeze(-1)
-        c0_hicnt = (c0 * (count_b >= 100).float()).unsqueeze(-1)
-        w_gates = []
-        for wi in range(min(3, len(word_bits))):
-            w = word_bits[wi]
-            w_gates.append((w * (wlen_b >= 4).float()).unsqueeze(-1))
-            w_gates.append((w * (wlen_b >= 6).float()).unsqueeze(-1))
-            if wi == 2:
-                w_gates.append((w * (wcount_b < 100).float()).unsqueeze(-1))
-        extra = [e, ctx_stats, word_stats, prev1_bits_b, prev2_bits_b, prev1_cls, prev2_cls, flags,
-                 c0_order, c0_order12, c0_lowcnt, c0_hicnt] + w_gates
-        return torch.cat([base] + extra, -1).contiguous()
 
 
 DEFAULT_CONTEXT_ROUTER_CONFIG = {

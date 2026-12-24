@@ -548,14 +548,14 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
             retrieval_pack = system.corpus_memory.scan(calib_np)
             if retr_names:
                 if len(retr_names) == 1 and retr_names[0] == "corpus_memory":
-                    idx_a = (0 if system.corpus_memory.retrieval_v2 else (system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0))
+                    idx_a = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
                     rb_np = retrieval_pack[0][idx_a]
                     retrieval_arg = torch.from_numpy(np.asarray(rb_np[:, 1:, :], dtype=np.float32)).to(seg.device)
                 else:
                     rd = {}
                     for nm in retr_names:
                         if nm == "corpus_memory":
-                            idx_a = (0 if system.corpus_memory.retrieval_v2 else (system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0))
+                            idx_a = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
                             rb_np = retrieval_pack[0][idx_a]
                         else:
                             rb_np = system.corpus_memory.router_expert_bits(calib_np, nm)

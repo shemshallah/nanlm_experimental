@@ -546,9 +546,7 @@ def validate_external_hybrid_config(cfg):
         extra_ids = {v["id"] for v in normalize_extra_router_views(cfg.get("extra_router_views"))}
     allowed = {"static_warm", "st", "fusion", "wb", "base", "online", "corpus_memory", "corpus_memory_long", "corpus_memory_word_bigram"} | fusion_names | static_fusion_names | ids | extra_ids
     aliases = {"by": "bytelm", "byb": "bytelm"} if "bytelm" in ids else {}
-    bad = [name for name in experts_route
-           if aliases.get(name, name) not in allowed and
-           not str(name).startswith(("corpus_memory_v2_ctx", "corpus_memory_v2_word"))]
+    bad = [name for name in experts_route if aliases.get(name, name) not in allowed]
     if bad:
         raise ValueError(f"unknown router experts: {bad}")
     priors = router.get("priors")
@@ -787,11 +785,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 extra_corpus_paths=cm_cfg.get("extra_corpus_paths"),
                 long_orders=cm_cfg.get("long_orders"),
                 long_alpha=float(cm_cfg.get("long_alpha", 0.05)),
-                word_bigram_betas=cm_cfg.get("word_bigram_betas"),
-                v2_orders=cm_cfg.get("v2_orders"),
-                v2_ctx_alphas=cm_cfg.get("v2_ctx_alphas"),
-                v2_word_models=cm_cfg.get("v2_word_models"),
-                retrieval_v2=bool(cm_cfg.get("retrieval_v2", cm_cfg.get("v2", False))))
+                word_bigram_betas=cm_cfg.get("word_bigram_betas"))
         canonical = {
             "format": SSCFUnifiedSystem.FORMAT,
             "config": cfg_full,
@@ -848,14 +842,8 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         cf_sd = (raw.get("weights") or {}).get("cached_fusion_head")
         cf_cfg = self.external_config.get("cached_fusion_head") or {}
         if cf_sd is not None and cf_cfg.get("enabled", True):
-            from binarylm.sscf_unified import CausalRetrievalFusionHead, CausalRetrievalFusionHeadV2
-            cf_ver = int(cf_cfg.get("version", 1))
-            if cf_ver >= 2:
-                cfh = CausalRetrievalFusionHeadV2(
-                    int(cf_cfg.get("fin", 109)), int(cf_cfg.get("hid", 256)),
-                    dropout=float(cf_cfg.get("dropout", 0.1)))
-            else:
-                cfh = CausalRetrievalFusionHead(int(cf_cfg.get("fin", 39)), int(cf_cfg.get("hid", 128)))
+            from binarylm.sscf_unified import CausalRetrievalFusionHead
+            cfh = CausalRetrievalFusionHead(int(cf_cfg.get("fin", 39)), int(cf_cfg.get("hid", 128)))
             cfh.load_state_dict(_normalize_state_dict_keys(cf_sd), strict=True)
             cfh.to(self.device).eval()
             for p in cfh.parameters():
@@ -1702,13 +1690,14 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         """Apply checkpointed cached-feature residual head to full router bits [B,T,8]."""
         if self.cached_fusion_head is None:
             return router_bits
+        from binarylm.sscf_unified import CausalRetrievalFusionHead
         dev = router_bits.device
         ctx_bits_np, ctx_meta_np, word_bits_np, word_meta_np = retrieval_pack
         ctx_bits = [torch.as_tensor(ctx_bits_np[i], device=dev, dtype=torch.float32) for i in range(ctx_bits_np.shape[0])]
         word_bits = [torch.as_tensor(word_bits_np[i], device=dev, dtype=torch.float32) for i in range(word_bits_np.shape[0])]
         ctx_meta = torch.as_tensor(ctx_meta_np, device=dev, dtype=torch.int64)
         word_meta = torch.as_tensor(word_meta_np, device=dev, dtype=torch.int64)
-        X = type(self.cached_fusion_head).build_features(
+        X = CausalRetrievalFusionHead.build_features(
             router_bits.float(), slots_full.float().to(dev), ctx_bits, ctx_meta, word_bits, word_meta, y_full.float().to(dev))
         B, T, _ = router_bits.shape
         pred = router_bits.clone()
@@ -1788,7 +1777,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                     rd = {}
                     for nm in retr_names:
                         if nm == "corpus_memory" and retrieval_pack is not None:
-                            idx_a = (0 if self.corpus_memory.retrieval_v2 else (self.corpus_memory.alphas.index(1.0) if 1.0 in self.corpus_memory.alphas else 0))
+                            idx_a = self.corpus_memory.alphas.index(1.0) if 1.0 in self.corpus_memory.alphas else 0
                             arr = retrieval_pack[0][idx_a][0]
                         elif nm == "corpus_memory" and retrieval_bits is not None:
                             rd[nm] = np.ascontiguousarray(retrieval_bits, dtype=np.float32).reshape(-1)

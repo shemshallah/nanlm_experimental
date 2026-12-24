@@ -37,17 +37,7 @@ def main():
     ap.add_argument("--ext-override", default="", help="JSON runtime overrides for self-extension plasticity")
     ap.add_argument("--corpus-memory-config", default="", help="JSON override for corpus_memory config")
     ap.add_argument("--extra-retrieval-experts", default="", help="comma-separated extra named retrieval router experts")
-    ap.add_argument("--bytm-state", default="", help="optional bytelm state dict override")
-    ap.add_argument("--nt-state", default="", help="optional NoTokenLM state dict override")
-    ap.add_argument("--backbone-ctx-config", default="", help="JSON config for causal stream backbone context")
-    ap.add_argument("--retrieval-v2", action="store_true", help="enable improved v2 corpus retrieval scanner")
-    ap.add_argument("--retrieval-v2-config", default="", help="JSON config for v2 retrieval params")
-    ap.add_argument("--head-state", default="", help="optional cached fusion head state dict override")
-    ap.add_argument("--head-config", default="", help="JSON config for cached fusion head (fin/hid)")
-    ap.add_argument("--add-router-experts", default="", help="comma-separated extra router expert names")
     a = ap.parse_args()
-    if a.backbone_ctx_config:
-        os.environ["SSCF_BACKBONE_CTX_CONFIG"] = a.backbone_ctx_config
     if a.online_adapt:
         os.environ["SSCF_ONLINE_ADAPT"] = "1"
     if a.online_adapt_config:
@@ -80,66 +70,6 @@ def main():
         os.environ["SSCF_EXTRA_RETRIEVAL_EXPERTS"] = a.extra_retrieval_experts
     t0 = time.monotonic()
     system = SSCFUnifiedExternalByteSystem(a.checkpoint, device="cuda", verbose=True, load_external=True)
-    if a.bytm_state:
-        st = torch.load(a.bytm_state, map_location="cpu", weights_only=False)
-        sd = st.get("state_dict", st)
-        sd = {k.replace("_orig_mod.", ""): (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
-        system._backbones["bytelm"][1].load_state_dict(sd, strict=True)
-        print("LOADED_BYTM_STATE", a.bytm_state, flush=True)
-    if a.nt_state:
-        st = torch.load(a.nt_state, map_location="cpu", weights_only=False)
-        sd = st.get("state_dict", st.get("model_state_dict", st))
-        sd = {str(k).replace("_orig_mod.", "").replace("module.", ""): (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
-        system._backbones["notokenlm"][1].load_state_dict(sd, strict=True)
-        print("LOADED_NT_STATE", a.nt_state, flush=True)
-    if a.retrieval_v2:
-        from binarylm.sscf_unified import CausalCorpusMemory
-        old = system.corpus_memory
-        if old is None:
-            raise RuntimeError("checkpoint has no corpus_memory to upgrade")
-        v2cfg = {}
-        if a.retrieval_v2_config:
-            v2cfg = json.loads(a.retrieval_v2_config)
-        cm = CausalCorpusMemory(
-            old.corpus_path, orders=old.orders, alphas=old.alphas, word_K=old.word_K,
-            word_betas=old.word_betas, exclude_span=old.exclude_span, holdout_bytes=old.holdout_bytes,
-            cache_dir=str(old.cache_dir) if old.cache_dir else None,
-            extra_corpus_paths=old.extra_corpus_paths, long_orders=old.long_orders,
-            long_alpha=old.long_alpha, word_bigram_betas=old.word_bigram_betas,
-            v2_orders=v2cfg.get("v2_orders", old.v2_orders),
-            v2_ctx_alphas=v2cfg.get("v2_ctx_alphas", old.v2_ctx_alphas),
-            v2_word_models=v2cfg.get("v2_word_models", old.v2_word_models),
-            retrieval_v2=True)
-        system.corpus_memory = cm
-        system.external_config.setdefault("corpus_memory", {})["retrieval_v2"] = True
-        print("RETRIEVAL_V2_ENABLED", cm.v2_orders, cm.v2_ctx_alphas, cm.v2_word_models, flush=True)
-    if a.head_state:
-        from binarylm.sscf_unified import CausalRetrievalFusionHead, CausalRetrievalFusionHeadV2
-        hcfg = json.loads(a.head_config) if a.head_config else {}
-        st = torch.load(a.head_state, map_location="cpu", weights_only=False)
-        meta_in = st if isinstance(st, dict) else {}
-        sd = st.get("state_dict", st)
-        ver = int(hcfg.get("version", meta_in.get("version", 1)))
-        fin = int(hcfg.get("fin", meta_in.get("fin", 109 if ver >= 2 else 39)))
-        hid = int(hcfg.get("hid", meta_in.get("hid", 256 if ver >= 2 else 128)))
-        drop = float(hcfg.get("dropout", meta_in.get("dropout", 0.1)))
-        sd = {str(k).replace("_orig_mod.", ""): (v.float() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in sd.items()}
-        cfh = CausalRetrievalFusionHeadV2(fin=fin, hid=hid, dropout=drop) if ver >= 2 else CausalRetrievalFusionHead(fin=fin, hid=hid)
-        cfh.load_state_dict(sd, strict=True)
-        system.cached_fusion_head = cfh.to(system.device).eval()
-        system.external_config["cached_fusion_head"] = {"enabled": True, "version": ver, "fin": fin, "hid": hid, "dropout": drop}
-        print("LOADED_HEAD_STATE", a.head_state, ver, fin, hid, flush=True)
-    if a.add_router_experts:
-        rcfg = system.external_config.setdefault("router", {})
-        ex = list(rcfg.get("experts") or [])
-        pr = list(rcfg.get("priors") or [0.0] * len(ex))
-        if len(pr) != len(ex):
-            pr = [0.0] * len(ex)
-        for nm in [x.strip() for x in a.add_router_experts.split(",") if x.strip()]:
-            if nm not in ex:
-                ex.append(nm); pr.append(0.0)
-        rcfg["experts"] = ex; rcfg["priors"] = pr
-        print("ADDED_ROUTER_EXPERTS", ex, pr, flush=True)
     head = JointBitHead(system.external_config, system.portable_static_config).cuda().eval()
     cfg = system.external_config
     nt_views = [dict(v) for v in external_view_specs(cfg) if v.get("kind") == "notokenlm"]
