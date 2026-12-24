@@ -1171,6 +1171,13 @@ extern "C" int sscf_corpus_context_matrix_scan(
 
 
 // ---------- causal BM25 passage retrieval + local word/char retrieval model ----------
+static inline bool sscf_rag_sep(u8 c) { return c <= 32; }
+static inline u64 sscf_rag_mix(u64 x) { x += 0x9e3779b97f4a7c15ULL; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL; x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL; return x ^ (x >> 31); }
+static inline u64 sscf_rag_thash(const u8* p, int a, int b) {
+    u64 h = 1469598103934665603ULL;
+    for (int i = a; i < b; i++) { h ^= (u64)p[i]; h *= 1099511628211ULL; }
+    return h ? h : 1ULL;
+}
 extern "C" int sscf_corpus_rag_scan(
     const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
     int N, int T, const unsigned char* queries,
@@ -1188,26 +1195,22 @@ extern "C" int sscf_corpus_rag_scan(
     const int P = 512, STRIDE = 512;
     long long n_docs_total = clen / STRIDE;
     long long limit = clen - holdout;
-    auto is_sep_r = [](u8 c) { return c <= 32; };
-    auto thash = [](const u8* p, int a, int b) -> u64 {
-        u64 h = 1469598103934665603ULL;
-        for (int i = a; i < b; i++) { h ^= (u64)p[i]; h *= 1099511628211ULL; }
-        return h ? h : 1ULL;
-    };
-    auto mix = [](u64 x) -> u64 { x += 0x9e3779b97f4a7c15ULL; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL; x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL; return x ^ (x >> 31); };
+    auto is_sep_r = [](u8 c) { return sscf_rag_sep(c); };
+    auto thash = [](const u8* p, int a, int b) -> u64 { return sscf_rag_thash(p, a, b); };
+    auto mix = [](u64 x) -> u64 { return sscf_rag_mix(x); };
     struct WSt {
         u64 cur = 0, prev1 = 0, prev2 = 0; int tok_len = 0; bool h1 = false, h2 = false;
         void step(u8 c, int K) {
-            if (is_sep_r(c)) {
+            if (sscf_rag_sep(c)) {
                 if (tok_len > 0) { prev2 = prev1; h2 = h1; prev1 = cur; h1 = true; cur = 0; tok_len = 0; }
             } else { if (tok_len < K) { cur = cur * 257ULL + (u64)c + 1ULL; tok_len++; } }
         }
         bool kp(u64& k) const { if (tok_len == 0) return false; k = cur; return true; }
-        bool kb(u64& k) const { if (tok_len == 0 && !h1) return false; k = mix(prev1 + 0x517cc1b727220a95ULL) ^ (mix(cur + 0x9e3779b97f4a7c15ULL) + ((prev1 << 6) ^ (cur >> 2))); return true; }
+        bool kb(u64& k) const { if (tok_len == 0 && !h1) return false; k = sscf_rag_mix(prev1 + 0x517cc1b727220a95ULL) ^ (sscf_rag_mix(cur + 0x9e3779b97f4a7c15ULL) + ((prev1 << 6) ^ (cur >> 2))); return true; }
         bool kt(u64& k) const {
             if (tok_len == 0 && !h1 && !h2) return false;
-            u64 a = mix(prev2 + 0x2545f4914f6cdd1dULL), b = mix(prev1 + 0x517cc1b727220a95ULL), c0 = mix(cur + 0x9e3779b97f4a7c15ULL);
-            k = mix(a ^ (b * 0x9e3779b97f4a7c15ULL) ^ (c0 + ((a << 7) ^ (b >> 3)))); return true;
+            u64 a = sscf_rag_mix(prev2 + 0x2545f4914f6cdd1dULL), b = sscf_rag_mix(prev1 + 0x517cc1b727220a95ULL), c0 = sscf_rag_mix(cur + 0x9e3779b97f4a7c15ULL);
+            k = sscf_rag_mix(a ^ (b * 0x9e3779b97f4a7c15ULL) ^ (c0 + ((a << 7) ^ (b >> 3)))); return true;
         }
     };
     struct CM {
