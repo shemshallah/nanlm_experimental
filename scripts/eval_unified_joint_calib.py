@@ -99,7 +99,6 @@ def main():
             raise RuntimeError("checkpoint has no corpus_memory to upgrade")
         v2cfg = {}
         if a.retrieval_v2_config:
-            import json
             v2cfg = json.loads(a.retrieval_v2_config)
         cm = CausalCorpusMemory(
             old.corpus_path, orders=old.orders, alphas=old.alphas, word_K=old.word_K,
@@ -115,7 +114,6 @@ def main():
         system.external_config.setdefault("corpus_memory", {})["retrieval_v2"] = True
         print("RETRIEVAL_V2_ENABLED", cm.v2_orders, cm.v2_ctx_alphas, cm.v2_word_models, flush=True)
     if a.head_state:
-        import json
         from binarylm.sscf_unified import CausalRetrievalFusionHead, CausalRetrievalFusionHeadV2
         hcfg = json.loads(a.head_config) if a.head_config else {}
         st = torch.load(a.head_state, map_location="cpu", weights_only=False)
