@@ -122,7 +122,9 @@ def main():
                   [round(bpb(out[j], y_full[j]), 5) for j in range(B)], flush=True)
 
     # evaluate candidate head states
-    for path in sys.argv[1:]:
+    want_online = "--online" in sys.argv
+    paths = [x for x in sys.argv[1:] if not x.startswith("--")]
+    for path in paths:
         st = torch.load(path, map_location="cpu", weights_only=False)
         ver = int(st.get("version", 1))
         drop = float(st.get("dropout", 0.1))
@@ -133,9 +135,10 @@ def main():
         h.load_state_dict({k.replace("_orig_mod.", ""): (v.float() if v.is_floating_point() else v) for k, v in st["state_dict"].items()}, strict=True)
         baseline = route(rcfg, old_pack, 1.0)
         for pack_tag, pack in [("old", old_pack), ("v2", v2_pack)]:
-            for otag, ocfg in [("online", online), ("plain", None)]:
+            modes = [("online", online), ("plain", None)] if want_online else [("plain", 0)]
+            for otag, ocfg in modes:
                 try:
-                    out = apply_head(baseline, pack, h, ocfg)
+                    out = apply_head(baseline, pack, h, ocfg if ocfg is not 0 else None)
                     print("HEAD", path, "ver", ver, "pack", pack_tag, otag, "base", round(bpb(baseline, y_full), 6),
                           "out", round(bpb(out, y_full), 6), [round(bpb(out[j], y_full[j]), 5) for j in range(B)], flush=True)
                 except Exception as e:
