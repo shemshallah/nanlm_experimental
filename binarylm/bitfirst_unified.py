@@ -1,12 +1,23 @@
 """Single-weight bit-first unified architecture fed by bytes converted to bits.
 
-There is no canonical hash-context branch, no external pretrained backbone
-(NoTokenLM/bytelm) sitting above the bit predictor, and no transformer.  Raw
-corpus bytes enter through one explicit byte -> 8-bit pathway, a causal
-convolution + gated linear-attention field core models byte context, and a
-conditional bit head emits next-byte bit logits (bit-first output).  All
-components form one symbiotic weight set trained jointly under the single
-conditional-bit BPB objective.
+The active unified system is canonical-free and contains one symbiotic weight
+set with three jointly trained parts:
+
+  * BitFirstCore: the primary bit-first byte-fed predictor (bit encoder +
+    causal conv / gated linear-attention field blocks + conditional bit head).
+  * FreshNoTokenLM: a fresh, self-contained tokenless hierarchical byte/patch
+    feeder implemented here without transformers or third-party architecture
+    code.  It ingests the same corpus -> bits stream and produces its own bit
+    features/logits.
+  * BitCoreGatedNoTokenFusion: a core-conditioned per-bit gate that lets the
+    fresh NoTokenLM contribute only a bounded additive bit-logit residual
+    (gate in (0,1)) to the bit-core output.  The bit-core conditional-bit head
+    remains the primary output; NoTokenLM never replaces/overrides it.
+
+No canonical hash-context branch, no external pretrained backbone, no vendored
+third-party LM architecture and no transformer are present.  Raw corpus bytes
+enter through one explicit byte -> 8-bit pathway used by every component and by
+both training/evaluation.
 """
 from __future__ import annotations
 
@@ -68,7 +79,7 @@ class CausalDWConv(nn.Module):
         y = F.silu(y)
         proj = self.proj(x)
         val, gate = proj.chunk(2, dim=-1)
-        return val * torch.sigmoid(gate) + y * torch.sigmoid(gate)
+        return (val + y) * torch.sigmoid(gate)
 
 
 def _chunk_gated_linear_attention(
@@ -237,16 +248,18 @@ class ConditionalBitHead(nn.Module):
         return torch.stack([self._logit_b(u, prefix, b) for b in range(8)], dim=-1)
 
 
-class BitFirstUnifiedLM(nn.Module):
-    """One-weight bit-first byte-fed unified LM: corpus bytes -> bits -> BPB."""
+# ---------------------------------------------------------------------------
+# Primary bit-first core (canonical-free, no external backbone)
+# ---------------------------------------------------------------------------
+class BitFirstCore(nn.Module):
+    """Primary bit-first byte-fed field model: bytes->bits->conditional bits."""
 
-    def __init__(self, d_model: int = 1024, n_layers: int = 6,
+    def __init__(self, d_model: int = 1024, n_layers: int = 4,
                  n_heads: int = 8, head_dim: int = 64,
                  mlp_hidden: int = 2048, conv_kernel: int = 5,
-                 head_hid: int = 256, chunk: int = 64):
+                 head_hid: int = 256, chunk: int = 256):
         super().__init__()
         self.config = dict(
-            architecture="bitfirst_unified_gla_v1",
             d_model=int(d_model),
             n_layers=int(n_layers),
             n_heads=int(n_heads),
@@ -281,24 +294,258 @@ class BitFirstUnifiedLM(nn.Module):
         # bit-first head while the deep field blocks add causal context.
         return self.norm_out(x + x0)
 
+    def forward_hidden_bits(self, input_bits: torch.Tensor,
+                            target_bits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        h = self.encode_bits(input_bits)
+        logits = self.bit_head(h, target_bits)
+        return h, logits
+
     def forward_bits(self, input_bits: torch.Tensor,
                      target_bits: torch.Tensor) -> torch.Tensor:
-        """Next-byte conditional bit logits.
-
-        input_bits [B,T,8] are observed bytes (up to and including position t).
-        target_bits [B,T,8] are the target next bytes; each output bit b uses
-        only target prefix bits < b, never bit b or later bits.
-        """
-        h = self.encode_bits(input_bits)
-        return self.bit_head(h, target_bits)
+        return self.bit_head(self.encode_bits(input_bits), target_bits)
 
     def forward_byte_segment(self, seg_bytes: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Strict causal next-byte logits for a byte segment [B,T].
+        bits = bytes_to_bits_torch(seg_bytes)
+        return self.forward_bits(bits[:, :-1], bits[:, 1:]), bits[:, 1:]
 
-        Bytes are converted to bits first.  Returns (bit_logits, target_bits)
-        aligned to bytes seg[:, 1:] (length T-1): position t predicts seg[:, t+1]
-        from observed bits seg[:, :t+1] and target prefix bits < b.
+
+# ---------------------------------------------------------------------------
+# Fresh NoTokenLM feeder: new hierarchical tokenless implementation, no
+# transformers and no third-party architecture code/weights.
+# ---------------------------------------------------------------------------
+class TokenlessLocalBlock(nn.Module):
+    """Tokenless local causal byte block (causal depthwise conv + SwiGLU)."""
+
+    def __init__(self, dim: int, mlp_hidden: int, conv_kernel: int = 5):
+        super().__init__()
+        self.norm_conv = nn.LayerNorm(dim)
+        self.conv = CausalDWConv(dim, kernel=conv_kernel)
+        self.norm_mlp = nn.LayerNorm(dim)
+        self.mlp = SwiGLUMLP(dim, mlp_hidden)
+        self.alpha_conv = nn.Parameter(torch.zeros(1))
+        self.alpha_mlp = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.alpha_conv * self.conv(self.norm_conv(x))
+        x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
+        return x
+
+
+class TokenlessPatchScale(nn.Module):
+    """One causal tokenless byte->patch hierarchy scale.
+
+    Non-overlapping byte patches are summarized by their last causal byte
+    state, mixed causally at patch resolution via gated linear attention, and
+    broadcast only to byte positions after the patch is fully observed (the
+    patch's last byte itself may use that completed patch); this is strictly
+    causal while remaining tokenizer-free and attention-softmax-free.
+    """
+
+    def __init__(self, dim: int, patch_size: int, n_heads: int,
+                 head_dim: int, chunk: int = 128):
+        super().__init__()
+        self.patch_size = int(patch_size)
+        self.norm = nn.LayerNorm(dim)
+        self.mem = GatedLinearAttention(dim, n_heads=n_heads,
+                                        head_dim=head_dim, chunk=chunk)
+        self.out_proj = nn.Linear(dim, dim)
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, D = x.shape
+        P = self.patch_size
+        M = T // P
+        if M <= 0:
+            return x
+        # Patch p summary is the causal state at byte Pp+P-1 (sees bytes <= end).
+        patch_src = x[:, P - 1::P, :][:, :M, :]
+        patch_ctx = self.mem(self.norm(patch_src))
+        patch_ctx = self.out_proj(patch_ctx)
+        # At byte t, only patches completed by observed prefix <= t are valid.
+        t_idx = torch.arange(T, device=x.device)
+        completed = ((t_idx + 1) // P) - 1
+        valid = completed >= 0
+        avail = completed.clamp(min=0, max=M - 1)
+        ctx = patch_ctx[:, avail, :] * valid.to(x.dtype).view(1, T, 1)
+        return x + self.alpha * ctx
+
+
+class FreshNoTokenLM(nn.Module):
+    """Fresh tokenless hierarchical byte/patch feeder (self-contained, no transformers).
+
+    Structure (all newly implemented here; no external architecture/weights):
+      bits -> bit encoder -> causal local byte blocks -> byte-level causal
+      linear memory -> multi-scale causal patch memories (byte->patch
+      hierarchy) -> causal bit head.
+    """
+
+    def __init__(self, d_model: int = 512, n_layers: int = 2,
+                 n_heads: int = 8, head_dim: int = 32,
+                 mlp_hidden: int = 1408, conv_kernel: int = 5,
+                 patch_sizes: Tuple[int, ...] = (4, 16),
+                 head_hid: int = 128, chunk: int = 128):
+        super().__init__()
+        self.config = dict(
+            architecture="fresh_notokenlm_tokenless_hierarchy_v1",
+            d_model=int(d_model),
+            n_layers=int(n_layers),
+            n_heads=int(n_heads),
+            head_dim=int(head_dim),
+            mlp_hidden=int(mlp_hidden),
+            conv_kernel=int(conv_kernel),
+            patch_sizes=tuple(int(p) for p in patch_sizes),
+            head_hid=int(head_hid),
+            chunk=int(chunk),
+        )
+        d = int(d_model)
+        self.bit_encoder = nn.Sequential(
+            nn.Linear(8, d),
+            nn.GELU(),
+            nn.Linear(d, d),
+            nn.LayerNorm(d),
+        )
+        self.local_blocks = nn.ModuleList([
+            TokenlessLocalBlock(d, mlp_hidden, conv_kernel=conv_kernel)
+            for _ in range(int(n_layers))
+        ])
+        self.norm_byte_mem = nn.LayerNorm(d)
+        self.byte_mem = GatedLinearAttention(d, n_heads=n_heads,
+                                             head_dim=head_dim, chunk=chunk)
+        self.alpha_byte_mem = nn.Parameter(torch.zeros(1))
+        self.patch_scales = nn.ModuleList([
+            TokenlessPatchScale(d, p, n_heads=n_heads, head_dim=head_dim,
+                                chunk=chunk)
+            for p in tuple(patch_sizes)
+        ])
+        self.norm_out = nn.LayerNorm(d)
+        self.bit_head = ConditionalBitHead(d, hid=head_hid)
+
+    def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
+        x0 = self.bit_encoder(input_bits.float())
+        x = x0
+        for blk in self.local_blocks:
+            x = blk(x)
+        x = x + self.alpha_byte_mem * self.byte_mem(self.norm_byte_mem(x))
+        for scale in self.patch_scales:
+            x = scale(x)
+        return self.norm_out(x + x0)
+
+    def forward_hidden_bits(self, input_bits: torch.Tensor,
+                            target_bits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        h = self.encode_bits(input_bits)
+        logits = self.bit_head(h, target_bits)
+        return h, logits
+
+    def forward_bits(self, input_bits: torch.Tensor,
+                     target_bits: torch.Tensor) -> torch.Tensor:
+        return self.bit_head(self.encode_bits(input_bits), target_bits)
+
+
+# ---------------------------------------------------------------------------
+# Bit-core-conditioned fusion: NoTokenLM only feeds a gated residual into the
+# bit system; it is never the final overriding predictor.
+# ---------------------------------------------------------------------------
+class BitCoreGatedNoTokenFusion(nn.Module):
+    """Core-conditioned per-bit gate for the fresh NoTokenLM feeder.
+
+    final_bit_logit[b] = core_bit_logit[b] + gate_b * no_token_lm_bit_logit[b]
+    where gate_b in (0,1) is computed from both causal hidden states, the
+    target prefix bits < b, bit position, and the two candidate bit logits.
+    The bit-core logits are always the base term and no byte/NT-only path is
+    used for the unified output.
+    """
+
+    def __init__(self, core_dim: int, nt_dim: int, hid: int = 128,
+                 gate_bias: float = -2.0):
+        super().__init__()
+        self.config = dict(hid=int(hid), gate_bias=float(gate_bias))
+        self.core_proj = nn.Linear(int(core_dim), int(hid))
+        self.nt_proj = nn.Linear(int(nt_dim), int(hid), bias=False)
+        self.prefix_proj = nn.Linear(8, int(hid), bias=False)
+        self.bit_pos = nn.Parameter(torch.zeros(8, int(hid)))
+        self.scalar_proj = nn.Linear(2, int(hid), bias=False)
+        self.net = nn.Sequential(
+            nn.GELU(),
+            nn.Linear(int(hid), int(hid)),
+            nn.GELU(),
+        )
+        self.gate_w = nn.Parameter(torch.randn(8, int(hid)) * (int(hid) ** -0.5))
+        self.gate_b = nn.Parameter(torch.full((8,), float(gate_bias)))
+        nn.init.normal_(self.bit_pos, std=0.02)
+
+    def forward(self, h_core: torch.Tensor, h_nt: torch.Tensor,
+                target_prefix: torch.Tensor, core_logits: torch.Tensor,
+                nt_logits: torch.Tensor) -> torch.Tensor:
+        u = self.core_proj(h_core) + self.nt_proj(h_nt)
+        outs = []
+        for b in range(8):
+            p = torch.zeros_like(target_prefix)
+            if b > 0:
+                p[..., :b] = target_prefix[..., :b].to(u.dtype)
+            sc = torch.stack([core_logits[..., b].to(u.dtype),
+                              nt_logits[..., b].to(u.dtype)], dim=-1)
+            z = (u + self.prefix_proj(p) + self.bit_pos[b].view(1, 1, -1)
+                 + self.scalar_proj(sc))
+            feat = self.net(z)
+            raw = (feat * self.gate_w[b].view(1, 1, -1)).sum(-1) + self.gate_b[b]
+            gate = torch.sigmoid(raw)
+            outs.append(core_logits[..., b] + gate * nt_logits[..., b])
+        return torch.stack(outs, dim=-1)
+
+
+# ---------------------------------------------------------------------------
+# Unified symbiotic model: one module, one state dict, one output bit path
+# ---------------------------------------------------------------------------
+class BitFirstUnifiedLM(nn.Module):
+    """One-weight bit-first unified LM with fresh NoTokenLM symbiotic feeder."""
+
+    def __init__(self, core_config: Optional[dict] = None,
+                 notokenlm_config: Optional[dict] = None,
+                 fusion_hid: int = 128,
+                 gate_bias: float = -2.0):
+        super().__init__()
+        core_config = dict(core_config or {})
+        notokenlm_config = dict(notokenlm_config or {})
+        self.config = dict(
+            architecture="bitfirst_unified_gla_v2_symbiotic_fresh_notokenlm",
+            core_config=core_config,
+            notokenlm_config=notokenlm_config,
+            fusion_hid=int(fusion_hid),
+            gate_bias=float(gate_bias),
+        )
+        self.bit_core = BitFirstCore(**core_config)
+        self.notokenlm = FreshNoTokenLM(**notokenlm_config)
+        self.fusion = BitCoreGatedNoTokenFusion(
+            int(self.bit_core.config["d_model"]),
+            int(self.notokenlm.config["d_model"]),
+            hid=int(fusion_hid), gate_bias=float(gate_bias))
+
+    def forward_components(self, input_bits: torch.Tensor,
+                           target_bits: torch.Tensor,
+                           return_aux: bool = False):
+        h_core, core_logits = self.bit_core.forward_hidden_bits(input_bits, target_bits)
+        h_nt, nt_logits = self.notokenlm.forward_hidden_bits(input_bits, target_bits)
+        final_logits = self.fusion(h_core, h_nt, target_bits, core_logits, nt_logits)
+        if return_aux:
+            return final_logits, {
+                "core_logits": core_logits,
+                "nt_logits": nt_logits,
+                "h_core": h_core,
+                "h_nt": h_nt,
+            }
+        return final_logits
+
+    def forward_bits(self, input_bits: torch.Tensor,
+                     target_bits: torch.Tensor) -> torch.Tensor:
+        """Final unified conditional-bit logits (bit-first output).
+
+        input_bits [B,T,8] observed byte bits up to position t; target_bits
+        [B,T,8] next-byte targets.  Output bit b depends only on observed input
+        prefix <= t and target prefix bits < b.
         """
+        return self.forward_components(input_bits, target_bits)
+
+    def forward_byte_segment(self, seg_bytes: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         bits = bytes_to_bits_torch(seg_bytes)
         return self.forward_bits(bits[:, :-1], bits[:, 1:]), bits[:, 1:]
 
@@ -313,11 +560,15 @@ class BitFirstUnifiedLM(nn.Module):
             bits = bits.unsqueeze(0)
         out_bits = []
         for _ in range(int(max_new_bytes)):
-            h = self.encode_bits(bits)[:, -1:, :]
+            hc = self.bit_core.encode_bits(bits)[:, -1:, :]
+            hn = self.notokenlm.encode_bits(bits)[:, -1:, :]
             prefix = torch.zeros((bits.shape[0], 1, 8), device=dev, dtype=torch.float32)
             nxt = torch.zeros((bits.shape[0], 1, 8), device=dev, dtype=torch.float32)
             for b in range(8):
-                logit = self.bit_head.logits_step(h, prefix)[..., b].reshape(bits.shape[0])
+                cl = self.bit_core.bit_head.logits_step(hc, prefix)
+                nl = self.notokenlm.bit_head.logits_step(hn, prefix)
+                fl = self.fusion(hc, hn, prefix, cl, nl)
+                logit = fl[..., b].reshape(bits.shape[0])
                 if greedy:
                     bit = (logit > 0).float()
                 else:
@@ -334,7 +585,7 @@ class BitFirstUnifiedLM(nn.Module):
 
 
 def new_bitfirst_model_from_noise(config: dict) -> BitFirstUnifiedLM:
-    """Initialize the single unified bit-first model from random noise."""
+    """Initialize the single unified bit-first + fresh-NoTokenLM model from noise."""
     return BitFirstUnifiedLM(**config)
 
 
@@ -342,10 +593,19 @@ def param_count(model: nn.Module) -> int:
     return int(sum(p.numel() for p in model.parameters()))
 
 
+def param_breakdown(model: nn.Module) -> dict:
+    breakd = {"total": param_count(model)}
+    for name in ("bit_core", "notokenlm", "fusion"):
+        mod = getattr(model, name, None)
+        if mod is not None:
+            breakd[name] = int(sum(p.numel() for p in mod.parameters()))
+    return breakd
+
+
 # ---------------------------------------------------------------------------
 # Single-checkpoint schema (one symbiotic weight set, no canonical / external)
 # ---------------------------------------------------------------------------
-CHECKPOINT_FORMAT = "sscf-bitfirst-unified-v1"
+CHECKPOINT_FORMAT = "sscf-bitfirst-unified-v2"
 
 
 def save_unified_checkpoint(path, model: nn.Module, meta: dict) -> None:
@@ -371,8 +631,12 @@ def load_unified_checkpoint(path, device="cpu"):
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
     cfg = dict(payload["config"])
-    cfg.pop("architecture", None)
-    model = BitFirstUnifiedLM(**cfg)
+    model = BitFirstUnifiedLM(
+        core_config=cfg.get("core_config"),
+        notokenlm_config=cfg.get("notokenlm_config"),
+        fusion_hid=int(cfg.get("fusion_hid", 128)),
+        gate_bias=float(cfg.get("gate_bias", -2.0)),
+    )
     model.load_state_dict(payload["weights"], strict=True)
     model.to(device)
     return model, dict(payload.get("meta") or {})

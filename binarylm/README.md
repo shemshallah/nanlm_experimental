@@ -1,5 +1,15 @@
 # NaNGenesis — current native development (v3.41)
 
+> **Canonical-free unified SSCF (current):** the single-weight bit-first model
+> fed by bytes through one corpus->bits ingestion path, trained from noise
+> through a mirroring warmup and then on normal corpus bits, lives in
+> [`bitfirst_unified.py`](bitfirst_unified.py) with trainer
+> [`scripts/train_bitfirst_unified.py`](../scripts/train_bitfirst_unified.py),
+> evaluator [`scripts/eval_bitfirst_unified.py`](../scripts/eval_bitfirst_unified.py),
+> and documentation [`SSCF_EXTERNAL_BYTE.md`](SSCF_EXTERNAL_BYTE.md).  It has no
+> canonical branch, no NoTokenLM/bytelm backbone above the bit system, no
+> transformer, and one `sscf-bitfirst-unified-v1` weight set.
+
 The promoted research entry point is [NaNGenesis v3.41](research/v3.22/README_v341.md): native raw-bit prediction at 50M and 128M, with resonant associative memory, signed prediction, aligned feedback, categorical residuals and learned episodic retrieval. CPU continuation and exact restart are verified; GPU acceptance is pending. See the linked guide for the Kaggle trainer and evidence. The historical v1.x GPU work below is a separate earlier lineage, not the current architecture.
 
 ---

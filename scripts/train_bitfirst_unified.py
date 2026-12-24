@@ -34,11 +34,13 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from binarylm.bitfirst_unified import (
+    CHECKPOINT_FORMAT,
     BitFirstUnifiedLM,
     bytes_to_bits_torch,
     evaluate_train_calib_bpb,
     load_unified_checkpoint,
     new_bitfirst_model_from_noise,
+    param_breakdown,
     param_count,
     save_unified_checkpoint,
 )
@@ -52,7 +54,7 @@ _REV_TABLE = np.array(
 
 
 def build_model_cfg(a) -> dict:
-    return dict(
+    core_cfg = dict(
         d_model=int(a.d_model),
         n_layers=int(a.n_layers),
         n_heads=int(a.n_heads),
@@ -62,6 +64,20 @@ def build_model_cfg(a) -> dict:
         head_hid=int(a.head_hid),
         chunk=int(a.chunk),
     )
+    nt_patch_sizes = tuple(int(x) for x in str(a.nt_patch_sizes).split(",") if x.strip())
+    nt_cfg = dict(
+        d_model=int(a.nt_d_model),
+        n_layers=int(a.nt_layers),
+        n_heads=int(a.nt_heads),
+        head_dim=int(a.nt_head_dim),
+        mlp_hidden=int(a.nt_mlp_hidden),
+        conv_kernel=int(a.nt_conv_kernel),
+        patch_sizes=nt_patch_sizes,
+        head_hid=int(a.nt_head_hid),
+        chunk=int(a.nt_chunk),
+    )
+    return dict(core_config=core_cfg, notokenlm_config=nt_cfg,
+                fusion_hid=int(a.fusion_hid), gate_bias=float(a.gate_bias))
 
 
 def make_noise_mirror_batch(B: int, T: int, rng: np.random.Generator,
@@ -152,13 +168,26 @@ def main():
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--no-bf16", action="store_true")
     ap.add_argument("--d-model", type=int, default=1024)
-    ap.add_argument("--n-layers", type=int, default=6)
+    ap.add_argument("--n-layers", type=int, default=4)
     ap.add_argument("--n-heads", type=int, default=8)
     ap.add_argument("--head-dim", type=int, default=64)
     ap.add_argument("--mlp-hidden", type=int, default=2048)
     ap.add_argument("--conv-kernel", type=int, default=5)
     ap.add_argument("--head-hid", type=int, default=256)
     ap.add_argument("--chunk", type=int, default=256)
+    # Fresh self-contained NoTokenLM feeder (new implementation; no transformers)
+    ap.add_argument("--nt-d-model", type=int, default=512)
+    ap.add_argument("--nt-layers", type=int, default=2)
+    ap.add_argument("--nt-heads", type=int, default=8)
+    ap.add_argument("--nt-head-dim", type=int, default=32)
+    ap.add_argument("--nt-mlp-hidden", type=int, default=1408)
+    ap.add_argument("--nt-conv-kernel", type=int, default=5)
+    ap.add_argument("--nt-patch-sizes", default="4,16")
+    ap.add_argument("--nt-head-hid", type=int, default=128)
+    ap.add_argument("--nt-chunk", type=int, default=128)
+    # Bit-core-conditioned gated fusion of the NoTokenLM feeder
+    ap.add_argument("--fusion-hid", type=int, default=128)
+    ap.add_argument("--gate-bias", type=float, default=-2.0)
     a = ap.parse_args()
 
     torch.manual_seed(int(a.seed))
@@ -177,8 +206,10 @@ def main():
     else:
         model = new_bitfirst_model_from_noise(cfg).to(device)
     n_params = param_count(model)
+    breakdown = param_breakdown(model)
     print("MODEL", json.dumps({"config": model.config, "params": n_params,
-                               "checkpoint_format": "sscf-bitfirst-unified-v1",
+                               "param_breakdown": breakdown,
+                               "checkpoint_format": CHECKPOINT_FORMAT,
                                "resume": str(a.resume or "")}),
           flush=True)
 
@@ -227,12 +258,19 @@ def main():
         "symbiotic_joint_weights": True,
         "canonical_present": False,
         "external_backbones_present": False,
+        "external_pretrained_weights_present": False,
+        "vendored_third_party_architecture_present": False,
+        "transformers_dependency": False,
         "transformer_present": False,
+        "notokenlm_present": True,
+        "notokenlm_fresh_implementation": True,
+        "notokenlm_role": "tokenless hierarchical byte/patch feeder into core-conditioned gated bit residual; not final override",
         "corpus_ingestion": "raw bytes -> MSB-first 8-bit stream via bytes_to_bits_torch",
-        "loss": "single conditional-bit BPB (BCE with logits) jointly over all layers",
+        "loss": "single conditional-bit BPB (BCE with logits) jointly over bit core + fresh NoTokenLM + fusion",
         "train_calib_eval": "contiguous 4x2048 train-calib bytes; byte0 uniform 8-bit prior; bit-first causal",
         "seed": int(existing_meta.get("seed", a.seed)),
         "params": int(n_params),
+        "param_breakdown": dict(breakdown),
         "model_config": dict(model.config),
         "train_corpus": str(a.wiki_train),
         "cal_span": [int(a.cal_lo), int(a.cal_hi)],

@@ -17,8 +17,10 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from binarylm.bitfirst_unified import (
+    CHECKPOINT_FORMAT,
     evaluate_train_calib_bpb,
     load_unified_checkpoint,
+    param_breakdown,
     param_count,
 )
 
@@ -44,10 +46,11 @@ def main():
     bpb, segs = evaluate_train_calib_bpb(model, calib, device=device)
     out = {
         "checkpoint": a.checkpoint,
-        "format": "sscf-bitfirst-unified-v1",
+        "format": CHECKPOINT_FORMAT,
         "train_calib_bpb": bpb,
         "train_calib_segments": segs,
         "params": param_count(model),
+        "param_breakdown": param_breakdown(model),
         "meta": meta,
     }
     print("EVAL", json.dumps(out), flush=True)
