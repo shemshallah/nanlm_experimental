@@ -40,6 +40,10 @@ def main():
     ap.add_argument("--bytm-state", default="", help="optional bytelm state dict override")
     ap.add_argument("--nt-state", default="", help="optional NoTokenLM state dict override")
     ap.add_argument("--backbone-ctx-config", default="", help="JSON config for causal stream backbone context")
+    ap.add_argument("--retrieval-v2", action="store_true", help="enable improved v2 corpus retrieval scanner")
+    ap.add_argument("--retrieval-v2-config", default="", help="JSON config for v2 retrieval params")
+    ap.add_argument("--head-state", default="", help="optional cached fusion head state dict override")
+    ap.add_argument("--head-config", default="", help="JSON config for cached fusion head (fin/hid)")
     a = ap.parse_args()
     if a.backbone_ctx_config:
         os.environ["SSCF_BACKBONE_CTX_CONFIG"] = a.backbone_ctx_config
@@ -87,6 +91,42 @@ def main():
         sd = {str(k).replace("_orig_mod.", "").replace("module.", ""): (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
         system._backbones["notokenlm"][1].load_state_dict(sd, strict=True)
         print("LOADED_NT_STATE", a.nt_state, flush=True)
+    if a.retrieval_v2:
+        from binarylm.sscf_unified import CausalCorpusMemory
+        old = system.corpus_memory
+        if old is None:
+            raise RuntimeError("checkpoint has no corpus_memory to upgrade")
+        v2cfg = {}
+        if a.retrieval_v2_config:
+            import json
+            v2cfg = json.loads(a.retrieval_v2_config)
+        cm = CausalCorpusMemory(
+            old.corpus_path, orders=old.orders, alphas=old.alphas, word_K=old.word_K,
+            word_betas=old.word_betas, exclude_span=old.exclude_span, holdout_bytes=old.holdout_bytes,
+            cache_dir=str(old.cache_dir) if old.cache_dir else None,
+            extra_corpus_paths=old.extra_corpus_paths, long_orders=old.long_orders,
+            long_alpha=old.long_alpha, word_bigram_betas=old.word_bigram_betas,
+            v2_orders=v2cfg.get("v2_orders", old.v2_orders),
+            v2_ctx_alphas=v2cfg.get("v2_ctx_alphas", old.v2_ctx_alphas),
+            v2_word_models=v2cfg.get("v2_word_models", old.v2_word_models),
+            retrieval_v2=True)
+        system.corpus_memory = cm
+        system.external_config.setdefault("corpus_memory", {})["retrieval_v2"] = True
+        print("RETRIEVAL_V2_ENABLED", cm.v2_orders, cm.v2_ctx_alphas, cm.v2_word_models, flush=True)
+    if a.head_state:
+        import json
+        from binarylm.sscf_unified import CausalRetrievalFusionHead
+        hcfg = json.loads(a.head_config) if a.head_config else {}
+        st = torch.load(a.head_state, map_location="cpu", weights_only=False)
+        sd = st.get("state_dict", st)
+        fin = int(hcfg.get("fin", st.get("fin", 39) if isinstance(st, dict) else 39))
+        hid = int(hcfg.get("hid", st.get("hid", 128) if isinstance(st, dict) else 128))
+        sd = {str(k).replace("_orig_mod.", ""): (v.float() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in sd.items()}
+        cfh = CausalRetrievalFusionHead(fin=fin, hid=hid)
+        cfh.load_state_dict(sd, strict=True)
+        system.cached_fusion_head = cfh.to(system.device).eval()
+        system.external_config["cached_fusion_head"] = {"enabled": True, "fin": fin, "hid": hid}
+        print("LOADED_HEAD_STATE", a.head_state, fin, hid, flush=True)
     head = JointBitHead(system.external_config, system.portable_static_config).cuda().eval()
     cfg = system.external_config
     nt_views = [dict(v) for v in external_view_specs(cfg) if v.get("kind") == "notokenlm"]

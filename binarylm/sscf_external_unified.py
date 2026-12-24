@@ -546,7 +546,9 @@ def validate_external_hybrid_config(cfg):
         extra_ids = {v["id"] for v in normalize_extra_router_views(cfg.get("extra_router_views"))}
     allowed = {"static_warm", "st", "fusion", "wb", "base", "online", "corpus_memory", "corpus_memory_long", "corpus_memory_word_bigram"} | fusion_names | static_fusion_names | ids | extra_ids
     aliases = {"by": "bytelm", "byb": "bytelm"} if "bytelm" in ids else {}
-    bad = [name for name in experts_route if aliases.get(name, name) not in allowed]
+    bad = [name for name in experts_route
+           if aliases.get(name, name) not in allowed and
+           not str(name).startswith(("corpus_memory_v2_ctx", "corpus_memory_v2_word"))]
     if bad:
         raise ValueError(f"unknown router experts: {bad}")
     priors = router.get("priors")
@@ -785,7 +787,11 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 extra_corpus_paths=cm_cfg.get("extra_corpus_paths"),
                 long_orders=cm_cfg.get("long_orders"),
                 long_alpha=float(cm_cfg.get("long_alpha", 0.05)),
-                word_bigram_betas=cm_cfg.get("word_bigram_betas"))
+                word_bigram_betas=cm_cfg.get("word_bigram_betas"),
+                v2_orders=cm_cfg.get("v2_orders"),
+                v2_ctx_alphas=cm_cfg.get("v2_ctx_alphas"),
+                v2_word_models=cm_cfg.get("v2_word_models"),
+                retrieval_v2=bool(cm_cfg.get("retrieval_v2", cm_cfg.get("v2", False))))
         canonical = {
             "format": SSCFUnifiedSystem.FORMAT,
             "config": cfg_full,
@@ -1777,7 +1783,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                     rd = {}
                     for nm in retr_names:
                         if nm == "corpus_memory" and retrieval_pack is not None:
-                            idx_a = self.corpus_memory.alphas.index(1.0) if 1.0 in self.corpus_memory.alphas else 0
+                            idx_a = (0 if self.corpus_memory.retrieval_v2 else (self.corpus_memory.alphas.index(1.0) if 1.0 in self.corpus_memory.alphas else 0))
                             arr = retrieval_pack[0][idx_a][0]
                         elif nm == "corpus_memory" and retrieval_bits is not None:
                             rd[nm] = np.ascontiguousarray(retrieval_bits, dtype=np.float32).reshape(-1)
