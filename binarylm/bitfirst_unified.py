@@ -264,10 +264,13 @@ class BitFirstUnifiedLM(nn.Module):
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
         """[B,T,8] observed byte bits -> causal contextual hidden states."""
-        x = self.bit_encoder(input_bits.float())
+        x0 = self.bit_encoder(input_bits.float())
+        x = x0
         for blk in self.blocks:
             x = blk(x)
-        return self.norm_out(x)
+        # Direct byte-bits skip keeps the observed current byte available to the
+        # bit-first head while the deep field blocks add causal context.
+        return self.norm_out(x + x0)
 
     def forward_bits(self, input_bits: torch.Tensor,
                      target_bits: torch.Tensor) -> torch.Tensor:
