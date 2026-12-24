@@ -134,14 +134,14 @@ def main():
     ap.add_argument("--seed", type=int, default=20261224)
     ap.add_argument("--lr", type=float, default=4e-4)
     ap.add_argument("--min-lr", type=float, default=4e-5)
-    ap.add_argument("--warmup", type=int, default=200)
+    ap.add_argument("--warmup", type=int, default=50)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--stage1-max-steps", type=int, default=400)
     ap.add_argument("--stage1-lr", type=float, default=1e-3)
-    ap.add_argument("--stage1-bit-acc", type=float, default=0.97)
-    ap.add_argument("--stage1-exact-acc", type=float, default=0.85)
-    ap.add_argument("--stage1-check-every", type=int, default=10)
+    ap.add_argument("--stage1-bit-acc", type=float, default=0.95)
+    ap.add_argument("--stage1-exact-acc", type=float, default=0.60)
+    ap.add_argument("--stage1-check-every", type=int, default=1)
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--no-compile", action="store_true")
@@ -265,15 +265,17 @@ def main():
                 "lr": lr, "grad_norm": round(float(gn), 4),
             }), flush=True)
         if ((s1_step + 1) % int(a.stage1_check_every) == 0
-                and ema_bit >= a.stage1_bit_acc
-                and ema_exact >= a.stage1_exact_acc):
+                and bit_acc >= a.stage1_bit_acc
+                and exact_acc >= a.stage1_exact_acc):
             stage1_done = True
             stage1_hist.update({"steps": s1_step + 1,
-                                "bit_acc": ema_bit, "exact_acc": ema_exact})
+                                "bit_acc": bit_acc, "exact_acc": exact_acc,
+                                "ema_bit": ema_bit, "ema_exact": ema_exact})
             break
     if not stage1_done:
         stage1_hist.update({"steps": int(a.stage1_max_steps),
-                            "bit_acc": ema_bit, "exact_acc": ema_exact,
+                            "bit_acc": bit_acc, "exact_acc": exact_acc,
+                            "ema_bit": ema_bit, "ema_exact": ema_exact,
                             "hit_threshold": False})
         print("S1_MAX_NO_THRESHOLD", json.dumps(stage1_hist), flush=True)
     else:
