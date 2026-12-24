@@ -1,6 +1,4 @@
 // Standalone diagnostic: query-conditional corpus count model on fixed train_calib.
-// Reads wiki.train.raw, excludes calib [17500000,17508192) and last holdout=2M bytes.
-// Usage: corpus_probe <corpus_path> <out_prefix>
 #include <bits/stdc++.h>
 #include <omp.h>
 using namespace std;
@@ -20,31 +18,23 @@ static inline double log2d(double x) { return log(x) * 1.4426950408889634074; }
 
 struct OrderCounts {
     int L;
-    vector<int> qid;               // [NB], -1 if no context
-    vector<uint32_t> counts;       // [nk*256]
-    vector<int> tot, dist;         // [nk]
+    vector<int> qid;
+    vector<uint32_t> counts;
+    vector<int> tot, dist;
     int nk;
 };
 
 int main(int argc, char** argv) {
     string corpus_path = argc > 1 ? argv[1] : "/home/ubuntu/data/v3data/wiki.train.raw";
-    string out_prefix = argc > 2 ? argv[2] : "/home/ubuntu/data/corpus_probe";
     ifstream fc(corpus_path, ios::binary | ios::ate);
     if (!fc) { fprintf(stderr, "open fail\n"); return 1; }
     long long clen = fc.tellg(); fc.seekg(0);
     vector<uint8_t> corpus(clen);
     fc.read((char*)corpus.data(), clen);
-    ifstream fq("/home/ubuntu/data/calib.bin", ios::binary);
     vector<uint8_t> calib(NB);
-    if (!fq) {
-        ifstream fw(corpus_path, ios::binary);
-        fw.seekg(EX_LO);
-        fw.read((char*)calib.data(), NB);
-    } else {
-        fq.read((char*)calib.data(), NB);
-    }
+    { ifstream fq("/home/ubuntu/data/calib.bin", ios::binary); fq.read((char*)calib.data(), NB); }
     long long limit = clen - HOLDOUT;
-    vector<int> orders = {1,2,3,4,5,6,7,8,10,12,14,16,20,24,32,48,64};
+    vector<int> orders = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,32,48,64};
     int NO = orders.size();
     vector<OrderCounts> OCs(NO);
     double t_start = omp_get_wtime();
@@ -57,7 +47,6 @@ int main(int argc, char** argv) {
         vector<uint64_t> pow257(L);
         pow257[0] = 1;
         for (int i = 1; i < L; i++) pow257[i] = pow257[i-1] * 257ULL;
-        // build query contexts
         for (int b = 0; b < B; b++) {
             const uint8_t* s = &calib[(size_t)b * T];
             uint64_t h = 0;
@@ -101,81 +90,79 @@ int main(int argc, char** argv) {
         }
         OCs[oi] = std::move(oc);
     }
-    double t_counts = omp_get_wtime();
-    fprintf(stderr, "counts built in %.1fs\n", t_counts - t_start);
-    // corpus unigram over valid region
-    vector<double> unigram(256, 0.5);
-    for (long long pos = 0; pos < limit; pos++) {
-        if (pos >= EX_LO && pos < EX_HI) continue;
-        unigram[corpus[pos]] += 1.0;
-    }
-    double usum = 0; for (double v : unigram) usum += v;
-    for (double &v : unigram) v = log(v / usum);
+    fprintf(stderr, "counts built in %.1fs\n", omp_get_wtime() - t_start);
 
-    struct Scheme {
-        string name;
-        vector<int> order_indices; // indices into OCs
-        int kind; // 0=dirichlet, 1=wittenbell, 2=KN
-        double param;
-        int prior; // 0=uniform, 1=unigram
-    };
-    auto idx_of = [&](int L) { for (int i = 0; i < NO; i++) if (orders[i] == L) return i; return -1; };
-    vector<Scheme> schemes;
-    auto add = [&](string nm, vector<int> ls, int kind, double param, int prior) {
-        vector<int> idx; for (int L : ls) { int i = idx_of(L); if (i >= 0) idx.push_back(i); }
-        schemes.push_back({nm, idx, kind, param, prior});
-    };
-    vector<int> base_old = {2,4,6,8,10,12,16};
-    for (double a : {0.5, 1.0, 2.0}) add("old_a" + to_string(a), base_old, 0, a, 0);
-    vector<int> dense16 = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; // 9,11,13,15 actually absent! skip
-    vector<int> dens = {1,2,3,4,5,6,7,8,10,12,14,16};
-    vector<int> dens24 = {1,2,3,4,5,6,7,8,10,12,14,16,20,24};
-    vector<int> dens32 = {1,2,3,4,5,6,7,8,10,12,14,16,20,24,32};
-    vector<int> dens64 = {1,2,3,4,5,6,7,8,10,12,14,16,20,24,32,48,64};
-    vector<int> old16 = {2,4,6,8,10,12,16};
-    vector<int> oldadd1 = {1,2,4,6,8,10,12,16};
-    for (int prior = 0; prior <= 1; prior++) {
-        string ps = prior ? "_uni" : "_unif";
-        for (double a : {0.5, 1.0, 2.0, 4.0}) add("dir_a" + to_string(a) + ps + "_old", base_old, 0, a, prior);
-        for (double a : {0.5, 1.0, 2.0, 4.0}) add("dir_a" + to_string(a) + ps + "_add1", oldadd1, 0, a, prior);
-        for (double a : {0.5, 1.0, 2.0, 4.0}) add("dir_a" + to_string(a) + ps + "_dens",
-            prior ? dens24 : dens, 0, a, prior);
-        for (double a : {0.5, 1.0, 2.0, 4.0}) add("dir_a" + to_string(a) + ps + "_dens32",
-            prior ? dens32 : dens, 0, a, prior);
-        add("dir_a1" + ps + "_dens64", dens64, 0, 1.0, prior);
-        add("dir_a0.5" + ps + "_dens64", dens64, 0, 0.5, prior);
-        for (double c : {0.5, 1.0, 2.0}) add("wb_c" + to_string(c) + ps + "_dens", dens24, 1, c, prior);
-        for (double c : {0.5, 1.0, 2.0}) add("wb_c" + to_string(c) + ps + "_dens32", dens32, 1, c, prior);
-        for (double D : {0.25, 0.5, 0.75, 1.0}) add("kn_D" + to_string(D) + ps + "_dens", dens24, 2, D, prior);
-        for (double D : {0.25, 0.5, 0.75, 1.0}) add("kn_D" + to_string(D) + ps + "_dens64", dens64, 2, D, prior);
-    }
-    vector<float> p(256);
-    vector<float> out_logits(NB * 8);
-    for (auto &sc : schemes) {
+    // exact runtime-equivalent bit BPB with logit clamp +-8
+    auto eval_probs = [&](const vector<vector<float>>& probs) {
         double nll = 0.0; long long n = 0;
         for (int b = 0; b < B; b++) {
             for (int i = 1; i < T; i++) {
-                if (sc.prior == 0) for (int v = 0; v < 256; v++) p[v] = 1.0f / 256.0f;
-                else for (int v = 0; v < 256; v++) p[v] = (float)exp(unigram[v]);
-                double sum = 0; for (int v = 0; v < 256; v++) sum += p[v];
-                for (int v = 0; v < 256; v++) p[v] = (float)(p[v] / sum);
-                for (int oi : sc.order_indices) {
-                    const OrderCounts &oc = OCs[oi];
-                    int id = oc.qid[(size_t)b * T + i];
-                    if (id < 0) continue;
+                size_t idx = (size_t)b * T + i;
+                const float* p = &probs[idx][0];
+                double cs[257]; cs[0] = 0;
+                for (int v = 0; v < 256; v++) cs[v + 1] = cs[v] + (double)p[v];
+                int y = calib[idx]; int pfx = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int width = 1 << (8 - bit); int lo = pfx * width;
+                    int mid = lo + (width >> 1), hi = lo + width;
+                    double m0 = cs[mid] - cs[lo], m1 = cs[hi] - cs[mid];
+                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                    if (p1 < 1e-7) p1 = 1e-7;
+                    if (p1 > 1.0 - 1e-7) p1 = 1.0 - 1e-7;
+                    double full = log(p1 / (1.0 - p1));
+                    if (full < -8.0) full = -8.0;
+                    if (full > 8.0) full = 8.0;
+                    double pbit = full >= 0 ? 1.0 / (1.0 + exp(-full)) : exp(full) / (1.0 + exp(full));
+                    int yb = (y >> (7 - bit)) & 1;
+                    double py = yb ? pbit : (1.0 - pbit);
+                    nll += -log2d(max(py, 1e-12));
+                    n++;
+                    pfx = (pfx << 1) | yb;
+                }
+            }
+        }
+        return nll / n;
+    };
+
+    auto run_scheme = [&](const string& name, const vector<int>& ls, int kind, double param, int prior) {
+        vector<vector<float>> probs(NB, vector<float>(256));
+        // unigram distribution
+        static vector<float> unigram;
+        if (unigram.empty()) {
+            vector<double> ug(256, 0.5);
+            for (long long pos = 0; pos < limit; pos++) {
+                if (pos >= EX_LO && pos < EX_HI) continue;
+                ug[corpus[pos]] += 1.0;
+            }
+            double s = 0; for (double v : ug) s += v;
+            unigram.resize(256); for (int v = 0; v < 256; v++) unigram[v] = (float)(ug[v] / s);
+        }
+        vector<int> idxs;
+        for (int L : ls) {
+            for (int i = 0; i < NO; i++) if (orders[i] == L) { idxs.push_back(i); break; }
+        }
+        for (int b = 0; b < B; b++) {
+            for (int i = 1; i < T; i++) {
+                size_t idx = (size_t)b * T + i;
+                float* p = probs[idx].data();
+                if (prior == 0) for (int v = 0; v < 256; v++) p[v] = 1.0f / 256.0f;
+                else for (int v = 0; v < 256; v++) p[v] = unigram[v];
+                for (int oi : idxs) {
+                    const OrderCounts& oc = OCs[oi];
+                    int id = oc.qid[idx]; if (id < 0) continue;
                     int tot = oc.tot[id]; if (tot == 0) continue;
                     int dist = oc.dist[id];
                     const uint32_t* cnt = &oc.counts[(size_t)id * 256];
-                    if (sc.kind == 0) {
-                        double al = sc.param;
+                    if (kind == 0) {
+                        double al = param;
                         double inv = 1.0 / (tot + al);
                         for (int v = 0; v < 256; v++) p[v] = (float)((cnt[v] + al * p[v]) * inv);
-                    } else if (sc.kind == 1) {
-                        double al = sc.param * dist;
+                    } else if (kind == 1) { // Witten-Bell
+                        double al = param * dist;
                         double inv = 1.0 / (tot + al);
                         for (int v = 0; v < 256; v++) p[v] = (float)((cnt[v] + al * p[v]) * inv);
-                    } else {
-                        double D = sc.param;
+                    } else { // absolute discounting KN-style
+                        double D = param;
                         double mass = D * dist / (double)tot;
                         double inv = 1.0 / (double)tot;
                         for (int v = 0; v < 256; v++) {
@@ -184,14 +171,45 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                int y = calib[(size_t)b * T + i];
-                double py = max(1e-12, (double)p[y]);
-                nll += -log2d(py);
-                n++;
             }
         }
-        printf("%-32s bpb %.6f\n", sc.name.c_str(), nll / n);
+        printf("%-36s %.6f\n", name.c_str(), eval_probs(probs));
+        fflush(stdout);
+    };
+    auto cs = [](initializer_list<int> l) { return vector<int>(l); };
+    run_scheme("old_a1", cs({2,4,6,8,10,12,16}), 0, 1.0, 0);
+    run_scheme("old_a2", cs({2,4,6,8,10,12,16}), 0, 2.0, 0);
+    run_scheme("old_a5", cs({2,4,6,8,10,12,16}), 0, 5.0, 0);
+    run_scheme("old_a10", cs({2,4,6,8,10,12,16}), 0, 10.0, 0);
+    run_scheme("old_a20", cs({2,4,6,8,10,12,16}), 0, 20.0, 0);
+    // cumulative old chain to find effect of each added order
+    vector<int> cur;
+    for (int L : {2,4,6,8,10,12,16}) {
+        cur.push_back(L);
+        run_scheme("cum_old_" + to_string(L) + "_a5", cur, 0, 5.0, 0);
     }
-    // Save selected probability logit bits: dir dense (unigram prior) and KN dense64 for calib
+    cur.clear();
+    for (int L = 1; L <= 16; L++) {
+        cur.push_back(L);
+        if (L <= 8 || L % 2 == 0)
+            run_scheme("cum_1to" + to_string(L) + "_a5", cur, 0, 5.0, 0);
+    }
+    vector<int> dense = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    for (double a : {1.0, 2.0, 5.0, 10.0, 20.0, 40.0})
+        run_scheme("dense16_a" + to_string(a), dense, 0, a, 0);
+    for (double c : {0.5, 1.0, 2.0, 4.0, 8.0})
+        run_scheme("dense16_wb_c" + to_string(c), dense, 1, c, 0);
+    for (double D : {0.25, 0.5, 0.75, 1.0})
+        run_scheme("dense16_kn_D" + to_string(D), dense, 2, D, 0);
+    vector<int> dense_long = dense; dense_long.push_back(20); dense_long.push_back(24); dense_long.push_back(32);
+    for (double a : {5.0, 10.0, 20.0, 40.0})
+        run_scheme("denselong_a" + to_string(a), dense_long, 0, a, 0);
+    for (double c : {4.0, 8.0, 16.0})
+        run_scheme("denselong_wb_c" + to_string(c), dense_long, 1, c, 0);
+    for (double D : {0.5, 1.0})
+        run_scheme("denselong_kn_D" + to_string(D), dense_long, 2, D, 0);
+    vector<int> old_long = {2,4,6,8,10,12,16,20,24,32,48,64};
+    for (double a : {2.0, 5.0, 10.0})
+        run_scheme("oldlong_a" + to_string(a), old_long, 0, a, 0);
     return 0;
 }
