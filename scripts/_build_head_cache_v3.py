@@ -139,6 +139,11 @@ def main():
     ap.add_argument("--retrieval-v2", action="store_true")
     ap.add_argument("--v2-cfg", default="")
     ap.add_argument("--extra-offsets", default="")
+    ap.add_argument("--rag-topk", type=int, default=0)
+    ap.add_argument("--rag-win", type=int, default=512)
+    ap.add_argument("--rag-chunk", type=int, default=64)
+    ap.add_argument("--rag-neg-word", type=float, default=4.0)
+    ap.add_argument("--rag-group-rows", type=int, default=4)
     ap.add_argument("--n-groups", type=int, default=8)
     ap.add_argument("--val-groups", type=int, default=2)
     ap.add_argument("--seed", type=int, default=5551)
@@ -202,6 +207,13 @@ def main():
             for k in ("v2_orders", "v2_ctx_alphas", "v2_word_models", "word_K"):
                 if k in v2o:
                     cm_kwargs[k] = tuple(v2o[k]) if isinstance(v2o[k], list) else v2o[k]
+    if a.rag_topk > 0:
+        cm_kwargs["rag_channels"] = 3
+        cm_kwargs["rag_chunk"] = a.rag_chunk
+        cm_kwargs["rag_win"] = a.rag_win
+        cm_kwargs["rag_topk"] = a.rag_topk
+        cm_kwargs["rag_neg_word"] = a.rag_neg_word
+        cm_kwargs["rag_group_rows"] = a.rag_group_rows
     cm = CausalCorpusMemory(str(zpath), **cm_kwargs)
     system.corpus_memory = cm
     calib_np = np.stack([np.asarray(raw[CAL_LO + j * T:CAL_LO + (j + 1) * T], dtype=np.uint8).copy() for j in range(4)])
@@ -238,6 +250,7 @@ def main():
         "stream_cfg": dict(system.backbone_stream_context),
         "retrieval_enhanced": bool(a.enhanced_retrieval),
         "retrieval_v2": bool(a.retrieval_v2),
+        "retrieval_rag": bool(a.rag_topk > 0),
         "joint_overrides": ov,
         "bytm_state": a.bytm_state, "nt_state": a.nt_state,
     }
@@ -264,6 +277,7 @@ def main():
             "router_bits": rc["router_bits"], "slots_full": rc["slots_full"],
             "retrieval_enhanced": bool(a.enhanced_retrieval),
             "retrieval_v2": bool(a.retrieval_v2),
+            "retrieval_rag": bool(a.rag_topk > 0),
             "joint_overrides": ov,
         }
         torch.save(cout, a.calib_out)

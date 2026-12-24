@@ -22,6 +22,11 @@ def main():
     ap.add_argument("--old-retrieval", action="store_true")
     ap.add_argument("--out", default="/home/ubuntu/data/calib_raw_v2.pt")
     ap.add_argument("--stream-cfg", default='{"enabled":true,"full_byte_alignment":true}')
+    ap.add_argument("--rag-topk", type=int, default=0)
+    ap.add_argument("--rag-win", type=int, default=512)
+    ap.add_argument("--rag-chunk", type=int, default=64)
+    ap.add_argument("--rag-neg-word", type=float, default=4.0)
+    ap.add_argument("--rag-group-rows", type=int, default=4)
     a = ap.parse_args()
     t0 = time.monotonic()
     system = SSCFUnifiedExternalByteSystem(a.checkpoint, device="cuda", verbose=False, load_external=True)
@@ -47,6 +52,13 @@ def main():
             for k in ("v2_orders", "v2_ctx_alphas", "v2_word_models", "word_K"):
                 if k in v2o:
                     kw[k] = tuple(v2o[k]) if isinstance(v2o[k], list) else v2o[k]
+    if a.rag_topk > 0:
+        kw["rag_channels"] = 3
+        kw["rag_chunk"] = a.rag_chunk
+        kw["rag_win"] = a.rag_win
+        kw["rag_topk"] = a.rag_topk
+        kw["rag_neg_word"] = a.rag_neg_word
+        kw["rag_group_rows"] = a.rag_group_rows
     cm = CausalCorpusMemory(WIKI, **kw)
     system.corpus_memory = cm
     t1 = time.monotonic()
@@ -67,6 +79,7 @@ def main():
         "word_meta": torch.from_numpy(np.asarray(pack[3], dtype=np.int32)),
         "router_bits": rc["router_bits"], "slots_full": rc["slots_full"],
         "retrieval_v2": bool(a.retrieval_v2),
+        "retrieval_rag": bool(a.rag_topk > 0),
     }
     torch.save(cout, a.out)
     print("SAVED", a.out, "MB", round(Path(a.out).stat().st_size / 1e6, 1),

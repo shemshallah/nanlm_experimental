@@ -1168,6 +1168,246 @@ extern "C" int sscf_corpus_context_matrix_scan(
     return 0;
 }
 
+
+// ---------- causal BM25 passage retrieval + local word/char retrieval model ----------
+extern "C" int sscf_corpus_rag_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries,
+    int group_rows, int chunk_bytes, int win_bytes, int topk, int neg_word,
+    float* out_bits, int* out_meta) {
+    const int NCH = 3;
+    long long NB = (long long)N * T;
+    for (long long i = 0; i < (long long)NCH * NB * 8; i++) out_bits[i] = 0.0f;
+    for (long long i = 0; i < NB; i++) out_meta[i] = 0;
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<u8> corpus(clen); fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    const int P = 512, STRIDE = 512;
+    long long n_docs_total = clen / STRIDE;
+    long long limit = clen - holdout;
+    auto is_sep_r = [](u8 c) { return c <= 32; };
+    auto thash = [](const u8* p, int a, int b) -> u64 {
+        u64 h = 1469598103934665603ULL;
+        for (int i = a; i < b; i++) { h ^= (u64)p[i]; h *= 1099511628211ULL; }
+        return h ? h : 1ULL;
+    };
+    auto mix = [](u64 x) -> u64 { x += 0x9e3779b97f4a7c15ULL; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL; x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL; return x ^ (x >> 31); };
+    struct WSt {
+        u64 cur = 0, prev1 = 0, prev2 = 0; int tok_len = 0; bool h1 = false, h2 = false;
+        void step(u8 c, int K) {
+            if (is_sep_r(c)) {
+                if (tok_len > 0) { prev2 = prev1; h2 = h1; prev1 = cur; h1 = true; cur = 0; tok_len = 0; }
+            } else { if (tok_len < K) { cur = cur * 257ULL + (u64)c + 1ULL; tok_len++; } }
+        }
+        bool kp(u64& k) const { if (tok_len == 0) return false; k = cur; return true; }
+        bool kb(u64& k) const { if (tok_len == 0 && !h1) return false; k = mix(prev1 + 0x517cc1b727220a95ULL) ^ (mix(cur + 0x9e3779b97f4a7c15ULL) + ((prev1 << 6) ^ (cur >> 2))); return true; }
+        bool kt(u64& k) const {
+            if (tok_len == 0 && !h1 && !h2) return false;
+            u64 a = mix(prev2 + 0x2545f4914f6cdd1dULL), b = mix(prev1 + 0x517cc1b727220a95ULL), c0 = mix(cur + 0x9e3779b97f4a7c15ULL);
+            k = mix(a ^ (b * 0x9e3779b97f4a7c15ULL) ^ (c0 + ((a << 7) ^ (b >> 3)))); return true;
+        }
+    };
+    struct CM {
+        unordered_map<u64, int> mp; vector<u32> cnt; vector<int> tot, dist;
+        int get(u64 h) { auto it = mp.find(h); if (it != mp.end()) return it->second; int id = (int)mp.size(); mp.emplace(h, id); cnt.resize((size_t)(id + 1) * 256, 0); tot.push_back(0); dist.push_back(0); return id; }
+        void add(u64 h, u8 b) { int id = get(h); u32* c = &cnt[(size_t)id * 256]; if (c[b]++ == 0) dist[id]++; tot[id]++; }
+        int find(u64 h) const { auto it = mp.find(h); return it == mp.end() ? -1 : it->second; }
+    };
+    int maxdf = 20000;
+    unordered_map<u64, int> vocab; int V = 0;
+    for (long long idx = 0; idx < NB; idx++) { /* tokens gathered per row below */ }
+    for (int r = 0; r < N; r++) {
+        const u8* s = queries + (size_t)r * T; int i = 0;
+        while (i < T) {
+            if (is_sep_r(s[i])) { i++; continue; }
+            int a = i; while (i < T && !is_sep_r(s[i])) i++;
+            if (i - a >= 3) { u64 h = thash(s, a, i); if (!vocab.count(h)) { vocab[h] = V++; } }
+        }
+    }
+    vector<int> df(V, 0), keep(V, 0);
+    {
+        vector<int> loc; loc.reserve(256);
+        for (long long d = 0; d < n_docs_total; d++) {
+            long long off = d * STRIDE;
+            if (off + P > limit) break;
+            if (ex_hi > ex_lo && off + P > ex_lo && off < ex_hi) continue;
+            const u8* s = &corpus[(size_t)off];
+            loc.clear(); int i = 0;
+            while (i < P) {
+                if (is_sep_r(s[i])) { i++; continue; }
+                int a = i; while (i < P && !is_sep_r(s[i])) i++;
+                if (i - a >= 3) { u64 h = thash(s, a, i); auto it = vocab.find(h); if (it != vocab.end()) loc.push_back(it->second); }
+            }
+            sort(loc.begin(), loc.end()); loc.erase(unique(loc.begin(), loc.end()), loc.end());
+            for (int id : loc) df[id]++;
+        }
+    }
+    for (int i = 0; i < V; i++) if (df[i] > 0 && df[i] <= maxdf) keep[i] = 1;
+    long long Ndocs = 0;
+    for (long long d = 0; d < n_docs_total; d++) {
+        long long off = d * STRIDE;
+        if (off + P > limit) break;
+        if (ex_hi > ex_lo && off + P > ex_lo && off < ex_hi) continue;
+        Ndocs++;
+    }
+    struct Post { int doc; u16 tf; };
+    vector<vector<Post>> postings(V);
+    {
+        vector<pair<int, int>> loc; loc.reserve(256);
+        for (long long d = 0; d < n_docs_total; d++) {
+            long long off = d * STRIDE;
+            if (off + P > limit) break;
+            if (ex_hi > ex_lo && off + P > ex_lo && off < ex_hi) continue;
+            const u8* s = &corpus[(size_t)off];
+            loc.clear(); int i = 0;
+            while (i < P) {
+                if (is_sep_r(s[i])) { i++; continue; }
+                int a = i; while (i < P && !is_sep_r(s[i])) i++;
+                if (i - a >= 3) { u64 h = thash(s, a, i); auto it = vocab.find(h); if (it != vocab.end() && keep[it->second]) loc.push_back({it->second, 0}); }
+            }
+            sort(loc.begin(), loc.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (size_t j = 0; j < loc.size();) {
+                size_t k = j; while (k < loc.size() && loc[k].first == loc[j].first) k++;
+                int tf = (int)(k - j); if (tf > 65535) tf = 65535;
+                postings[loc[j].first].push_back({(int)d, (u16)tf}); j = k;
+            }
+        }
+    }
+    vector<double> idf(V, 0.0);
+    for (int i = 0; i < V; i++) if (!postings[i].empty()) idf[i] = log((double)(Ndocs - postings[i].size() + 0.5) / (postings[i].size() + 0.5) + 1.0);
+    array<double, 256> ug; ug.fill(0.5);
+    for (long long i = 0; i < limit; i++) {
+        if (ex_hi > ex_lo && i >= ex_lo && i < ex_hi) continue;
+        ug[corpus[i]] += 1.0;
+    }
+    double us = 0; for (double x : ug) us += x;
+    vector<float> unigram(256); for (int v = 0; v < 256; v++) unigram[v] = (float)(ug[v] / us);
+    const int ORDS[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
+    const int NORD = 10;
+    vector<float> scores(Ndocs, 0.0f); vector<int> touched;
+    vector<u8> locbuf; locbuf.reserve(topk * P);
+    int grp = max(1, group_rows);
+    for (int gr = 0; gr < N; gr += grp) {
+        int g = min(grp, N - gr);
+        int Lstream = g * T;
+        const u8* qstr = queries + (size_t)gr * T;
+        WSt qstate;
+        for (int cs = 0; cs < Lstream; cs += chunk_bytes) {
+            int ce = min(Lstream, cs + chunk_bytes);
+            vector<int> qterms;
+            int qs = max(0, cs - win_bytes);
+            {
+                unordered_map<int, int> tfm; int i = qs;
+                while (i < cs) {
+                    if (is_sep_r(qstr[i])) { i++; continue; }
+                    int a = i; while (i < cs && !is_sep_r(qstr[i])) i++;
+                    if (i - a >= 3) {
+                        u64 h = thash(qstr, a, i); auto it = vocab.find(h);
+                        if (it != vocab.end() && !postings[it->second].empty()) { int id = it->second; auto jt = tfm.find(id); if (jt == tfm.end()) tfm[id] = 1; else jt->second++; }
+                    }
+                }
+                for (auto& kv : tfm) qterms.push_back(kv.first);
+            }
+            touched.clear();
+            for (int id : qterms) {
+                double w = idf[id];
+                for (const auto& po : postings[id]) {
+                    int d = po.doc; double tf = po.tf; double sc = w * (tf * 2.2) / (tf + 1.2);
+                    if (scores[d] == 0.0f) touched.push_back(d);
+                    scores[d] += (float)sc;
+                }
+            }
+            vector<pair<float, int>> cand; cand.reserve(touched.size());
+            for (int d : touched) cand.push_back({scores[d], d});
+            for (int d : touched) scores[d] = 0.0f;
+            int K = topk;
+            if ((int)cand.size() > K) { nth_element(cand.begin(), cand.begin() + K, cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; }); cand.resize(K); }
+            sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            locbuf.clear();
+            for (auto& pr : cand) { long long off = (long long)pr.second * STRIDE; locbuf.insert(locbuf.end(), corpus.begin() + off, corpus.begin() + off + P); }
+            CM wpre, wbig, wtri, cctx[NORD];
+            {
+                WSt st; int i = 0; int n = (int)locbuf.size();
+                while (i < n) {
+                    u64 k;
+                    if (st.kp(k)) wpre.add(k, locbuf[i]);
+                    if (st.kb(k)) wbig.add(k, locbuf[i]);
+                    if (st.kt(k)) wtri.add(k, locbuf[i]);
+                    for (int oi = 0; oi < NORD; oi++) { int Lc = ORDS[oi]; if (i >= Lc) { u64 h = 0; for (int j = i - Lc; j < i; j++) h = h * 257ULL + (u64)locbuf[j]; cctx[oi].add(h, locbuf[i]); } }
+                    st.step(locbuf[i], 16); i++;
+                }
+            }
+            for (int t = cs; t < ce; t++) {
+                vector<float> p0 = unigram, p1 = unigram, p2 = unigram;
+                int cov = 0, bestord = 0;
+                for (int oi = 0; oi < NORD; oi++) {
+                    int Lc = ORDS[oi]; if (t < Lc) continue;
+                    u64 h = 0; for (int j = t - Lc; j < t; j++) h = h * 257ULL + (u64)qstr[j];
+                    int id = cctx[oi].find(h); if (id < 0) continue;
+                    int tot = cctx[oi].tot[id]; if (tot <= 0) continue;
+                    int dist = cctx[oi].dist[id]; double al = 32.0 * (double)dist; double inv = 1.0 / ((double)tot + al);
+                    const u32* cnt = &cctx[oi].cnt[(size_t)id * 256];
+                    for (int v = 0; v < 256; v++) p1[v] = (float)(((double)cnt[v] + al * (double)p1[v]) * inv);
+                    cov += tot; if (Lc > bestord) bestord = Lc;
+                }
+                double alw = fabs((double)neg_word);
+                auto apply_word = [&](const CM& cm, u64 key, bool ok, vector<float>& dst) -> int {
+                    if (!ok) return 0;
+                    int id = cm.find(key); if (id < 0) return 0;
+                    int tot = cm.tot[id]; if (tot <= 0) return 0;
+                    double al = alw * (double)cm.dist[id]; double inv = 1.0 / ((double)tot + al);
+                    const u32* cnt = &cm.cnt[(size_t)id * 256];
+                    for (int v = 0; v < 256; v++) dst[v] = (float)(((double)cnt[v] + al * (double)dst[v]) * inv);
+                    return tot;
+                };
+                u64 kp_key = 0, kb_key = 0, kt_key = 0;
+                bool okp = qstate.kp(kp_key), okb = qstate.kb(kb_key), okt = qstate.kt(kt_key);
+                int tpre = apply_word(wpre, kp_key, okp, p0);
+                int tbig = apply_word(wbig, kb_key, okb, p0);
+                int ttri = apply_word(wtri, kt_key, okt, p0);
+                cov += tpre + tbig + ttri;
+                if (okp && tpre > 0 && qstate.tok_len > bestord) bestord = qstate.tok_len;
+                // combined p2: char then word
+                {
+                    for (int oi = 0; oi < NORD; oi++) {
+                        int Lc = ORDS[oi]; if (t < Lc) continue;
+                        u64 h = 0; for (int j = t - Lc; j < t; j++) h = h * 257ULL + (u64)qstr[j];
+                        int id = cctx[oi].find(h); if (id < 0) continue;
+                        int tot = cctx[oi].tot[id]; if (tot <= 0) continue;
+                        int dist = cctx[oi].dist[id]; double al = 32.0 * (double)dist; double inv = 1.0 / ((double)tot + al);
+                        const u32* cnt = &cctx[oi].cnt[(size_t)id * 256];
+                        for (int v = 0; v < 256; v++) p2[v] = (float)(((double)cnt[v] + al * (double)p2[v]) * inv);
+                    }
+                    apply_word(wpre, kp_key, okp, p2);
+                    apply_word(wbig, kb_key, okb, p2);
+                    apply_word(wtri, kt_key, okt, p2);
+                }
+                int y = qstr[t];
+                vector<float>* ps[3] = {&p0, &p1, &p2};
+                for (int ch = 0; ch < 3; ch++) {
+                    double cs257[257]; cs257[0] = 0.0;
+                    for (int v = 0; v < 256; v++) cs257[v + 1] = cs257[v] + (double)(*ps[ch])[v];
+                    int pfx = 0;
+                    for (int bit = 0; bit < 8; bit++) {
+                        int width = 1 << (8 - bit), lo = pfx * width, mid = lo + (width >> 1), hi = lo + width;
+                        double m0 = cs257[mid] - cs257[lo], m1 = cs257[hi] - cs257[mid];
+                        double p1v = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                        if (p1v < 1e-7) p1v = 1e-7; if (p1v > 1.0 - 1e-7) p1v = 1.0 - 1e-7;
+                        double full = log(p1v / (1.0 - p1v)); if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
+                        out_bits[(((size_t)ch * NB + (size_t)gr * T + t) * 8) + bit] = (float)full;
+                        pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                    }
+                }
+                out_meta[(size_t)gr * T + t] = (bestord << 24) | min(cov, 0xffffff);
+                qstate.step(qstr[t], 16);
+            }
+        }
+    }
+    return 0;
+}
+
 extern "C" int sscf_corpus_adaptive_scan(
     int N, int T, const unsigned char* queries,
     int n_orders, const int* orders,
@@ -1307,6 +1547,12 @@ def _get_corpus_memory_lib():
         ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
         ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.sscf_corpus_rag_scan.restype = ctypes.c_int
+    lib.sscf_corpus_rag_scan.argtypes = [
+        ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p]
     _CORPUS_MEMORY_LIB = ("c", lib)
     return _CORPUS_MEMORY_LIB
 
@@ -1328,7 +1574,9 @@ class CausalCorpusMemory:
                  word_bigram_betas=None,
                  adaptive_orders=None, adaptive_alphas=None,
                  v2_orders=None, v2_ctx_alphas=None, v2_word_models=None,
-                 retrieval_v2=False):
+                 retrieval_v2=False,
+                 rag_chunk=64, rag_win=512, rag_topk=8, rag_neg_word=4.0,
+                 rag_group_rows=4, rag_channels=3):
         self.corpus_path = str(corpus_path)
         self.orders = tuple(int(x) for x in orders)
         self.alphas = tuple(float(x) for x in alphas)
@@ -1347,6 +1595,12 @@ class CausalCorpusMemory:
         self.v2_ctx_alphas = tuple(float(x) for x in (v2_ctx_alphas or (-32.0, -16.0, -64.0)))
         self.v2_word_models = tuple(float(x) for x in (v2_word_models or (-4.0, -4.0, -2.0)))
         self.retrieval_v2 = bool(retrieval_v2)
+        self.rag_chunk = int(rag_chunk) if rag_channels else 0
+        self.rag_win = int(rag_win)
+        self.rag_topk = int(rag_topk)
+        self.rag_neg_word = float(rag_neg_word)
+        self.rag_group_rows = max(1, int(rag_group_rows))
+        self.rag_channels = int(rag_channels)
         self._mem = {}
         self._combined_path = None
         if self.cache_dir is not None:
@@ -1374,6 +1628,8 @@ class CausalCorpusMemory:
             extra += f":wb{self.word_bigram_betas}"
         if self.adaptive_orders:
             extra += f":ad{self.adaptive_orders}:{self.adaptive_alphas}"
+        if self.rag_channels:
+            extra += f":rag{self.rag_channels}:{self.rag_chunk}:{self.rag_win}:{self.rag_topk}:{self.rag_neg_word}:{self.rag_group_rows}"
         h.update(f"{self._extra_cfg_sig()}:{self.orders}:{self.alphas}:{self.word_K}:{self.word_betas}:{self.exclude_span}:{self.holdout_bytes}{extra}".encode())
         h.update(segs.tobytes())
         return h.hexdigest()
@@ -1466,7 +1722,7 @@ class CausalCorpusMemory:
         key = self._cache_key(segs)
         if use_cache and key in self._mem:
             return self._mem[key]
-        n_ctx_exp = len(self.alphas) + (len(self.adaptive_alphas) if self.adaptive_orders else 0)
+        n_ctx_exp = len(self.alphas) + (len(self.adaptive_alphas) if self.adaptive_orders else 0) + (self.rag_channels if self.rag_channels else 0)
         n_word_exp = len(self.word_betas) + (len(self.word_bigram_betas) if self.word_bigram_betas else 0)
         cache_path = (self.cache_dir / f"{key}.npz") if self.cache_dir is not None else None
         if use_cache and cache_path is not None and cache_path.exists():
@@ -1515,6 +1771,9 @@ class CausalCorpusMemory:
         if self.adaptive_orders:
             ad_bits, _ad_meta = self.scan_adaptive(segs, use_cache=False)
             ctx_bits = np.ascontiguousarray(np.concatenate([ctx_bits, ad_bits], axis=0))
+        if self.rag_channels:
+            rbits, _rmeta = self._rag_scan_direct(segs)
+            ctx_bits = np.ascontiguousarray(np.concatenate([ctx_bits, rbits], axis=0))
         out = (ctx_bits, ctx_meta, word_bits, word_meta)
         if use_cache:
             self._mem[key] = out
@@ -1540,7 +1799,8 @@ class CausalCorpusMemory:
             h.update(f"{os.path.getsize(self.corpus_path)}".encode())
         except OSError:
             pass
-        h.update(f"{self._extra_cfg_sig()}:{self.v2_orders}:{self.v2_ctx_alphas}:{self.word_K}:{self.v2_word_models}:{self.exclude_span}:{self.holdout_bytes}".encode())
+        rag_sig = f":rag{self.rag_channels}:{self.rag_chunk}:{self.rag_win}:{self.rag_topk}:{self.rag_neg_word}:{self.rag_group_rows}" if self.rag_channels else ""
+        h.update(f"{self._extra_cfg_sig()}:{self.v2_orders}:{self.v2_ctx_alphas}:{self.word_K}:{self.v2_word_models}:{self.exclude_span}:{self.holdout_bytes}{rag_sig}".encode())
         h.update(segs.tobytes())
         return h.hexdigest()
 
@@ -1558,7 +1818,7 @@ class CausalCorpusMemory:
                    np.asarray(z["ctx_meta"], dtype=np.int32),
                    np.asarray(z["word_bits"], dtype=np.float32),
                    np.asarray(z["word_meta"], dtype=np.int32))
-            if (out[0].shape == (len(self.v2_ctx_alphas), N, T, 8) and
+            if (out[0].shape == (len(self.v2_ctx_alphas) + (self.rag_channels if self.rag_channels else 0), N, T, 8) and
                     out[1].shape == (N, T) and
                     out[2].shape == (len(self.v2_word_models), N, T, 8) and
                     out[3].shape == (N, T)):
@@ -1591,6 +1851,9 @@ class CausalCorpusMemory:
             ctypes.c_void_p(word_bits.ctypes.data), ctypes.c_void_p(word_meta.ctypes.data))
         if rc2 != 0:
             raise RuntimeError(f"corpus wordngram v2 scan failed with code {rc2}")
+        if self.rag_channels:
+            rbits, _rmeta = self._rag_scan_direct(segs)
+            ctx_bits = np.ascontiguousarray(np.concatenate([ctx_bits, rbits], axis=0))
         out = (ctx_bits, ctx_meta, word_bits, word_meta)
         if use_cache:
             self._mem[key] = out
@@ -1705,6 +1968,29 @@ class CausalCorpusMemory:
         if not use_cache:
             return scan_fn()
         return self._load_or_scan(segs, key, cache_path, scan_fn)
+
+    def _rag_scan_direct(self, segments):
+        segs = self._segments_array(segments)
+        N, T = segs.shape
+        kind, lib = _get_corpus_memory_lib()
+        if kind != "c":
+            raise RuntimeError("corpus memory requires a C++ compiler")
+        import ctypes
+        cpath, ex_span, holdout = self._active_corpus()
+        bits = np.zeros((3, N, T, 8), dtype=np.float32)
+        meta = np.zeros((N, T), dtype=np.int32)
+        rc = lib.sscf_corpus_rag_scan(
+            cpath.encode(), ctypes.c_longlong(ex_span[0]), ctypes.c_longlong(ex_span[1]),
+            ctypes.c_longlong(holdout), int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+            int(self.rag_group_rows), int(self.rag_chunk), int(self.rag_win),
+            int(self.rag_topk), float(self.rag_neg_word),
+            ctypes.c_void_p(bits.ctypes.data), ctypes.c_void_p(meta.ctypes.data))
+        if rc != 0:
+            raise RuntimeError(f"corpus rag scan failed: {rc}")
+        return bits, meta
+
+    def scan_rag(self, segments, use_cache=False):
+        return self._rag_scan_direct(segments)
 
     def scan_ctx_matrix(self, segments, orders, alpha_matrix, use_cache=False):
         """Causal context scan with per-channel, per-order smoothing coefficients."""

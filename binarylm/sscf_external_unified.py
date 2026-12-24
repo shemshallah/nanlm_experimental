@@ -791,7 +791,13 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 v2_orders=cm_cfg.get("v2_orders"),
                 v2_ctx_alphas=cm_cfg.get("v2_ctx_alphas"),
                 v2_word_models=cm_cfg.get("v2_word_models"),
-                retrieval_v2=bool(cm_cfg.get("retrieval_v2", cm_cfg.get("v2", False))))
+                retrieval_v2=bool(cm_cfg.get("retrieval_v2", cm_cfg.get("v2", False))),
+                rag_chunk=int(cm_cfg.get("rag_chunk", 64)),
+                rag_win=int(cm_cfg.get("rag_win", 512)),
+                rag_topk=int(cm_cfg.get("rag_topk", 8)),
+                rag_neg_word=float(cm_cfg.get("rag_neg_word", 4.0)),
+                rag_group_rows=int(cm_cfg.get("rag_group_rows", 4)),
+                rag_channels=int(cm_cfg.get("rag_channels", 0)))
         canonical = {
             "format": SSCFUnifiedSystem.FORMAT,
             "config": cfg_full,
