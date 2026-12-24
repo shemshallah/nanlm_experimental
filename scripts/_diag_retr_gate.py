@@ -6,9 +6,9 @@ Y=torch.stack([torch.from_numpy(Z[f'train_calib__{j}__y'][1:]) for j in range(4)
 B,T,_=R.shape
 betas=[0.001,0.005,0.02,0.05,0.1,0.25,0.5]
 cmeta=np.fromfile('/home/ubuntu/data/retr2_meta.i32',dtype=np.int32).reshape(4,2048)[:,1:]
-corder=(cmeta>>24).astype(np.float32); ccount=(cmeta&0xffffff).astype(np.float32)
+corder=torch.from_numpy((cmeta>>24).astype(np.float32)); ccount=torch.from_numpy((cmeta&0xffffff).astype(np.float32))
 wmeta=np.fromfile('/home/ubuntu/data/wretr_meta.i32',dtype=np.int32).reshape(4,2048)[:,1:]
-wlen=(wmeta>>24).astype(np.float32); wcount=(wmeta&0xffffff).astype(np.float32)
+wlen=torch.from_numpy((wmeta>>24).astype(np.float32)); wcount=torch.from_numpy((wmeta&0xffffff).astype(np.float32)); cmask=torch.from_numpy((cmeta!=0).astype(np.float32)); wmask=torch.from_numpy((wmeta!=0).astype(np.float32))
 feats=[R.unsqueeze(-1)]
 for bi in [0,2,4,6]:
     b=np.fromfile(f'/home/ubuntu/data/retr2_b{bi}.f32',dtype=np.float32).reshape(4,2048,8)[:,1:]
@@ -25,7 +25,7 @@ for bi in [0,2,4,6]:
     feats.append((t*g4*gcw).unsqueeze(-1))
 feats += [corder.unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1), torch.log1p(ccount).unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1),
           wlen.unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1), torch.log1p(wcount).unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1),
-          (cmeta!=0).float().unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1), (wmeta!=0).float().unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1)]
+          cmask.unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1), wmask.unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1)]
 X=torch.cat(feats,-1).float()
 print('X',X.shape,flush=True)
 def bpb(z): return float(F.binary_cross_entropy_with_logits(z,Y).item()/LN2*8.0)
