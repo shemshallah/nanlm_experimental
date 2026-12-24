@@ -19,6 +19,7 @@ def main():
     ap.add_argument("--checkpoint", default=CKPT)
     ap.add_argument("--v2-cfg", default="")
     ap.add_argument("--retrieval-v2", action="store_true", default=True)
+    ap.add_argument("--old-retrieval", action="store_true")
     ap.add_argument("--out", default="/home/ubuntu/data/calib_raw_v2.pt")
     ap.add_argument("--stream-cfg", default='{"enabled":true,"full_byte_alignment":true}')
     a = ap.parse_args()
@@ -37,6 +38,8 @@ def main():
               exclude_span=(CAL_LO, CAL_HI), holdout_bytes=2_000_000,
               cache_dir="/home/ubuntu/data/retrieval_cache", extra_corpus_paths=None,
               long_orders=old.long_orders, long_alpha=old.long_alpha)
+    if a.old_retrieval:
+        a.retrieval_v2 = False
     if a.retrieval_v2:
         kw["retrieval_v2"] = True
         if a.v2_cfg:
