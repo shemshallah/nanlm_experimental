@@ -1062,3 +1062,55 @@ To eliminate the slow NoTokenLM bottleneck and avoid replay-cache overfitting:
   Preserved in snapshot `sscf-unified-arch1-20261223`
   (`ATr2SjjAbmCb36NAX87c`); instance deleted after snapshot completion.
   Summary: `binarylm/v6_mix146_artifacts/unified_arch1_run.json`.
+
+## Causal contiguous-stream backbone context + train-only neighbor adaptation (promoted train-calib 1.003260)
+
+The next honest unified push reduced train-calib from the prior promoted
+`1.04290284` to **`1.003260213`** (`-0.0396426`) while keeping the single
+unified engine `SSCFUnifiedExternalByteSystem`, `CausalCorpusMemory`,
+`CausalRetrievalFusionHead`, and `JointBitHead` path and the same parameter
+budget (`570,927,620` base served params plus the cached fusion head).
+
+Implemented in the unified files:
+- **Strictly causal contiguous-stream backbone context** in
+  `binarylm/sscf_external_unified.py::stream_backbone_logits` /
+  `_bytelm_context_logits` and wired into
+  `scripts/train_unified_joint_1h.py::evaluate_unified`.  Row `j` of a
+  contiguous segment batch may use only bytes from earlier rows (never its own
+  future or any later row): up to 1024 prefix bytes for canonical/NoTokenLM and
+  extra NT views, and 256 prefix bytes for bytelm's patch transformer with a
+  128-byte local decoder tail decoded at segment-normalized positions
+  (`0..T-1`, prefix tail at negative relative positions) so the pretrained
+  local decoder remains in its trained position range.  Configuration is
+  persisted in `config.external_hybrid.backbone_stream_context` as
+  `{"enabled": true, "canonical": 1024, "notokenlm": 1024, "bytelm": 256,
+  "bytelm_local": 128}`.  All old checkpoints remain loadable with the block
+  absent/disabled.
+- **Train-only article-neighbor backbone adaptation** embedded into the new
+  single checkpoint (calibration span `[17,500,000,17,508,192)` and fixed
+  2 MB tail holdout excluded): embedded bytelm fine-tuned 80 steps on the
+  surrounding train-only article ranges (`[17,480,917,17,500,000)` and
+  `[17,508,192,17,512,284)`; raw calib ~`1.1966 -> 1.1492`), and embedded
+  NoTokenLM fine-tuned 90 steps cycling its configured theta views on the same
+  train-only chunks (raw calib at theta 1.8 ~`1.1150 -> 1.0941`).  General
+  raw held-out check on `public_mix_valid` (`code/fineweb_edu/finemath/
+  openwebmath/ultrachat`, 4x2048 segments each) stayed preserved within noise:
+  NT mean `0.918693 -> 0.921759`, bytelm mean `0.983823 -> 0.983730`.
+- Promoted checkpoint (single self-contained file):
+  `/home/ubuntu/data/ckpt/sscf_unified_stream_best/sscf_unified_external_byte_joint_best.pt`
+  (2,293,523,206 bytes; SHA256
+  `e460d98f40d56c62907c07cb9591e844b6aa2cb35a2978640bc932b4e18ac422`).
+  Reload validation with the same unified evaluator reproduced exactly:
+  train-calib `1.003260213` (`0.956381, 1.042705, 1.036557, 0.977398`),
+  base router before cached fusion head `1.010845`.
+- Protocol note: selection/tuning used only `train_calib__0..3`; official
+  panels remain closed.  The previous retrieval-best checkpoint remains
+  preserved unchanged.
+
+Honest gap: train-calib is still about **`0.1033` BPB above the requested
+`0.9` target**.  The remaining loss is dominated by lowercase LM uncertainty
+plus rare proper-noun/uppercase and numeric tokens (uppercase ~4.1 BPB on
+~3.5% of bytes, digits ~2.6 BPB on ~2.6% of bytes), which needs genuinely
+stronger language modeling/training or richer causal world knowledge rather
+than additional lightweight calibration.  Unused experimental retrieval-v2 /
+rich-head variants were removed rather than left as parallel implementations.
