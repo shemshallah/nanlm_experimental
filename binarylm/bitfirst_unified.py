@@ -1,0 +1,330 @@
+"""Single-weight bit-first unified architecture fed by bytes converted to bits.
+
+There is no canonical hash-context branch, no external pretrained backbone
+(NoTokenLM/bytelm) sitting above the bit predictor, and no transformer.  Raw
+corpus bytes enter through one explicit byte -> 8-bit pathway, a causal
+convolution + gated linear-attention field core models byte context, and a
+conditional bit head emits next-byte bit logits (bit-first output).  All
+components form one symbiotic weight set trained jointly under the single
+conditional-bit BPB objective.
+"""
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# ---------------------------------------------------------------------------
+# Unified corpus -> bits ingestion path
+# ---------------------------------------------------------------------------
+def bytes_to_bits_np(bytes_arr: np.ndarray) -> np.ndarray:
+    """uint8 bytes -> [..., 8] MSB-first float32 bits (packed corpus -> bits)."""
+    arr = np.ascontiguousarray(bytes_arr, dtype=np.uint8)
+    return np.unpackbits(arr, axis=-1).astype(np.float32)
+
+
+def bytes_to_bits_torch(x: torch.Tensor) -> torch.Tensor:
+    """Byte tensor -> [..., 8] MSB-first float32 bits."""
+    shifts = torch.arange(7, -1, -1, device=x.device, dtype=torch.long)
+    return ((x.long().unsqueeze(-1) >> shifts) & 1).to(torch.float32).to(x.device)
+
+
+def mirror_bits(bits: torch.Tensor) -> torch.Tensor:
+    """Bit-order mirror (bit reversal) used by the from-noise mirroring stage."""
+    return torch.flip(bits, dims=(-1,))
+
+
+def mirror_bytes_torch(bytes_t: torch.Tensor) -> torch.Tensor:
+    """Byte-level bit-order mirror: reverse the 8 bits of every byte."""
+    shifts = torch.arange(8, device=bytes_t.device, dtype=torch.long)
+    b = bytes_t.long().unsqueeze(-1)
+    rev = ((b >> shifts) & 1).flip(-1)
+    weights = (1 << torch.arange(7, -1, -1, device=bytes_t.device, dtype=torch.long))
+    return (rev * weights).sum(-1)
+
+
+# ---------------------------------------------------------------------------
+# Causal primitives (no softmax attention / no transformer)
+# ---------------------------------------------------------------------------
+class CausalDWConv(nn.Module):
+    """Causal depthwise temporal convolution over bytes, gated per channel."""
+
+    def __init__(self, dim: int, kernel: int = 5):
+        super().__init__()
+        self.kernel = int(kernel)
+        self.conv = nn.Conv1d(dim, dim, self.kernel, groups=dim, bias=True)
+        self.proj = nn.Linear(dim, dim * 2, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x [B,T,D]; left pad only so position t sees only positions <= t.
+        xt = x.transpose(1, 2)
+        y = F.pad(xt, (self.kernel - 1, 0))
+        y = self.conv(y)[..., : x.shape[1]].transpose(1, 2)
+        y = F.silu(y)
+        proj = self.proj(x)
+        val, gate = proj.chunk(2, dim=-1)
+        return val * torch.sigmoid(gate) + y * torch.sigmoid(gate)
+
+
+def _chunk_gated_linear_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    log_decay: torch.Tensor,
+    chunk: int = 64,
+    state: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact causal gated linear-attention with chunkwise parallel scan.
+
+    q,k,v: [B,H,T,m]; log_decay: [B,H,T] <= 0 per-token log decay.
+    Recurrence: S_t = exp(g_t) * S_{t-1} + k_t v_t^T, o_t = q_t^T S_t.
+    Intra-chunk work is O(T*C*m) plus O(T*m^2/C) state updates; fully causal.
+    """
+    B, H, T, m = q.shape
+    dev = q.device
+    out_dtype = q.dtype
+    qf, kf, vf = q.float(), k.float(), v.float()
+    gf = log_decay.float()
+    S = torch.zeros((B, H, m, m), device=dev, dtype=torch.float32) if state is None else state.float()
+    outs = []
+    i = 0
+    C = int(chunk)
+    while i < T:
+        j = min(i + C, T)
+        n = j - i
+        qc = qf[:, :, i:j]
+        kc = kf[:, :, i:j]
+        vc = vf[:, :, i:j]
+        gc = gf[:, :, i:j]
+        G = gc.cumsum(dim=-1)  # [B,H,n]
+        # intra-chunk causal weights exp(G_i - G_j), j <= i
+        diff = G.unsqueeze(-1) - G.unsqueeze(-2)
+        mask = torch.tril(torch.ones((n, n), device=dev, dtype=torch.bool))
+        W = torch.where(mask, torch.exp(diff.clamp(max=0.0)), torch.zeros((), device=dev))
+        A = torch.matmul(qc, kc.transpose(-1, -2)) * W
+        intra = torch.matmul(A, vc)
+        # cross-chunk contribution from state before this chunk
+        cross = torch.matmul(qc, S) * torch.exp(G).unsqueeze(-1)
+        outs.append((intra + cross).to(out_dtype))
+        # advance state to end of chunk
+        glast = G[:, :, -1]
+        scale = torch.exp((glast.unsqueeze(-1) - G).clamp(max=0.0))
+        k_scaled = kc * scale.unsqueeze(-1)
+        S = S * torch.exp(glast).unsqueeze(-1).unsqueeze(-1) + torch.matmul(
+            k_scaled.transpose(-1, -2), vc
+        )
+        i = j
+    return torch.cat(outs, dim=2), S
+
+
+class GatedLinearAttention(nn.Module):
+    """Multi-head gated linear attention with data-dependent per-head decay."""
+
+    def __init__(self, dim: int, n_heads: int = 8, head_dim: int = 64,
+                 chunk: int = 64):
+        super().__init__()
+        self.dim = int(dim)
+        self.n_heads = int(n_heads)
+        self.head_dim = int(head_dim)
+        self.inner = self.n_heads * self.head_dim
+        self.chunk = int(chunk)
+        self.qkv = nn.Linear(dim, self.inner * 3, bias=False)
+        self.out_gate = nn.Linear(dim, self.inner, bias=False)
+        self.out_proj = nn.Linear(self.inner, dim, bias=False)
+        self.decay_proj = nn.Linear(dim, self.n_heads, bias=True)
+        # initial decay near 0.99 (softplus(-4.6) ~ 0.01)
+        nn.init.constant_(self.decay_proj.bias, -4.6)
+        nn.init.normal_(self.decay_proj.weight, std=0.02)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, D = x.shape
+        qkv = self.qkv(x).view(B, T, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)  # [B,H,T,m]
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        raw = self.decay_proj(x).transpose(1, 2)  # [B,H,T]
+        # decay in (0.5, 0.99995], parameterized stably
+        log_decay = -F.softplus(raw).clamp(min=0.00005, max=8.0)
+        y, _ = _chunk_gated_linear_attention(q, k, v, log_decay, chunk=self.chunk)
+        y = y.transpose(1, 2).reshape(B, T, self.inner)
+        y = y * torch.sigmoid(self.out_gate(x))
+        return self.out_proj(y)
+
+
+class SwiGLUMLP(nn.Module):
+    def __init__(self, dim: int, hidden: int):
+        super().__init__()
+        self.w13 = nn.Linear(dim, hidden * 2, bias=False)
+        self.w2 = nn.Linear(hidden, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, b = self.w13(x).chunk(2, dim=-1)
+        return self.w2(F.silu(a) * b)
+
+
+class BitFieldBlock(nn.Module):
+    """Causal local conv + gated linear-attention memory + SwiGLU MLP."""
+
+    def __init__(self, dim: int, n_heads: int, head_dim: int,
+                 mlp_hidden: int, conv_kernel: int = 5, chunk: int = 64):
+        super().__init__()
+        self.norm_conv = nn.LayerNorm(dim)
+        self.conv = CausalDWConv(dim, kernel=conv_kernel)
+        self.norm_mem = nn.LayerNorm(dim)
+        self.mem = GatedLinearAttention(dim, n_heads=n_heads,
+                                        head_dim=head_dim, chunk=chunk)
+        self.norm_mlp = nn.LayerNorm(dim)
+        self.mlp = SwiGLUMLP(dim, mlp_hidden)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.conv(self.norm_conv(x))
+        x = x + self.mem(self.norm_mem(x))
+        x = x + self.mlp(self.norm_mlp(x))
+        return x
+
+
+class ConditionalBitHead(nn.Module):
+    """Bit-first readout: bit b sees only target prefix bits < b."""
+
+    def __init__(self, in_dim: int, hid: int = 256):
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.hid = int(hid)
+        self.h_proj = nn.Linear(self.in_dim, self.hid)
+        self.prefix_proj = nn.Linear(8, self.hid, bias=False)
+        self.bit_pos = nn.Parameter(torch.zeros(8, self.hid))
+        self.net = nn.Sequential(
+            nn.GELU(),
+            nn.Linear(self.hid, self.hid),
+            nn.GELU(),
+            nn.Linear(self.hid, 1),
+        )
+        nn.init.normal_(self.bit_pos, std=0.02)
+
+    def _prep(self, h: torch.Tensor):
+        return self.h_proj(h)
+
+    def _logit_b(self, u: torch.Tensor, prefix: torch.Tensor, bit: int) -> torch.Tensor:
+        # prefix: [B,T,8] with only bits < bit meaningful; mask defensively.
+        p = torch.zeros_like(prefix)
+        if bit > 0:
+            p[..., :bit] = prefix[..., :bit].to(u.dtype)
+        z = u + self.prefix_proj(p) + self.bit_pos[bit].view(1, 1, -1)
+        return self.net(z).squeeze(-1)
+
+    def forward(self, h: torch.Tensor, target_prefix: torch.Tensor) -> torch.Tensor:
+        u = self._prep(h)
+        logits = [self._logit_b(u, target_prefix, b) for b in range(8)]
+        return torch.stack(logits, dim=-1)
+
+    def logits_step(self, h: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        """h [B,1,D], prefix [B,1,8] -> [B,1,8] conditional logits."""
+        u = self._prep(h)
+        return torch.stack([self._logit_b(u, prefix, b) for b in range(8)], dim=-1)
+
+
+class BitFirstUnifiedLM(nn.Module):
+    """One-weight bit-first byte-fed unified LM: corpus bytes -> bits -> BPB."""
+
+    def __init__(self, d_model: int = 1024, n_layers: int = 6,
+                 n_heads: int = 8, head_dim: int = 64,
+                 mlp_hidden: int = 2048, conv_kernel: int = 5,
+                 head_hid: int = 256, chunk: int = 64):
+        super().__init__()
+        self.config = dict(
+            architecture="bitfirst_unified_gla_v1",
+            d_model=int(d_model),
+            n_layers=int(n_layers),
+            n_heads=int(n_heads),
+            head_dim=int(head_dim),
+            mlp_hidden=int(mlp_hidden),
+            conv_kernel=int(conv_kernel),
+            head_hid=int(head_hid),
+            chunk=int(chunk),
+        )
+        d = int(d_model)
+        self.bit_encoder = nn.Sequential(
+            nn.Linear(8, d),
+            nn.GELU(),
+            nn.Linear(d, d),
+            nn.LayerNorm(d),
+        )
+        self.blocks = nn.ModuleList([
+            BitFieldBlock(d, n_heads, head_dim, mlp_hidden,
+                          conv_kernel=conv_kernel, chunk=chunk)
+            for _ in range(int(n_layers))
+        ])
+        self.norm_out = nn.LayerNorm(d)
+        self.bit_head = ConditionalBitHead(d, hid=head_hid)
+
+    def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
+        """[B,T,8] observed byte bits -> causal contextual hidden states."""
+        x = self.bit_encoder(input_bits.float())
+        for blk in self.blocks:
+            x = blk(x)
+        return self.norm_out(x)
+
+    def forward_bits(self, input_bits: torch.Tensor,
+                     target_bits: torch.Tensor) -> torch.Tensor:
+        """Next-byte conditional bit logits.
+
+        input_bits [B,T,8] are observed bytes (up to and including position t).
+        target_bits [B,T,8] are the target next bytes; each output bit b uses
+        only target prefix bits < b, never bit b or later bits.
+        """
+        h = self.encode_bits(input_bits)
+        return self.bit_head(h, target_bits)
+
+    def forward_byte_segment(self, seg_bytes: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Strict causal next-byte logits for a byte segment [B,T].
+
+        Bytes are converted to bits first.  Returns (bit_logits, target_bits)
+        aligned to bytes seg[:, 1:] (length T-1): position t predicts seg[:, t+1]
+        from observed bits seg[:, :t+1] and target prefix bits < b.
+        """
+        bits = bytes_to_bits_torch(seg_bytes)
+        return self.forward_bits(bits[:, :-1], bits[:, 1:]), bits[:, 1:]
+
+    @torch.no_grad()
+    def generate_bits(self, input_bits: torch.Tensor, max_new_bytes: int = 32,
+                      greedy: bool = True, temperature: float = 0.8) -> torch.Tensor:
+        """Autoregressive bit-first generation fed only by observed byte bits."""
+        self.eval()
+        dev = input_bits.device
+        bits = input_bits.float()
+        if bits.ndim == 2:
+            bits = bits.unsqueeze(0)
+        out_bits = []
+        for _ in range(int(max_new_bytes)):
+            h = self.encode_bits(bits)[:, -1:, :]
+            prefix = torch.zeros((bits.shape[0], 1, 8), device=dev, dtype=torch.float32)
+            nxt = torch.zeros((bits.shape[0], 1, 8), device=dev, dtype=torch.float32)
+            for b in range(8):
+                logit = self.bit_head.logits_step(h, prefix)[..., b].reshape(bits.shape[0])
+                if greedy:
+                    bit = (logit > 0).float()
+                else:
+                    prob = torch.sigmoid(logit / max(float(temperature), 1e-5))
+                    bit = (torch.rand_like(prob) < prob).float()
+                nxt[:, 0, b] = bit
+                prefix[:, 0, b] = bit
+            out_bits.append(nxt)
+            bits = torch.cat([bits, nxt], dim=1)
+        if not out_bits:
+            return torch.zeros((input_bits.shape[0] if input_bits.ndim == 2 else 1, 0, 8),
+                               device=dev)
+        return torch.cat(out_bits, dim=1)
+
+
+def new_bitfirst_model_from_noise(config: dict) -> BitFirstUnifiedLM:
+    """Initialize the single unified bit-first model from random noise."""
+    return BitFirstUnifiedLM(**config)
+
+
+def param_count(model: nn.Module) -> int:
+    return int(sum(p.numel() for p in model.parameters()))
