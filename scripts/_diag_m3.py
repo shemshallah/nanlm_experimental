@@ -39,8 +39,19 @@ for j in range(B):
   rzz=sys.score_segment(segs[j], X, y, zb, rawn=rawn, canonical_logits=zeros, external_logits=extz)
   print('DIAG_ZERO_SCORE',round(float(rzz['bpb']),6),flush=True)
   sys.self_extension=_se_save
- res=sys.score_segment(segs[j], X, y, zb, rawn=rawn, canonical_logits=can_np[j], external_logits=ext)
  st=zb+np.concatenate([X,rawn],1)@sys.m3_warm_w
+ if j==0:
+  from binarylm.sscf_unified import _get_kernels, bpb as _bpb
+  hb=sys.bit_first_head; canb,extb=hb.feeder_bits(segs[j],can_np[j],ext)
+  fb,fd=hb.fuse(canb,extb)
+  Tj=len(segs[j]); zeros2=np.zeros((Tj-1,256),dtype=np.float32); extz2={k:zeros2 for k in ext}
+  canbz,extbz=hb.feeder_bits(segs[j],zeros2,extz2); fbz,fdz=hb.fuse(canbz,extbz)
+  pr=np.asarray(sys.external_config['router']['priors'],dtype=np.float32)
+  pz=hb.route(st,fbz,fdz,extbz,y,base_bits=zb)
+  pr_out=hb.route(st,fb,fd,extb,y,base_bits=zb)
+  print('MANUAL kind',_get_kernels()[0],'priors0',pr[:2],'pz',round(_bpb(pz,y),6),'pr_out',round(_bpb(pr_out,y),6),'pr_vs_st',float(np.max(np.abs(pr_out-st))),flush=True)
+  # also single static only route with dummy all-zero others but real static is st
+ res=sys.score_segment(segs[j], X, y, zb, rawn=rawn, canonical_logits=can_np[j], external_logits=ext)
  print('M3',pref,'score',round(float(res['bpb']),6),'st_bpb',round(float(__import__('binarylm.sscf_unified',fromlist=['bpb']).bpb(st,y)),6),'pred_vs_st_rel',round(float(np.std(res['bit_logits']-st)),4),flush=True)
  if j==0:
   se=sys.self_extension; sys.self_extension=None
