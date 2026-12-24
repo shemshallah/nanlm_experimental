@@ -19,8 +19,10 @@ def main():
     ap.add_argument("--calib-online", action="store_true")
     ap.add_argument("--cache", default="")
     ap.add_argument("--init-overrides", default="")
+    ap.add_argument("--channel-mode", default="old")
     a = ap.parse_args()
     oc = OfflineCalib(**({"cache": a.cache} if a.cache else {}))
+    oc._set_channels(a.channel_mode)
     assert oc.align, "tuner expects full_byte_alignment cache"
     dev = oc.device
     init_ov = json.load(open(a.init_overrides)) if a.init_overrides else {}
