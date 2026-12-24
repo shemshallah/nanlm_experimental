@@ -24,7 +24,8 @@ import torch.nn.functional as F
 def bytes_to_bits_np(bytes_arr: np.ndarray) -> np.ndarray:
     """uint8 bytes -> [..., 8] MSB-first float32 bits (packed corpus -> bits)."""
     arr = np.ascontiguousarray(bytes_arr, dtype=np.uint8)
-    return np.unpackbits(arr, axis=-1).astype(np.float32)
+    flat = np.unpackbits(arr.reshape(-1), axis=-1)
+    return flat.reshape(arr.shape + (8,)).astype(np.float32)
 
 
 def bytes_to_bits_torch(x: torch.Tensor) -> torch.Tensor:
