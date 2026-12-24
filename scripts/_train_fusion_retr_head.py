@@ -65,10 +65,10 @@ def eval_calib(ckpt_path):
     ext_bits={v['id']:experts[v['id']] for v in external_view_specs(ext)}
     fbs,fd,sfb=head.fusion_from_bits(canb,ext_bits,static)
     z=head.router_expert_stack(static,fbs,fd,sfb,ext_bits,canb)
-    zf=F.pad(z.reshape(B,z.shape[1],(T-1)*8),(8,0))
+    zf=z.reshape(B,z.shape[1],T*8)
     yf=bytes_to_bits(seg).reshape(B,T*8)
     Rbase=bayes_router_torch(zf,yf,head.alpha(),head.gamma(),head.router_priors).reshape(B,T,8).to(dev).float()
-    slots=F.pad(head.expert_slots_for_extension(static,canb,ext_bits,fbs),(0,0,1,0)).to(dev)
+    slots=head.expert_slots_for_extension(static,canb,ext_bits,fbs).to(dev)
     ctx_bits=[]
     for ai in [2,3,4]:
         arr=np.fromfile(f'/home/ubuntu/data/retr3_a{ai}.f32',dtype=np.float32).reshape(B,T,8)
