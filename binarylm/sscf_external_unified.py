@@ -1175,7 +1175,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         byte logits [B,T-1,256] aligned to seg[:,1:].
         """
         cfg = getattr(self, "backbone_stream_context", None) or {}
-        if segments is torch.is_tensor(segments):
+        if torch.is_tensor(segments):
             seg_np = segments.detach().cpu().numpy().astype(np.uint8)
         else:
             seg_np = np.asarray(segments, dtype=np.uint8)
