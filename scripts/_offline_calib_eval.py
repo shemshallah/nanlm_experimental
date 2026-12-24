@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from binarylm.sscf_external_unified import external_view_specs, _fusion_experts_from_config
 from binarylm.sscf_joint_diff import (JointBitHead, torch_logits_to_bit_logits, bytes_to_bits,
                                      bayes_router_torch, bayes_router_configured_torch)
-from binarylm.sscf_unified import (CausalRetrievalFusionHead, normalize_online_adaptation_config)
+from binarylm.sscf_unified import (CausalRetrievalFusionHead, CausalBitSequenceFusionHead, normalize_online_adaptation_config)
 
 LN2 = math.log(2.0)
 CKPT = "/home/ubuntu/data/ckpt/sscf_unified_stream_best/sscf_unified_external_byte_joint_best.pt"
@@ -47,11 +47,12 @@ class OfflineCalib:
         self.nt_logits = {k: v.to(self.device).float() for k, v in z["nt_logits"].items()}
         self.dual_logits = {str(k): v.to(self.device).float() for k, v in z["dual_logits"].items()}
         self.extra_logits = {k: v.to(self.device).float() for k, v in z["extra_logits"].items()}
-        self.ctx_bits = z["ctx_bits"].to(self.device).float()
+        self.ctx_bits_all = z["ctx_bits"].to(self.device).float()
         self.ctx_meta = z["ctx_meta"].to(self.device).long()
-        self.word_bits = z["word_bits"].to(self.device).float()
+        self.word_bits_all = z["word_bits"].to(self.device).float()
         self.word_meta = z["word_meta"].to(self.device).long()
-        self.pack = (self.ctx_bits, self.ctx_meta, self.word_bits, self.word_meta)
+        self.channel_mode = "all"
+        self._set_channels("all")
         # normalized view specs from base cfg
         self.nt_views = [dict(v) for v in external_view_specs(self.base_cfg) if v.get("kind") == "notokenlm"]
         self.bytm_views = [dict(v) for v in external_view_specs(self.base_cfg) if v.get("kind") == "bytelm_local64"]
@@ -59,6 +60,49 @@ class OfflineCalib:
         self.base_online = copy.deepcopy(self.base_cfg.get("online_adaptation") or {})
         self.base_router = copy.deepcopy(self.base_cfg.get("router") or {})
         self._bit_cache = {}
+
+    def _set_channels(self, mode):
+        self.channel_mode = mode
+        if mode == "old":
+            self.ctx_bits = self.ctx_bits_all[:3]
+            self.word_bits = self.word_bits_all[:3]
+        elif mode == "all":
+            self.ctx_bits = self.ctx_bits_all
+            self.word_bits = self.word_bits_all
+        elif mode == "adaptive_only":
+            self.ctx_bits = self.ctx_bits_all
+            self.word_bits = self.word_bits_all[:3]
+        elif mode == "wordbigram_only":
+            self.ctx_bits = self.ctx_bits_all[:3]
+            self.word_bits = self.word_bits_all
+        else:
+            raise ValueError(mode)
+        self.pack = (self.ctx_bits, self.ctx_meta, self.word_bits, self.word_meta)
+
+    def set_cfh_state(self, state_or_path, kind=None, hid=None, fin=None, dropout=0.0):
+        if isinstance(state_or_path, str):
+            st = torch.load(state_or_path, map_location="cpu", weights_only=False)
+        else:
+            st = state_or_path
+        sd = st.get("state_dict", st)
+        sd = {str(k).replace("_orig_mod.", ""): (v.float() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in sd.items()}
+        if kind is None:
+            kind = st.get("kind", "mlp") if isinstance(st, dict) else "mlp"
+        if hid is None:
+            hid = int(st.get("hid", self.cf_cfg.get("hid", 128))) if isinstance(st, dict) else int(self.cf_cfg.get("hid", 128))
+        if fin is None:
+            if "inp.0.weight" in sd:
+                fin = int(sd["inp.0.weight"].shape[1]) - 16
+            elif "net.0.weight" in sd:
+                fin = int(sd["net.0.weight"].shape[1])
+            else:
+                fin = int(st.get("fin", self.cf_cfg.get("fin", 39))) if isinstance(st, dict) else int(self.cf_cfg.get("fin", 39))
+        kind = str(kind).lower()
+        if kind in ("seq", "sequence", "gru", "bit_sequence_gru", "sequence_gru"):
+            kind = "bit_sequence_gru"
+        self.cf_cfg = {"fin": int(fin), "hid": int(hid), "kind": kind, "dropout": float(dropout)}
+        self.cfh_sd = sd
+        self._cfh_cpu = None
 
     def bit_logits(self, name, raw, temp):
         key = (name, round(float(temp), 8))
@@ -108,7 +152,12 @@ class OfflineCalib:
 
     def build_cfh(self, ov=None):
         fin = int(self.cf_cfg.get("fin", 39)); hid = int(self.cf_cfg.get("hid", 128))
-        cfh = CausalRetrievalFusionHead(fin, hid).to(self.device).eval()
+        kind = str(self.cf_cfg.get("kind", "mlp")).lower()
+        if kind in ("bit_sequence_gru", "sequence_gru", "seq", "gru", "sequence"):
+            cfh = CausalBitSequenceFusionHead(fin, hid, int(self.cf_cfg.get("num_layers", 1)),
+                                              float(self.cf_cfg.get("dropout", 0.0))).to(self.device).eval()
+        else:
+            cfh = CausalRetrievalFusionHead(fin, hid).to(self.device).eval()
         cfh.load_state_dict(self.cfh_sd, strict=True)
         return cfh
 
@@ -173,7 +222,15 @@ class OfflineCalib:
             self.ctx_meta, [self.word_bits[i] for i in range(self.word_bits.shape[0])], self.word_meta,
             self.y_full.float())
         online_cfg = normalize_online_adaptation_config(cfg.get("online_adaptation") or {})
-        if online_cfg.get("enabled", False):
+        if getattr(cfh, "is_sequence_head", False):
+            out_full = cfh(X, router_bits.float(), self.y_full.float(),
+                           stream_carry=bool(cfg.get("stream_state_carry", False)))
+            pred = router_bits.clone()
+            if self.align:
+                pred[:, :, :] = out_full.to(pred.dtype)
+            else:
+                pred[:, 1:, :] = out_full[:, 1:, :].to(pred.dtype)
+        elif online_cfg.get("enabled", False):
             if self.cpu_online:
                 if self._cfh_cpu is None:
                     self._cfh_cpu = self.build_cfh(ov).cpu()
