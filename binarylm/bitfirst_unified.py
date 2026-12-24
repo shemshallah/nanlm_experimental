@@ -180,11 +180,16 @@ class BitFieldBlock(nn.Module):
                                         head_dim=head_dim, chunk=chunk)
         self.norm_mlp = nn.LayerNorm(dim)
         self.mlp = SwiGLUMLP(dim, mlp_hidden)
+        # ReZero-style residual gates: blocks start as identity so the direct
+        # byte-bits skip is visible from step 0 and deep context is learned smoothly.
+        self.alpha_conv = nn.Parameter(torch.zeros(1))
+        self.alpha_mem = nn.Parameter(torch.zeros(1))
+        self.alpha_mlp = nn.Parameter(torch.zeros(1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.conv(self.norm_conv(x))
-        x = x + self.mem(self.norm_mem(x))
-        x = x + self.mlp(self.norm_mlp(x))
+        x = x + self.alpha_conv * self.conv(self.norm_conv(x))
+        x = x + self.alpha_mem * self.mem(self.norm_mem(x))
+        x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
         return x
 
 
