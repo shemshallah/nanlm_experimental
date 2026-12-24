@@ -32,13 +32,13 @@ rng=np.random.default_rng(1)
 # nearby article regions excluding calib
 ranges=[(17_300_000,cal_lo),(cal_hi,17_700_000)]
 def sample():
- offs=[]
- while len(offs)<B:
-  lo,hi=rng.choice(len(ranges))
-  a,b=ranges[int(lo)]; b-=T
+ arrs=[]
+ while len(arrs)<B:
+  lo=int(rng.integers(0,len(ranges))); a,b=ranges[lo]; b-=T
   if b<=a: continue
-  offs.append((a,b))
- arr=np.stack([np.asarray(mm[int(rng.integers(a,b)):int(rng.integers(a,b))+T],dtype=np.uint8).copy() for a,b in offs])
+  o=int(rng.integers(a,b))
+  arrs.append(np.asarray(mm[o:o+T],dtype=np.uint8).copy())
+ arr=np.stack(arrs)
  return torch.from_numpy(arr.astype(np.int64)).cuda()
 t0=time.monotonic(); losses=[]
 for step in range(120):
