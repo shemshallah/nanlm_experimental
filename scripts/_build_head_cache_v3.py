@@ -187,16 +187,23 @@ def main():
         cm_kwargs["adaptive_alphas"] = (0.5, 1.0, 2.0)
     cm = CausalCorpusMemory(str(zpath), **cm_kwargs)
     system.corpus_memory = cm
-    print("PACK_SCAN_START enhanced", a.enhanced_retrieval, "rows", queries_np.shape, flush=True)
+    calib_np = np.stack([np.asarray(raw[CAL_LO + j * T:CAL_LO + (j + 1) * T], dtype=np.uint8).copy() for j in range(4)])
+    Nq = queries_np.shape[0]
+    combined = np.concatenate([queries_np, calib_np], 0)
+    print("PACK_SCAN_START enhanced", a.enhanced_retrieval, "rows", combined.shape, flush=True)
     t1 = time.monotonic()
-    pack_all = cm.scan(queries_np, use_cache=False)
+    pack_comb = cm.scan(combined, use_cache=False)
     print("PACK_SCAN_DONE sec", round(time.monotonic() - t1, 1),
-          "ctx_ch", pack_all[0].shape[0], "word_ch", pack_all[2].shape[0], flush=True)
+          "ctx_ch", pack_comb[0].shape[0], "word_ch", pack_comb[2].shape[0], flush=True)
+    def split_pack(pk, sl):
+        return (pk[0][:, sl], pk[1][sl], pk[2][:, sl], pk[3][sl])
+    pack_q = split_pack(pack_comb, slice(0, Nq))
+    pack_c = split_pack(pack_comb, slice(Nq, Nq + 4))
     router_rows, slots_rows, z_rows, y_rows = [], [], [], []
     for g in range(a.n_groups):
         idxs = list(range(g * 4, (g + 1) * 4))
         seg_np = queries_np[idxs]
-        pack_g = (pack_all[0][:, idxs], pack_all[1][idxs], pack_all[2][:, idxs], pack_all[3][idxs])
+        pack_g = split_pack(pack_comb, idxs)
         r = bit_and_slots(system, head, seg_np, nt_views, bytm_views, extra_views, static_window, pack_g, align)
         router_rows.append(r["router_bits"]); slots_rows.append(r["slots_full"])
         z_rows.append(r["z_experts"]); y_rows.append(r["y_bits"])
@@ -206,10 +213,10 @@ def main():
         "slots_full": torch.cat(slots_rows, 0),
         "z_experts": torch.cat(z_rows, 0),
         "y_bits": torch.cat(y_rows, 0),
-        "ctx_bits": torch.from_numpy(np.asarray(pack_all[0], dtype=np.float16)),
-        "ctx_meta": torch.from_numpy(np.asarray(pack_all[1], dtype=np.int32)),
-        "word_bits": torch.from_numpy(np.asarray(pack_all[2], dtype=np.float16)),
-        "word_meta": torch.from_numpy(np.asarray(pack_all[3], dtype=np.int32)),
+        "ctx_bits": torch.from_numpy(np.asarray(pack_q[0], dtype=np.float16)),
+        "ctx_meta": torch.from_numpy(np.asarray(pack_q[1], dtype=np.int32)),
+        "word_bits": torch.from_numpy(np.asarray(pack_q[2], dtype=np.float16)),
+        "word_meta": torch.from_numpy(np.asarray(pack_q[3], dtype=np.int32)),
         "n_groups": a.n_groups, "val_groups": a.val_groups, "group_offsets": offsets,
         "stream_cfg": dict(system.backbone_stream_context),
         "retrieval_enhanced": bool(a.enhanced_retrieval),
@@ -220,8 +227,7 @@ def main():
     print("SAVED_CACHE", a.out, "size_MB", round(Path(a.out).stat().st_size / 1e6, 1),
           "sec", round(time.monotonic() - t0, 1), flush=True)
     if a.calib_out:
-        seg_np = np.stack([np.asarray(raw[CAL_LO + j * T:CAL_LO + (j + 1) * T], dtype=np.uint8).copy() for j in range(4)])
-        pack_c = cm.scan(seg_np, use_cache=False)
+        seg_np = calib_np
         rc = bit_and_slots(system, head, seg_np, nt_views, bytm_views, extra_views, static_window, pack_c, align)
         cout = {
             "stream_cfg": dict(system.backbone_stream_context), "static_window": static_window,
