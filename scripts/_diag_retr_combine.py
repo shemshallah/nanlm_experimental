@@ -26,11 +26,11 @@ def load_full(path):
  b=np.fromfile(path,dtype=np.float32).reshape(B,T,8)[:,1:].copy(); full=torch.zeros((B,T,8)); full[:,1:,:]=torch.from_numpy(b); return full.to(dev)
 ctx=load_full('/home/ubuntu/data/retr3_a3.f32')
 word=load_full('/home/ubuntu/data/wretr_b0.f32')
-meta=np.fromfile('/home/ubuntu/data/retr3_meta.i32',dtype=np.int32).reshape(B,T)[:,1:]
-order=torch.from_numpy((meta>>24).astype(np.float32)).to(dev)[...,None]
-count=torch.from_numpy((meta&0xffffff).astype(np.float32)).to(dev)[...,None]
-wmeta=np.fromfile('/home/ubuntu/data/wretr_meta.i32',dtype=np.int32).reshape(B,T)[:,1:]
-wlen=torch.from_numpy((wmeta>>24).astype(np.float32)).to(dev)[...,None]
+meta_full=np.zeros((B,T),dtype=np.int32); meta_full[:,1:]=np.fromfile('/home/ubuntu/data/retr3_meta.i32',dtype=np.int32).reshape(B,T)[:,1:]
+order=torch.from_numpy((meta_full>>24).astype(np.float32)).to(dev)[...,None]
+count=torch.from_numpy((meta_full&0xffffff).astype(np.float32)).to(dev)[...,None]
+wmeta_full=np.zeros((B,T),dtype=np.int32); wmeta_full[:,1:]=np.fromfile('/home/ubuntu/data/wretr_meta.i32',dtype=np.int32).reshape(B,T)[:,1:]
+wlen=torch.from_numpy((wmeta_full>>24).astype(np.float32)).to(dev)[...,None]
 def ev(extra,alpha=1.5,gamma=0.949,extra_names=None):
  z=torch.cat([zb]+[x.reshape(B,-1).to(dev).float().unsqueeze(1) for x in extra],1)
  pri=torch.tensor(list(cur_pri)+[0.0]*len(extra),dtype=torch.float32,device=dev)
