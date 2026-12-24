@@ -28,6 +28,7 @@ def main():
     ap.add_argument("--neighbor-frac", type=float, default=0.0)
     ap.add_argument("--out-dir", default="/home/ubuntu/data/ft_pilot_bytm")
     ap.add_argument("--no-autocast", action="store_true")
+    ap.add_argument("--init-state", default="")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -42,6 +43,12 @@ def main():
     sd = raw_ck["weights"]["external_state_dicts"]["bytelm"]
     sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
     model.load_state_dict(sd, strict=True)
+    if a.init_state:
+        st0 = torch.load(a.init_state, map_location="cpu", weights_only=False)
+        sd0 = st0.get("state_dict", st0)
+        sd0 = {k.replace("_orig_mod.", ""): (v.float() if v.is_floating_point() else v) for k, v in sd0.items()}
+        model.load_state_dict(sd0, strict=True)
+        print("INIT_STATE", a.init_state, flush=True)
     model.cuda().train()
     raw = np.memmap(WIKI, mode="r", dtype=np.uint8)
     calib = [np.asarray(raw[CAL_LO + j * 2048:CAL_LO + (j + 1) * 2048]).copy() for j in range(4)]
