@@ -188,7 +188,7 @@ def main():
     ap.add_argument("--warmup", type=int, default=100)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--grad-clip", type=float, default=1.0)
-    ap.add_argument("--ortho-weight", type=float, default=0.02)
+    ap.add_argument("--ortho-weight", type=float, default=0.2)
     ap.add_argument("--stage1-max-steps", type=int, default=100)
     ap.add_argument("--stage1-lr", type=float, default=1e-3)
     ap.add_argument("--stage1-bit-acc", type=float, default=0.95)

@@ -545,14 +545,17 @@ class SymbioticFusionHead(nn.Module):
         n = min(v.shape[0] for v in processed)
         gs = [v[:n] for v in processed]
         pen = gs[0].new_zeros(())
+        terms = 0
         for i in range(len(gs)):
             G = gs[i].T @ gs[i] / n
             off = G - torch.diag(torch.diagonal(G))
-            pen = pen + off.pow(2).sum() / H
+            pen = pen + off.pow(2).sum() / max(1, H * (H - 1))
+            terms += 1
             for j in range(i + 1, len(gs)):
                 C = gs[i].T @ gs[j] / n
-                pen = pen + C.pow(2).sum() / H
-        return pen / max(1, len(gs) * (len(gs) + 1) / 2)
+                pen = pen + C.pow(2).mean()
+                terms += 1
+        return pen / max(1, terms)
 
     def orthogonal_loss(self, pc: torch.Tensor, pn: torch.Tensor,
                         pb: torch.Tensor) -> torch.Tensor:
