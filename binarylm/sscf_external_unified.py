@@ -787,7 +787,11 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 long_alpha=float(cm_cfg.get("long_alpha", 0.05)),
                 word_bigram_betas=cm_cfg.get("word_bigram_betas"),
                 adaptive_orders=cm_cfg.get("adaptive_orders"),
-                adaptive_alphas=cm_cfg.get("adaptive_alphas"))
+                adaptive_alphas=cm_cfg.get("adaptive_alphas"),
+                v2_orders=cm_cfg.get("v2_orders"),
+                v2_ctx_alphas=cm_cfg.get("v2_ctx_alphas"),
+                v2_word_models=cm_cfg.get("v2_word_models"),
+                retrieval_v2=bool(cm_cfg.get("retrieval_v2", cm_cfg.get("v2", False))))
         canonical = {
             "format": SSCFUnifiedSystem.FORMAT,
             "config": cfg_full,
