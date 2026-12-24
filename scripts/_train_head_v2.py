@@ -69,8 +69,8 @@ def main():
     fin = Xtr.shape[-1]
     print("FEATURES_READY fin", fin, "bits", Xtr.shape[0] * Xtr.shape[1] * Xtr.shape[2],
           "sec", round(time.monotonic() - t0, 1), flush=True)
-    Xtr_f = Xtr.reshape(-1, fin).cuda(); Rtr_f = Rtr.reshape(-1).cuda(); Ytr_f = Ytr.reshape(-1).cuda()
-    Xva_f = Xva.reshape(-1, fin).cuda(); Rva_f = Rva.reshape(-1).cuda(); Yva_f = Yva.reshape(-1).cuda()
+    Xtr_f = Xtr.reshape(-1, fin).cuda().float(); Rtr_f = Rtr.reshape(-1).cuda().float(); Ytr_f = Ytr.reshape(-1).cuda().float()
+    Xva_f = Xva.reshape(-1, fin).cuda().float(); Rva_f = Rva.reshape(-1).cuda().float(); Yva_f = Yva.reshape(-1).cuda().float()
     base_tr = bpb(Rtr_f, Ytr_f); base_va = bpb(Rva_f, Yva_f)
     print("BASE train", round(base_tr, 6), "val", round(base_va, 6), flush=True)
     model = (CausalRetrievalFusionHeadV2(fin=fin, hid=a.hid, dropout=a.dropout) if a.head_version >= 2 else CausalRetrievalFusionHead(fin=fin, hid=a.hid)).cuda()
