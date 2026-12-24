@@ -17,7 +17,7 @@ def run_ppm(Lmax,alpha=1.0,use_unigram=True):
         tables=[{} for _ in range(Lmax+1)]
         unigram=np.ones(256,dtype=np.float64)
         hist=bytearray()
-        seg=segs[j]
+        seg=segs[j].astype(int)
         for t in range(1,2048):
             if use_unigram:
                 p=unigram/unigram.sum()
