@@ -883,7 +883,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         from binarylm.sscf_unified import (
             normalize_online_adaptation_config, normalize_context_router_config,
             normalize_expert_temperature_config, normalize_dynamic_eval_config,
-            normalize_extra_router_views)
+            normalize_extra_router_views, normalize_backbone_stream_context_config)
         self.online_adaptation = normalize_online_adaptation_config(oa_cfg)
         rcfg = self.external_config.setdefault("router", {})
         # Context-bucket router (hierarchical per-bit + previous-byte-class)
@@ -964,6 +964,24 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         self.extra_router_views = normalize_extra_router_views(ev_raw)
         if self.extra_router_views:
             self.external_config["extra_router_views"] = self.extra_router_views
+        bsc_raw = self.external_config.get("backbone_stream_context") or {}
+        env_bsc = os.environ.get("SSCF_BACKBONE_CTX_CONFIG")
+        if env_bsc:
+            try:
+                j = json.loads(env_bsc)
+                if isinstance(j, dict):
+                    bsc_raw = dict(bsc_raw, **j) if isinstance(bsc_raw, dict) else dict(j)
+            except Exception:
+                pass
+        env_bsc_on = os.environ.get("SSCF_BACKBONE_CTX")
+        if env_bsc_on is not None:
+            ev = env_bsc_on.strip().lower()
+            if ev in ("1", "true", "yes", "on"):
+                bsc_raw = dict(bsc_raw, enabled=True) if isinstance(bsc_raw, dict) else True
+            elif ev in ("0", "false", "no", "off"):
+                bsc_raw = dict(bsc_raw, enabled=False) if isinstance(bsc_raw, dict) else False
+        self.backbone_stream_context = normalize_backbone_stream_context_config(bsc_raw)
+        self.external_config["backbone_stream_context"] = dict(self.backbone_stream_context)
         env_retr = os.environ.get("SSCF_EXTRA_RETRIEVAL_EXPERTS")
         extra_retr_names = [x.strip() for x in env_retr.split(",") if x.strip()] if env_retr else []
         if self.extra_router_views or extra_retr_names:
@@ -1082,6 +1100,213 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             "self_model_loss": float(info["self_model_loss"].detach().cpu()),
             "meta_loss": float(info["meta_loss"].detach().cpu()),
         }
+
+    # -------- causal contiguous-stream backbone context --------
+    @staticmethod
+    def _set_bytm_window_runtime(model, window):
+        model.byte_decoder.window = int(window)
+        for blk in model.byte_decoder.blocks:
+            if hasattr(blk, "attn"):
+                blk.attn.window = int(window)
+
+    @torch.no_grad()
+    def _bytelm_context_logits(self, model, windows, seq, P_bt, L_bt):
+        """Bytelm logits with optional prefix patches and position-preserving local decode."""
+        dev = seq.device
+        p = int(getattr(model, "pool_factor", 4))
+        bsz, length = seq.shape
+        T = int(length) - int(P_bt)
+        past = (length // p) * p
+        if past > 0:
+            emb = model.encode_patches(seq[:, :past])
+            h_seq = model.patch_transformer(emb)
+        else:
+            h_seq = seq.new_zeros((bsz, 0, model.d_model), dtype=torch.float32)
+        extra = 1 if length > past else 0
+        cond_p = torch.zeros(bsz, past // p + extra, model.d_model, device=dev, dtype=h_seq.dtype)
+        if extra:
+            if h_seq.shape[1] > 0:
+                cond_p[:, 1:1 + h_seq.shape[1], :] = h_seq
+        elif cond_p.shape[1] > 1 and h_seq.shape[1] > 0:
+            cond_p[:, 1:1 + h_seq.shape[1], :] = h_seq[:, :-1, :]
+        cond_bytes = cond_p.repeat_interleave(p, dim=1)[:, :length]
+        dec = model.byte_decoder
+        out_map = {}
+        for w in windows:
+            self._set_bytm_window_runtime(model, w)
+            if P_bt <= 0:
+                out = dec.decode(cond_bytes, seq)
+                out_map[int(w)] = out[:, 1:T, :].float().contiguous()
+                continue
+            L = min(int(L_bt), int(P_bt))
+            if L <= 0:
+                out = dec.decode(cond_bytes, seq)
+                out_map[int(w)] = out[:, P_bt + 1:P_bt + T, :].float().contiguous()
+                continue
+            dec_seq = seq[:, P_bt - L:]
+            dec_cond = cond_bytes[:, P_bt - L:]
+            old_pe = dec.pos.pe
+            old_fwd = dec.pos.forward
+            dloc = old_pe.shape[2]
+            pos = torch.arange(-L, T, dtype=torch.float32, device=dev).unsqueeze(1)
+            div = torch.exp(torch.arange(0, dloc, 2, dtype=torch.float32, device=dev) *
+                            (-math.log(10000.0) / dloc))
+            pe_new = torch.zeros(L + T, dloc, device=dev)
+            pe_new[:, 0::2] = torch.sin(pos * div)
+            pe_new[:, 1::2] = torch.cos(pos * div)
+            dec.pos.pe = pe_new[None]
+            dec.pos.forward = lambda x, start_pos=0, _p=dec.pos: x + _p.pe[:, start_pos:start_pos + x.size(1)]
+            try:
+                out = dec.decode(dec_cond, dec_seq.contiguous())
+            finally:
+                dec.pos.pe = old_pe
+                dec.pos.forward = old_fwd
+            out_map[int(w)] = out[:, L + 1:L + T, :].float().contiguous()
+        return out_map
+
+    @torch.no_grad()
+    def stream_backbone_logits(self, segments, nt_views, bytm_views, static_window,
+                               extra_views=None, prior_stream=None):
+        """Strictly causal backbone logits with contiguous-stream prefix context.
+
+        ``segments`` is [B,T] uint8 and represents B contiguous segments.  Row j
+        may attend to up to its configured prefix length drawn from the bytes of
+        earlier rows (and optional ``prior_stream`` bytes before row 0).  Returns
+        byte logits [B,T-1,256] aligned to seg[:,1:].
+        """
+        cfg = getattr(self, "backbone_stream_context", None) or {}
+        if segments is torch.is_tensor(segments):
+            seg_np = segments.detach().cpu().numpy().astype(np.uint8)
+        else:
+            seg_np = np.asarray(segments, dtype=np.uint8)
+        if seg_np.ndim != 2:
+            raise ValueError("segments must be [B,T]")
+        B, T = int(seg_np.shape[0]), int(seg_np.shape[1])
+        prior = (np.asarray(prior_stream, dtype=np.uint8).reshape(-1)
+                 if prior_stream is not None else np.zeros(0, dtype=np.uint8))
+        flat = np.concatenate([prior, seg_np.reshape(-1)])
+        base_off = int(prior.size)
+        dev = self.device
+        extra_views = list(extra_views or [])
+
+        def prefix_for(j, P):
+            if P <= 0:
+                return None
+            row_start = base_off + j * T
+            return flat[row_start - P:row_start]
+
+        def build_seq(j, P):
+            pref = prefix_for(j, P)
+            if pref is None:
+                return seg_np[j]
+            return np.concatenate([pref, seg_np[j]])
+
+        # canonical
+        P_can_cfg = int(cfg.get("canonical", 0))
+        can_lens = [min(P_can_cfg, base_off + j * T) for j in range(B)]
+        can_rows = [None] * B
+        groups = {}
+        for j, P in enumerate(can_lens):
+            groups.setdefault(P, []).append(j)
+        for P, rows in groups.items():
+            seqs = np.stack([build_seq(j, P) for j in rows], 0)
+            seq_t = torch.from_numpy(seqs.astype(np.int64)).to(dev)
+            x_prev = seq_t[:, :-1]
+            if dev.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    bl, hf, _ = self.base.forward_hidden(x_prev, detach_state=True)
+                    lg = bl.float() + self.wiki_shared(hf.float())[0] + self.wiki_delta(hf.float())[0]
+            else:
+                bl, hf, _ = self.base.forward_hidden(x_prev, detach_state=True)
+                lg = bl.float() + self.wiki_shared(hf.float())[0] + self.wiki_delta(hf.float())[0]
+            lg = lg[:, P:P + T - 1, :].float().contiguous()
+            for k, j in enumerate(rows):
+                can_rows[j] = lg[k:k + 1]
+        can_logits = torch.cat(can_rows, 0) if B > 0 else torch.zeros((0, T - 1, 256), device=dev)
+
+        # NoTokenLM views (configured + extra inference-only NT views)
+        nt_model = self._backbones["notokenlm"][1]
+        nt_view_list = [dict(v) for v in nt_views]
+        extra_nt_views = [v for v in extra_views if str(v.get("kind")) == "notokenlm"]
+        all_nt = nt_view_list + extra_nt_views
+        P_nt_cfg = int(cfg.get("notokenlm", 0))
+        nt_lens = [min(P_nt_cfg, base_off + j * T) for j in range(B)]
+        nt_rows = {str(v["id"]): [None] * B for v in all_nt}
+        groups = {}
+        for j, P in enumerate(nt_lens):
+            groups.setdefault(P, []).append(j)
+        seqs_by_P = {}
+        for P, rows in groups.items():
+            seqs = np.stack([build_seq(j, P) for j in rows], 0)
+            seqs_by_P[P] = torch.from_numpy(seqs.astype(np.int64)).to(dev)
+        mcfg = nt_model.config
+        orig_theta = getattr(mcfg, "theta", None)
+        orig_pml = getattr(mcfg, "patch_max_len", None)
+        orig_lw = getattr(mcfg, "loc_window", None)
+        nt_mods = list(nt_model.enc) + list(nt_model.dec)
+        orig_wins = [getattr(m, "window", None) for m in nt_mods]
+        try:
+            for v in all_nt:
+                vid = str(v["id"])
+                vv = dict(v)
+                vv["kind"] = "notokenlm"
+                self._apply_external_view(nt_model, vv)
+                for P, rows in groups.items():
+                    x_prev = seqs_by_P[P][:, :-1]
+                    if dev.type == "cuda":
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                            out = nt_model(input_ids=x_prev).logits
+                    else:
+                        out = nt_model(input_ids=x_prev).logits
+                    out = out[:, P:P + T - 1, :].float().contiguous()
+                    for k, j in enumerate(rows):
+                        nt_rows[vid][j] = out[k:k + 1]
+        finally:
+            if orig_theta is not None:
+                mcfg.theta = orig_theta
+            if orig_pml is not None:
+                mcfg.patch_max_len = orig_pml
+            if orig_lw is not None:
+                mcfg.loc_window = orig_lw
+            for m, wv in zip(nt_mods, orig_wins):
+                if wv is not None and hasattr(m, "window"):
+                    m.window = wv
+        all_nt_map = {vid: torch.cat(rows, 0) for vid, rows in nt_rows.items()}
+        nt_lg_map = {str(v["id"]): all_nt_map[str(v["id"])] for v in nt_view_list}
+
+        # bytelm views (configured + static + extra inference-only windows)
+        by_model = self._backbones["bytelm"][1]
+        extra_bt = [v for v in extra_views if str(v.get("kind")) == "bytelm_local64"]
+        windows = set(int(v.get("local_window", static_window)) for v in bytm_views)
+        windows.add(int(static_window))
+        for v in extra_bt:
+            windows.add(int(v.get("local_window", 64)))
+        windows = sorted(windows)
+        P_bt_cfg = int(cfg.get("bytelm", 0))
+        L_bt_cfg = int(cfg.get("bytelm_local", 128))
+        bt_lens = [min(P_bt_cfg, base_off + j * T) for j in range(B)]
+        dual_rows = {int(w): [None] * B for w in windows}
+        groups = {}
+        for j, P in enumerate(bt_lens):
+            groups.setdefault(P, []).append(j)
+        for P, rows in groups.items():
+            seqs = np.stack([build_seq(j, P) for j in rows], 0)
+            seq_t = torch.from_numpy(seqs.astype(np.int64)).to(dev)
+            if dev.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    outs = self._bytelm_context_logits(by_model, windows, seq_t, P, min(L_bt_cfg, P))
+            else:
+                outs = self._bytelm_context_logits(by_model, windows, seq_t, P, min(L_bt_cfg, P))
+            for w in windows:
+                arr = outs[int(w)].float().contiguous()
+                for k, j in enumerate(rows):
+                    dual_rows[int(w)][j] = arr[k:k + 1]
+        dual_all = {int(w): torch.cat(dual_rows[int(w)], 0) for w in windows}
+        extra_lg_map = {str(v["id"]): all_nt_map[str(v["id"])] for v in extra_nt_views}
+        for v in extra_bt:
+            vid = str(v["id"])
+            extra_lg_map[vid] = dual_all[int(v.get("local_window", 64))]
+        return can_logits, nt_lg_map, dual_all, extra_lg_map
 
     # -------- canonical byte logits --------
     @torch.no_grad()

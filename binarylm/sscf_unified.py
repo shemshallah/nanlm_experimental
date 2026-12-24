@@ -1092,6 +1092,28 @@ def normalize_extra_router_views(cfg):
     return out
 
 
+DEFAULT_BACKBONE_STREAM_CONTEXT_CONFIG = {
+    "enabled": False,
+    "canonical": 1024,
+    "notokenlm": 1024,
+    "bytelm": 256,
+    "bytelm_local": 128,
+}
+
+
+def normalize_backbone_stream_context_config(cfg=None):
+    """Runtime/config block for causal contiguous-stream backbone context."""
+    out = dict(DEFAULT_BACKBONE_STREAM_CONTEXT_CONFIG)
+    if isinstance(cfg, bool):
+        out["enabled"] = bool(cfg)
+    elif isinstance(cfg, dict):
+        out.update({k: v for k, v in cfg.items() if k in out})
+    out["enabled"] = bool(out.get("enabled", False))
+    for k in ("canonical", "notokenlm", "bytelm", "bytelm_local"):
+        out[k] = max(0, int(out.get(k, DEFAULT_BACKBONE_STREAM_CONTEXT_CONFIG[k])))
+    return out
+
+
 DEFAULT_ONLINE_ADAPTATION_CONFIG = {
     "enabled": False,
     "lr": 2e-3,

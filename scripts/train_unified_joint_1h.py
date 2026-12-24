@@ -479,12 +479,20 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         nt_model = system._backbones["notokenlm"][1]
         bytm_model = system._backbones["bytelm"][1]
         windows = sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [int(static_window)]))
+        extra_views = getattr(system, "extra_router_views", None) or []
+        stream_cfg = getattr(system, "backbone_stream_context", None) or {}
+        stream_enabled = bool(stream_cfg.get("enabled", False))
         dyn_out = None
         if dyn_cfg and dyn_cfg.get("enabled") and dyn_cfg.get("modules"):
             dyn_out = _collect_dynamic_backbone_logits(system, seg, nt_views, bytm_views, static_window, dyn_cfg)
         dual_aligned = False
+        extra_stream_lgs = None
         if dyn_out is not None:
             can_logits, nt_lg_map, dual_all = dyn_out
+            dual_aligned = True
+        elif stream_enabled:
+            can_logits, nt_lg_map, dual_all, extra_stream_lgs = system.stream_backbone_logits(
+                seg, nt_views, bytm_views, static_window, extra_views=extra_views)
             dual_aligned = True
         else:
             can_logits = canonical_logits(system, seg)
@@ -506,21 +514,27 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         static_bits = torch_logits_to_bit_logits(lg_static_dual, tgt, float(head.temp("static")))
 
         router_ext_bits = dict(ext_bits)
-        extra_views = getattr(system, "extra_router_views", None) or []
         if extra_views:
-            extra_lgs = {str(v["id"]): [] for v in extra_views}
-            for j in range(B):
-                eo = system.extra_router_logits_for_segment(seg[j].detach().cpu().numpy())
-                for v in extra_views:
-                    vid = str(v["id"])
-                    arr = eo.get(vid)
-                    if arr is None or len(arr) == 0:
-                        extra_lgs[vid].append(torch.zeros((T - 1, 256), dtype=torch.float32))
-                    else:
-                        extra_lgs[vid].append(torch.from_numpy(np.asarray(arr, dtype=np.float32)))
+            eo_rows = None
+            if extra_stream_lgs is None:
+                eo_rows = [system.extra_router_logits_for_segment(seg[j].detach().cpu().numpy()) for j in range(B)]
             for v in extra_views:
                 vid = str(v["id"])
-                lg = torch.stack(extra_lgs[vid], 0).to(seg.device)
+                if extra_stream_lgs is not None:
+                    lg = extra_stream_lgs.get(vid)
+                    if lg is None:
+                        lg = torch.zeros((B, T - 1, 256), dtype=torch.float32, device=seg.device)
+                    else:
+                        lg = lg.to(seg.device)
+                else:
+                    rows_j = []
+                    for j in range(B):
+                        arr = eo_rows[j].get(vid)
+                        if arr is None or len(arr) == 0:
+                            rows_j.append(torch.zeros((T - 1, 256), dtype=torch.float32))
+                        else:
+                            rows_j.append(torch.from_numpy(np.asarray(arr, dtype=np.float32)))
+                    lg = torch.stack(rows_j, 0).to(seg.device)
                 temp = float(v.get("bit_temperature", 1.0))
                 router_ext_bits[vid] = torch_logits_to_bit_logits(lg, tgt, temp)
 
