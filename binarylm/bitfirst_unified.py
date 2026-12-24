@@ -30,7 +30,7 @@ def bytes_to_bits_np(bytes_arr: np.ndarray) -> np.ndarray:
 def bytes_to_bits_torch(x: torch.Tensor) -> torch.Tensor:
     """Byte tensor -> [..., 8] MSB-first float32 bits."""
     shifts = torch.arange(7, -1, -1, device=x.device, dtype=torch.long)
-    return ((x.long().unsqueeze(-1) >> shifts) & 1).to(torch.float32).to(x.device)
+    return ((x.long().unsqueeze(-1) >> shifts) & 1).to(torch.float32)
 
 
 def mirror_bits(bits: torch.Tensor) -> torch.Tensor:
@@ -144,7 +144,7 @@ class GatedLinearAttention(nn.Module):
         B, T, D = x.shape
         qkv = self.qkv(x).view(B, T, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
-        q = q.transpose(1, 2)  # [B,H,T,m]
+        q = q.transpose(1, 2) * (self.head_dim ** -0.5)  # [B,H,T,m]
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
         raw = self.decay_proj(x).transpose(1, 2)  # [B,H,T]
@@ -328,3 +328,70 @@ def new_bitfirst_model_from_noise(config: dict) -> BitFirstUnifiedLM:
 
 def param_count(model: nn.Module) -> int:
     return int(sum(p.numel() for p in model.parameters()))
+
+
+# ---------------------------------------------------------------------------
+# Single-checkpoint schema (one symbiotic weight set, no canonical / external)
+# ---------------------------------------------------------------------------
+CHECKPOINT_FORMAT = "sscf-bitfirst-unified-v1"
+
+
+def save_unified_checkpoint(path, model: nn.Module, meta: dict) -> None:
+    import os
+    from pathlib import Path
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format": CHECKPOINT_FORMAT,
+        "config": dict(model.config),
+        "weights": {k: v.detach().float().cpu().clone()
+                    for k, v in model.state_dict().items()},
+        "meta": dict(meta),
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def load_unified_checkpoint(path, device="cpu"):
+    payload = torch.load(path, map_location=device, weights_only=False)
+    if payload.get("format") != CHECKPOINT_FORMAT:
+        raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
+    cfg = dict(payload["config"])
+    cfg.pop("architecture", None)
+    model = BitFirstUnifiedLM(**cfg)
+    model.load_state_dict(payload["weights"], strict=True)
+    model.to(device)
+    return model, dict(payload.get("meta") or {})
+
+
+@torch.no_grad()
+def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
+                             device="cuda") -> Tuple[float, list]:
+    """Exact causal conditional-bit BPB on train_calib__0..3 (4 x 2048).
+
+    The four contiguous segments form one causal stream.  Byte 0 has no
+    in-window context and contributes the uniform 8-bit prior (matching the
+    established full-byte-aligned calibration protocol); every later byte is
+    scored causal-bit-by-bit from preceding bytes and target prefix bits < b.
+    """
+    was_training = model.training
+    model.eval()
+    try:
+        arr = np.asarray(calib_bytes, dtype=np.uint8).reshape(-1)
+        seg_bytes = int(arr.size // 4)
+        stream = torch.from_numpy(arr.astype(np.int64))[None].to(device)
+        bits = bytes_to_bits_torch(stream)
+        logits = model.forward_bits(bits[:, :-1], bits[:, 1:]).float()
+        y = bits[:, 1:].float()
+        bce = F.binary_cross_entropy_with_logits(
+            logits, y, reduction="none").sum(dim=-1)[0]  # [T-1] bits/byte
+        # Byte 0: no preceding context -> uniform conditional bit prior (8 bits).
+        first = torch.full((1,), 8.0, device=logits.device)
+        losses = torch.cat([first, bce], dim=0).reshape(4, seg_bytes)
+        mean_bpb = float(losses.mean().item())
+        segments = [float(x) for x in losses.mean(dim=1).tolist()]
+        return mean_bpb, segments
+    finally:
+        model.train(was_training)

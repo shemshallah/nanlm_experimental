@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Train the single-weight bit-first unified SSCF model from noise -> mirroring -> corpus bits.
+
+Pipeline (one train-only path, one model, one final bit-BPB loss, one weight set):
+
+  Stage 1 (from-noise mirroring): random uniform source bytes are emitted through
+    the unified corpus->bits ingestion path under the mirror law
+    ``next_byte = bit_reverse(current_byte)``.  All layers train jointly until the
+    model begins mirroring the incoming bit stream (bit accuracy and exact-byte
+    mirror accuracy thresholds), starting from random/noise weights.
+  Stage 2 (normal bit corpus): switch to WikiText-103 train bytes converted to
+    the same MSB-first bit stream, excluding the calibration span
+    [cal_lo, cal_hi) and fixed train-only holdout.  All layers remain jointly
+    trained under the single conditional-bit BPB objective.
+
+There is no canonical branch, no external NoTokenLM/bytelm backbone, no
+transformer, and no second weight set.  The best train-calib checkpoint is
+written atomically to one unified file in ``sscf-bitfirst-unified-v1`` format.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from binarylm.bitfirst_unified import (
+    BitFirstUnifiedLM,
+    bytes_to_bits_torch,
+    evaluate_train_calib_bpb,
+    new_bitfirst_model_from_noise,
+    param_count,
+    save_unified_checkpoint,
+)
+
+LN2 = math.log(2.0)
+
+# bit-order mirror table: byte -> byte with its 8 bits reversed
+_REV_TABLE = np.array(
+    [int(f"{i:08b}"[::-1], 2) for i in range(256)], dtype=np.uint8
+)
+
+
+def build_model_cfg(a) -> dict:
+    return dict(
+        d_model=int(a.d_model),
+        n_layers=int(a.n_layers),
+        n_heads=int(a.n_heads),
+        head_dim=int(a.head_dim),
+        mlp_hidden=int(a.mlp_hidden),
+        conv_kernel=int(a.conv_kernel),
+        head_hid=int(a.head_hid),
+        chunk=int(a.chunk),
+    )
+
+
+def make_noise_mirror_batch(B: int, T: int, rng: np.random.Generator,
+                            device: str):
+    """Random noise source bytes streamed under x_{t+1} = reverse_bits(x_t)."""
+    src = rng.integers(0, 256, size=(B, 1), dtype=np.uint8)
+    seq = np.empty((B, T + 1), dtype=np.uint8)
+    seq[:, 0::2] = src
+    seq[:, 1::2] = _REV_TABLE[src]
+    raw = torch.from_numpy(seq).to(device)
+    bits = bytes_to_bits_torch(raw)
+    return bits[:, :-1].contiguous(), bits[:, 1:].contiguous()
+
+
+class CorpusBitsSampler:
+    """Train-only corpus sampler that converts raw bytes to the unified bit stream."""
+
+    def __init__(self, path: str, seq: int, cal_lo: int, cal_hi: int,
+                 holdout_bytes: int, seed: int):
+        self.wiki = np.memmap(path, mode="r", dtype=np.uint8)
+        self.seq = int(seq)
+        self.cal_lo = int(cal_lo)
+        self.cal_hi = int(cal_hi)
+        self.holdout = int(holdout_bytes)
+        self.length = len(self.wiki)
+        self.max_start = self.length - self.holdout - (self.seq + 1)
+        if self.max_start <= 1:
+            raise ValueError("corpus too short for requested sequence/holdout")
+        self.rng = np.random.default_rng(int(seed) + 7919)
+
+    def sample_bits_batch(self, B: int, device: str):
+        offs = self.rng.integers(0, self.max_start, size=int(B), dtype=np.int64)
+        # Reject any row overlapping the forbidden calibration span.
+        while True:
+            bad = (offs + self.seq + 1 > self.cal_lo) & (offs < self.cal_hi)
+            if not bool(bad.any()):
+                break
+            offs[bad] = self.rng.integers(0, self.max_start,
+                                          size=int(bad.sum()), dtype=np.int64)
+        rows = np.stack([
+            np.asarray(self.wiki[int(o):int(o) + self.seq + 1], dtype=np.uint8)
+            for o in offs
+        ])
+        raw = torch.from_numpy(rows).to(device)
+        bits = bytes_to_bits_torch(raw)
+        return bits[:, :-1].contiguous(), bits[:, 1:].contiguous()
+
+
+def set_corpus_lr(opt: torch.optim.Optimizer, step_in_stage: int,
+                  total_steps: int, peak_lr: float, min_lr: float,
+                  warmup: int) -> float:
+    if warmup > 0 and step_in_stage < warmup:
+        lr = peak_lr * float(step_in_stage + 1) / float(warmup)
+    else:
+        denom = max(1, total_steps - warmup)
+        prog = min(1.0, max(0.0, float(step_in_stage - warmup) / float(denom)))
+        lr = min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+    for g in opt.param_groups:
+        g["lr"] = lr
+    return lr
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wiki-train", default="/home/ubuntu/data/v3data/wiki.train.raw")
+    ap.add_argument("--out", default="/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt")
+    ap.add_argument("--cal-lo", type=int, default=17_500_000)
+    ap.add_argument("--cal-hi", type=int, default=17_508_192)
+    ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
+    ap.add_argument("--calib-seg-bytes", type=int, default=2048)
+    ap.add_argument("--steps", type=int, default=30000, help="Stage-2 corpus optimizer steps")
+    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--seq", type=int, default=512)
+    ap.add_argument("--seed", type=int, default=20261224)
+    ap.add_argument("--lr", type=float, default=4e-4)
+    ap.add_argument("--min-lr", type=float, default=4e-5)
+    ap.add_argument("--warmup", type=int, default=200)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--stage1-max-steps", type=int, default=400)
+    ap.add_argument("--stage1-lr", type=float, default=1e-3)
+    ap.add_argument("--stage1-bit-acc", type=float, default=0.97)
+    ap.add_argument("--stage1-exact-acc", type=float, default=0.85)
+    ap.add_argument("--stage1-check-every", type=int, default=10)
+    ap.add_argument("--eval-every", type=int, default=250)
+    ap.add_argument("--log-every", type=int, default=25)
+    ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--no-bf16", action="store_true")
+    ap.add_argument("--d-model", type=int, default=1024)
+    ap.add_argument("--n-layers", type=int, default=6)
+    ap.add_argument("--n-heads", type=int, default=8)
+    ap.add_argument("--head-dim", type=int, default=64)
+    ap.add_argument("--mlp-hidden", type=int, default=2048)
+    ap.add_argument("--conv-kernel", type=int, default=5)
+    ap.add_argument("--head-hid", type=int, default=256)
+    ap.add_argument("--chunk", type=int, default=256)
+    a = ap.parse_args()
+
+    torch.manual_seed(int(a.seed))
+    np.random.seed(int(a.seed))
+    torch.backends.cuda.matmul.allow_tf32 = True
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cpu":
+        raise RuntimeError("GPU required for bit-first unified training")
+    use_bf16 = not bool(a.no_bf16)
+
+    cfg = build_model_cfg(a)
+    model = new_bitfirst_model_from_noise(cfg).to(device)
+    n_params = param_count(model)
+    print("MODEL", json.dumps({"config": model.config, "params": n_params,
+                               "checkpoint_format": "sscf-bitfirst-unified-v1"}),
+          flush=True)
+
+    decay, no_decay = [], []
+    for p in model.parameters():
+        (decay if p.ndim >= 2 else no_decay).append(p)
+    opt = torch.optim.AdamW(
+        [{"params": decay, "weight_decay": float(a.weight_decay)},
+         {"params": no_decay, "weight_decay": 0.0}],
+        lr=float(a.stage1_lr), betas=(0.9, 0.95), eps=1e-8,
+    )
+    base_lr = float(a.stage1_lr)
+
+    train_model = model
+    if not a.no_compile:
+        train_model = torch.compile(model, mode="default")
+
+    # Calibration bytes: loaded only for train-only selection/scoring, never trained on.
+    raw = np.memmap(a.wiki_train, mode="r", dtype=np.uint8)
+    calib = np.stack([
+        np.asarray(raw[a.cal_lo + j * a.calib_seg_bytes:
+                       a.cal_lo + (j + 1) * a.calib_seg_bytes], dtype=np.uint8).copy()
+        for j in range(4)
+    ])
+    corpus = CorpusBitsSampler(a.wiki_train, a.seq, a.cal_lo, a.cal_hi,
+                               a.holdout_bytes, a.seed)
+    noise_rng = np.random.default_rng(int(a.seed) + 101)
+    rng = np.random.default_rng(int(a.seed) + 202)
+
+    out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    global_step = 0
+    stage1_hist = {"steps": 0, "bit_acc": None, "exact_acc": None,
+                   "threshold_bit_acc": a.stage1_bit_acc,
+                   "threshold_exact_acc": a.stage1_exact_acc,
+                   "source": "random noise bytes under x_{t+1}=bit_reverse(x_t)"}
+    best_bpb = float("inf")
+    best_segments = None
+    best_step = -1
+    best_stage2_step = -1
+    meta_common = {
+        "single_weight_set": True,
+        "symbiotic_joint_weights": True,
+        "canonical_present": False,
+        "external_backbones_present": False,
+        "transformer_present": False,
+        "corpus_ingestion": "raw bytes -> MSB-first 8-bit stream via bytes_to_bits_torch",
+        "loss": "single conditional-bit BPB (BCE with logits) jointly over all layers",
+        "train_calib_eval": "contiguous 4x2048 train-calib bytes; byte0 uniform 8-bit prior; bit-first causal",
+        "seed": int(a.seed),
+        "seed_stage2": int(a.seed + 1),
+        "params": int(n_params),
+        "model_config": dict(model.config),
+        "train_corpus": str(a.wiki_train),
+        "cal_span": [int(a.cal_lo), int(a.cal_hi)],
+        "holdout_bytes": int(a.holdout_bytes),
+    }
+
+    # ------------------------------------------------------------------
+    # Stage 1: from-noise mirroring warmup (all layers jointly trained)
+    # ------------------------------------------------------------------
+    ema_bit = 0.0
+    ema_exact = 0.0
+    stage1_done = False
+    for s1_step in range(int(a.stage1_max_steps)):
+        warm = min(20, max(1, int(a.stage1_max_steps)))
+        lr = base_lr * float(min(1.0, (s1_step + 1) / warm))
+        for g in opt.param_groups:
+            g["lr"] = lr
+        inp, tgt = make_noise_mirror_batch(a.batch, a.seq, noise_rng, device)
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                enabled=use_bf16):
+            logits = train_model.forward_bits(inp, tgt)
+        loss = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+        loss.backward()
+        gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(a.grad_clip))
+        opt.step()
+        global_step += 1
+        with torch.no_grad():
+            pred = (logits.detach() > 0).float()
+            bit_acc = float((pred == tgt).float().mean().item())
+            exact_acc = float((pred == tgt).all(dim=-1).float().mean().item())
+            if s1_step == 0:
+                ema_bit, ema_exact = bit_acc, exact_acc
+            else:
+                ema_bit = 0.8 * ema_bit + 0.2 * bit_acc
+                ema_exact = 0.8 * ema_exact + 0.2 * exact_acc
+        if s1_step % int(a.log_every) == 0 or bit_acc >= a.stage1_bit_acc:
+            print("S1", json.dumps({
+                "step": s1_step + 1, "loss_bpb": round(float(loss.item()) / LN2 * 8.0, 5),
+                "bit_acc": round(bit_acc, 5), "exact_acc": round(exact_acc, 5),
+                "ema_bit": round(ema_bit, 5), "ema_exact": round(ema_exact, 5),
+                "lr": lr, "grad_norm": round(float(gn), 4),
+            }), flush=True)
+        if ((s1_step + 1) % int(a.stage1_check_every) == 0
+                and ema_bit >= a.stage1_bit_acc
+                and ema_exact >= a.stage1_exact_acc):
+            stage1_done = True
+            stage1_hist.update({"steps": s1_step + 1,
+                                "bit_acc": ema_bit, "exact_acc": ema_exact})
+            break
+    if not stage1_done:
+        stage1_hist.update({"steps": int(a.stage1_max_steps),
+                            "bit_acc": ema_bit, "exact_acc": ema_exact,
+                            "hit_threshold": False})
+        print("S1_MAX_NO_THRESHOLD", json.dumps(stage1_hist), flush=True)
+    else:
+        stage1_hist.update({"hit_threshold": True})
+        print("STAGE1_MIRRORING_ACHIEVED", json.dumps(stage1_hist), flush=True)
+    print("STAGE2_CORPUS_BITS_START", flush=True)
+
+    # ------------------------------------------------------------------
+    # Stage 2: normal corpus bits, one unified BPB objective
+    # ------------------------------------------------------------------
+    t_stage2 = time.monotonic()
+    last_eval = None
+    prev_eval_step = 0
+    for s2_step in range(int(a.steps)):
+        lr = set_corpus_lr(opt, s2_step, int(a.steps), float(a.lr),
+                           float(a.min_lr), int(a.warmup))
+        inp, tgt = corpus.sample_bits_batch(a.batch, device)
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                enabled=use_bf16):
+            logits = train_model.forward_bits(inp, tgt)
+        loss = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+        loss.backward()
+        gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(a.grad_clip))
+        opt.step()
+        global_step += 1
+
+        do_eval = ((s2_step + 1) % int(a.eval_every) == 0)
+        if do_eval:
+            ev_bpb, ev_seg = evaluate_train_calib_bpb(model, calib, device=device)
+            last_eval = ev_bpb
+            elapsed2 = time.monotonic() - t_stage2
+            print("EVAL", json.dumps({
+                "stage2_step": s2_step + 1, "global_step": global_step,
+                "train_calib_bpb": ev_bpb, "segments": ev_seg,
+                "elapsed_sec": round(elapsed2, 2),
+            }), flush=True)
+            if ev_bpb < best_bpb:
+                best_bpb = ev_bpb
+                best_segments = ev_seg
+                best_step = global_step
+                best_stage2_step = s2_step + 1
+                meta = dict(meta_common)
+                meta.update({
+                    "step": int(global_step),
+                    "stage2_step": int(s2_step + 1),
+                    "stage1": stage1_hist,
+                    "train_calib_bpb": float(best_bpb),
+                    "train_calib_segments": [float(x) for x in best_segments],
+                    "best_step": int(best_step),
+                    "elapsed_sec": round(time.monotonic() - started, 2),
+                    "training_args": vars(a),
+                })
+                save_unified_checkpoint(out_path, model, meta)
+                print("SAVED_BEST", json.dumps({
+                    "path": str(out_path), "train_calib_bpb": best_bpb,
+                    "segments": best_segments, "step": best_step,
+                }), flush=True)
+
+        if (s2_step + 1) % int(a.log_every) == 0 or do_eval:
+            elapsed2 = time.monotonic() - t_stage2
+            print("S2", json.dumps({
+                "stage2_step": s2_step + 1, "global_step": global_step,
+                "loss_bpb": round(float(loss.item()) / LN2 * 8.0, 5),
+                "lr": lr, "grad_norm": round(float(gn), 4),
+                "elapsed_sec": round(elapsed2, 2),
+                "bytes_seen": int((s2_step + 1) * a.batch * a.seq),
+                "bytes_per_sec": int((s2_step + 1) * a.batch * a.seq / max(elapsed2, 1e-9)),
+                "best_train_calib_bpb": best_bpb if best_step >= 0 else None,
+            }), flush=True)
+
+    # Ensure a checkpoint exists even if no eval point was reached.
+    if best_step < 0:
+        ev_bpb, ev_seg = evaluate_train_calib_bpb(model, calib, device=device)
+        best_bpb, best_segments, best_step = ev_bpb, ev_seg, global_step
+        best_stage2_step = int(a.steps)
+        meta = dict(meta_common)
+        meta.update({
+            "step": int(global_step),
+            "stage2_step": int(best_stage2_step),
+            "stage1": stage1_hist,
+            "train_calib_bpb": float(best_bpb),
+            "train_calib_segments": [float(x) for x in best_segments],
+            "best_step": int(best_step),
+            "elapsed_sec": round(time.monotonic() - started, 2),
+            "training_args": vars(a),
+        })
+        save_unified_checkpoint(out_path, model, meta)
+        print("SAVED_FINAL", json.dumps(meta), flush=True)
+    print("DONE", json.dumps({
+        "checkpoint": str(out_path), "best_train_calib_bpb": best_bpb,
+        "best_segments": best_segments, "best_step": best_step,
+        "stage1": stage1_hist, "elapsed_sec": round(time.monotonic() - started, 2),
+    }), flush=True)
+
+
+if __name__ == "__main__":
+    main()
