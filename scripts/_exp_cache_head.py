@@ -104,16 +104,15 @@ def main():
         for s in range(steps):
             idx=torch.randint(0,N,(bs_shards,))
             x=fb_tr.get(idx,names).reshape(-1,fin)
-            y=fb_tr.Y[idx].reshape(-1,8).float()
-            # random subset of bits
-            sel=torch.randint(0,y.shape[0],(2048,))
+            y=fb_tr.Y[idx].reshape(-1).float()
+            sel=torch.randint(0,y.shape[0],(4096,))
             out=model(x[sel])
             loss=F.binary_cross_entropy_with_logits(out,y[sel])
             opt.zero_grad(); loss.backward(); opt.step()
             if (s+1)%200==0:
                 with torch.no_grad():
-                    xc=Xc[:,1:].reshape(-1,fin); yc=fb_c.Y[:,1:].reshape(-1,8).float()
+                    xc=Xc[:,1:].reshape(-1,fin)
                     pred=model(xc).reshape(Ec.shape[0],-1,8)
-                    v=bpb(pred,fb_c.Y[:,1:],None)
+                    v=bpb(pred,fb_c.Y[:,1:].float(),None)
                 print('STEP',s+1,'names',names,'calib_tail',round(v,6),'sec',round(time.time()-t0,1), flush=True)
 main()
