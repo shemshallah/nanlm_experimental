@@ -161,6 +161,26 @@ def bayes_router_torch(z: torch.Tensor, y: torch.Tensor,
     return torch.log(pmix / (1.0 - pmix))
 
 
+def bayes_router_configured_torch(z: torch.Tensor, y: torch.Tensor,
+                                  alpha: torch.Tensor, gamma: torch.Tensor,
+                                  priors: torch.Tensor, chunk: int = 512,
+                                  per_bit_positions: bool = False) -> torch.Tensor:
+    """Bayesian router with optional independent per-bit-position weight scan."""
+    if not per_bit_positions:
+        return bayes_router_torch(z, y, alpha, gamma, priors, chunk=chunk)
+    if z.ndim != 3:
+        raise ValueError(f"expected z [B,E,N], got {tuple(z.shape)}")
+    B, E, N = z.shape
+    if N % 8 != 0:
+        raise ValueError("per-bit router requires N divisible by 8")
+    T = N // 8
+    z4 = z.reshape(B, E, T, 8)
+    y4 = y.reshape(B, T, 8)
+    outs = [bayes_router_torch(z4[:, :, :, b], y4[:, :, b], alpha, gamma, priors, chunk=chunk)
+            for b in range(8)]
+    return torch.stack(outs, dim=-1).reshape(B, N)
+
+
 # ---------------------------------------------------------------------------
 # Trainable bit-first head
 # ---------------------------------------------------------------------------

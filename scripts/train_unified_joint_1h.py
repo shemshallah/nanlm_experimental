@@ -42,6 +42,7 @@ from binarylm.sscf_external_unified import (
 )
 from binarylm.sscf_joint_diff import (
     JointBitHead,
+    bayes_router_configured_torch,
     bayes_router_torch,
     bytes_to_bits,
     torch_logits_to_bit_logits,
@@ -295,7 +296,9 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         E = z.shape[1]
         z_flat = z.reshape(B, E, L * 8)
         z_full = F.pad(z_flat, (8, 0))                 # prepend zero first byte like inference
-        r_flat = bayes_router_torch(z_full, y_flat, head.alpha(), head.gamma(), head.router_priors)
+        _per_bit = bool(system.external_config.get("router", {}).get("per_bit_positions", False))
+        r_flat = bayes_router_configured_torch(z_full, y_flat, head.alpha(), head.gamma(),
+                                               head.router_priors, per_bit_positions=_per_bit)
         router_bits = r_flat.reshape(B, T, 8)
         base_router_bpb, base_router_seg = None, None
 
@@ -499,6 +502,10 @@ def main():
                     help="number of random extension training windows sampled per row per step")
     ap.add_argument("--canonical-aux-scale", type=float, default=0.1,
                     help="relative scale of canonical raw byte-CE inside the expert auxiliary loss")
+    ap.add_argument("--expert-bit-aux-weight", type=float, default=0.05,
+                    help="direct bit-level CE auxiliary loss weight on canonical/active NT/active bytelm experts")
+    ap.add_argument("--router-focal-gamma", type=float, default=0.0,
+                    help=">=0 focal-loss gamma for the router bit CE (0 disables focal weighting)")
     ap.add_argument("--empty-cache-every", type=int, default=100,
                     help="call torch.cuda.empty_cache every N steps (0 disables)")
     a = ap.parse_args()
@@ -582,6 +589,8 @@ def main():
         "ext_reasoning_steps": int(getattr(ext, "reasoning_steps", 0)),
         "ext_windows_per_step": int(a.ext_windows_per_step),
         "canonical_aux_scale": float(a.canonical_aux_scale),
+        "expert_bit_aux_weight": float(a.expert_bit_aux_weight),
+        "router_focal_gamma": float(a.router_focal_gamma),
         "params_total": system.param_count(),
         "params_base": sum(p.numel() for p in system.base.parameters()),
         "params_nt": sum(p.numel() for p in nt_model.parameters()),
@@ -781,9 +790,17 @@ def main():
         E_router = z.shape[1]
         z_flat = z.reshape(B, E_router, (T - 1) * 8)
         z_full = F.pad(z_flat, (8, 0))
-        r_flat = bayes_router_torch(z_full, y_flat, head.alpha(), head.gamma(), head.router_priors)
+        _per_bit = bool(system.external_config.get("router", {}).get("per_bit_positions", False))
+        r_flat = bayes_router_configured_torch(z_full, y_flat, head.alpha(), head.gamma(),
+                                               head.router_priors, per_bit_positions=_per_bit)
         router_bits = r_flat.reshape(B, T, 8)
-        ce_router = F.binary_cross_entropy_with_logits(router_bits[:, 1:, :], y_full[:, 1:, :])
+        _bce_router_bits = F.binary_cross_entropy_with_logits(
+            router_bits[:, 1:, :], y_full[:, 1:, :], reduction="none")
+        if float(a.router_focal_gamma) > 0:
+            _pt_router = torch.exp(-_bce_router_bits)
+            ce_router = (((1.0 - _pt_router).clamp_min(0.0) ** float(a.router_focal_gamma)) * _bce_router_bits).mean()
+        else:
+            ce_router = _bce_router_bits.mean()
         if a.profile:
             torch.cuda.synchronize(); t_bits = time.monotonic()
 
@@ -817,8 +834,25 @@ def main():
             _ce_can_v = float(_ce_can.detach().cpu())
             _ce_nt_v = float(_ce_nt.detach().cpu())
             _ce_by_v = float(_ce_by.detach().cpu())
+        aux_expert_bit = torch.zeros((), device="cuda", dtype=torch.float32)
+        _bit_can_v = _bit_nt_v = _bit_by_v = 0.0
+        if float(a.expert_bit_aux_weight) > 0:
+            _ytail = y_full[:, 1:, :]
+            _bit_can = F.binary_cross_entropy_with_logits(canb, _ytail)
+            _bit_nt = F.binary_cross_entropy_with_logits(ext_bits[active_vid], _ytail)
+            if int(active_bytm_w) == int(static_window):
+                _by_bits_active = static_bits
+            else:
+                _by_candidates = {int(v.get("local_window", static_window)): ext_bits[str(v["id"])] for v in bytm_views}
+                _by_bits_active = _by_candidates.get(int(active_bytm_w), static_bits)
+            _bit_by = F.binary_cross_entropy_with_logits(_by_bits_active, _ytail)
+            _cs = float(a.canonical_aux_scale)
+            aux_expert_bit = float(a.expert_bit_aux_weight) * (_cs * _bit_can + _bit_nt + _bit_by) / (2.0 + _cs)
+            _bit_can_v = float(_bit_can.detach().cpu())
+            _bit_nt_v = float(_bit_nt.detach().cpu())
+            _bit_by_v = float(_bit_by.detach().cpu())
         loss = (float(a.router_loss_weight) * ce_router +
-                float(a.ext_loss_weight) * ce_ext + aux_loss + aux_expert)
+                float(a.ext_loss_weight) * ce_ext + aux_loss + aux_expert + aux_expert_bit)
         if a.profile:
             torch.cuda.synchronize(); t_extf = time.monotonic()
 
@@ -858,6 +892,8 @@ def main():
                 "ce_ext": float(ce_ext.detach().cpu()),
                 "aux": float(aux_loss.detach().cpu()),
                 "aux_expert": float(aux_expert.detach().cpu()),
+                "aux_expert_bit": float(aux_expert_bit.detach().cpu()),
+                "bit_can": _bit_can_v, "bit_nt": _bit_nt_v, "bit_bytm": _bit_by_v,
                 "ce_can": _ce_can_v, "ce_nt": _ce_nt_v, "ce_bytm": _ce_by_v,
                 "active_bytm_window": active_bytm_w,
                 "ext_windows": K_ext,

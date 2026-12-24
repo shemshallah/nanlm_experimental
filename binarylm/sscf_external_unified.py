@@ -694,9 +694,20 @@ class BitFirstSymbioticHead:
                 raise ValueError(f"unknown router expert: {name}")
         z = np.ascontiguousarray(np.stack(zlist, 0), dtype=np.float32)
         priors = router.get("priors")
+        pr = np.asarray(priors, dtype=np.float32) if priors is not None else None
+        if bool(router.get("per_bit_positions", False)):
+            E, T = z.shape
+            if T % 8 != 0:
+                raise ValueError("per_bit_positions requires T divisible by 8")
+            z4 = z.reshape(E, T // 8, 8)
+            y4 = np.asarray(y, dtype=np.float32).reshape(T // 8, 8)
+            outs = [bayes_tier_router(z4[:, :, b], y4[:, b],
+                                      alpha=float(router["alpha"]), gamma=float(router["gamma"]),
+                                      priors=pr) for b in range(8)]
+            return np.stack(outs, -1).reshape(-1).astype(np.float32)
         return bayes_tier_router(
             z, y, alpha=float(router["alpha"]), gamma=float(router["gamma"]),
-            priors=np.asarray(priors, dtype=np.float32) if priors is not None else None)
+            priors=pr)
 
 
 class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
@@ -797,6 +808,39 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             for p in cfh.parameters():
                 p.requires_grad_(False)
             self.cached_fusion_head = cfh
+        oa_raw = self.external_config.get("online_adaptation")
+        if oa_raw is None:
+            oa_cfg = {"enabled": False}
+        elif isinstance(oa_raw, dict):
+            oa_cfg = dict(oa_raw)
+            if "enabled" not in oa_cfg:
+                oa_cfg["enabled"] = True
+        else:
+            oa_cfg = {"enabled": bool(oa_raw)}
+        env_oa_cfg = os.environ.get("SSCF_ONLINE_ADAPT_CONFIG")
+        if env_oa_cfg:
+            try:
+                _j = json.loads(env_oa_cfg)
+                if isinstance(_j, dict):
+                    oa_cfg.update(_j)
+            except Exception:
+                pass
+        env_oa = os.environ.get("SSCF_ONLINE_ADAPT")
+        if env_oa is not None:
+            ev = env_oa.strip().lower()
+            if ev in ("1", "true", "yes", "on"):
+                oa_cfg["enabled"] = True
+            elif ev in ("0", "false", "no", "off"):
+                oa_cfg["enabled"] = False
+        env_pbr = os.environ.get("SSCF_PER_BIT_ROUTER")
+        if env_pbr is not None:
+            ev = env_pbr.strip().lower()
+            if ev in ("1", "true", "yes", "on"):
+                self.external_config["router"]["per_bit_positions"] = True
+            elif ev in ("0", "false", "no", "off"):
+                self.external_config["router"]["per_bit_positions"] = False
+        from binarylm.sscf_unified import normalize_online_adaptation_config
+        self.online_adaptation = normalize_online_adaptation_config(oa_cfg)
         if load_external:
             self.load_external_models()
         if verbose:
@@ -1235,11 +1279,16 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             router_bits.float(), slots_full.float().to(dev), ctx_bits, ctx_meta, word_bits, word_meta, y_full.float().to(dev))
         B, T, _ = router_bits.shape
         pred = router_bits.clone()
-        fin = self.cached_fusion_head.fin
-        xflat = X[:, 1:, :, :].reshape(-1, fin)
-        rflat = router_bits[:, 1:, :].reshape(-1).float()
-        out = self.cached_fusion_head(xflat, rflat).reshape(B, T - 1, 8)
-        pred[:, 1:, :] = out.to(dtype=router_bits.dtype)
+        if getattr(self, "online_adaptation", {}).get("enabled", False):
+            out_full = self.cached_fusion_head.forward_online(
+                X, router_bits.float(), y_full.float().to(dev), self.online_adaptation)
+            pred[:, 1:, :] = out_full[:, 1:, :].to(dtype=router_bits.dtype)
+        else:
+            fin = self.cached_fusion_head.fin
+            xflat = X[:, 1:, :, :].reshape(-1, fin)
+            rflat = router_bits[:, 1:, :].reshape(-1).float()
+            out = self.cached_fusion_head(xflat, rflat).reshape(B, T - 1, 8)
+            pred[:, 1:, :] = out.to(dtype=router_bits.dtype)
         return pred
 
     def corpus_memory_bits_for_segments(self, segments):

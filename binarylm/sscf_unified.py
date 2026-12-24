@@ -701,6 +701,43 @@ class CausalCorpusMemory:
         return ctx_bits[idx]
 
 
+DEFAULT_ONLINE_ADAPTATION_CONFIG = {
+    "enabled": False,
+    "lr": 2e-3,
+    "weight_decay": 0.01,
+    "strategy_alpha": 1.0,
+    "strategy_gamma": 0.995,
+    "base_prior": 2.0,
+    "use_bias_strategy": True,
+    "max_grad_norm": 1.0,
+    "temperature_grid": (0.92, 1.08),
+    "update_every": 1,
+}
+
+
+def normalize_online_adaptation_config(cfg=None):
+    out = dict(DEFAULT_ONLINE_ADAPTATION_CONFIG)
+    if isinstance(cfg, dict):
+        out.update({k: v for k, v in cfg.items() if k in out})
+    out["enabled"] = bool(out.get("enabled", False))
+    out["lr"] = float(out.get("lr", 2e-3))
+    out["weight_decay"] = float(out.get("weight_decay", 0.01))
+    out["strategy_alpha"] = float(out.get("strategy_alpha", 1.0))
+    out["strategy_gamma"] = float(out.get("strategy_gamma", 0.995))
+    out["base_prior"] = float(out.get("base_prior", 2.0))
+    out["use_bias_strategy"] = bool(out.get("use_bias_strategy", True))
+    out["max_grad_norm"] = float(out.get("max_grad_norm", 1.0))
+    out["temperature_grid"] = tuple(float(x) for x in (out.get("temperature_grid") or ()))
+    out["update_every"] = max(1, int(out.get("update_every", 1)))
+    if out["lr"] < 0 or out["weight_decay"] < 0:
+        raise ValueError("online adaptation lr/weight_decay must be non-negative")
+    if not (0.0 < out["strategy_gamma"] <= 1.0):
+        raise ValueError("online adaptation strategy_gamma must be in (0,1]")
+    if out["strategy_alpha"] < 0:
+        raise ValueError("online adaptation strategy_alpha must be non-negative")
+    return out
+
+
 class CausalRetrievalFusionHead(torch.nn.Module):
     """Small residual cached-feature fusion head over router+retrieval features."""
     def __init__(self, fin=39, hid=128):
@@ -715,6 +752,99 @@ class CausalRetrievalFusionHead(torch.nn.Module):
 
     def forward(self, x, r):
         return r + self.net(x).squeeze(-1)
+
+    def forward_online(self, x_bits, r_bits, y_bits, cfg=None):
+        """Strictly causal test-time adaptation without offline training.
+
+        Adapts the final linear layer of the fusion head per example using only
+        already-observed bytes, and combines base / adapted / temperature
+        strategies with a causal discounted Bayesian log-loss mixture.  Output
+        for byte t is produced before observing y_bits[:, t]; all updates from
+        byte t affect only t+1 onward.  Byte 0 keeps the router's first-byte
+        prediction unchanged.
+        """
+        cfg = normalize_online_adaptation_config(cfg)
+        dev = x_bits.device
+        B, T, _bits, _ = x_bits.shape
+        with torch.no_grad():
+            h = x_bits.float()
+            for layer in list(self.net)[:-1]:
+                h = layer(h)
+            w_prior = self.net[-1].weight.detach().float().to(dev).reshape(-1)
+            b_prior = self.net[-1].bias.detach().float().to(dev).reshape(-1)[:1]
+            base_resid = (h @ w_prior) + b_prior  # [B,T,8]
+            r = r_bits.float()
+            y = y_bits.float()
+            z_base = r + base_resid
+            use_bias = bool(cfg["use_bias_strategy"])
+            temps = tuple(cfg["temperature_grid"])
+            n_strat = 2 + (1 if use_bias else 0) + len(temps)
+            lw = torch.zeros((B, n_strat), device=dev, dtype=torch.float32)
+            lw[:, 0] = float(cfg["base_prior"])
+            m = lw.max(dim=-1, keepdim=True).values
+            lw = lw - (m + torch.log2(torch.exp2(lw - m).sum(dim=-1, keepdim=True)))
+            w_full = w_prior.unsqueeze(0).expand(B, -1).clone()
+            b_full = b_prior.expand(B).clone()
+            b_bias = b_prior.expand(B).clone()
+            outs = []
+            lr = float(cfg["lr"])
+            wd = float(cfg["weight_decay"])
+            alpha = float(cfg["strategy_alpha"])
+            gamma = float(cfg["strategy_gamma"])
+            max_gn = float(cfg["max_grad_norm"])
+            upd = int(cfg["update_every"])
+            inv_ln2 = 1.4426950408889634
+            for t in range(T):
+                h_t = h[:, t]                     # [B,8,H]
+                r_t = r[:, t]                     # [B,8]
+                z0 = z_base[:, t]                 # [B,8]
+                zf = r_t + torch.einsum("bhd,bd->bh", h_t, w_full) + b_full[:, None]
+                z_bias = z0 + (b_bias - b_prior)[:, None]
+                zs = [z0, zf]
+                if use_bias:
+                    zs.append(z_bias)
+                for temp in temps:
+                    zs.append(float(temp) * z0)
+                zs = torch.stack(zs, dim=1)       # [B,S,8]
+                if t == 0:
+                    out_t = r_t.clone()
+                else:
+                    lm = lw.max(dim=-1, keepdim=True).values
+                    sw = torch.exp2(lw - lm)
+                    sw = sw / sw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                    ps = torch.sigmoid(zs.clamp(-30.0, 30.0))
+                    pmix = (sw.unsqueeze(-1) * ps).sum(dim=1).clamp(1e-7, 1.0 - 1e-7)
+                    out_t = torch.log(pmix / (1.0 - pmix))
+                outs.append(out_t)
+                # causal update: only observed y[:,t] enters future predictions
+                y_t = y[:, t]
+                ps = torch.sigmoid(zs.clamp(-30.0, 30.0))
+                ll = (y_t.unsqueeze(1) * torch.log(ps.clamp_min(1e-7)) +
+                      (1.0 - y_t.unsqueeze(1)) * torch.log((1.0 - ps).clamp_min(1e-7))).sum(dim=-1) * inv_ln2
+                lw = lw + alpha * ll
+                lm = lw.max(dim=-1, keepdim=True).values
+                lw = lw - (lm + torch.log2(torch.exp2(lw - lm).sum(dim=-1, keepdim=True).clamp_min(1e-30)))
+                lw = lw * gamma
+                lm = lw.max(dim=-1, keepdim=True).values
+                lw = lw - (lm + torch.log2(torch.exp2(lw - lm).sum(dim=-1, keepdim=True).clamp_min(1e-30)))
+                if ((t + 1) % upd == 0) or (t == T - 1):
+                    pf = torch.sigmoid(zf.clamp(-30.0, 30.0))
+                    err = pf - y_t
+                    gw = torch.einsum("bh,bhd->bd", err, h_t) / 8.0
+                    gb = err.mean(dim=-1)
+                    if max_gn > 0:
+                        gn = gw.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                        gw = gw * torch.minimum(torch.ones_like(gn), max_gn / gn)
+                    w_full = w_full - lr * gw - lr * wd * (w_full - w_prior)
+                    b_full = b_full - lr * gb - lr * wd * (b_full - b_prior)
+                    if use_bias:
+                        pb = torch.sigmoid(z_bias.clamp(-30.0, 30.0))
+                        eb = pb - y_t
+                        gbb = eb.mean(dim=-1)
+                        if max_gn > 0:
+                            gbb = torch.clamp(gbb, -max_gn, max_gn)
+                        b_bias = b_bias - (2.0 * lr) * gbb - lr * wd * (b_bias - b_prior)
+            return torch.stack(outs, dim=1)
 
     @staticmethod
     def build_features(router, experts, ctx_bits, ctx_meta, word_bits, word_meta, y):
