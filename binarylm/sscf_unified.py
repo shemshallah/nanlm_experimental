@@ -702,7 +702,7 @@ extern "C" int sscf_corpus_adaptive_scan(
     vector<uint64_t> pow257(maxT + 1); pow257[0] = 1;
     for (int i = 1; i <= maxT; i++) pow257[i] = pow257[i-1] * 257ULL;
     vector<double> p((size_t)n_alphas * 256);
-    vector<uint64_t> cum(257);
+    vector<double> cum(257);
     for (int b = 0; b < N; b++) {
         const uint8_t* s = queries + (size_t)b * T;
         vector<vector<int>> qid(n_orders, vector<int>(T, -1));
