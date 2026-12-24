@@ -14,15 +14,15 @@ for bi in [0,2,4,6]:
     b=np.fromfile(f'/home/ubuntu/data/retr2_b{bi}.f32',dtype=np.float32).reshape(4,2048,8)[:,1:]
     t=torch.from_numpy(b)
     feats.append(t.unsqueeze(-1))
-    feats.append((t*(corder>=8)).unsqueeze(-1))
-    feats.append((t*(corder>=12)).unsqueeze(-1))
+    feats.append((t*(corder>=8)[...,None]).unsqueeze(-1))
+    feats.append((t*(corder>=12)[...,None]).unsqueeze(-1))
 for bi in [0,2,4,6]:
     b=np.fromfile(f'/home/ubuntu/data/wretr_b{bi}.f32',dtype=np.float32).reshape(4,2048,8)[:,1:]
     t=torch.from_numpy(b)
-    g4=(wlen>=4).float(); g6=(wlen>=6).float()
+    g4=(wlen>=4).float()[...,None]; g6=(wlen>=6).float()[...,None]; gcw=(wcount<100).float()[...,None]
     feats.append((t*g4).unsqueeze(-1))
     feats.append((t*g6).unsqueeze(-1))
-    feats.append((t*g4*(wcount<100)).unsqueeze(-1))
+    feats.append((t*g4*gcw).unsqueeze(-1))
 feats += [corder.unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1), torch.log1p(ccount).unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1),
           wlen.unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1), torch.log1p(wcount).unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1),
           (cmeta!=0).float().unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1), (wmeta!=0).float().unsqueeze(-1).expand(-1,-1,8).unsqueeze(-1)]
