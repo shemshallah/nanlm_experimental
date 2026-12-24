@@ -42,7 +42,7 @@ def main():
             self.log_static = torch.nn.Parameter(torch.tensor(math.log(float(head0.temp("static")))))
             self.log_nt = torch.nn.ParameterDict({vid: torch.nn.Parameter(torch.tensor(math.log(float(head0.temp(vid))))) for vid in nt_raw})
             self.log_bytm = torch.nn.ParameterDict({vid: torch.nn.Parameter(torch.tensor(math.log(float(head0.temp(vid))))) for vid in bytm_raw})
-            self.log_extra = torch.nn.ParameterDict({vid: torch.nn.Parameter(torch.tensor(math.log(float(v["bit_temperature"])))) for v in oc.extra_views})
+            self.log_extra = torch.nn.ParameterDict({str(v["id"]): torch.nn.Parameter(torch.tensor(math.log(float(v["bit_temperature"])))) for v in oc.extra_views})
             self.fusion_specs = copy.deepcopy(cfg.get("fusion_experts") or [])
             self.fcw = torch.nn.ParameterDict()
             self.few = torch.nn.ParameterDict()
