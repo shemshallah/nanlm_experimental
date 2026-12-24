@@ -7,7 +7,7 @@ static inline uint64_t hash_range(const uint8_t* s,int a,int b){
  uint64_t h=0; for(int i=a;i<b;i++) h=h*257ULL+(uint64_t)s[i]+1ULL; return h;
 }
 int main(int argc,char**argv){
- if(argc<9){fprintf(stderr,"usage: corpus ex_lo ex_hi holdout K betas query_bin T out_prefix\n");return 1;}
+ if(argc<10){fprintf(stderr,"usage: corpus ex_lo ex_hi holdout K betas query_bin T out_prefix\n");return 1;}
  const char* corpus_path=argv[1]; long long ex_lo=atoll(argv[2]), ex_hi=atoll(argv[3]), holdout=atoll(argv[4]); int K=atoi(argv[5]);
  vector<double> betas; {string s=argv[6]; stringstream ss(s); string t; while(getline(ss,t,',')) if(!t.empty()) betas.push_back(stod(t));}
  const char* qpath=argv[7]; int T=atoi(argv[8]); string prefix=argv[9];
