@@ -37,7 +37,12 @@ def main():
     ap.add_argument("--ext-override", default="", help="JSON runtime overrides for self-extension plasticity")
     ap.add_argument("--corpus-memory-config", default="", help="JSON override for corpus_memory config")
     ap.add_argument("--extra-retrieval-experts", default="", help="comma-separated extra named retrieval router experts")
+    ap.add_argument("--bytm-state", default="", help="optional bytelm state dict override")
+    ap.add_argument("--nt-state", default="", help="optional NoTokenLM state dict override")
+    ap.add_argument("--backbone-ctx-config", default="", help="JSON config for causal stream backbone context")
     a = ap.parse_args()
+    if a.backbone_ctx_config:
+        os.environ["SSCF_BACKBONE_CTX_CONFIG"] = a.backbone_ctx_config
     if a.online_adapt:
         os.environ["SSCF_ONLINE_ADAPT"] = "1"
     if a.online_adapt_config:
@@ -70,6 +75,18 @@ def main():
         os.environ["SSCF_EXTRA_RETRIEVAL_EXPERTS"] = a.extra_retrieval_experts
     t0 = time.monotonic()
     system = SSCFUnifiedExternalByteSystem(a.checkpoint, device="cuda", verbose=True, load_external=True)
+    if a.bytm_state:
+        st = torch.load(a.bytm_state, map_location="cpu", weights_only=False)
+        sd = st.get("state_dict", st)
+        sd = {k.replace("_orig_mod.", ""): (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
+        system._backbones["bytelm"][1].load_state_dict(sd, strict=True)
+        print("LOADED_BYTM_STATE", a.bytm_state, flush=True)
+    if a.nt_state:
+        st = torch.load(a.nt_state, map_location="cpu", weights_only=False)
+        sd = st.get("state_dict", st.get("model_state_dict", st))
+        sd = {str(k).replace("_orig_mod.", "").replace("module.", ""): (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
+        system._backbones["notokenlm"][1].load_state_dict(sd, strict=True)
+        print("LOADED_NT_STATE", a.nt_state, flush=True)
     head = JointBitHead(system.external_config, system.portable_static_config).cuda().eval()
     cfg = system.external_config
     nt_views = [dict(v) for v in external_view_specs(cfg) if v.get("kind") == "notokenlm"]
