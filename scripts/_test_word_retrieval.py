@@ -34,7 +34,7 @@ for bi,beta in enumerate(betas):
     for gate_name,gate in [('len4',(lens>=4)),('len6',(lens>=6)),('len8',(lens>=8)),('len4cnt<50',(lens>=4)&(counts<50)),('len6cnt<100',(lens>=6)&(counts<100))]:
         bg=(9,None)
         for w in [0.05,0.1,0.2,0.4,0.7,1.0]:
-            v=bpb(R+w*bits*gate.astype(float))
+            v=bpb(R+w*bits*gate.astype(float)[...,None])
             if v<bg[0]: bg=(v,w)
         print('  GATE',gate_name,round(bg[0],6),'w',bg[1],flush=True)
     np.save(f'/home/ubuntu/data/wretr_b{bi}_tail.npy',bits.astype(np.float32))

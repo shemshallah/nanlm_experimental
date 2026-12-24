@@ -8,8 +8,9 @@ orders='16,12,10,8,6,4,2'
 betas=[0.001,0.005,0.02,0.05,0.1,0.25,0.5]
 prefix='/home/ubuntu/data/retr2'
 t0=time.monotonic()
-r=subprocess.run(['/home/ubuntu/data/retrieval_scan2','/home/ubuntu/data/v3data/wiki.train.raw',str(cal_lo),str(cal_hi),str(holdout),orders,','.join(str(x) for x in betas),prefix,'/home/ubuntu/data/calib.bin'],capture_output=True,text=True)
-print(r.stderr,'scan_sec',round(time.monotonic()-t0,1),flush=True)
+if not os.path.exists(prefix+'_meta.i32'):
+ r=subprocess.run(['/home/ubuntu/data/retrieval_scan2','/home/ubuntu/data/v3data/wiki.train.raw',str(cal_lo),str(cal_hi),str(holdout),orders,','.join(str(x) for x in betas),prefix,'/home/ubuntu/data/calib.bin'],capture_output=True,text=True)
+ print(r.stderr,'scan_sec',round(time.monotonic()-t0,1),flush=True)
 Z=np.load('/home/ubuntu/data/calib_cache_portable_shared.npz')
 R=np.stack([Z[f'train_calib__{j}__router'][1:] for j in range(4)],0).astype(np.float64)
 Y=np.stack([Z[f'train_calib__{j}__y'][1:] for j in range(4)],0).astype(np.float64)
@@ -32,5 +33,5 @@ for bi,beta in enumerate(betas):
     print('  ADDBEST',round(best[0],6),'w',best[1],flush=True)
     # save coverage gated rough: only use when order>=8 and beta small? test gating grid
     for w in [0.05,0.1,0.2,0.4]:
-        gate=(orders_arr>=8).astype(np.float64)
+        gate=(orders_arr>=8).astype(np.float64)[...,None]
         print('  GATE8',w,round(bpb(R+w*bits*gate),6),flush=True)
