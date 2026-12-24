@@ -1028,3 +1028,37 @@ To eliminate the slow NoTokenLM bottleneck and avoid replay-cache overfitting:
   `sscf-unified-30m-code-20261223` (`gPbE9ckCBZ01LCdoEJzs`). Instance deleted
   after snapshot completion. Summary:
   `binarylm/v6_mix146_artifacts/unified_30m_code_run.json`.
+
+### Symbiotic architecture upgrade package and 30-minute validation run
+- Implemented in `scripts/train_unified_joint_1h.py` (and existing unified
+  kernel files), purely parameter-neutral at `570,927,620`:
+  * All six NT theta views rotated during joint training (shared NT weights
+    learn every patch granularity; no extra per-step backbone compute).
+  * Bytelm alternating decoder windows 56/64 (one active window per step;
+    inactive view filled detached; eval evaluates both actual windows).
+  * Direct byte-CE auxiliary loss for canonical/NT/bytelm logits
+    (`--expert-aux-weight 0.05`, canonical scaled `0.1` because canonical raw
+    code CE is high; keeps all experts directly supervised and symbiotic).
+  * Enabled causal latent reasoning scratchpad in `SelfExtension`
+    (`reasoning_steps=1`) using the already-present 25,920 scratch params
+    (dead weight before; no parameter growth). This alone improved initial
+    train-calib extension BPB `1.0858077 -> 1.0857474`.
+  * Extension branch trained on two random 256-byte windows per row per step
+    (doubled joint extension supervision).
+- 30-minute validation run: 656 steps, 1813 s, batch 4, seq 2048, wiki weight
+  0.5 + code-heavy general weights, peak memory `49.9 GB` decimal (under 48 GiB).
+  Train-calib curve `extension_bpb`: `1.085747 (0) -> 1.085718 (50) -> ... ->
+  1.087508 (650)`. Best checkpoint at step 50:
+  `1.085718` (new all-time best; beats prior `1.0858077` and historical hour2
+  `1.085845`); router `1.088134 -> 1.088119`.
+- Best checkpoint also improves mean held-out coding/general domain extension
+  BPB `0.865119 -> 0.864865`; latest checkpoint reaches `0.861459` mean
+  (`code 0.563143`, `finemath 0.960758`, `ultrachat 0.742209`) while trading
+  wiki-calib slightly.
+- Best unified checkpoint:
+  `/home/ubuntu/data/ckpt/sscf_unified_arch1/sscf_unified_external_byte_joint_best.pt`
+  SHA256 `7577c020d19460cf3f61370afb94246e4c77b33cb3641ffe633a8a6201b4928e`;
+  latest SHA256 `2028ddb8b331954799bdc378828106e1eeb99e7adae69dcc618c09b3421c76bc`.
+  Preserved in snapshot `sscf-unified-arch1-20261223`
+  (`ATr2SjjAbmCb36NAX87c`); instance deleted after snapshot completion.
+  Summary: `binarylm/v6_mix146_artifacts/unified_arch1_run.json`.
