@@ -130,10 +130,10 @@ def main():
         return loss, base_loss
     # first check forward matches OC.eval plain
     with torch.no_grad():
-        loss0, base0, _, _, out0 = forward(True)
+        loss0, base0, _, rb0, out0 = forward(True)
     ev0 = oc.eval({"online": {"enabled": False}}, want_base=True, want_segments=False)
     print("CHECK plain", round(bpb(out0, y_full), 8), "vs OC", round(ev0["score"], 8),
-          "base", round(bpb(out0 * 0 + 0, y_full), 8) if False else round(float(F.binary_cross_entropy_with_logits(forward(True)[3] if False else torch.zeros_like(y_full), y_full)), 4), flush=True)
+          "base", round(bpb(rb0, y_full), 8), "vs OCbase", round(ev0["base"], 8), flush=True)
     print("START plain_bpb", round(float(loss0.item() / LN2 * 8), 8), "base_bpb", round(float(base0.item() / LN2 * 8), 8), flush=True)
     groups = [
         ("scalar", [pm.log_can, pm.log_static] + list(pm.log_nt.values()) + list(pm.log_bytm.values()) + list(pm.log_extra.values()), a.lr),
@@ -170,9 +170,6 @@ def main():
         torch.nn.utils.clip_grad_norm_(pm.parameters(), 1.0)
         opt.step()
         with torch.no_grad():
-            # lazy bounds
-            for p in list(pm.log_can.repeat(1)) + []:
-                pass
             for pname, pval in pm.named_parameters():
                 if pname.startswith("log_"):
                     pval.clamp_(math.log(0.5), math.log(2.0))
