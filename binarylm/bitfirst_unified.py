@@ -207,8 +207,10 @@ class ConditionalBitHead(nn.Module):
             nn.GELU(),
             nn.Linear(self.hid, self.hid),
             nn.GELU(),
-            nn.Linear(self.hid, 1),
         )
+        # Per-bit output linear readout removes symmetry between bit positions.
+        self.out_w = nn.Parameter(torch.randn(8, self.hid) * (self.hid ** -0.5))
+        self.out_b = nn.Parameter(torch.zeros(8))
         nn.init.normal_(self.bit_pos, std=0.02)
 
     def _prep(self, h: torch.Tensor):
@@ -220,7 +222,8 @@ class ConditionalBitHead(nn.Module):
         if bit > 0:
             p[..., :bit] = prefix[..., :bit].to(u.dtype)
         z = u + self.prefix_proj(p) + self.bit_pos[bit].view(1, 1, -1)
-        return self.net(z).squeeze(-1)
+        feat = self.net(z)
+        return (feat * self.out_w[bit].view(1, 1, -1)).sum(-1) + self.out_b[bit]
 
     def forward(self, h: torch.Tensor, target_prefix: torch.Tensor) -> torch.Tensor:
         u = self._prep(h)
