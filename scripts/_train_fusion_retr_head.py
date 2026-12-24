@@ -94,10 +94,10 @@ def main():
     cache=torch.load('/home/ubuntu/data/arch1_wikishard_cache.pt',map_location='cpu',weights_only=False)
     router=cache['router_bits'].to(dev); experts=cache['expert_bits'].to(dev); y=cache['y_bits'].to(dev)
     N,T,_=router.shape
-    ctx_bits=[torch.from_numpy(np.fromfile(f'/home/ubuntu/data/wq_ctx_a{i}.f32',dtype=np.float32).reshape(N,T,8)).to(dev) for i in range(3)]
-    ctx_meta=torch.from_numpy(np.fromfile('/home/ubuntu/data/wq_ctx_meta.i32',dtype=np.int32).reshape(N,T)).to(dev)
-    word_bits=[torch.from_numpy(np.fromfile(f'/home/ubuntu/data/wq_word_b{i}.f32',dtype=np.float32).reshape(N,T,8)).to(dev) for i in range(3)]
-    word_meta=torch.from_numpy(np.fromfile('/home/ubuntu/data/wq_word_meta.i32',dtype=np.int32).reshape(N,T)).to(dev)
+    ctx_bits=[torch.from_numpy(np.fromfile(f'/home/ubuntu/data/wq_ctx_noself_a{i}.f32',dtype=np.float32).reshape(N,T,8)).to(dev) for i in range(3)]
+    ctx_meta=torch.from_numpy(np.fromfile('/home/ubuntu/data/wq_ctx_noself_meta.i32',dtype=np.int32).reshape(N,T)).to(dev)
+    word_bits=[torch.from_numpy(np.fromfile(f'/home/ubuntu/data/wq_word_noself_b{i}.f32',dtype=np.float32).reshape(N,T,8)).to(dev) for i in range(3)]
+    word_meta=torch.from_numpy(np.fromfile('/home/ubuntu/data/wq_word_noself_meta.i32',dtype=np.int32).reshape(N,T)).to(dev)
     print('loaded',router.shape,experts.shape,'ctx order cov',float((ctx_meta>0).float().mean()),'word cov',float((word_meta>0).float().mean()),flush=True)
     # split shards
     val_idx=[i for i in range(N) if i%5==0]; tr_idx=[i for i in range(N) if i%5!=0]
