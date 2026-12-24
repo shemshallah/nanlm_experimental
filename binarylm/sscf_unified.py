@@ -504,6 +504,7 @@ _CORPUS_MEMORY_CXX = r'''
 #include <cstdio>
 #include <cstddef>
 using namespace std;
+using u8 = uint8_t; using u16 = uint16_t; using u32 = uint32_t; using u64 = uint64_t;
 extern "C" int sscf_corpus_context_scan(
     const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
     int N, int T, const unsigned char* queries,
