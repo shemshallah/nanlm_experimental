@@ -31,4 +31,10 @@ for j in range(B):
  X=np.asarray(bundle[pref+'__X'],dtype=np.float32); y=np.asarray(bundle[pref+'__y'],dtype=np.float32); zb=np.asarray(bundle[pref+'__zbase'],dtype=np.float32); rawn=np.asarray(bundle[pref+'__rawn'],dtype=np.float32)
  ext={k:v[j] for k,v in ext_all.items()}
  res=sys.score_segment(segs[j], X, y, zb, rawn=rawn, canonical_logits=can_np[j], external_logits=ext)
- print('M3',pref,round(float(res['bpb']),6),flush=True)
+ st=zb+np.concatenate([X,rawn],1)@sys.m3_warm_w
+ print('M3',pref,'score',round(float(res['bpb']),6),'st_bpb',round(float(__import__('binarylm.sscf_unified',fromlist=['bpb']).bpb(st,y)),6),'pred_vs_st_rel',round(float(np.std(res['bit_logits']-st)),4),flush=True)
+ if j==0:
+  se=sys.self_extension; sys.self_extension=None
+  res0=sys.score_segment(segs[j], X, y, zb, rawn=rawn, canonical_logits=can_np[j], external_logits=ext)
+  sys.self_extension=se
+  print('M3_NOEXT',pref,round(float(res0['bpb']),6),'pred_vs_st_max',float(np.max(np.abs(res0['bit_logits']-st))),flush=True)
