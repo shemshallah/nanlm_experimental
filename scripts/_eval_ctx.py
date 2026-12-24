@@ -32,11 +32,26 @@ def main():
     ap.add_argument("--mode", default="none", choices=["none", "stream512", "stream1024", "stream2048", "oracle512", "oracle1024", "lead1024", "oracle_stream512"])
     ap.add_argument("--out", default="")
     ap.add_argument("--save-logits", default="")
+    ap.add_argument("--bytm-state", default="")
+    ap.add_argument("--nt-state", default="")
+    ap.add_argument("--ckpt", default=CKPT)
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     t0 = time.monotonic()
-    system = SSCFUnifiedExternalByteSystem(CKPT, device="cuda", verbose=False, load_external=True)
+    system = SSCFUnifiedExternalByteSystem(a.ckpt, device="cuda", verbose=False, load_external=True)
+    if a.bytm_state:
+        st = torch.load(a.bytm_state, map_location="cpu", weights_only=False)
+        sd = st.get("state_dict", st)
+        sd = {k.replace("_orig_mod.", ""): (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
+        system._backbones["bytelm"][1].load_state_dict(sd, strict=True)
+        print("LOADED_BYTM_STATE", a.bytm_state, "calib_mean", st.get("calib_mean"), flush=True)
+    if a.nt_state:
+        st = torch.load(a.nt_state, map_location="cpu", weights_only=False)
+        sd = st.get("state_dict", st.get("model_state_dict", st))
+        sd = {str(k).replace("_orig_mod.", "").replace("module.", ""): (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
+        system._backbones["notokenlm"][1].load_state_dict(sd, strict=True)
+        print("LOADED_NT_STATE", a.nt_state, "calib_mean", st.get("calib_mean") if isinstance(st, dict) else None, flush=True)
     head = JointBitHead(system.external_config, system.portable_static_config).cuda().eval()
     cfg = system.external_config
     nt_views = [dict(v) for v in external_view_specs(cfg) if v.get("kind") == "notokenlm"]
