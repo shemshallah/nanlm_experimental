@@ -88,7 +88,7 @@ def main():
                 Xs.append(X.half().cpu())
                 Rs.append(router[i].half().cpu())
                 Ys.append(y[i].half().cpu())
-        return (torch.stack(Xs, 0), torch.stack(Rs, 0), torch.stack(Ys, 0))
+        return (torch.cat(Xs, 0), torch.stack(Rs, 0), torch.stack(Ys, 0))
 
     t0 = time.monotonic()
     Xtr, Rtr, Ytr = build_feats(tr_idx)
