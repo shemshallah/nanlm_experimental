@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--grad-ckpt", action="store_true")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--out-dir", default="/home/ubuntu/data/canonical_tx")
+    ap.add_argument("--init-state", default="")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -46,6 +47,12 @@ def main():
     wcfg = dict(Din=640, hidden=128, kernel=5)
     wiki_shared = HybridExpert(**wcfg).cuda().train()
     wiki_delta = HybridExpert(**wcfg).cuda().train()
+    if a.init_state:
+        st0 = torch.load(a.init_state, map_location="cpu", weights_only=False)
+        base.load_state_dict({k: v.float() for k, v in st0["base_state_dict"].items()}, strict=True)
+        wiki_shared.load_state_dict({k: v.float() for k, v in st0["wiki_shared"].items()}, strict=True)
+        wiki_delta.load_state_dict({k: v.float() for k, v in st0["wiki_delta_wiki"].items()}, strict=True)
+        print("INIT_STATE", a.init_state, flush=True)
     core = torch.nn.ModuleList([base, wiki_shared, wiki_delta])
     if a.compile:
         base = torch.compile(base)
@@ -127,9 +134,13 @@ def main():
         return np.stack(rows, 0)
 
     best = 1e9; best_step = 0; hist = []; t0 = time.monotonic()
-    if not a.steps:
-        m, vals, gm = eval_raw()
-        print("BASE_EVAL", m, vals, gm, flush=True); return
+    if a.init_state or not a.steps:
+        m0, vals0, gm0 = eval_raw()
+        best = m0
+        print("INIT_EVAL", round(m0, 6), [round(v, 5) for v in vals0],
+              "gen", round(float(np.mean(list(gm0.values()))), 5) if gm0 else None, flush=True)
+        if not a.steps:
+            return
     for step in range(a.steps):
         xs = sample_batch()
         x = torch.from_numpy(xs.astype(np.int64)).cuda()
