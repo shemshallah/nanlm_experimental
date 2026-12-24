@@ -30,6 +30,9 @@ class OfflineCalib:
         self.cfh_sd = {k.replace("_orig_mod.", ""): (v.float() if torch.is_tensor(v) and v.is_floating_point() else v)
                        for k, v in ck["weights"]["cached_fusion_head"].items()}
         del ck
+        # persistent CPU copy for faster (still exact-BPB) online adaptation sweeps
+        self._cfh_cpu = None
+        self.cpu_online = False
         z = torch.load(cache, map_location="cpu", weights_only=False)
         self.stream_cfg = z["stream_cfg"]
         self.align = bool(self.stream_cfg.get("full_byte_alignment", False))
@@ -171,15 +174,31 @@ class OfflineCalib:
             self.y_full.float())
         online_cfg = normalize_online_adaptation_config(cfg.get("online_adaptation") or {})
         if online_cfg.get("enabled", False):
-            if bool(cfg.get("stream_state_carry", False)):
-                Xs = X.reshape(1, self.B * self.T, 8, X.shape[-1])
-                rs = router_bits.float().reshape(1, self.B * self.T, 8)
-                ys = self.y_full.float().reshape(1, self.B * self.T, 8)
-                out_full = cfh.forward_online(Xs, rs, ys, online_cfg).reshape(self.B, self.T, 8)
+            if self.cpu_online:
+                if self._cfh_cpu is None:
+                    self._cfh_cpu = self.build_cfh(ov).cpu()
+                    for p in self._cfh_cpu.parameters():
+                        p.requires_grad_(False)
+                if bool(cfg.get("stream_state_carry", False)):
+                    Xs = X.reshape(1, self.B * self.T, 8, X.shape[-1]).cpu()
+                    rs = router_bits.float().reshape(1, self.B * self.T, 8).cpu()
+                    ys = self.y_full.float().reshape(1, self.B * self.T, 8).cpu()
+                    out_full = self._cfh_cpu.forward_online(Xs, rs, ys, online_cfg).reshape(self.B, self.T, 8).to(self.device)
+                else:
+                    out_full = torch.stack([
+                        self._cfh_cpu.forward_online(X[j:j + 1].cpu(), router_bits[j:j + 1].float().cpu(),
+                                                     self.y_full[j:j + 1].float().cpu(), online_cfg)[0]
+                        for j in range(self.B)], 0).to(self.device)
             else:
-                out_full = torch.stack([
-                    cfh.forward_online(X[j:j + 1], router_bits[j:j + 1].float(), self.y_full[j:j + 1].float(), online_cfg)[0]
-                    for j in range(self.B)], 0)
+                if bool(cfg.get("stream_state_carry", False)):
+                    Xs = X.reshape(1, self.B * self.T, 8, X.shape[-1])
+                    rs = router_bits.float().reshape(1, self.B * self.T, 8)
+                    ys = self.y_full.float().reshape(1, self.B * self.T, 8)
+                    out_full = cfh.forward_online(Xs, rs, ys, online_cfg).reshape(self.B, self.T, 8)
+                else:
+                    out_full = torch.stack([
+                        cfh.forward_online(X[j:j + 1], router_bits[j:j + 1].float(), self.y_full[j:j + 1].float(), online_cfg)[0]
+                        for j in range(self.B)], 0)
             pred = router_bits.clone()
             if self.align:
                 pred[:, :, :] = out_full.to(pred.dtype)
