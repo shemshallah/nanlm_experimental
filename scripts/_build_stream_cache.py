@@ -36,6 +36,8 @@ def main():
     ap.add_argument("--v2-config", default="")
     ap.add_argument("--stream-cfg", default='{"enabled": true, "canonical": 1024, "notokenlm": 1024, "bytelm": 256, "bytelm_local": 128}')
     ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--zeroed-corpus", default="/home/ubuntu/data/wiki_train_zeroed_head.raw")
+    ap.add_argument("--sample-train-all", action="store_true", default=True)
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -49,17 +51,6 @@ def main():
     system.backbone_stream_context = normalize_backbone_stream_context_config(json.loads(a.stream_cfg))
     old = system.corpus_memory
     v2cfg = json.loads(a.v2_config) if a.v2_config else {}
-    cm = CausalCorpusMemory(
-        old.corpus_path, orders=old.orders, alphas=old.alphas, word_K=old.word_K,
-        word_betas=old.word_betas, exclude_span=old.exclude_span, holdout_bytes=old.holdout_bytes,
-        cache_dir=str(old.cache_dir) if old.cache_dir else None,
-        extra_corpus_paths=old.extra_corpus_paths, long_orders=old.long_orders,
-        long_alpha=old.long_alpha, word_bigram_betas=old.word_bigram_betas,
-        v2_orders=v2cfg.get("v2_orders", old.v2_orders),
-        v2_ctx_alphas=v2cfg.get("v2_ctx_alphas", old.v2_ctx_alphas),
-        v2_word_models=v2cfg.get("v2_word_models", old.v2_word_models),
-        retrieval_v2=True)
-    system.corpus_memory = cm
     cfg = system.external_config
     nt_views = [dict(v) for v in external_view_specs(cfg) if v.get("kind") == "notokenlm"]
     bytm_views = [dict(v) for v in external_view_specs(cfg) if v.get("kind") == "bytelm_local64"]
@@ -68,20 +59,38 @@ def main():
     head = JointBitHead(system.external_config, system.portable_static_config).cuda().eval()
 
     raw = np.memmap(WIKI, mode="r", dtype=np.uint8)
-    hold_lo = len(raw) - 2_000_000
-    max_start = len(raw) - a.n_groups * 8192 - 1
-    # evenly spaced non-overlapping streams in the excluded train-only holdout
-    step = max(8192, (max_start - hold_lo) // max(1, a.n_groups))
+    max_start = len(raw) - 2_000_000 - 8192
     rng = np.random.default_rng(a.seed)
-    offsets = []
-    for g in range(a.n_groups):
-        base = hold_lo + g * step
-        jitter = int(rng.integers(0, max(1, min(2048, max_start - base))))
-        offsets.append(int(min(max_start, base + jitter)))
+    cand = np.arange(0, max_start, 8192, dtype=np.int64)
+    cand = cand[~((cand < 17_508_192) & (cand + 8192 > 17_500_000))]
+    sel = np.sort(rng.choice(len(cand), size=a.n_groups, replace=False))
+    offsets = [int(cand[int(i)]) for i in sel]
     groups_np = []
     for off in offsets:
         segs = np.stack([np.asarray(raw[off + j * T:off + (j + 1) * T], dtype=np.uint8).copy() for j in range(4)])
         groups_np.append(segs)
+    from pathlib import Path
+    import shutil
+    zpath = Path(a.zeroed_corpus)
+    if not zpath.exists():
+        print("BUILD_ZEROED_CORPUS", zpath, flush=True)
+        shutil.copyfile(WIKI, zpath)
+        with open(zpath, "r+b") as f:
+            f.seek(17_500_000); f.write(b"\x00" * 8192)
+            for off in offsets:
+                f.seek(off); f.write(b"\x00" * 8192)
+            f.flush()
+    cm = CausalCorpusMemory(
+        str(zpath), orders=old.orders, alphas=old.alphas, word_K=old.word_K,
+        word_betas=old.word_betas, exclude_span=(0, 0), holdout_bytes=2_000_000,
+        cache_dir=None,
+        extra_corpus_paths=None, long_orders=old.long_orders,
+        long_alpha=old.long_alpha, word_bigram_betas=old.word_bigram_betas,
+        v2_orders=v2cfg.get("v2_orders", old.v2_orders),
+        v2_ctx_alphas=v2cfg.get("v2_ctx_alphas", old.v2_ctx_alphas),
+        v2_word_models=v2cfg.get("v2_word_models", old.v2_word_models),
+        retrieval_v2=True)
+    system.corpus_memory = cm
     queries = np.stack([g for grp in groups_np for g in grp], 0)
     print("GROUPS", a.n_groups, "queries", queries.shape, "off_minmax", min(offsets), max(offsets), flush=True)
     t1 = time.monotonic()
