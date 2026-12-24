@@ -33,8 +33,8 @@ Z=np.load('/home/ubuntu/data/m3/m2_data.npz')
 hb=BitFirstSymbioticHead(cfg)
 # build canb_np/ext_names
 ext_names=[str(v['id']) for v in nt_views+bytm_views]
-m3_bits=np.zeros_like(portable)
-portable_bits=portable.numpy()
+portable_bits=portable.detach().numpy()
+m3_bits=np.zeros_like(portable_bits)
 for j in range(B):
     pref=f'train_calib__{j}'
     X=np.asarray(Z[pref+'__X'],dtype=np.float32); rawn=np.asarray(Z[pref+'__rawn'],dtype=np.float32)
