@@ -1461,7 +1461,7 @@ class CausalCorpusMemory:
                  v2_orders=None, v2_ctx_alphas=None, v2_word_models=None,
                  retrieval_v2=False,
                  rag_chunk=64, rag_win=512, rag_topk=8, rag_neg_word=4.0,
-                 rag_group_rows=4, rag_channels=3):
+                 rag_group_rows=4, rag_channels=0):
         self.corpus_path = str(corpus_path)
         self.orders = tuple(int(x) for x in orders)
         self.alphas = tuple(float(x) for x in alphas)
