@@ -46,3 +46,30 @@ if __name__ == "__main__":
         run("v2long", retrieval_v2=True,
             v2_orders=(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,32,48,64,96,128),
             v2_ctx_alphas=(-32.0,-16.0,-64.0))
+    if mode in ("matrix", "all"):
+        orders = (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,32,48,64,96,128)
+        cm = CausalCorpusMemory(WIKI, orders=(2,4), alphas=(1.0,), exclude_span=(17500000,17508192), holdout_bytes=2000000, cache_dir=None)
+        import math as _m
+        sched = {}
+        Ls = np.array(orders, dtype=np.float64)
+        sched["wb32_const"] = -32.0 * np.ones(len(orders))
+        sched["wb16_const"] = -16.0 * np.ones(len(orders))
+        sched["wb8_const"] = -8.0 * np.ones(len(orders))
+        sched["wb2_const"] = -2.0 * np.ones(len(orders))
+        sched["wb32_tau16"] = -32.0 * np.exp(-(Ls - 2.0) / 16.0)
+        sched["wb16_tau24"] = -16.0 * np.exp(-(Ls - 2.0) / 24.0)
+        sched["fixed005"] = 0.05 * np.ones(len(orders))
+        sched["fixed02"] = 0.2 * np.ones(len(orders))
+        sched["fixed1"] = 1.0 * np.ones(len(orders))
+        sched["invL"] = np.maximum(0.02, 4.0 / Ls)
+        sched["invL2"] = np.maximum(0.02, 32.0 / (Ls * Ls))
+        names = list(sched.keys())
+        mat = np.stack([sched[k] for k in names], 0)
+        t = time.monotonic()
+        bits, meta = cm.scan_ctx_matrix(seg_np, orders, mat, use_cache=False)
+        print("MATRIX sec", round(time.monotonic() - t, 1), flush=True)
+        for i, k in enumerate(names):
+            print("  mat", k, "bpb", round(bpb(bits[i]), 6), {kk: round(bpb(bits[i], mm), 4) for kk, mm in classes.items()}, flush=True)
+    if mode in ("word4", "all"):
+        for models in [(-4.0,-4.0,-2.0), (-4.0,-4.0,-2.0,-1.0), (-16.0,-8.0,-4.0,-2.0), (-2.0,-2.0,-1.0,-0.5), (-1.0,-1.0,-0.5,-0.2)]:
+            run("word4_"+str(models), retrieval_v2=True, v2_word_models=models)
