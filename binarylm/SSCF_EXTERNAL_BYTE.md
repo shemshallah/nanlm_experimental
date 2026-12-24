@@ -1114,3 +1114,76 @@ plus rare proper-noun/uppercase and numeric tokens (uppercase ~4.1 BPB on
 stronger language modeling/training or richer causal world knowledge rather
 than additional lightweight calibration.  Unused experimental retrieval-v2 /
 rich-head variants were removed rather than left as parallel implementations.
+
+## Full-byte causal stream alignment, JointBitHead calibration and stronger causal online adaptation (promoted train-calib 0.998150)
+
+The next unified push reduced train-calib from `1.003260213` to
+**`0.998150308`** (`-0.005110`; `-0.044753` from the `1.042903` checkpoint)
+while keeping the single unified engine, one self-contained checkpoint path
+and the same served parameter budget (`570,927,620` base params plus the
+cached fusion head).  Promoted checkpoint (new artifact, old checkpoint
+preserved unchanged):
+
+- `/home/ubuntu/data/ckpt/sscf_unified_stream_v2_best/sscf_unified_external_byte_joint_best.pt`
+- SHA256 `51d741f93e2d9c2f579e4f7e03a23b0b2179d1349645c0a8f16110e48cd251a3`
+- Reload validation with plain `scripts/eval_unified_joint_calib.py`:
+  train-calib `0.998150308`
+  (`[0.954425, 1.035292, 1.030669, 0.972216]`), base router before the
+  cached fusion head `1.013357`, `total_params=570927620`.
+- Protocol: selection/tuning only on `train_calib__0..3`; official panels
+  remain closed.  The previous stream-best checkpoint remains preserved at
+  `/home/ubuntu/data/ckpt/sscf_unified_stream_best/sscf_unified_external_byte_joint_best.pt`.
+
+What changed in the unified implementation:
+- **Full-byte causal stream alignment** (`backbone_stream_context.full_byte_alignment`):
+  row `j` now receives length-`T` causal logits aligned to all bytes
+  `seg[:,0:]`.  Byte 0 of rows `j>0` is predicted from the prior stream
+  prefix (canonical/NoTokenLM up to 1024 bytes; bytelm 256-byte patch prefix
+  with a 128-byte local decoder tail decoded at segment-normalized positions;
+  row 0 byte 0 uses the bytelm learned start-token prior).  All logits and
+  conditional bit conversions remain strictly causal (`bit b` depends only on
+  prefix bits `<= b`).  This alignment alone moved train-calib
+  `1.003260 -> 0.999994` before scalar/online tuning.
+- **JointBitHead calibration** on the new aligned feature distribution:
+  canonical/static/per-view/extra-view bit temperatures, fusion weights and
+  router alpha/gamma/priors were tuned (selection only on train-calib).
+  Plain cached-head score improved from `1.002772` to `1.000309`.
+- **Stronger causal online adaptation** in
+  `CausalRetrievalFusionHead.forward_online`: added AdaGrad/RMSprop update
+  rules, optional per-bit last-layer adaptation, accumulated-gradient updates,
+  and an optional online per-bit feature adapter, all still causal (byte `t`
+  updates only affect `t+1` onward).  Promoted config uses shared last-layer
+  AdaGrad with `lr=0.05` (beats SGD and per-bit/feature/accumulation variants).
+- **Implemented and tested, not promoted** (available behind unified config
+  flags but disabled in the promoted config):
+  - Longer causal stream carry: canonical full-stream GRU/delta state
+    `1.000009` (no gain); NoTokenLM full 8KB stream `1.022872` (degrades rows
+    2/3 beyond its 4096-byte training window); NoTokenLM prefix 1536/2048
+    `1.000025/1.002411`; bytelm prefix 512/1024 `1.000607/1.006234`; kept
+    1024-byte NT/canonical context and 256-byte bytelm context.
+  - Causal bit-sequence GRU fusion head (`CausalBitSequenceFusionHead`):
+    implemented and tested; best validation stayed at zero-residual base
+    router (`0.927155` val) versus MLP head `0.908568`, with rapid overfitting
+    on available train-only groups; MLP fusion head retained.
+  - Retrieval/context-mixing upgrades: added word-bigram channels (standalone
+    calib word BPB `2.765 -> 2.727`) and a causal in-stream adaptive PPM
+    scanner (standalone `~4.47` BPB); longer/higher context orders worsened
+    standalone BPB (`~2.05/1.90` vs `1.989/1.854` for existing orders).  When
+    integrated as extra channels and retrained, fused plain score was
+    `1.00184` vs `1.00031` focused head, so enhanced channels stay disabled
+    and the existing retrieval config is preserved.
+  - Longer/faster train-only backbone continuation (600 steps each, random
+    Wikipedia + 30% train-only neighbor chunks): bytelm raw calib improved
+    `1.14923 -> 1.14099` and general raw mean improved `0.98373 -> 0.96833`,
+    but the unified fused score with the aligned cache was `0.99924` vs
+    `0.99815` with the embedded neighbor-adapted state, so it was gated out.
+    NoTokenLM raw calib improved `1.09364 -> 1.08994` but general raw mean
+    degraded `0.92365 -> 0.93566`; a 400-step general-domain-replay retrain
+    preserved general but did not beat base train-calib raw, so the embedded
+    neighbor-adapted NoTokenLM state was retained.  Final backbone raw general
+    check is therefore unchanged (`NT mean 0.923647`, `bytelm mean 0.983730`
+    on `public_mix_valid`).
+
+Honest gap: train-calib is still about **`0.09815` BPB above the requested
+`0.9` target**.  Temporary probe/tuning scripts and caches from this push were
+removed; only the unified implementation files and documentation remain.

@@ -1229,7 +1229,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 return seg_np[j]
             return np.concatenate([pref, seg_np[j]])
 
-        def align_prefixed(logits, P, rows, T_rows, row_stride=1):
+        def align_prefixed(logits, P, rows, T_rows):
             """Extract aligned logits from concatenated prefix+row forward output.
 
             ``logits`` has shape [K, P+T-1, 256] predicting concat bytes 1..P+T-1

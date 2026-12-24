@@ -1408,17 +1408,11 @@ class CausalRetrievalFusionHead(torch.nn.Module):
             w_ref = w_full.clone()
             b_ref = b_full.clone()
             H = w_prior.numel()
-            if rule == "adagrad":
-                agw = torch.full_like(w_full, float(cfg.get("eps", 1e-3)) if cfg.get("eps") else 1e-3)
-                agb = torch.ones_like(b_full) * 1e-3
-                if per_bit:
-                    agw = torch.full_like(w_full, 1e-3); agb = torch.full_like(b_full, 1e-3)
-                else:
-                    agw = torch.full_like(w_full, 1e-3); agb = torch.full_like(b_full, 1e-3)
-            elif rule == "rmsprop":
+            if rule in ("adagrad", "rmsprop"):
                 agw = torch.full_like(w_full, 1e-3); agb = torch.full_like(b_full, 1e-3)
             else:
                 agw = agb = None
+
             if use_feat:
                 wf = torch.zeros((B, 8, fin), device=dev, dtype=torch.float32)
                 bf = torch.zeros((B, 8), device=dev, dtype=torch.float32)
