@@ -784,6 +784,17 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             for p in ps_model.parameters():
                 p.requires_grad_(False)
             self.portable_static = ps_model
+        self.cached_fusion_head = None
+        cf_sd = (raw.get("weights") or {}).get("cached_fusion_head")
+        cf_cfg = self.external_config.get("cached_fusion_head") or {}
+        if cf_sd is not None and cf_cfg.get("enabled", True):
+            from binarylm.sscf_unified import CausalRetrievalFusionHead
+            cfh = CausalRetrievalFusionHead(int(cf_cfg.get("fin", 39)), int(cf_cfg.get("hid", 128)))
+            cfh.load_state_dict(_normalize_state_dict_keys(cf_sd), strict=True)
+            cfh.to(self.device).eval()
+            for p in cfh.parameters():
+                p.requires_grad_(False)
+            self.cached_fusion_head = cfh
         if load_external:
             self.load_external_models()
         if verbose:
@@ -1206,6 +1217,29 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             probs = torch.softmax(temp * logits[0].float(), dim=-1).cpu()
         return np.asarray(probs_to_bit_logits(probs, seg), dtype=np.float32).reshape(-1)
 
+    @torch.no_grad()
+    def apply_cached_fusion_head_torch(self, router_bits, slots_full, retrieval_pack, y_full):
+        """Apply checkpointed cached-feature residual head to full router bits [B,T,8]."""
+        if self.cached_fusion_head is None:
+            return router_bits
+        from binarylm.sscf_unified import CausalRetrievalFusionHead
+        dev = router_bits.device
+        ctx_bits_np, ctx_meta_np, word_bits_np, word_meta_np = retrieval_pack
+        ctx_bits = [torch.as_tensor(ctx_bits_np[i], device=dev, dtype=torch.float32) for i in range(ctx_bits_np.shape[0])]
+        word_bits = [torch.as_tensor(word_bits_np[i], device=dev, dtype=torch.float32) for i in range(word_bits_np.shape[0])]
+        ctx_meta = torch.as_tensor(ctx_meta_np, device=dev, dtype=torch.int64)
+        word_meta = torch.as_tensor(word_meta_np, device=dev, dtype=torch.int64)
+        X = CausalRetrievalFusionHead.build_features(
+            router_bits.float(), slots_full.float().to(dev), ctx_bits, ctx_meta, word_bits, word_meta, y_full.float().to(dev))
+        B, T, _ = router_bits.shape
+        pred = router_bits.clone()
+        fin = self.cached_fusion_head.fin
+        xflat = X[:, 1:, :, :].reshape(-1, fin)
+        rflat = router_bits[:, 1:, :].reshape(-1).float()
+        out = self.cached_fusion_head(xflat, rflat).reshape(B, T - 1, 8)
+        pred[:, 1:, :] = out.to(dtype=router_bits.dtype)
+        return pred
+
     def corpus_memory_bits_for_segments(self, segments):
         if self.corpus_memory is None:
             return None
@@ -1248,15 +1282,32 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         else:
             sw = fusion_default
             sw_source = "fusion_default"
-        if retrieval_bits is None and self.corpus_memory is not None and "corpus_memory" in self.external_config["router"]["experts"]:
-            rb = self.corpus_memory.bits_for_segments([seg])[0]
-            retrieval_bits = np.ascontiguousarray(rb, dtype=np.float32).reshape(-1)
+        retrieval_pack = None
+        if self.corpus_memory is not None:
+            cm_needed = ("corpus_memory" in self.external_config["router"]["experts"]) or (self.cached_fusion_head is not None)
+            if cm_needed and retrieval_bits is None:
+                retrieval_pack = self.corpus_memory.scan([seg])
+                rb = retrieval_pack[0][retrieval_pack[0].shape[0] // 2]  # primary alpha=1.0 slot for [0.5,1.0,2.0]
+                retrieval_bits = np.ascontiguousarray(rb[0], dtype=np.float32).reshape(-1)
+            elif cm_needed and self.cached_fusion_head is not None:
+                retrieval_pack = self.corpus_memory.scan([seg])
         pred = head.route(sw, fusion_bits, fusion_default, ext_bits, y,
                           base_bits=None, online_bits=None, retrieval_bits=retrieval_bits)
         extras = {"static_warm": sw, "fusion": fusion_default,
                   "fusion_experts": fusion_bits, "external_bits": ext_bits,
                   "canonical_bits": canb, "portable_static_warm_proxy": static_warm_proxy,
                   "portable_static_source": sw_source}
+        if self.cached_fusion_head is not None and retrieval_pack is not None:
+            T = len(seg)
+            slots_np = [sw, canb] + [ext_bits[k] for k in sorted(ext_bits.keys())] + [fusion_bits[k] for k in sorted(fusion_bits.keys())]
+            slots_full = np.stack([np.asarray(x, dtype=np.float32).reshape(T, 8) for x in slots_np], 0)[None]
+            y_full = np.unpackbits(seg.astype(np.uint8)).astype(np.float32).reshape(1, T, 8)
+            r_full = torch.from_numpy(pred.reshape(1, T, 8)).to(self.device)
+            pred_t = self.apply_cached_fusion_head_torch(
+                r_full, torch.from_numpy(slots_full).to(self.device), retrieval_pack,
+                torch.from_numpy(y_full).to(self.device))
+            pred = pred_t.detach().cpu().numpy().reshape(-1)
+            extras["cached_fusion_applied"] = True
         if getattr(self, "self_extension", None) is not None:
             pred, self_info = self.apply_self_extension(pred, extras, y, T)
             extras["self_v6"] = self_info

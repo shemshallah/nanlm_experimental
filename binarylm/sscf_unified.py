@@ -472,6 +472,94 @@ extern "C" int sscf_corpus_context_scan(
     for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
     return 0;
 }
+
+static inline bool sscf_is_bnd(unsigned char c) {
+    return c==' '||c=='\n'||c=='\r'||c=='\t'||c=='.'||c==','||c==';'||c==':'||c=='!'||c=='?'||c=='('||c==')'||c=='['||c==']'||c=='{'||c=='}'||c=='<'||c=='>'||c=='"';
+}
+static inline uint64_t sscf_hash_range(const uint8_t* s, int a, int b) {
+    uint64_t h = 0; for (int i = a; i < b; i++) h = h * 257ULL + (uint64_t)s[i] + 1ULL; return h;
+}
+extern "C" int sscf_corpus_word_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries, int K,
+    int n_betas, const double* betas, float* out_bits, int* out_meta) {
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<uint8_t> corpus(clen); fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    vector<uint8_t> calib(queries, queries + (size_t)N * T);
+    long long NB = (long long)N * T;
+    unordered_map<uint64_t, int> mp; mp.reserve((size_t)N * T + 10);
+    vector<int> qid((size_t)NB, -1);
+    vector<uint8_t> q_lens((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        const uint8_t* s = &calib[(size_t)b * T];
+        for (int i = 1; i < T; i++) {
+            int a = i;
+            while (a > 0 && i - a < K && !sscf_is_bnd(s[a-1])) a--;
+            if (a == i) continue;
+            uint64_t h = sscf_hash_range(s, a, i);
+            auto it = mp.find(h); int id;
+            if (it == mp.end()) { id = (int)mp.size(); mp.emplace(h, id); } else id = it->second;
+            qid[(size_t)b * T + i] = id;
+            q_lens[(size_t)b * T + i] = (uint8_t)min(K, i - a);
+        }
+    }
+    int nk = (int)mp.size();
+    if (nk == 0) return 3;
+    const uint32_t BM = (1u << 23); vector<uint64_t> bloom((BM + 63) / 64, 0);
+    auto bh = [&](uint64_t x) { return (uint32_t)((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL & (BM - 1)); };
+    for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+    vector<uint32_t> counts((size_t)nk * 256, 0);
+    long long limit = clen - holdout;
+    long long word_start = 0;
+    for (long long pos = 0; pos < limit; pos++) {
+        int a = (int)max<long long>(word_start, pos - K);
+        if (a < (int)pos) {
+            bool bad = (pos >= ex_lo && word_start < ex_hi) || (word_start >= ex_lo && word_start < ex_hi);
+            if (!bad) {
+                uint64_t h = sscf_hash_range(corpus.data(), a, (int)pos);
+                uint32_t x = bh(h);
+                if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                    auto it = mp.find(h);
+                    if (it != mp.end()) counts[(size_t)it->second * 256 + corpus[pos]]++;
+                }
+            }
+        }
+        if (sscf_is_bnd(corpus[pos])) word_start = pos + 1;
+    }
+    vector<int32_t> meta((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        for (int i = 1; i < T; i++) {
+            int id = qid[(size_t)b * T + i]; if (id < 0) continue;
+            uint32_t* cnt = &counts[(size_t)id * 256];
+            uint32_t tot = 0; for (int k = 0; k < 256; k++) tot += cnt[k];
+            if (tot == 0) continue;
+            uint64_t cum[257]; cum[0] = 0; for (int k = 0; k < 256; k++) cum[k+1] = cum[k] + cnt[k];
+            int y = calib[(size_t)b * T + i]; int pfx = 0; double m0s[8], m1s[8];
+            for (int bit = 0; bit < 8; bit++) {
+                int width = 1 << (8 - bit); int lo = pfx * width; int mid = lo + (width >> 1); int hi = lo + width;
+                m0s[bit] = (double)(cum[mid] - cum[lo]); m1s[bit] = (double)(cum[hi] - cum[mid]);
+                pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+            }
+            for (int bi = 0; bi < n_betas; bi++) {
+                double beta = betas[bi]; int pf = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    double p1 = (m1s[bit] + beta) / (m0s[bit] + m1s[bit] + 2.0 * beta);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1 - 1e-7) p1 = 1 - 1e-7;
+                    double full = log(p1 / (1 - p1)); if (full < -8) full = -8; if (full > 8) full = 8;
+                    out_bits[(size_t)bi * NB * 8 + ((size_t)b * T + i) * 8 + bit] = (float)full;
+                    pf = (pf << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+            uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
+            meta[(size_t)b * T + i] = (int32_t)(((int)q_lens[(size_t)b * T + i] << 24) | cval);
+        }
+    }
+    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
+    return 0;
+}
 '''
 _CORPUS_MEMORY_LIB = None
 
@@ -502,26 +590,33 @@ def _get_corpus_memory_lib():
         ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p]
+    lib.sscf_corpus_word_scan.restype = ctypes.c_int
+    lib.sscf_corpus_word_scan.argtypes = [
+        ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     _CORPUS_MEMORY_LIB = ("c", lib)
     return _CORPUS_MEMORY_LIB
 
 
 class CausalCorpusMemory:
-    """Strictly causal train-corpus suffix retrieval expert (unified component).
+    """Strictly causal train-corpus suffix/word retrieval expert (unified component).
 
-    For each byte position it builds an interpolated multi-order suffix count
-    distribution from a train-only corpus (excluding the calibration span and
-    holdout) and converts it to conditional bit logits.  Only bytes strictly
-    before the target byte are used to look up corpus contexts; for bit b only
-    already-observed prefix bits of the target byte are consumed.  The corpus
-    memory is non-parametric (no model parameters) and can cache scan results.
+    Context orders are interpolated with Dirichlet smoothing; word-prefix
+    completion counts are extracted in a separate corpus pass.  Only bytes
+    strictly before the target byte (and observed prefix bits of the current
+    byte) affect predictions.  Non-parametric and cacheable.
     """
-    def __init__(self, corpus_path, orders=(2, 4, 6, 8, 10, 12, 16), alpha=1.0,
+    def __init__(self, corpus_path, orders=(2, 4, 6, 8, 10, 12, 16),
+                 alphas=(0.5, 1.0, 2.0), word_K=16,
+                 word_betas=(0.001, 0.02, 0.1),
                  exclude_span=(17_500_000, 17_508_192), holdout_bytes=2_000_000,
                  cache_dir=None):
         self.corpus_path = str(corpus_path)
         self.orders = tuple(int(x) for x in orders)
-        self.alpha = float(alpha)
+        self.alphas = tuple(float(x) for x in alphas)
+        self.word_K = int(word_K)
+        self.word_betas = tuple(float(x) for x in word_betas)
         self.exclude_span = (int(exclude_span[0]), int(exclude_span[1])) if exclude_span else (0, 0)
         self.holdout_bytes = int(holdout_bytes)
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -532,10 +627,10 @@ class CausalCorpusMemory:
         h.update(self.corpus_path.encode())
         try:
             st = os.stat(self.corpus_path)
-            h.update(f"{st.st_size}:{int(st.st_mtime)}".encode())
+            h.update(f"{st.st_size}".encode())
         except OSError:
             pass
-        h.update(f"{self.orders}:{self.alpha}:{self.exclude_span}:{self.holdout_bytes}".encode())
+        h.update(f"{self.orders}:{self.alphas}:{self.word_K}:{self.word_betas}:{self.exclude_span}:{self.holdout_bytes}".encode())
         h.update(segs.tobytes())
         return h.hexdigest()
 
@@ -553,8 +648,11 @@ class CausalCorpusMemory:
         cache_path = (self.cache_dir / f"{key}.npz") if self.cache_dir is not None else None
         if use_cache and cache_path is not None and cache_path.exists():
             z = np.load(cache_path)
-            out = (np.asarray(z["bits"], dtype=np.float32), np.asarray(z["meta"], dtype=np.int32))
-            if out[0].shape == (N, T, 8) and out[1].shape == (N, T):
+            out = (np.asarray(z["ctx_bits"], dtype=np.float32),
+                   np.asarray(z["ctx_meta"], dtype=np.int32),
+                   np.asarray(z["word_bits"], dtype=np.float32),
+                   np.asarray(z["word_meta"], dtype=np.int32))
+            if out[0].shape == (len(self.alphas), N, T, 8) and out[1].shape == (N, T) and out[2].shape == (len(self.word_betas), N, T, 8):
                 self._mem[key] = out
                 return out
         kind, lib = _get_corpus_memory_lib()
@@ -562,29 +660,105 @@ class CausalCorpusMemory:
             raise RuntimeError("corpus memory requires a C++ compiler (g++/clang++) for the embedded scanner")
         import ctypes
         orders = np.asarray(self.orders, dtype=np.int32)
-        alphas = np.asarray([self.alpha], dtype=np.float64)
-        out_bits = np.zeros((1, N, T, 8), dtype=np.float32)
-        out_meta = np.zeros((N, T), dtype=np.int32)
+        alphas = np.asarray(self.alphas, dtype=np.float64)
+        betas = np.asarray(self.word_betas, dtype=np.float64)
+        ctx_bits = np.zeros((len(self.alphas), N, T, 8), dtype=np.float32)
+        ctx_meta = np.zeros((N, T), dtype=np.int32)
         rc = lib.sscf_corpus_context_scan(
             self.corpus_path.encode(), ctypes.c_longlong(self.exclude_span[0]),
             ctypes.c_longlong(self.exclude_span[1]), ctypes.c_longlong(self.holdout_bytes),
             int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
             int(len(orders)), ctypes.c_void_p(orders.ctypes.data),
-            1, ctypes.c_void_p(alphas.ctypes.data),
-            ctypes.c_void_p(out_bits.ctypes.data), ctypes.c_void_p(out_meta.ctypes.data))
+            int(len(alphas)), ctypes.c_void_p(alphas.ctypes.data),
+            ctypes.c_void_p(ctx_bits.ctypes.data), ctypes.c_void_p(ctx_meta.ctypes.data))
         if rc != 0:
-            raise RuntimeError(f"corpus memory scan failed with code {rc}")
-        out = (out_bits[0], out_meta)
+            raise RuntimeError(f"corpus context memory scan failed with code {rc}")
+        word_bits = np.zeros((len(self.word_betas), N, T, 8), dtype=np.float32)
+        word_meta = np.zeros((N, T), dtype=np.int32)
+        rc = lib.sscf_corpus_word_scan(
+            self.corpus_path.encode(), ctypes.c_longlong(self.exclude_span[0]),
+            ctypes.c_longlong(self.exclude_span[1]), ctypes.c_longlong(self.holdout_bytes),
+            int(N), int(T), ctypes.c_void_p(segs.ctypes.data), int(self.word_K),
+            int(len(betas)), ctypes.c_void_p(betas.ctypes.data),
+            ctypes.c_void_p(word_bits.ctypes.data), ctypes.c_void_p(word_meta.ctypes.data))
+        if rc in (3, 5):
+            word_bits[:] = 0.0; word_meta[:] = 0
+        elif rc != 0:
+            raise RuntimeError(f"corpus word memory scan failed with code {rc}")
+        out = (ctx_bits, ctx_meta, word_bits, word_meta)
         if use_cache:
             self._mem[key] = out
             if cache_path is not None:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                np.savez_compressed(cache_path, bits=out[0], meta=out[1])
+                np.savez_compressed(cache_path, ctx_bits=ctx_bits, ctx_meta=ctx_meta,
+                                    word_bits=word_bits, word_meta=word_meta)
         return out
 
     def bits_for_segments(self, segments):
-        bits, _meta = self.scan(segments)
-        return bits
+        """Return context bit logits for the primary alpha=1.0 expert."""
+        ctx_bits, _cm, _wb, _wm = self.scan(segments)
+        idx = self.alphas.index(1.0) if 1.0 in self.alphas else 0
+        return ctx_bits[idx]
+
+
+class CausalRetrievalFusionHead(torch.nn.Module):
+    """Small residual cached-feature fusion head over router+retrieval features."""
+    def __init__(self, fin=39, hid=128):
+        super().__init__()
+        self.fin = int(fin); self.hid = int(hid)
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(self.fin, self.hid), torch.nn.GELU(),
+            torch.nn.Linear(self.hid, self.hid), torch.nn.GELU(),
+            torch.nn.Linear(self.hid, 1))
+        torch.nn.init.zeros_(self.net[-1].weight)
+        torch.nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, x, r):
+        return r + self.net(x).squeeze(-1)
+
+    @staticmethod
+    def build_features(router, experts, ctx_bits, ctx_meta, word_bits, word_meta, y):
+        router = router.float()
+        ctx_bits = [c.float() for c in ctx_bits]
+        word_bits = [w.float() for w in word_bits]
+        yf = y.float()
+        N, T, _ = router.shape
+        order = (ctx_meta >> 24).float() / 16.0
+        count = torch.log1p((ctx_meta & 0xffffff).float()) / 10.0
+        cov = ((ctx_meta & 0xffffff) > 0).float()
+        wlen = (word_meta >> 24).float() / 16.0
+        wcount = torch.log1p((word_meta & 0xffffff).float()) / 10.0
+        wcov = ((word_meta & 0xffffff) > 0).float()
+        order = order[:, :, None].expand(-1, -1, 8)
+        count = count[:, :, None].expand(-1, -1, 8)
+        cov = cov[:, :, None].expand(-1, -1, 8)
+        wlen = wlen[:, :, None].expand(-1, -1, 8)
+        wcount = wcount[:, :, None].expand(-1, -1, 8)
+        wcov = wcov[:, :, None].expand(-1, -1, 8)
+        ctx1 = ctx_bits[1]; word0 = word_bits[0]
+        corder = (ctx_meta >> 24).float()[:, :, None]
+        wlen_i = (word_meta >> 24).float()[:, :, None]
+        wcnt_i = (word_meta & 0xffffff).float()[:, :, None]
+        yb = (yf > 0.5)
+        pref = torch.zeros((N, T, 8, 7), device=router.device, dtype=torch.float32)
+        for b in range(1, 8):
+            for j in range(b):
+                pref[:, :, b, j] = yb[:, :, j].float()
+        bitoh = torch.eye(8, device=router.device, dtype=torch.float32).view(1, 1, 8, 8).expand(N, T, 8, 8)
+        e = experts.float().permute(0, 2, 3, 1)
+        stats = torch.stack([e.mean(-1), e.std(-1, unbiased=False), e.amax(-1), e.amin(-1)], -1)
+        feats = [router.unsqueeze(-1)] + [c.unsqueeze(-1) for c in ctx_bits] + [w.unsqueeze(-1) for w in word_bits]
+        feats += [pref, bitoh, stats,
+                  order.unsqueeze(-1), count.unsqueeze(-1), cov.unsqueeze(-1),
+                  wlen.unsqueeze(-1), wcount.unsqueeze(-1), wcov.unsqueeze(-1),
+                  (ctx1 * (corder >= 8).float()).unsqueeze(-1),
+                  (ctx1 * (corder >= 12).float()).unsqueeze(-1),
+                  (ctx1 * ((ctx_meta & 0xffffff) < 10).float()[:, :, None]).unsqueeze(-1),
+                  (ctx1 * ((ctx_meta & 0xffffff) >= 100).float()[:, :, None]).unsqueeze(-1),
+                  (word0 * (wlen_i >= 4).float()).unsqueeze(-1),
+                  (word0 * (wlen_i >= 6).float()).unsqueeze(-1),
+                  (word0 * (wcnt_i < 100).float()).unsqueeze(-1)]
+        return torch.cat(feats, -1).contiguous()
 
 
 def bayes_tier_router(z_experts, y, alpha=0.25, gamma=1.0, priors=None):

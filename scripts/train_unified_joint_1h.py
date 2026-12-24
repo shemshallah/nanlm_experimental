@@ -279,11 +279,16 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
 
         fusion_bits, fusion_default, static_fusion_bits = head.fusion_from_bits(canb, ext_bits, static_bits)
         retrieval_bits = None
-        if "corpus_memory" in (system.external_config.get("router", {}).get("experts") or []):
-            if system.corpus_memory is None:
-                raise RuntimeError("router uses corpus_memory but checkpoint has no enabled corpus_memory config")
-            rb_np = system.corpus_memory.bits_for_segments(calib_seg.detach().cpu().numpy())
-            retrieval_bits = torch.from_numpy(np.asarray(rb_np[:, 1:, :], dtype=np.float32)).to(device=seg.device, dtype=torch.float32)
+        retrieval_pack = None
+        cm_experts = system.external_config.get("router", {}).get("experts") or []
+        if system.corpus_memory is not None and ("corpus_memory" in cm_experts or system.cached_fusion_head is not None):
+            retrieval_pack = system.corpus_memory.scan(calib_seg.detach().cpu().numpy())
+            if "corpus_memory" in cm_experts:
+                idx_a = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
+                rb_np = retrieval_pack[0][idx_a]
+                retrieval_bits = torch.from_numpy(np.asarray(rb_np[:, 1:, :], dtype=np.float32)).to(device=seg.device, dtype=torch.float32)
+        elif "corpus_memory" in cm_experts:
+            raise RuntimeError("router uses corpus_memory but checkpoint has no enabled corpus_memory config")
         z = head.router_expert_stack(static_bits, fusion_bits, fusion_default,
                                      static_fusion_bits, ext_bits, canb,
                                      retrieval_bits=retrieval_bits)  # [B,E,L,8]
@@ -292,10 +297,10 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         z_full = F.pad(z_flat, (8, 0))                 # prepend zero first byte like inference
         r_flat = bayes_router_torch(z_full, y_flat, head.alpha(), head.gamma(), head.router_priors)
         router_bits = r_flat.reshape(B, T, 8)
+        base_router_bpb, base_router_seg = None, None
 
         slots = head.expert_slots_for_extension(static_bits, canb, ext_bits, fusion_bits)
         slots_full = F.pad(slots, (0, 0, 1, 0))        # [B,E_slot,T,8]
-        ext_pred = ext_eval.run_full(router_bits.contiguous(), slots_full.contiguous(), y_full.contiguous())
 
         def bpb_bits(pred: torch.Tensor, y: torch.Tensor) -> Tuple[float, List[float]]:
             per = []
@@ -304,13 +309,22 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
                 per.append(val)
             return float(np.mean(per)), per
 
+        if system.cached_fusion_head is not None and retrieval_pack is not None:
+            base_router_bpb, base_router_seg = bpb_bits(router_bits, y_full)
+            router_bits = system.apply_cached_fusion_head_torch(router_bits, slots_full, retrieval_pack, y_full)
+        ext_pred = ext_eval.run_full(router_bits.contiguous(), slots_full.contiguous(), y_full.contiguous())
+
         r_mean, r_seg = bpb_bits(router_bits, y_full)
         e_mean, e_seg = bpb_bits(ext_pred, y_full)
-        return {
+        out = {
             "router_bpb": r_mean, "router_segments": r_seg,
             "extension_bpb": e_mean, "extension_segments": e_seg,
             "n_experts_router": int(E), "n_slots_ext": int(slots_full.shape[1]),
         }
+        if base_router_bpb is not None:
+            out["base_router_bpb"] = base_router_bpb
+            out["base_router_segments"] = base_router_seg
+        return out
     finally:
         for m in (system.base, system.wiki_shared, system.wiki_delta,
                   system._backbones["notokenlm"][1], system._backbones["bytelm"][1], system.self_extension):
@@ -350,6 +364,12 @@ def build_updated_checkpoint(raw_template: Dict[str, Any],
     w["external_state_dicts"] = ext_sd
     if system.self_extension is not None:
         w["self_extension"] = system.self_extension.extension_payload()
+    if getattr(system, "cached_fusion_head", None) is not None:
+        w["cached_fusion_head"] = sd_fp32(system.cached_fusion_head)
+        ext_cfg = dict(ck["config"].get("external_hybrid") or {})
+        ext_cfg["cached_fusion_head"] = {"enabled": True, "fin": int(system.cached_fusion_head.fin),
+                                          "hid": int(system.cached_fusion_head.hid)}
+        ck["config"]["external_hybrid"] = ext_cfg
     ck["weights"] = w
 
     meta = dict(ck.get("meta", {}))
