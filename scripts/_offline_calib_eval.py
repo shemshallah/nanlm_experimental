@@ -11,7 +11,7 @@ from binarylm.sscf_joint_diff import (JointBitHead, torch_logits_to_bit_logits, 
 from binarylm.sscf_unified import (CausalRetrievalFusionHead, CausalBitSequenceFusionHead, normalize_online_adaptation_config)
 
 LN2 = math.log(2.0)
-CKPT = "/home/ubuntu/data/ckpt/sscf_unified_stream_best/sscf_unified_external_byte_joint_best.pt"
+CKPT = "/home/ubuntu/data/ckpt/sscf_unified_stream_v2_best/sscf_unified_external_byte_joint_best.pt"
 CACHE = "/home/ubuntu/data/calib_raw_align.pt"
 
 

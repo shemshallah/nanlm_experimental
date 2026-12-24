@@ -11,7 +11,7 @@ from binarylm.sscf_joint_diff import JointBitHead, torch_logits_to_bit_logits, b
 from binarylm.sscf_unified import CausalCorpusMemory, normalize_backbone_stream_context_config
 import scripts.train_unified_joint_1h as JT
 
-CKPT = "/home/ubuntu/data/ckpt/sscf_unified_stream_best/sscf_unified_external_byte_joint_best.pt"
+CKPT = "/home/ubuntu/data/ckpt/sscf_unified_stream_v2_best/sscf_unified_external_byte_joint_best.pt"
 WIKI = "/home/ubuntu/data/v3data/wiki.train.raw"
 T = 2048
 CAL_LO = 17_500_000

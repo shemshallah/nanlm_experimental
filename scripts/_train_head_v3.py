@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from binarylm.sscf_unified import CausalRetrievalFusionHead, CausalBitSequenceFusionHead
 
 LN2 = math.log(2.0)
-CKPT = "/home/ubuntu/data/ckpt/sscf_unified_stream_best/sscf_unified_external_byte_joint_best.pt"
+CKPT = "/home/ubuntu/data/ckpt/sscf_unified_stream_v2_best/sscf_unified_external_byte_joint_best.pt"
 
 
 def bpb(pred, y):
