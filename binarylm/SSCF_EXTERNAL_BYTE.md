@@ -1187,3 +1187,53 @@ What changed in the unified implementation:
 Honest gap: train-calib is still about **`0.09815` BPB above the requested
 `0.9` target**.  Temporary probe/tuning scripts and caches from this push were
 removed; only the unified implementation files and documentation remain.
+
+## Unified symbiotic joint stream training (promoted train-calib 0.997596)
+
+Architecture correction: the unified system has **no canonical transformer** and
+no transformer component was retained.  The canonical slot remains the unified
+causal `HashContextStream50M_v3` architecture (hash-context embeddings + GRU +
+causal delta-rule memory), jointly trained with the NoTokenLM/bytelm experts,
+causal retrieval features, `JointBitHead` fusion/router and the cached retrieval
+fusion head.  All isolated transformer/canonical-rewrite checkpoints and scripts
+were deleted.
+
+Unified training pipeline (`scripts/train_unified_joint_1h.py`):
+- One train-only pipeline, one primary loss: final unified bit BPB after the
+  full causal aligned stream path and cached fusion head.
+- Every optimizer step backpropagates jointly into canonical base + wiki
+  adapters, NoTokenLM, bytelm, `JointBitHead` (temperatures/fusion/router
+  scalars) and `CausalRetrievalFusionHead`; no separate bytelm-only, NT-only or
+  head-only training runs.
+- Train-only pool built inside the trainer from WikiText train bytes (calibration
+  span and tail holdout excluded) plus general/coding train files; a zeroed
+  copy excludes all pool query spans from causal retrieval, and one clean
+  `CausalCorpusMemory` scan supplies retrieval features to the same forward
+  pass.  No official panels were opened and train-calib was used only for
+  selection/evaluation.
+- 48 pool groups (32 Wiki + 16 general/coding), 80 steps, batch 4 x 2048
+  contiguous stream bytes, 5-6 s/step on A6000.  Best selected checkpoint at
+  step 40: train-calib **`0.997596`** (reload validation `0.9975958`,
+  segments `[0.954641, 1.033750, 1.030595, 0.971396]`, base router
+  `1.014238`, `total_params=570927620`), improving the previous promoted
+  `0.998150` by `-0.000555`.
+- General raw backbone guard:
+  - NoTokenLM mean `0.923647 -> 0.917222` (improved)
+  - bytelm mean `0.983730 -> 0.995958` (worse by `0.0122`, systematic)
+  - canonical mean `4.262570 -> 4.225228` (improved)
+  - combined NT/bytelm mean degrades by `~0.0029` BPB; this is a small general
+    quality tradeoff to monitor in the next joint run (e.g. more general replay
+    or lower bytelm LR).
+- Promoted artifact:
+  `/home/ubuntu/data/ckpt/sscf_unified_symbiotic_best/sscf_unified_external_byte_joint_best.pt`
+  SHA256 `0de207b06b0c010d38aa27b8b830c055c2207d8c2cc5c66f48260d19c9ef89f9`
+  (`/home/ubuntu/data/ckpt/sscf_unified_stream_v2_best/...` preserved unchanged).
+- Causal retrieval work also integrated in the unified `CausalCorpusMemory`
+  (config-gated, off in this promoted checkpoint): Witten-Bell char/word-ngram
+  scan (`retrieval_v2`) and causal BM25 passage retrieval + local word/char
+  memory (`rag_channels`).  Standalone calib retrieval improved from old
+  `1.5535` to `1.5112` logit-mix / `1.4558` stacked BPB, and on top of the
+  neural cached-head plain predictions a `-0.0011` mix gain; full causal
+  retrieval-augmented joint training remains the next extension of the same
+  pipeline.
+- Honest gap: train-calib is still about **`0.0976` BPB above `0.9`**.

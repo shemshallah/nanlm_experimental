@@ -1,5 +1,23 @@
 #!/usr/bin/env python3
-"""Joint all-at-once GPU trainer for the single unified SSCF checkpoint.
+"""Unified symbiotic joint trainer for the single SSCF checkpoint.
+
+One train-only pipeline, one final unified BPB objective, all layers trained
+together in the single unified architecture (no transformer):
+
+  * canonical HashContextStream50M_v3 (hash-context embeddings + GRU +
+    causal delta-rule memory) + wiki shared/delta adapters
+  * NoTokenLM-Gen-5.5 backbone (sampled theta view per step; shared weights)
+  * bytelm-local64 backbone (shared patch transformer + local byte decoder)
+  * causal corpus-memory retrieval features (non-parametric, frozen)
+  * bit conversion / fusion / Bayesian router (JointBitHead)
+  * cached retrieval fusion head (CausalRetrievalFusionHead)
+
+Every step runs the same causal full-byte stream path used by evaluation,
+builds causally pooled train-only retrieval features from the unified corpus
+memory, computes one final bit BPB loss through the cached fusion head, and
+backpropagates jointly into canonical/NoTokenLM/bytelm/JointBitHead/cached-head.
+No separate backbone-only or head-only training runs are used.
+Joint all-at-once GPU trainer for the single unified SSCF checkpoint.
 
 One forward / backward / optimizer step updates every differentiable part of
 one unified checkpoint together:
@@ -23,6 +41,7 @@ import gc
 import json
 import math
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -50,6 +69,7 @@ from binarylm.sscf_joint_diff import (
     torch_logits_to_bit_logits,
 )
 from binarylm.sscf_self_v6 import SelfExtension
+from binarylm.sscf_unified import CausalCorpusMemory, CausalRetrievalFusionHead
 
 LN2 = math.log(2.0)
 
@@ -750,543 +770,476 @@ class CorpusSampler:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+CKPT = "/home/ubuntu/data/ckpt/sscf_unified_symbiotic_best/sscf_unified_external_byte_joint_best.pt"
+WIKI = "/home/ubuntu/data/v3data/wiki.train.raw"
+GEN_DIR = "/home/ubuntu/data/general_train"
+CAL_LO, CAL_HI = 17_500_000, 17_508_192
+T = 2048
+B = 4
+HOLDOUT = 2_000_000
+
+
+
+def nt_stream_active_logits(nt_model, view, seg_np, P_nt=1024, use_ckpt=True):
+    """Differentiable full-byte aligned causal stream logits for one active NT view."""
+    set_nt_view(nt_model, view)
+    Bn, Tn = seg_np.shape
+    flat = np.ascontiguousarray(seg_np.reshape(-1))
+    out_rows = [None] * Bn
+    groups = {}
+    for j in range(Bn):
+        P = min(int(P_nt), j * Tn)
+        groups.setdefault(P, []).append(j)
+    for P, rows in groups.items():
+        seqs = []
+        for j in rows:
+            row = seg_np[j]
+            if P > 0:
+                pref = flat[j * Tn - P:j * Tn]
+                seqs.append(np.concatenate([pref, row]))
+            else:
+                seqs.append(row)
+        seq_t = torch.from_numpy(np.stack(seqs, 0).astype(np.int64)).cuda()
+        x_prev = seq_t[:, :-1]
+        if use_ckpt:
+            def _f(inp):
+                return nt_model(input_ids=inp).logits.float()
+            out = torch.utils.checkpoint.checkpoint(_f, x_prev, use_reentrant=False)
+        else:
+            out = nt_model(input_ids=x_prev).logits.float()
+        if P > 0:
+            sl = out[:, P - 1:P + Tn - 1, :]
+        else:
+            zero = torch.zeros((len(rows), 1, 256), device=out.device, dtype=out.dtype)
+            sl = torch.cat([zero, out[:, :Tn - 1, :]], dim=1)
+        for k, j in enumerate(rows):
+            out_rows[j] = sl[k:k + 1]
+    return torch.cat(out_rows, 0)
+
+
+def bytm_stream_active_logits(by_model, seg_np, window, P_bt=256, L_bt=128):
+    """Differentiable full-byte aligned causal stream logits for one bytelm window."""
+    set_bytm_window(by_model, window)
+    p = int(by_model.pool_factor)
+    Bn, Tn = seg_np.shape
+    flat = np.ascontiguousarray(seg_np.reshape(-1))
+    out_rows = [None] * Bn
+    groups = {}
+    for j in range(Bn):
+        P = min(int(P_bt), j * Tn)
+        groups.setdefault(P, []).append(j)
+    dec = by_model.byte_decoder
+    for P, rows in groups.items():
+        seqs = []
+        for j in rows:
+            row = seg_np[j]
+            if P > 0:
+                pref = flat[j * Tn - P:j * Tn]
+                seqs.append(np.concatenate([pref, row]))
+            else:
+                seqs.append(row)
+        seq_t = torch.from_numpy(np.stack(seqs, 0).astype(np.int64)).cuda()
+        bsz, length = seq_t.shape
+        past = (length // p) * p
+        emb = by_model.encode_patches(seq_t[:, :past])
+        h_seq = by_model.patch_transformer(emb)
+        extra = 1 if length > past else 0
+        cond_p = torch.zeros(bsz, past // p + extra, by_model.d_model, device=seq_t.device, dtype=h_seq.dtype)
+        if extra:
+            if h_seq.shape[1] > 0:
+                cond_p[:, 1:1 + h_seq.shape[1], :] = h_seq
+        elif cond_p.shape[1] > 1 and h_seq.shape[1] > 0:
+            cond_p[:, 1:1 + h_seq.shape[1], :] = h_seq[:, :-1, :]
+        cond_bytes = cond_p.repeat_interleave(p, dim=1)[:, :length]
+        L = min(int(L_bt), int(P))
+        if P <= 0:
+            out = dec.decode(cond_bytes, seq_t)  # [k,T,256] start-token prior at pos0
+            aligned = out[:, :Tn, :].float()
+        elif L <= 0:
+            out = dec.decode(cond_bytes, seq_t)
+            aligned = out[:, P:P + Tn, :].float()
+        else:
+            dec_seq = seq_t[:, P - L:]
+            dec_cond = cond_bytes[:, P - L:]
+            old_pe = dec.pos.pe
+            old_fwd = dec.pos.forward
+            dloc = old_pe.shape[2]
+            pos = torch.arange(-L, Tn, dtype=torch.float32, device=seq_t.device).unsqueeze(1)
+            div = torch.exp(torch.arange(0, dloc, 2, dtype=torch.float32, device=seq_t.device) *
+                            (-math.log(10000.0) / dloc))
+            pe_new = torch.zeros(L + Tn, dloc, device=seq_t.device)
+            pe_new[:, 0::2] = torch.sin(pos * div)
+            pe_new[:, 1::2] = torch.cos(pos * div)
+            dec.pos.pe = pe_new[None]
+            dec.pos.forward = lambda x, start_pos=0, _p=dec.pos: x + _p.pe[:, start_pos:start_pos + x.size(1)]
+            try:
+                out = dec.decode(dec_cond, dec_seq.contiguous())
+            finally:
+                dec.pos.pe = old_pe
+                dec.pos.forward = old_fwd
+            aligned = out[:, L:L + Tn, :].float()
+        for k, j in enumerate(rows):
+            out_rows[j] = aligned[k:k + 1]
+    return torch.cat(out_rows, 0)
+
+
+def canonical_stream_logits(system, seg):
+    """Differentiable full-byte aligned causal stream logits for canonical."""
+    Bn, Tn = seg.shape
+    flat = seg.reshape(-1)
+    x_prev = flat[:-1].unsqueeze(0)  # [1, B*T-1]
+    bl, hf, _ = system.base.forward_hidden(x_prev, detach_state=True)
+    hf32 = hf.float()
+    with torch.amp.autocast("cuda", enabled=False):
+        lg = bl.float() + system.wiki_shared(hf32)[0] + system.wiki_delta(hf32)[0]  # [1, B*T-1, 256]
+    rows = [torch.cat([torch.zeros((1, 1, 256), device=lg.device, dtype=lg.dtype), lg[:, 0:Tn - 1, :]], dim=1)]
+    for j in range(1, Bn):
+        rows.append(lg[:, j * Tn - 1:j * Tn + Tn - 1, :])
+    return torch.cat(rows, 0)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--checkpoint", required=True)
-    ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--wiki-train", default="/home/ubuntu/data/v3data/wiki.train.raw")
-    ap.add_argument("--general-dir", default="/home/ubuntu/data/general_train")
-    ap.add_argument("--steps", type=int, default=3000)
+    ap.add_argument("--checkpoint", default=CKPT)
+    ap.add_argument("--out-dir", default="/home/ubuntu/data/symbiotic_joint")
+    ap.add_argument("--pool-groups", type=int, default=24)
+    ap.add_argument("--wiki-groups", type=int, default=16)
+    ap.add_argument("--steps", type=int, default=80)
     ap.add_argument("--time-limit", type=float, default=0.0)
-    ap.add_argument("--batch", type=int, default=4)
-    ap.add_argument("--seq", type=int, default=2048)
-    ap.add_argument("--ext-window", type=int, default=256)
-    ap.add_argument("--wiki-weight", type=float, default=0.35)
-    ap.add_argument("--domain-weights", default="",
-                    help="optional comma-separated general-domain sampling weights name:weight,...")
-    ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
-    ap.add_argument("--cal-lo", type=int, default=17_500_000)
-    ap.add_argument("--cal-hi", type=int, default=17_508_192)
-    ap.add_argument("--lr-canonical", type=float, default=2e-5)
-    ap.add_argument("--lr-nt", type=float, default=1e-5)
-    ap.add_argument("--lr-bytelm", type=float, default=1e-5)
-    ap.add_argument("--lr-ext", type=float, default=2e-4)
-    ap.add_argument("--lr-head", type=float, default=1e-4)
-    ap.add_argument("--min-lr-frac", type=float, default=0.1)
-    ap.add_argument("--warmup", type=int, default=100)
+    ap.add_argument("--eval-every", type=int, default=5)
+    ap.add_argument("--save-every", type=int, default=20)
+    ap.add_argument("--log-every", type=int, default=1)
+    ap.add_argument("--warmup", type=int, default=5)
+    ap.add_argument("--lr-canonical", type=float, default=2e-6)
+    ap.add_argument("--lr-nt", type=float, default=1e-6)
+    ap.add_argument("--lr-bytelm", type=float, default=1e-6)
+    ap.add_argument("--lr-head", type=float, default=2e-5)
+    ap.add_argument("--lr-cached", type=float, default=1e-4)
     ap.add_argument("--weight-decay", type=float, default=0.01)
-    ap.add_argument("--ext-loss-weight", type=float, default=1.0)
-    ap.add_argument("--router-loss-weight", type=float, default=1.0)
-    ap.add_argument("--eval-every", type=int, default=100)
-    ap.add_argument("--save-every", type=int, default=300)
-    ap.add_argument("--log-every", type=int, default=10)
-    ap.add_argument("--seed", type=int, default=7101)
+    ap.add_argument("--seed", type=int, default=9401)
+    ap.add_argument("--profile", action="store_true")
+    ap.add_argument("--nt-no-ckpt", action="store_true")
+    ap.add_argument("--zeroed-corpus", default="/home/ubuntu/data/wiki_zeroed_symbiotic.raw")
     ap.add_argument("--skip-init-eval", action="store_true")
-    ap.add_argument("--skip-eval-graph", action="store_true")
-    ap.add_argument("--resume", default="", help="optional updated unified checkpoint .pt to resume from")
-    ap.add_argument("--profile", action="store_true", help="print stage-level GPU profile timings")
-    ap.add_argument("--nt-train-views", default="all",
-                    help="comma-separated NoTokenLM view ids sampled for joint updates ('all' or empty = all)")
-    ap.add_argument("--nt-grad-checkpoint", action="store_true",
-                    help="recompute NoTokenLM trunk during backward to reduce peak GPU memory")
-    ap.add_argument("--bytm-alternate-windows", dest="bytm_alternate_windows",
-                    action="store_true", default=True,
-                    help="train one bytelm decoder window per step and share detached logits across slots")
-    ap.add_argument("--no-bytm-alternate-windows", dest="bytm_alternate_windows",
-                    action="store_false", help="decode every bytelm window every step")
-    ap.add_argument("--expert-aux-weight", type=float, default=0.05,
-                    help="direct byte-CE auxiliary loss weight for canonical/NT/bytelm logits")
-    ap.add_argument("--ext-reasoning-steps", type=int, default=1,
-                    help="enable causal latent reasoning steps in SelfExtension (uses existing scratch params)")
-    ap.add_argument("--ext-windows-per-step", type=int, default=2,
-                    help="number of random extension training windows sampled per row per step")
-    ap.add_argument("--canonical-aux-scale", type=float, default=0.1,
-                    help="relative scale of canonical raw byte-CE inside the expert auxiliary loss")
-    ap.add_argument("--expert-bit-aux-weight", type=float, default=0.05,
-                    help="direct bit-level CE auxiliary loss weight on canonical/active NT/active bytelm experts")
-    ap.add_argument("--router-focal-gamma", type=float, default=0.0,
-                    help=">=0 focal-loss gamma for the router bit CE (0 disables focal weighting)")
-    ap.add_argument("--empty-cache-every", type=int, default=100,
-                    help="call torch.cuda.empty_cache every N steps (0 disables)")
     a = ap.parse_args()
-
-    t0 = time.monotonic()
-    # TF32 + cuDNN GRU under bf16 autocast produced NaNs on this A6000/PyTorch
-    # build; keep TF32 disabled for numerically stable canonical GRU training.
+    torch.manual_seed(a.seed); np.random.seed(a.seed)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    torch.manual_seed(a.seed); np.random.seed(a.seed)
     out_dir = Path(a.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
 
-    src_ckpt = a.resume or a.checkpoint
-    raw_template = torch.load(src_ckpt, map_location="cpu", weights_only=False)
-    raw_resume = raw_template
-    system = SSCFUnifiedExternalByteSystem(
-        raw_resume, device="cuda", verbose=True, load_external=True)
-    if system.self_extension is None:
-        raise RuntimeError("unified checkpoint lacks embedded self_extension payload")
-    ext = system.self_extension
-    if int(a.ext_reasoning_steps) > 0:
-        rs = min(8, max(0, int(a.ext_reasoning_steps)))
-        ext.reasoning_steps = rs
-        ext.cfg["reasoning_steps"] = rs
-        print("EXT_REASONING_STEPS", rs, flush=True)
+    raw_ck = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
+    system = SSCFUnifiedExternalByteSystem(raw_ck, device="cuda", verbose=True, load_external=True)
+    cfg = system.external_config
+    portable = dict(system.portable_static_config or {})
+    head = JointBitHead(cfg, portable).cuda().train()
+    cfh = system.cached_fusion_head
+    if cfh is None:
+        raise RuntimeError("checkpoint lacks cached fusion head")
+    cfh.train()
+    for p in cfh.parameters():
+        p.requires_grad_(True)
 
-    # Enable all differentiable components.
-    disable_patcher = ("patcher",)
-    for name, mod in (("base", system.base), ("wiki_shared", system.wiki_shared),
-                      ("wiki_delta", system.wiki_delta),
-                      ("notokenlm", system._backbones["notokenlm"][1]),
-                      ("bytelm", system._backbones["bytelm"][1]),
-                      ("extension", ext)):
-        mod.train()
-        for pn, p in mod.named_parameters():
-            p.requires_grad_(True)
-    # entropy patcher computes discrete patch boundaries (frozen by design)
     nt_model = system._backbones["notokenlm"][1]
-    for pn, p in nt_model.patcher.named_parameters():
-        p.requires_grad_(False)
+    by_model = system._backbones["bytelm"][1]
+    nts = [dict(v) for v in external_view_specs(cfg) if v.get("kind") == "notokenlm"]
+    bytms = [dict(v) for v in external_view_specs(cfg) if v.get("kind") == "bytelm_local64"]
+    extra_views = getattr(system, "extra_router_views", None) or []
+    static_window = int(portable.get("local_window", 64))
+    windows = sorted(set([int(v.get("local_window", static_window)) for v in bytms] + [int(static_window)]))
+
+    # Trainable layers (self-extension gate stays 0; not part of final score path)
+    for mod in (system.base, system.wiki_shared, system.wiki_delta, nt_model, by_model, head, cfh):
+        mod.train()
+        for p in mod.parameters():
+            p.requires_grad_(True)
     for p in nt_model.patcher.parameters():
-        p.grad = None
-
-    cfg_ext = system.external_config
-    portable_cfg = dict(system.portable_static_config or {})
-    head = JointBitHead(cfg_ext, portable_cfg).cuda().train()
-
-    nt_views_all = [dict(v) for v in external_view_specs(cfg_ext) if v.get("kind") == "notokenlm"]
-    bytm_views = [dict(v) for v in external_view_specs(cfg_ext) if v.get("kind") == "bytelm_local64"]
-    if not nt_views_all:
-        raise RuntimeError("no NoTokenLM views in checkpoint config")
-    _sel_raw = str(a.nt_train_views).strip()
-    sel_ids = [] if _sel_raw.lower() in ("", "all") else [x.strip() for x in _sel_raw.split(",") if x.strip()]
-    nt_views = [v for v in nt_views_all if str(v["id"]) in sel_ids] if sel_ids else list(nt_views_all)
-    if not nt_views:
-        nt_views = list(nt_views_all)
-    static_window = int(portable_cfg.get("local_window", 64))
-    bytm_windows_all = sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [int(static_window)]))
-    # derive expert slot count in exact pack_expert_bits_for_self order
-    ext_keys = sorted([str(v["id"]) for v in external_view_specs(cfg_ext)])
-    fusion_keys = sorted([str(fe.get("name", "wb")) for fe in _fusion_experts_from_config(cfg_ext)])
-    n_ext_slots = 2 + len(ext_keys) + len(fusion_keys)
+        p.requires_grad_(False); p.grad = None
     try:
-        from binarylm import notokenlm_gen55_native as _nt_native
-        _nt_kernels = {"wkv_triton": _nt_native._triton_wkv7_recur is not None,
-                       "rmsnorm_triton": _nt_native._triton_rms_norm is not None,
-                       "nt_grad_checkpoint": bool(a.nt_grad_checkpoint)}
+        by_model.gradient_checkpointing = True
     except Exception:
-        _nt_kernels = {}
-    print("NT_KERNELS", json.dumps(_nt_kernels), flush=True)
-    print("JOINT_SETUP", json.dumps({
-        "nt_views": [v["id"] for v in nt_views_all],
-        "nt_train_views": [v["id"] for v in nt_views],
-        "bytm_views": bytm_views,
-        "static_window": static_window,
-        "fusion_experts": fusion_keys,
-        "n_ext_slots": n_ext_slots,
-        "domain_weights": str(a.domain_weights or ""),
-        "bytm_alternate_windows": bool(a.bytm_alternate_windows),
-        "expert_aux_weight": float(a.expert_aux_weight),
-        "ext_reasoning_steps": int(getattr(ext, "reasoning_steps", 0)),
-        "ext_windows_per_step": int(a.ext_windows_per_step),
-        "canonical_aux_scale": float(a.canonical_aux_scale),
-        "expert_bit_aux_weight": float(a.expert_bit_aux_weight),
-        "router_focal_gamma": float(a.router_focal_gamma),
-        "params_total": system.param_count(),
-        "params_base": sum(p.numel() for p in system.base.parameters()),
-        "params_nt": sum(p.numel() for p in nt_model.parameters()),
-        "params_bytm": sum(p.numel() for p in system._backbones["bytelm"][1].parameters()),
-        "params_ext": sum(p.numel() for p in ext.parameters()),
-        "params_head": sum(p.numel() for p in head.parameters()),
+        pass
+    print("SYMBIOTIC_SETUP", json.dumps({
+        "params_canonical": sum(p.numel() for p in list(system.base.parameters()) + list(system.wiki_shared.parameters()) + list(system.wiki_delta.parameters())),
+        "params_nt": sum(p.numel() for p in nt_model.parameters() if p.requires_grad),
+        "params_bytelm": sum(p.numel() for p in by_model.parameters() if p.requires_grad),
+        "params_jointbithead": sum(p.numel() for p in head.parameters()),
+        "params_cached_head": sum(p.numel() for p in cfh.parameters()),
+        "nt_views": [v["id"] for v in nts],
+        "windows": windows,
+        "stream_ctx": getattr(system, "backbone_stream_context", {}),
     }), flush=True)
 
-    # ---------------- extension CUDA graphs ----------------
-    B, T = int(a.batch), int(a.seq)
-    T_ext = int(a.ext_window)
-    K_ext = max(1, int(a.ext_windows_per_step))
-    B_ext = B * K_ext
-    if T_ext > T - 2:
-        raise ValueError("ext window too large for seq")
-    rb_s = torch.zeros(B_ext, T_ext, 8, device="cuda", requires_grad=True)
-    eb_s = torch.zeros(B_ext, n_ext_slots, T_ext, 8, device="cuda", requires_grad=True)
-    yb_s = torch.zeros(B_ext, T_ext, 8, device="cuda")
-    wrapper = ExtTrainWrapper(ext)
-    tg0 = time.monotonic()
-    ext_train_graph = torch.cuda.make_graphed_callables(
-        wrapper, (rb_s, eb_s, yb_s), num_warmup_iters=1)
-    torch.cuda.synchronize()
-    print("EXT_TRAIN_GRAPH_READY sec", round(time.monotonic() - tg0, 2), flush=True)
-    del rb_s, eb_s, yb_s
-    torch.cuda.empty_cache()
+    # ---------------- build train-only pool + causal retrieval features ----------------
+    raw_mm = np.memmap(WIKI, mode="r", dtype=np.uint8)
+    rng = np.random.default_rng(a.seed)
+    n_wiki = min(a.wiki_groups, a.pool_groups)
+    n_gen = max(0, a.pool_groups - n_wiki)
+    train_end = len(raw_mm) - HOLDOUT
+    wiki_offsets = []
+    while len(wiki_offsets) < n_wiki:
+        s = int(rng.integers(0, max(1, train_end - B * T)))
+        if s < CAL_HI and s + B * T > CAL_LO:
+            continue
+        if any(abs(s - o) < B * T for o in wiki_offsets):
+            continue
+        wiki_offsets.append(s)
+    gen_files = sorted(Path(GEN_DIR).glob("*.raw"))
+    gen_maps = [np.memmap(p, mode="r", dtype=np.uint8) for p in gen_files if p.stat().st_size > B * T]
+    group_meta = []
+    pool_groups = []
+    for s in wiki_offsets:
+        seg = np.stack([np.asarray(raw_mm[s + j * T:s + (j + 1) * T], dtype=np.uint8).copy() for j in range(B)])
+        pool_groups.append(seg)
+        group_meta.append({"kind": "wiki", "offset": s})
+    for gi in range(n_gen):
+        gm = gen_maps[int(rng.integers(0, len(gen_maps)))]
+        s = int(rng.integers(0, max(1, len(gm) - B * T)))
+        seg = np.stack([np.asarray(gm[s + j * T:s + (j + 1) * T], dtype=np.uint8).copy() for j in range(B)])
+        pool_groups.append(seg)
+        group_meta.append({"kind": "general", "offset": s})
+    print("POOL_GROUPS", len(pool_groups), "wiki", n_wiki, "general", n_gen, flush=True)
 
-    ext_eval_graph = None
-    if not a.skip_eval_graph:
-        tg0 = time.monotonic()
-        # calibration batch is B=4 segments
-        ext_eval_graph = ExtEvalStatefulGraph(ext, batch=4, n_experts=n_ext_slots, chunk=256)
-        torch.cuda.synchronize()
-        print("EXT_EVAL_GRAPH_READY sec", round(time.monotonic() - tg0, 2), flush=True)
+    zp = Path(a.zeroed_corpus)
+    if not zp.exists():
+        print("COPY_ZEROED_CORPUS", zp, flush=True)
+        shutil.copyfile(WIKI, zp)
+    with open(zp, "r+b") as f:
+        f.seek(CAL_LO); f.write(b"\x00" * (CAL_HI - CAL_LO))
+        for g in group_meta:
+            if g["kind"] == "wiki":
+                f.seek(g["offset"]); f.write(b"\x00" * (B * T))
+        f.flush()
+    # Build causal retrieval pack for all pool groups in one clean-copy scan
+    cmcfg = copy.deepcopy(cfg.get("corpus_memory") or {})
+    cm_pool = CausalCorpusMemory(
+        str(zp), orders=tuple(cmcfg.get("orders", (2, 4, 6, 8, 10, 12, 16))),
+        alphas=tuple(cmcfg.get("alphas", (0.5, 1.0, 2.0))), word_K=int(cmcfg.get("word_K", 16)),
+        word_betas=tuple(cmcfg.get("word_betas", (0.001, 0.02, 0.1))),
+        exclude_span=(0, 0), holdout_bytes=HOLDOUT, cache_dir=None,
+        extra_corpus_paths=None, long_orders=cmcfg.get("long_orders"),
+        long_alpha=float(cmcfg.get("long_alpha", 0.05)),
+        word_bigram_betas=cmcfg.get("word_bigram_betas"),
+        adaptive_orders=cmcfg.get("adaptive_orders"), adaptive_alphas=cmcfg.get("adaptive_alphas"),
+        v2_orders=cmcfg.get("v2_orders"), v2_ctx_alphas=cmcfg.get("v2_ctx_alphas"),
+        v2_word_models=cmcfg.get("v2_word_models"),
+        retrieval_v2=bool(cmcfg.get("retrieval_v2", cmcfg.get("v2", False))),
+        rag_channels=int(cmcfg.get("rag_channels", 0)), rag_chunk=int(cmcfg.get("rag_chunk", 64)),
+        rag_win=int(cmcfg.get("rag_win", 512)), rag_topk=int(cmcfg.get("rag_topk", 8)),
+        rag_neg_word=float(cmcfg.get("rag_neg_word", 4.0)),
+        rag_group_rows=int(cmcfg.get("rag_group_rows", 4)))
+    all_rows = np.concatenate(pool_groups, axis=0)  # [G*B, T]
+    t_pool = time.monotonic()
+    pack_all = cm_pool.scan(all_rows, use_cache=False)
+    print("POOL_RETRIEVAL_READY", "sec", round(time.monotonic() - t_pool, 1),
+          "ctx", pack_all[0].shape, "word", pack_all[2].shape, flush=True)
+    pool_packs = []
+    for gi in range(len(pool_groups)):
+        idx = list(range(gi * B, (gi + 1) * B))
+        pool_packs.append((
+            torch.from_numpy(np.asarray(pack_all[0][:, idx], dtype=np.float32)).cuda(),
+            torch.from_numpy(np.asarray(pack_all[1][idx], dtype=np.int64)).cuda(),
+            torch.from_numpy(np.asarray(pack_all[2][:, idx], dtype=np.float32)).cuda(),
+            torch.from_numpy(np.asarray(pack_all[3][idx], dtype=np.int64)).cuda(),
+        ))
+    pool_segs = [torch.from_numpy(g.astype(np.int64)).cuda() for g in pool_groups]
+    ctx_ch = pack_all[0].shape[0]
+    word_ch = pack_all[2].shape[0]
+    print("POOL_READY", "sec", round(time.monotonic() - t0, 1), "ctx_ch", ctx_ch, "word_ch", word_ch, flush=True)
 
-    # ---------------- data + baseline eval ----------------
-    sampler = CorpusSampler(a)
-    calib_seg = torch.from_numpy(sampler.calib.astype(np.int64)).cuda()
-    eval_report: Dict[str, Any] = {}
-    if not a.skip_init_eval and ext_eval_graph is not None:
-        te = time.monotonic()
-        init_eval = evaluate_unified(system, head, ext_eval_graph, calib_seg,
-                                     nt_views_all, bytm_views, static_window, n_ext_slots)
-        init_eval["sec"] = time.monotonic() - te
-        eval_report["initial"] = init_eval
-        print("INIT_EVAL", json.dumps(init_eval), flush=True)
-        with open(out_dir / "curve.jsonl", "a") as _cf:
-            _cf.write(json.dumps({"step": 0, "elapsed": time.monotonic() - t0,
-                                  "extension_bpb": init_eval["extension_bpb"],
-                                  "router_bpb": init_eval["router_bpb"],
-                                  "extension_segments": init_eval["extension_segments"],
-                                  "router_segments": init_eval["router_segments"]}) + "\n")
-    elif not a.skip_init_eval:
-        print("INIT_EVAL skipped (no eval graph)", flush=True)
-
-    # ---------------- optimizer ----------------
+    # ---------------- optimizer over all unified layers ----------------
     param_groups = [
-        {"name": "canonical", "params": list(system.base.parameters()) +
-            list(system.wiki_shared.parameters()) + list(system.wiki_delta.parameters()),
-         "lr": a.lr_canonical, "weight_decay": a.weight_decay},
-        {"name": "notokenlm", "params": [p for p in nt_model.parameters() if p.requires_grad],
-         "lr": a.lr_nt, "weight_decay": a.weight_decay},
-        {"name": "bytelm", "params": [p for p in system._backbones["bytelm"][1].parameters() if p.requires_grad],
-         "lr": a.lr_bytelm, "weight_decay": a.weight_decay},
-        {"name": "self_extension", "params": [p for p in ext.parameters() if p.requires_grad],
-         "lr": a.lr_ext, "weight_decay": 1e-4},
-        {"name": "bit_head", "params": [p for p in head.parameters() if p.requires_grad],
-         "lr": a.lr_head, "weight_decay": 0.0},
+        {"name": "canonical", "params": list(system.base.parameters()) + list(system.wiki_shared.parameters()) + list(system.wiki_delta.parameters()), "lr": a.lr_canonical, "weight_decay": a.weight_decay},
+        {"name": "notokenlm", "params": [p for p in nt_model.parameters() if p.requires_grad], "lr": a.lr_nt, "weight_decay": a.weight_decay},
+        {"name": "bytelm", "params": [p for p in by_model.parameters() if p.requires_grad], "lr": a.lr_bytelm, "weight_decay": a.weight_decay},
+        {"name": "joint_bit_head", "params": [p for p in head.parameters() if p.requires_grad], "lr": a.lr_head, "weight_decay": 0.0},
+        {"name": "cached_fusion_head", "params": [p for p in cfh.parameters() if p.requires_grad], "lr": a.lr_cached, "weight_decay": 0.0},
     ]
     base_lrs = {g["name"]: float(g["lr"]) for g in param_groups}
-    n_trainable = sum(p.numel() for g in param_groups for p in g["params"])
-    print("TRAINABLE_PARAMS", n_trainable, {g["name"]: sum(p.numel() for p in g["params"]) for g in param_groups}, flush=True)
     opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8, fused=True)
+    print("TRAINABLE", sum(p.numel() for g in param_groups for p in g["params"]), {g["name"]: sum(p.numel() for p in g["params"]) for g in param_groups}, flush=True)
 
-    def lr_scale(step: int) -> float:
+    # calibration eval graph and initial eval
+    calib_np = np.stack([np.asarray(raw_mm[CAL_LO + j * T:CAL_LO + (j + 1) * T], dtype=np.uint8).copy() for j in range(B)])
+    calib_seg = torch.from_numpy(calib_np.astype(np.int64)).cuda()
+    n_slots = 2 + len(sorted([str(v["id"]) for v in external_view_specs(cfg)])) + len(sorted([str(fe.get("name", "wb")) for fe in (cfg.get("fusion_experts") or [])]))
+    ext_eval_graph = ExtEvalStatefulGraph(system.self_extension, batch=4, n_experts=n_slots, chunk=256)
+
+    def lr_scale(step):
         if step < a.warmup:
-            return float(step + 1) / float(max(1, a.warmup))
-        if a.time_limit > 0:
-            prog = min(1.0, max(0.0, (time.monotonic() - t0) / max(1.0, a.time_limit)))
-        else:
-            prog = min(1.0, max(0.0, (step - a.warmup) / max(1, a.steps - a.warmup)))
-        cosv = 0.5 * (1.0 + math.cos(math.pi * prog))
-        return float(a.min_lr_frac + (1.0 - a.min_lr_frac) * cosv)
+            return float(step + 1) / max(1, a.warmup)
+        prog = (time.monotonic() - t0) / max(1.0, a.time_limit) if a.time_limit > 0 else min(1.0, (step - a.warmup) / max(1, a.steps - a.warmup))
+        prog = min(1.0, max(0.0, prog))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
-    history: List[Dict[str, Any]] = []
-    # Treat the starting checkpoint as the incumbent best so a run that only
-    # degrades train-calib never promotes a worse "best" checkpoint.
-    init_ev = eval_report.get("initial") if isinstance(eval_report, dict) else None
-    best_score = float(init_ev["extension_bpb"]) if init_ev is not None else None
-    best_step = 0 if init_ev is not None else -1
-    latest_path = out_dir / "sscf_unified_external_byte_joint_latest.pt"
     best_path = out_dir / "sscf_unified_external_byte_joint_best.pt"
-    report_path = out_dir / "joint_train_report.json"
-    steps_done = 0
+    latest_path = out_dir / "sscf_unified_external_byte_joint_latest.pt"
+    report_path = out_dir / "symbiotic_report.json"
+    history = []
+    best_score = None; best_step = -1
 
-    def write_report(status: str):
-        rep = {
-            "status": status,
-            "checkpoint": str(src_ckpt),
-            "out_dir": str(out_dir),
-            "best_score": best_score,
-            "best_step": best_step,
-            "steps_done": steps_done,
-            "batch": B, "seq": T, "ext_window": T_ext,
-            "time_limit": a.time_limit,
-            "lrs": base_lrs,
-            "eval": eval_report,
-            "history": history[-200:],
-            "elapsed": time.monotonic() - t0,
-            "best_checkpoint": str(best_path) if best_path.exists() else None,
-            "latest_checkpoint": str(latest_path) if latest_path.exists() else None,
-        }
-        atomic_json(rep, report_path)
+    def evaluate():
+        return evaluate_unified(system, head, ext_eval_graph, calib_seg, nts, bytms, static_window, n_slots)
 
-    def save_ckpt(path: Path, step: int, score: Optional[float], tag: str):
-        ts = time.monotonic()
+    if not a.skip_init_eval:
+        ev0 = evaluate()
+        best_score = float(ev0["extension_bpb"]); best_step = 0
+        print("INIT_EVAL", json.dumps(ev0), flush=True)
+        history.append({"step": 0, "eval": ev0})
+
+    def save_ckpt(path, step, score, tag):
         meta = {
             "step": step, "tag": tag, "score_train_calib_bpb": score,
-            "source_checkpoint": str(src_ckpt),
-            "elapsed_sec": time.monotonic() - t0,
+            "pipeline": "unified_symbiotic_joint_single_bpb",
+            "source_checkpoint": a.checkpoint, "elapsed_sec": time.monotonic() - t0,
             "params_total": system.param_count(),
-            "head_params": {k: (v.detach().float().cpu().tolist() if v.numel() > 1 else float(v.detach().cpu()))
-                            for k, v in head.state_dict().items()},
         }
-        ck = build_updated_checkpoint(raw_template, system, head, meta)
+        ck = build_updated_checkpoint(raw_ck, system, head, meta)
         atomic_save(ck, path)
-        print("SAVED", tag, str(path), "step", step, "sec", round(time.monotonic() - ts, 1), flush=True)
+        print("SAVED", tag, str(path), "step", step, "sec", round(time.monotonic() - t0, 1), flush=True)
 
-    # ---------------- training ----------------
-    optimizer_step_time = []
+    def write_report(status):
+        rep = {
+            "status": status, "checkpoint": a.checkpoint, "out_dir": str(out_dir),
+            "best_score": best_score, "best_step": best_step,
+            "steps": steps_done, "lrs": base_lrs, "pool_groups": len(pool_groups),
+            "history": history[-200:], "elapsed": time.monotonic() - t0,
+            "best_checkpoint": str(best_path) if best_path.exists() else None,
+        }
+        tmp = report_path.with_name(report_path.name + ".tmp")
+        tmp.write_text(json.dumps(rep, indent=2) + "\n"); os.replace(tmp, report_path)
+
+    steps_done = 0
     for step in range(a.steps):
         if a.time_limit > 0 and time.monotonic() - t0 > a.time_limit:
-            print("TIME_LIMIT step", step, flush=True)
-            break
+            print("TIME_LIMIT", step, flush=True); break
         ts = time.monotonic()
-        if a.profile:
-            torch.cuda.synchronize()
-        seg_cpu, wflags = sampler.sample_batch(B)
-        seg = seg_cpu.cuda()
-        tgt = seg[:, 1:]
+        if a.profile: torch.cuda.synchronize()
+        gi = int(rng.integers(0, len(pool_groups)))
+        seg = pool_segs[gi]
+        seg_np = pool_groups[gi]
+        pack = pool_packs[gi]
         y_full = bytes_to_bits(seg)
-        y_flat = y_full.reshape(B, T * 8)
-
-        active_nt = nt_views[step % len(nt_views)]
+        y_f = y_full.float()
+        active_nt = nts[step % len(nts)]
         active_vid = str(active_nt["id"])
+        active_w = windows[step % len(windows)]
 
-        # -------- forward (base models under bf16 autocast) --------
-        active_bytm_w = None
+        # -------- joint unified forward (differentiable stream context) --------
+        can_lg = canonical_stream_logits(system, seg)  # [B,T,256]
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            can_lg = canonical_logits(system, seg, use_autocast=False)
-            if a.nt_grad_checkpoint and torch.is_grad_enabled():
-                set_nt_view(nt_model, active_nt)
-                _seg_prev = seg[:, :-1]
-                _dummy = torch.zeros((), device=_seg_prev.device, dtype=torch.float32, requires_grad=True)
-                def _nt_ckpt_fn(inp, _d):
-                    return nt_logits(nt_model, active_nt, seg, use_autocast=False) + 0.0 * _d
-                nt_lg = torch.utils.checkpoint.checkpoint(_nt_ckpt_fn, _seg_prev, _dummy, use_reentrant=False)
-            else:
-                nt_lg = nt_logits(nt_model, active_nt, seg, use_autocast=False)
-            bytm_model = system._backbones["bytelm"][1]
-            if a.bytm_alternate_windows and len(bytm_windows_all) > 1:
-                active_bytm_w = bytm_windows_all[step % len(bytm_windows_all)]
-                _d = bytm_dual_view_logits(bytm_model, seg, [active_bytm_w])
-                _active = _d[active_bytm_w]
-                dual = {w: (_active if w == active_bytm_w else _active.detach()) for w in bytm_windows_all}
-            else:
-                dual = bytm_dual_view_logits(bytm_model, seg, bytm_windows_all)
-                active_bytm_w = static_window if static_window in dual else bytm_windows_all[0]
+            nt_lg = nt_stream_active_logits(nt_model, active_nt, seg_np, P_nt=1024, use_ckpt=not a.nt_no_ckpt)
+            by_lg_active = bytm_stream_active_logits(by_model, seg_np, active_w, P_bt=256, L_bt=128)
         if a.profile:
-            torch.cuda.synchronize(); t_base = time.monotonic()
-        # ensure bit conversion / router math runs in fp32 outside autocast
-        canb = torch_logits_to_bit_logits(can_lg, tgt, head.temp("canonical"))
-        ext_bits: Dict[str, torch.Tensor] = {}
-        for v in nt_views_all:
+            torch.cuda.synchronize(); t_fwd = time.monotonic()
+        canb = torch_logits_to_bit_logits(can_lg, seg, head.temp("canonical"))
+        ext_bits = {}
+        for v in nts:
             vid = str(v["id"])
             if vid == active_vid:
-                ext_bits[vid] = torch_logits_to_bit_logits(nt_lg, tgt, head.temp(vid))
+                ext_bits[vid] = torch_logits_to_bit_logits(nt_lg, seg, head.temp(vid))
             else:
                 with torch.no_grad():
-                    ext_bits[vid] = torch_logits_to_bit_logits(nt_lg.detach(), tgt, head.temp(vid).detach())
-        for v in bytm_views:
-            vid = str(v["id"])
-            w = int(v.get("local_window", static_window))
-            ext_bits[vid] = torch_logits_to_bit_logits(dual[w][:, 1:], tgt, head.temp(vid))
-        static_bits = torch_logits_to_bit_logits(dual[int(static_window)][:, 1:], tgt, head.temp("static"))
-
-        fusion_bits, fusion_default, static_fusion_bits = head.fusion_from_bits(canb, ext_bits, static_bits)
+                    ext_bits[vid] = torch_logits_to_bit_logits(nt_lg.detach(), seg, head.temp(vid).detach())
+        # bytelm views: active window gets gradient; other windows use detached active logits
+        dual = {w: (by_lg_active if w == active_w else by_lg_active.detach()) for w in windows}
+        for v in bytms:
+            vid = str(v["id"]); w = int(v.get("local_window", static_window))
+            ext_bits[vid] = torch_logits_to_bit_logits(dual[w], seg, head.temp(vid))
+        static_bits = torch_logits_to_bit_logits(dual[int(static_window)], seg, head.temp("static"))
         router_ext_bits = dict(ext_bits)
-        extra_views_live = getattr(system, "extra_router_views", None) or []
-        if extra_views_live:
-            with torch.no_grad():
-                extra_lgs = {str(v["id"]): [] for v in extra_views_live}
-                for j in range(B):
-                    eo = system.extra_router_logits_for_segment(seg[j].detach().cpu().numpy())
-                    for v in extra_views_live:
-                        vid = str(v["id"])
-                        arr = eo.get(vid)
-                        if arr is None or len(arr) == 0:
-                            extra_lgs[vid].append(torch.zeros((T - 1, 256), dtype=torch.float32))
-                        else:
-                            extra_lgs[vid].append(torch.from_numpy(np.asarray(arr, dtype=np.float32)))
-                for v in extra_views_live:
-                    vid = str(v["id"])
-                    lg = torch.stack(extra_lgs[vid], 0).to(seg.device)
-                    router_ext_bits[vid] = torch_logits_to_bit_logits(lg, tgt, float(v.get("bit_temperature", 1.0)))
-        # Corpus retrieval is non-parametric/frozen: live joint steps use a
-        # neutral placeholder unless a precomputed cache is supplied; scoring
-        # and evaluation compute exact causal retrieval expert bits.
-        router_experts_live = cfg_ext.get("router", {}).get("experts") or []
-        retr_names_live = [str(n) for n in router_experts_live if str(n).startswith("corpus_memory")]
-        retrieval_bits_live = None
-        if retr_names_live:
-            if len(retr_names_live) == 1 and retr_names_live[0] == "corpus_memory":
-                retrieval_bits_live = torch.zeros((B, T - 1, 8), device="cuda", dtype=torch.float32)
+        for v in extra_views:
+            vid = str(v["id"])
+            router_ext_bits[vid] = torch_logits_to_bit_logits(nt_lg.detach(), seg, float(v.get("bit_temperature", 1.0)))
+        fusion_bits, fusion_default, static_fusion_bits = head.fusion_from_bits(canb, ext_bits, static_bits)
+        # retrieval primary channel from pooled clean causal retrieval
+        retr_names = [str(n) for n in (cfg.get("router", {}).get("experts") or []) if str(n).startswith("corpus_memory")]
+        ctx_bits_t, ctx_meta_t, word_bits_t, word_meta_t = pack
+        if retr_names:
+            if getattr(system.corpus_memory, "retrieval_v2", False):
+                aidx = 1 if ctx_bits_t.shape[0] > 1 else 0
             else:
-                retrieval_bits_live = {nm: torch.zeros((B, T - 1, 8), device="cuda", dtype=torch.float32)
-                                       for nm in retr_names_live}
-        z = head.router_expert_stack(static_bits, fusion_bits, fusion_default,
-                                     static_fusion_bits, router_ext_bits, canb,
-                                     retrieval_bits=retrieval_bits_live)  # [B,E,T-1,8]
-        E_router = z.shape[1]
-        z_bits_full = F.pad(z, (0, 0, 1, 0))
-        r_flat = _route_expert_bits_torch(system, head, z_bits_full, y_full, seg)
-        router_bits = r_flat.reshape(B, T, 8)
-        _bce_router_bits = F.binary_cross_entropy_with_logits(
-            router_bits[:, 1:, :], y_full[:, 1:, :], reduction="none")
-        if float(a.router_focal_gamma) > 0:
-            _pt_router = torch.exp(-_bce_router_bits)
-            ce_router = (((1.0 - _pt_router).clamp_min(0.0) ** float(a.router_focal_gamma)) * _bce_router_bits).mean()
+                aidx = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
+            primary = ctx_bits_t[aidx]  # [B,T,8]
+            if len(retr_names) == 1 and retr_names[0] == "corpus_memory":
+                retr_arg = primary
+            else:
+                retr_arg = {nm: primary for nm in retr_names}
         else:
-            ce_router = _bce_router_bits.mean()
-        if a.profile:
-            torch.cuda.synchronize(); t_bits = time.monotonic()
-
-        # -------- extension branch on random 256-byte window --------
+            retr_arg = None
+        z = head.router_expert_stack(static_bits, fusion_bits, fusion_default, static_fusion_bits,
+                                     router_ext_bits, canb, retrieval_bits=retr_arg)  # [B,E,T,8]
+        E = z.shape[1]
+        z_stream = z.permute(1, 0, 2, 3).reshape(1, E, B * T, 8)
+        y_stream = y_full.reshape(1, B * T, 8)
+        seg_stream = seg.reshape(1, B * T)
+        r_stream = _route_expert_bits_torch(system, head, z_stream, y_stream, seg_stream)
+        router_bits = r_stream.reshape(B, T, 8)
         slots = head.expert_slots_for_extension(static_bits, canb, ext_bits, fusion_bits)
-        slots_full = F.pad(slots, (0, 0, 1, 0))  # [B,E_slot,T,8]
-        max_start = T - T_ext
-        starts = torch.randint(1, max_start + 1, (B, K_ext), device="cuda")
-        ar = torch.arange(T_ext, device="cuda")
-        idx = starts[:, :, None] + ar[None, None, :]
-        idx_flat = idx.reshape(B, K_ext * T_ext)
-        rb_g = torch.gather(router_bits, 1, idx_flat[:, :, None].expand(-1, -1, 8))
-        rb_sl = rb_g.reshape(B_ext, T_ext, 8).contiguous()
-        y_g = torch.gather(y_full, 1, idx_flat[:, :, None].expand(-1, -1, 8))
-        y_sl = y_g.reshape(B_ext, T_ext, 8).contiguous()
-        eb_idx = idx_flat[:, None, :, None].expand(B, slots_full.shape[1], K_ext * T_ext, 8)
-        eb_g = torch.gather(slots_full, 2, eb_idx)
-        eb_sl = eb_g.reshape(B, slots_full.shape[1], K_ext, T_ext, 8).permute(0, 2, 1, 3, 4).reshape(
-            B_ext, slots_full.shape[1], T_ext, 8).contiguous()
-        out_ext, aux_loss = ext_train_graph(rb_sl, eb_sl, y_sl)
-        ce_ext = F.binary_cross_entropy_with_logits(out_ext, y_sl)
-        aux_expert = torch.zeros((), device="cuda", dtype=torch.float32)
-        _ce_can_v = _ce_nt_v = _ce_by_v = 0.0
-        if float(a.expert_aux_weight) > 0:
-            _tg = tgt.reshape(-1)
-            _ce_can = F.cross_entropy(can_lg.reshape(-1, 256).float(), _tg)
-            _ce_nt = F.cross_entropy(nt_lg.reshape(-1, 256).float(), _tg)
-            _ce_by = F.cross_entropy(dual[active_bytm_w][:, 1:].reshape(-1, 256).float(), _tg)
-            _cs = float(a.canonical_aux_scale)
-            aux_expert = float(a.expert_aux_weight) * (_cs * _ce_can + _ce_nt + _ce_by) / (2.0 + _cs)
-            _ce_can_v = float(_ce_can.detach().cpu())
-            _ce_nt_v = float(_ce_nt.detach().cpu())
-            _ce_by_v = float(_ce_by.detach().cpu())
-        aux_expert_bit = torch.zeros((), device="cuda", dtype=torch.float32)
-        _bit_can_v = _bit_nt_v = _bit_by_v = 0.0
-        if float(a.expert_bit_aux_weight) > 0:
-            _ytail = y_full[:, 1:, :]
-            _bit_can = F.binary_cross_entropy_with_logits(canb, _ytail)
-            _bit_nt = F.binary_cross_entropy_with_logits(ext_bits[active_vid], _ytail)
-            if int(active_bytm_w) == int(static_window):
-                _by_bits_active = static_bits
-            else:
-                _by_candidates = {int(v.get("local_window", static_window)): ext_bits[str(v["id"])] for v in bytm_views}
-                _by_bits_active = _by_candidates.get(int(active_bytm_w), static_bits)
-            _bit_by = F.binary_cross_entropy_with_logits(_by_bits_active, _ytail)
-            _cs = float(a.canonical_aux_scale)
-            aux_expert_bit = float(a.expert_bit_aux_weight) * (_cs * _bit_can + _bit_nt + _bit_by) / (2.0 + _cs)
-            _bit_can_v = float(_bit_can.detach().cpu())
-            _bit_nt_v = float(_bit_nt.detach().cpu())
-            _bit_by_v = float(_bit_by.detach().cpu())
-        loss = (float(a.router_loss_weight) * ce_router +
-                float(a.ext_loss_weight) * ce_ext + aux_loss + aux_expert + aux_expert_bit)
+        # cached fusion head: same feature contract as evaluation
+        X = CausalRetrievalFusionHead.build_features(
+            router_bits.float(), slots.float(),
+            [ctx_bits_t[i] for i in range(ctx_bits_t.shape[0])], ctx_meta_t,
+            [word_bits_t[i] for i in range(word_bits_t.shape[0])], word_meta_t, y_f)
+        fin = int(cfh.fin)
+        final_bits = cfh(X.reshape(-1, fin), router_bits.reshape(-1).float()).reshape(B, T, 8)
+        loss = F.binary_cross_entropy_with_logits(final_bits, y_f)
         if a.profile:
-            torch.cuda.synchronize(); t_extf = time.monotonic()
+            torch.cuda.synchronize(); t_loss = time.monotonic()
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
         if a.profile:
             torch.cuda.synchronize(); t_bwd = time.monotonic()
-        # clip per component group independently
-        grad_norms = {}
+        gn = {}
         for g in opt.param_groups:
-            gn = torch.nn.utils.clip_grad_norm_(g["params"], 1.0)
-            grad_norms[g["name"]] = float(gn.detach().cpu()) if torch.is_tensor(gn) else float(gn)
-        scale = lr_scale(step)
+            norm = torch.nn.utils.clip_grad_norm_(g["params"], 1.0)
+            gn[g["name"]] = float(norm.detach().cpu()) if torch.is_tensor(norm) else float(norm)
+        sc = lr_scale(step)
         for g in opt.param_groups:
-            g["lr"] = base_lrs[g["name"]] * scale
+            g["lr"] = base_lrs[g["name"]] * sc
         opt.step()
         if a.profile:
             torch.cuda.synchronize(); t_opt = time.monotonic()
         steps_done = step + 1
         dt = time.monotonic() - ts
-        if a.profile and step < 6:
+        if a.profile and step < 4:
             print("PROFILE", step, json.dumps({
-                "base_fwd": round(t_base - ts, 3),
-                "bits_router": round(t_bits - t_base, 3),
-                "ext_fwd": round(t_extf - t_bits, 3),
-                "backward": round(t_bwd - t_extf, 3),
-                "opt_step": round(t_opt - t_bwd, 3),
-                "total": round(t_opt - ts, 3),
+                "fwd_backbone": round(t_fwd - ts, 3), "bits_router": round(t_loss - t_fwd, 3),
+                "backward": round(t_bwd - t_loss, 3), "opt": round(t_opt - t_bwd, 3),
+                "total": round(t_opt - ts, 3), "mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
             }), flush=True)
-        optimizer_step_time.append(dt)
-
-        if step % a.log_every == 0 or step == 0:
-            rec = {
-                "step": steps_done,
-                "loss": float(loss.detach().cpu()),
-                "ce_router": float(ce_router.detach().cpu()),
-                "ce_ext": float(ce_ext.detach().cpu()),
-                "aux": float(aux_loss.detach().cpu()),
-                "aux_expert": float(aux_expert.detach().cpu()),
-                "aux_expert_bit": float(aux_expert_bit.detach().cpu()),
-                "bit_can": _bit_can_v, "bit_nt": _bit_nt_v, "bit_bytm": _bit_by_v,
-                "ce_can": _ce_can_v, "ce_nt": _ce_nt_v, "ce_bytm": _ce_by_v,
-                "active_bytm_window": active_bytm_w,
-                "ext_windows": K_ext,
-                "active_nt": active_vid,
-                "lr_scale": scale,
-                "sec": dt,
-                "elapsed": time.monotonic() - t0,
-                "mem_gb": torch.cuda.max_memory_allocated() / 1e9,
-                "gate": float(ext.self_gate.detach().cpu()),
-                "grad_norms": grad_norms,
-                "head": {
-                    "can_temp": float(head.temp("canonical").detach().cpu()),
-                    "static_temp": float(head.temp("static").detach().cpu()),
-                    "alpha": float(head.alpha().detach().cpu()),
-                    "gamma": float(head.gamma().detach().cpu()),
-                },
-            }
+        if step % a.log_every == 0:
+            rec = {"step": steps_done, "group": gi, "loss_bpb": float(loss.detach().cpu()) / math.log(2.0) * 8.0,
+                   "loss_nats": float(loss.detach().cpu()), "active_nt": active_vid, "active_w": active_w,
+                   "lr_scale": sc, "sec": dt, "elapsed": time.monotonic() - t0,
+                   "gn": {k: round(v, 3) for k, v in gn.items()},
+                   "head": {"can_temp": float(head.temp("canonical").detach().cpu()),
+                            "alpha": float(head.alpha().detach().cpu()), "gamma": float(head.gamma().detach().cpu())}}
             history.append(rec)
-            print("STEP", step, json.dumps({k: (round(v, 6) if isinstance(v, float) else v)
-                                            for k, v in rec.items() if k != "grad_norms"}),
-                  "gn", {k: round(v, 3) for k, v in grad_norms.items()}, flush=True)
+            print("STEP", step, json.dumps({k: (round(v, 5) if isinstance(v, float) else v) for k, v in rec.items() if k != 'gn'}),
+                  "gn", rec["gn"], flush=True)
             write_report("RUNNING")
-        # release large per-step tensors before eval/save and next iteration
-        del seg_cpu, seg, tgt, y_full, y_flat, can_lg, nt_lg, dual, canb, ext_bits
-        del static_bits, fusion_bits, fusion_default, static_fusion_bits, z, z_flat, z_full
-        del r_flat, router_bits, ce_router, slots, slots_full, rb_sl, y_sl, eb_sl
-        del out_ext, aux_loss, ce_ext, aux_expert, loss
-
-        if a.eval_every > 0 and ext_eval_graph is not None and (step + 1) % a.eval_every == 0:
-            te = time.monotonic()
-            ev = evaluate_unified(system, head, ext_eval_graph, calib_seg,
-                                  nt_views_all, bytm_views, static_window, n_ext_slots)
-            ev["step"] = steps_done
-            ev["sec"] = time.monotonic() - te
-            eval_report[f"step_{steps_done}"] = ev
+        del seg, pack, y_full, y_f, can_lg, nt_lg, by_lg_active, canb, ext_bits, dual, static_bits, fusion_bits
+        del fusion_default, static_fusion_bits, router_ext_bits, z, z_stream, r_stream, router_bits, slots, X, final_bits, loss
+        if a.eval_every > 0 and steps_done % a.eval_every == 0:
+            ev = evaluate()
             score = float(ev["extension_bpb"])
-            improved = best_score is None or score < best_score - 2e-5
+            improved = best_score is None or score < best_score - 1e-6
             if improved:
-                best_score = score
-                best_step = steps_done
+                best_score = score; best_step = steps_done
                 save_ckpt(best_path, steps_done, score, "best")
-            print("EVAL", steps_done, json.dumps({k: (round(v, 6) if isinstance(v, float) else v)
-                                                  for k, v in ev.items() if not isinstance(v, list)}),
-                  "best", round(best_score, 6), flush=True)
-            with open(out_dir / "curve.jsonl", "a") as _cf:
-                _cf.write(json.dumps({"step": steps_done, "elapsed": time.monotonic() - t0,
-                                      "extension_bpb": ev["extension_bpb"],
-                                      "router_bpb": ev["router_bpb"],
-                                      "extension_segments": ev["extension_segments"],
-                                      "router_segments": ev["router_segments"]}) + "\n")
+            print("EVAL", steps_done, json.dumps(ev), "best", best_score, flush=True)
+            history.append({"step": steps_done, "eval": ev})
             write_report("RUNNING")
-
-        if a.save_every > 0 and (step + 1) % a.save_every == 0:
+        if a.save_every > 0 and steps_done % a.save_every == 0:
             save_ckpt(latest_path, steps_done, best_score, "latest")
-        if a.empty_cache_every > 0 and (step + 1) % a.empty_cache_every == 0:
-            torch.cuda.empty_cache()
 
-    # final save
     save_ckpt(latest_path, steps_done, best_score, "latest_final")
-    if best_score is None and not best_path.exists():
-        # no eval was improved; still keep best path absent and report clearly
-        pass
-    write_report("JOINT_TRAIN_DONE")
-    print("DONE", json.dumps({
-        "status": "JOINT_TRAIN_DONE",
-        "steps_done": steps_done,
-        "best_score": best_score,
-        "best_step": best_step,
-        "elapsed": time.monotonic() - t0,
-        "latest_checkpoint": str(latest_path),
-        "best_checkpoint": str(best_path) if best_path.exists() else None,
-    }), flush=True)
+    write_report("SYMBIOTIC_DONE")
+    print("DONE", json.dumps({"steps": steps_done, "best": best_score, "best_step": best_step,
+                              "elapsed": time.monotonic() - t0}), flush=True)
 
 
 if __name__ == "__main__":
