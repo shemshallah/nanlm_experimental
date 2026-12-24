@@ -17,15 +17,17 @@ def main():
     ap.add_argument("--router-lr", type=float, default=0.01)
     ap.add_argument("--out", default="/home/ubuntu/data/joint_overrides.json")
     ap.add_argument("--calib-online", action="store_true")
+    ap.add_argument("--cache", default="")
+    ap.add_argument("--init-overrides", default="")
     a = ap.parse_args()
-    oc = OfflineCalib()
+    oc = OfflineCalib(**({"cache": a.cache} if a.cache else {}))
     assert oc.align, "tuner expects full_byte_alignment cache"
     dev = oc.device
-    cfg = oc.base_cfg
+    init_ov = json.load(open(a.init_overrides)) if a.init_overrides else {}
+    head0, cfg, portable0 = oc.build_head(init_ov)
+    extra_views_cfg = copy.deepcopy(cfg.get("extra_router_views") or oc.extra_views)
     tgt = oc.tgt
     y_full = oc.y_full.float()
-    # raw logits mapping
-    head0, _, portable0 = oc.build_head({})
     can_raw = oc.can_logits
     nt_raw = {str(v["id"]): oc.nt_logits[str(v["id"])] for v in oc.nt_views}
     bytm_raw = {}
@@ -42,7 +44,7 @@ def main():
             self.log_static = torch.nn.Parameter(torch.tensor(math.log(float(head0.temp("static")))))
             self.log_nt = torch.nn.ParameterDict({vid: torch.nn.Parameter(torch.tensor(math.log(float(head0.temp(vid))))) for vid in nt_raw})
             self.log_bytm = torch.nn.ParameterDict({vid: torch.nn.Parameter(torch.tensor(math.log(float(head0.temp(vid))))) for vid in bytm_raw})
-            self.log_extra = torch.nn.ParameterDict({str(v["id"]): torch.nn.Parameter(torch.tensor(math.log(float(v["bit_temperature"])))) for v in oc.extra_views})
+            self.log_extra = torch.nn.ParameterDict({str(v["id"]): torch.nn.Parameter(torch.tensor(math.log(float(v["bit_temperature"])))) for v in extra_views_cfg})
             self.fusion_specs = copy.deepcopy(cfg.get("fusion_experts") or [])
             self.fcw = torch.nn.ParameterDict()
             self.few = torch.nn.ParameterDict()
@@ -81,7 +83,7 @@ def main():
             vid = str(v["id"]); ext_bits[vid] = torch_logits_to_bit_logits(bytm_raw[vid], tgt, torch.exp(pm.log_bytm[vid]))
         static_bits = torch_logits_to_bit_logits(static_raw, tgt, torch.exp(pm.log_static))
         router_ext_bits = dict(ext_bits)
-        for v in oc.extra_views:
+        for v in extra_views_cfg:
             vid = str(v["id"]); router_ext_bits[vid] = torch_logits_to_bit_logits(extra_raw[vid], tgt, torch.exp(pm.log_extra[vid]))
         fusion_bits = {}
         for fe in fusion_specs:
@@ -157,7 +159,7 @@ def main():
             "canonical_temp": float(torch.exp(pm.log_can).detach().cpu()),
             "static_temp": float(torch.exp(pm.log_static).detach().cpu()),
             "temps": temps,
-            "extra_temps": {str(v["id"]): float(torch.exp(pm.log_extra[str(v["id"])]).detach().cpu()) for v in oc.extra_views},
+            "extra_temps": {str(v["id"]): float(torch.exp(pm.log_extra[str(v["id"])]).detach().cpu()) for v in extra_views_cfg},
             "fusion": fusion,
             "router": {"alpha": float(pm.alpha().detach().cpu()), "gamma": float(pm.gamma().detach().cpu()),
                        "priors": [float(x) for x in pm.priors.detach().cpu().tolist()]},
