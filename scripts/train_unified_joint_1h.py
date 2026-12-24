@@ -43,8 +43,10 @@ from binarylm.sscf_external_unified import (
 from binarylm.sscf_joint_diff import (
     JointBitHead,
     bayes_router_configured_torch,
+    bayes_router_context_torch,
     bayes_router_torch,
     bytes_to_bits,
+    online_expert_temperature_torch,
     torch_logits_to_bit_logits,
 )
 from binarylm.sscf_self_v6 import SelfExtension
@@ -237,9 +239,220 @@ class ExtEvalStatefulGraph:
         return torch.cat(outs, dim=1)
 
 
+    @torch.no_grad()
+    def run_full_stream(self, rb_full: torch.Tensor, eb_full: torch.Tensor,
+                        y_full: torch.Tensor) -> torch.Tensor:
+        """Causal state carry across segments treated as one ordered stream.
+
+        Segments are processed sequentially using row 0 of the fixed-batch
+        extension graph; all extension state (self-state, episodic memory,
+        associative memory, reliability, fast plasticity) carries across
+        segment boundaries. Input shapes: [B_segments, ...], output [B_segments,T,8].
+        """
+        Bs, total_t, _ = rb_full.shape
+        if eb_full.ndim != 4 or eb_full.shape[1] != self.n_experts:
+            raise ValueError("expert bit shape mismatch for stream eval graph")
+        if total_t % self.chunk != 0:
+            raise ValueError("run_full_stream requires T divisible by extension graph chunk for exact state carry")
+        init = self.ext.initial_state(self.batch, self.device, self.dtype, use_persistent=True)
+        state = {k: v[0].detach().clone() for k, v in init.items()}
+        seg_outs = []
+        for j in range(Bs):
+            outs = []
+            pos = 0
+            while pos < total_t:
+                end = min(pos + self.chunk, total_t)
+                n = end - pos
+                self.rb.zero_(); self.eb.zero_(); self.yb.zero_()
+                self.rb[0, :n].copy_(rb_full[j, pos:end])
+                self.eb[0, :, :n].copy_(eb_full[j, :, pos:end])
+                self.yb[0, :n].copy_(y_full[j, pos:end])
+                for k in self.state_in:
+                    if k in state:
+                        self.state_in[k].copy_(state[k].unsqueeze(0).expand_as(self.state_in[k]))
+                self.graph.replay()
+                outs.append(self.out[0, :n].detach().clone())
+                state = {k: v[0].detach().clone() for k, v in self.state_out.items()}
+                pos = end
+            seg_outs.append(torch.cat(outs, dim=0))
+        return torch.stack(seg_outs, dim=0)
+
+
 # ---------------------------------------------------------------------------
 # Full unified eval (train-calib only, exact portable architecture)
 # ---------------------------------------------------------------------------
+def _byte_context_classes_seg_torch(seg_bytes: torch.Tensor) -> torch.Tensor:
+    """Causal previous-byte class tensor [B,T] from segment byte ids [B,T]."""
+    b = seg_bytes.long()
+    cls = torch.full_like(b, 4)
+    cls[(b == 32) | (b == 10) | (b == 13) | (b == 9)] = 0
+    cls[(b >= 97) & (b <= 122)] = 1
+    cls[(b >= 65) & (b <= 90)] = 2
+    cls[(b >= 48) & (b <= 57)] = 3
+    cls[b >= 128] = 5
+    out = torch.zeros_like(b)
+    if b.shape[1] > 1:
+        out[:, 1:] = cls[:, :-1]
+    return out
+
+
+def _route_expert_bits_torch(system, head, z_bits_full, y_bits, seg_bits):
+    """Apply optional online expert temperature + context/per-bit router."""
+    N, E, T, _ = z_bits_full.shape
+    et_cfg = getattr(system, "expert_temperature", None)
+    if et_cfg and et_cfg.get("enabled"):
+        z_bits_full = online_expert_temperature_torch(z_bits_full, y_bits, et_cfg)
+    z_flat = z_bits_full.reshape(N, E, T * 8)
+    y_flat = y_bits.reshape(N, T * 8).float()
+    cr_cfg = getattr(system, "context_router", None)
+    if cr_cfg and cr_cfg.get("enabled"):
+        cc = _byte_context_classes_seg_torch(seg_bits)
+        return bayes_router_context_torch(
+            z_flat, y_flat, head.alpha(), head.gamma(), head.router_priors, cc, cr_cfg)
+    per_bit = bool(system.external_config.get("router", {}).get("per_bit_positions", False))
+    return bayes_router_configured_torch(
+        z_flat, y_flat, head.alpha(), head.gamma(), head.router_priors,
+        per_bit_positions=per_bit)
+
+
+def _collect_dynamic_backbone_logits(system, seg_all, nt_views, bytm_views,
+                                     static_window, cfg):
+    """Causal blockwise test-time dynamic evaluation of selected backbones.
+
+    Weights are reset to the checkpoint state for every segment, updated only
+    after predicting each block from already-observed bytes, and optionally
+    restored after evaluation. Returns full expert byte logits [B,T-1,256].
+    """
+    dev = seg_all.device
+    seg_np = seg_all.detach().cpu().numpy()
+    B, T = seg_np.shape
+    windows = sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [int(static_window)]))
+    nt_model = system._backbones["notokenlm"][1]
+    by_model = system._backbones["bytelm"][1]
+    sel = set(cfg.get("modules") or ())
+    param_groups = {}
+    if "canonical" in sel:
+        param_groups["canonical"] = (list(system.base.parameters()) +
+                                     list(system.wiki_shared.parameters()) +
+                                     list(system.wiki_delta.parameters()))
+    if "notokenlm" in sel:
+        ps = []
+        for pn, p in nt_model.named_parameters():
+            if cfg.get("freeze_patcher", True) and pn.startswith("patcher."):
+                continue
+            ps.append(p)
+        param_groups["notokenlm"] = ps
+    if "bytelm" in sel:
+        param_groups["bytelm"] = list(by_model.parameters())
+    selected = []
+    seen = set()
+    for ps in param_groups.values():
+        for p in ps:
+            if id(p) not in seen:
+                seen.add(id(p)); selected.append(p)
+    if not selected:
+        return None
+    modules_to_manage = [system.base, system.wiki_shared, system.wiki_delta, nt_model, by_model]
+    orig_rg = {}
+    for mod in modules_to_manage:
+        for p in mod.parameters():
+            orig_rg[p] = bool(p.requires_grad)
+            p.requires_grad_(False)
+    sel_ids = {id(p) for p in selected}
+    for p in selected:
+        p.requires_grad_(True)
+    base_cpu = {id(p): p.detach().cpu().clone() for p in selected}
+    lr = float(cfg.get("lr", 1e-4))
+    wd = float(cfg.get("weight_decay", 0.0))
+    block = max(2, int(cfg.get("block", 256)))
+    steps = max(1, int(cfg.get("steps", 1)))
+    max_gn = float(cfg.get("max_grad_norm", 1.0))
+    loss_scale = float(cfg.get("loss_scale", 1.0))
+    nt_sel = cfg.get("nt_views", "all")
+    if isinstance(nt_sel, str):
+        nt_sel_set = {str(v["id"]) for v in nt_views} if nt_sel.lower() == "all" else {nt_sel}
+    else:
+        nt_sel_set = {str(x) for x in nt_sel}
+    can_list = []
+    nt_lists = {str(v["id"]): [] for v in nt_views}
+    dual_lists = {w: [] for w in windows}
+    try:
+        with torch.enable_grad():
+            for j in range(B):
+                with torch.no_grad():
+                    for p in selected:
+                        p.copy_(base_cpu[id(p)])
+                params_opt = [p for p in selected if p.requires_grad]
+                if cfg.get("optimizer", "sgd") == "adamw":
+                    opt = torch.optim.AdamW(params_opt, lr=lr, weight_decay=wd, betas=(0.9, 0.95))
+                else:
+                    opt = torch.optim.SGD(params_opt, lr=lr, weight_decay=wd)
+                full_can = torch.zeros((T - 1, 256), device=dev, dtype=torch.float32)
+                full_nt = {str(v["id"]): torch.zeros((T - 1, 256), device=dev, dtype=torch.float32) for v in nt_views}
+                full_dual = {w: torch.zeros((T - 1, 256), device=dev, dtype=torch.float32) for w in windows}
+                a = 1
+                while a < T:
+                    b = min(T, a + block)
+                    seg_batch = torch.from_numpy(seg_np[j:j + 1, :b].astype(np.int64)).to(dev)
+                    sl = slice(a - 1, b - 1)
+                    tgt_block = seg_batch[:, a:b].reshape(-1)
+                    for step_i in range(steps):
+                        opt.zero_grad(set_to_none=True)
+                        can_lg = canonical_logits(system, seg_batch) if b > 1 else None
+                        nt_lg_map = {str(v["id"]): nt_logits(nt_model, v, seg_batch) for v in nt_views}
+                        if dev.type == "cuda":
+                            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                dual_blk = bytm_dual_view_logits(by_model, seg_batch, windows)
+                        else:
+                            dual_blk = bytm_dual_view_logits(by_model, seg_batch, windows)
+                        can_sl = can_lg[:, sl, :].float()
+                        nt_sl = {k: lg[:, sl, :].float() for k, lg in nt_lg_map.items()}
+                        dual_sl = {w: dual_blk[w][:, a:b, :].float() for w in windows}
+                        if step_i == 0:
+                            with torch.no_grad():
+                                full_can[sl].copy_(can_sl[0].detach())
+                                for k, lg in nt_sl.items():
+                                    full_nt[k][sl].copy_(lg[0].detach())
+                                for w, lg in dual_sl.items():
+                                    full_dual[w][sl].copy_(lg[0].detach())
+                        terms = []
+                        if "canonical" in sel:
+                            terms.append(F.cross_entropy(can_sl[0].reshape(-1, 256), tgt_block))
+                        if "notokenlm" in sel:
+                            for v in nt_views:
+                                vid = str(v["id"])
+                                if vid in nt_sel_set:
+                                    terms.append(F.cross_entropy(nt_sl[vid][0].reshape(-1, 256), tgt_block))
+                        if "bytelm" in sel:
+                            for w in windows:
+                                terms.append(F.cross_entropy(dual_sl[w][0].reshape(-1, 256), tgt_block))
+                        if not terms:
+                            break
+                        loss = sum(terms) / float(len(terms)) * loss_scale
+                        loss.backward()
+                        if max_gn > 0:
+                            torch.nn.utils.clip_grad_norm_(params_opt, max_gn)
+                        opt.step()
+                    a = b
+                can_list.append(full_can)
+                for k in nt_lists:
+                    nt_lists[k].append(full_nt[k])
+                for w in dual_lists:
+                    dual_lists[w].append(full_dual[w])
+    finally:
+        with torch.no_grad():
+            if cfg.get("restore_after", True):
+                for p in selected:
+                    p.copy_(base_cpu[id(p)])
+        for p, rg in orig_rg.items():
+            p.requires_grad_(rg)
+        torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    can_all = torch.stack(can_list, 0)
+    nt_all = {k: torch.stack(v, 0) for k, v in nt_lists.items()}
+    dual_all = {w: torch.stack(v, 0) for w, v in dual_lists.items()}
+    return can_all, nt_all, dual_all
+
+
 @torch.no_grad()
 def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
                      ext_eval: ExtEvalStatefulGraph, calib_seg: torch.Tensor,
@@ -255,55 +468,100 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         B, T = seg.shape
         L = T - 1
         tgt = seg[:, 1:]
-        y_full = bytes_to_bits(seg)                    # [B,T,8]
-        y_flat = y_full.reshape(B, T * 8)
+        y_full = bytes_to_bits(seg)
 
-        can_logits = canonical_logits(system, seg)
-        canb = torch_logits_to_bit_logits(can_logits, tgt, float(head.temp("canonical")))
-
+        dyn_cfg = getattr(system, "dynamic_eval", None)
         nt_model = system._backbones["notokenlm"][1]
+        bytm_model = system._backbones["bytelm"][1]
+        windows = sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [int(static_window)]))
+        dyn_out = None
+        if dyn_cfg and dyn_cfg.get("enabled") and dyn_cfg.get("modules"):
+            dyn_out = _collect_dynamic_backbone_logits(system, seg, nt_views, bytm_views, static_window, dyn_cfg)
+        dual_aligned = False
+        if dyn_out is not None:
+            can_logits, nt_lg_map, dual_all = dyn_out
+            dual_aligned = True
+        else:
+            can_logits = canonical_logits(system, seg)
+            nt_lg_map = {str(v["id"]): nt_logits(nt_model, v, seg) for v in nt_views}
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16) if seg.is_cuda else torch.no_grad():
+                dual_all = bytm_dual_view_logits(bytm_model, seg, windows)
+
+        canb = torch_logits_to_bit_logits(can_logits, tgt, float(head.temp("canonical")))
         ext_bits: Dict[str, torch.Tensor] = {}
         for v in nt_views:
             vid = str(v["id"])
-            lg = nt_logits(nt_model, v, seg)
-            ext_bits[vid] = torch_logits_to_bit_logits(lg, tgt, float(head.temp(vid)))
-
-        bytm_model = system._backbones["bytelm"][1]
-        windows = sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [int(static_window)]))
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16) if seg.is_cuda else torch.no_grad():
-            dual = bytm_dual_view_logits(bytm_model, seg, windows)
+            ext_bits[vid] = torch_logits_to_bit_logits(nt_lg_map[vid], tgt, float(head.temp(vid)))
         for v in bytm_views:
             vid = str(v["id"])
             w = int(v.get("local_window", static_window))
-            ext_bits[vid] = torch_logits_to_bit_logits(dual[w][:, 1:], tgt, float(head.temp(vid)))
-        static_bits = torch_logits_to_bit_logits(dual[int(static_window)][:, 1:], tgt, float(head.temp("static")))
+            lg_dual = dual_all[w] if dual_aligned else dual_all[w][:, 1:]
+            ext_bits[vid] = torch_logits_to_bit_logits(lg_dual, tgt, float(head.temp(vid)))
+        lg_static_dual = dual_all[int(static_window)] if dual_aligned else dual_all[int(static_window)][:, 1:]
+        static_bits = torch_logits_to_bit_logits(lg_static_dual, tgt, float(head.temp("static")))
+
+        router_ext_bits = dict(ext_bits)
+        extra_views = getattr(system, "extra_router_views", None) or []
+        if extra_views:
+            extra_lgs = {str(v["id"]): [] for v in extra_views}
+            for j in range(B):
+                eo = system.extra_router_logits_for_segment(seg[j].detach().cpu().numpy())
+                for v in extra_views:
+                    vid = str(v["id"])
+                    arr = eo.get(vid)
+                    if arr is None or len(arr) == 0:
+                        extra_lgs[vid].append(torch.zeros((T - 1, 256), dtype=torch.float32))
+                    else:
+                        extra_lgs[vid].append(torch.from_numpy(np.asarray(arr, dtype=np.float32)))
+            for v in extra_views:
+                vid = str(v["id"])
+                lg = torch.stack(extra_lgs[vid], 0).to(seg.device)
+                temp = float(v.get("bit_temperature", 1.0))
+                router_ext_bits[vid] = torch_logits_to_bit_logits(lg, tgt, temp)
 
         fusion_bits, fusion_default, static_fusion_bits = head.fusion_from_bits(canb, ext_bits, static_bits)
-        retrieval_bits = None
+        retrieval_arg = None
         retrieval_pack = None
         cm_experts = system.external_config.get("router", {}).get("experts") or []
-        if system.corpus_memory is not None and ("corpus_memory" in cm_experts or system.cached_fusion_head is not None):
-            retrieval_pack = system.corpus_memory.scan(calib_seg.detach().cpu().numpy())
-            if "corpus_memory" in cm_experts:
-                idx_a = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
-                rb_np = retrieval_pack[0][idx_a]
-                retrieval_bits = torch.from_numpy(np.asarray(rb_np[:, 1:, :], dtype=np.float32)).to(device=seg.device, dtype=torch.float32)
-        elif "corpus_memory" in cm_experts:
+        retr_names = [str(n) for n in cm_experts if str(n).startswith("corpus_memory")]
+        if system.corpus_memory is not None and (retr_names or system.cached_fusion_head is not None):
+            calib_np = calib_seg.detach().cpu().numpy()
+            retrieval_pack = system.corpus_memory.scan(calib_np)
+            if retr_names:
+                if len(retr_names) == 1 and retr_names[0] == "corpus_memory":
+                    idx_a = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
+                    rb_np = retrieval_pack[0][idx_a]
+                    retrieval_arg = torch.from_numpy(np.asarray(rb_np[:, 1:, :], dtype=np.float32)).to(seg.device)
+                else:
+                    rd = {}
+                    for nm in retr_names:
+                        if nm == "corpus_memory":
+                            idx_a = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
+                            rb_np = retrieval_pack[0][idx_a]
+                        else:
+                            rb_np = system.corpus_memory.router_expert_bits(calib_np, nm)
+                        rd[nm] = torch.from_numpy(np.asarray(rb_np[:, 1:, :], dtype=np.float32)).to(seg.device)
+                    retrieval_arg = rd
+        elif retr_names:
             raise RuntimeError("router uses corpus_memory but checkpoint has no enabled corpus_memory config")
+
         z = head.router_expert_stack(static_bits, fusion_bits, fusion_default,
-                                     static_fusion_bits, ext_bits, canb,
-                                     retrieval_bits=retrieval_bits)  # [B,E,L,8]
+                                     static_fusion_bits, router_ext_bits, canb,
+                                     retrieval_bits=retrieval_arg)  # [B,E,T-1,8]
         E = z.shape[1]
-        z_flat = z.reshape(B, E, L * 8)
-        z_full = F.pad(z_flat, (8, 0))                 # prepend zero first byte like inference
-        _per_bit = bool(system.external_config.get("router", {}).get("per_bit_positions", False))
-        r_flat = bayes_router_configured_torch(z_full, y_flat, head.alpha(), head.gamma(),
-                                               head.router_priors, per_bit_positions=_per_bit)
-        router_bits = r_flat.reshape(B, T, 8)
-        base_router_bpb, base_router_seg = None, None
+        z_bits_full = F.pad(z, (0, 0, 1, 0))  # [B,E,T,8]
+        if bool(getattr(system, "stream_state_carry", False)) and B > 1:
+            z_stream = z_bits_full.permute(1, 0, 2, 3).reshape(1, E, B * T, 8)
+            y_stream = y_full.reshape(1, B * T, 8)
+            seg_stream = seg.reshape(1, B * T)
+            r_stream = _route_expert_bits_torch(system, head, z_stream, y_stream, seg_stream)
+            router_bits = r_stream.reshape(B, T, 8)
+        else:
+            r_flat = _route_expert_bits_torch(system, head, z_bits_full, y_full, seg)
+            router_bits = r_flat.reshape(B, T, 8)
 
         slots = head.expert_slots_for_extension(static_bits, canb, ext_bits, fusion_bits)
-        slots_full = F.pad(slots, (0, 0, 1, 0))        # [B,E_slot,T,8]
+        slots_full = F.pad(slots, (0, 0, 1, 0))  # [B,E_slot,T,8]
 
         def bpb_bits(pred: torch.Tensor, y: torch.Tensor) -> Tuple[float, List[float]]:
             per = []
@@ -312,10 +570,16 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
                 per.append(val)
             return float(np.mean(per)), per
 
+        base_router_bpb = base_router_seg = None
         if system.cached_fusion_head is not None and retrieval_pack is not None:
             base_router_bpb, base_router_seg = bpb_bits(router_bits, y_full)
-            router_bits = system.apply_cached_fusion_head_torch(router_bits, slots_full, retrieval_pack, y_full)
-        ext_pred = ext_eval.run_full(router_bits.contiguous(), slots_full.contiguous(), y_full.contiguous())
+            router_bits = system.apply_cached_fusion_head_torch(
+                router_bits, slots_full, retrieval_pack, y_full,
+                stream_carry=bool(getattr(system, "stream_state_carry", False)))
+        if bool(getattr(system, "stream_state_carry", False)) and hasattr(ext_eval, "run_full_stream"):
+            ext_pred = ext_eval.run_full_stream(router_bits.contiguous(), slots_full.contiguous(), y_full.contiguous())
+        else:
+            ext_pred = ext_eval.run_full(router_bits.contiguous(), slots_full.contiguous(), y_full.contiguous())
 
         r_mean, r_seg = bpb_bits(router_bits, y_full)
         e_mean, e_seg = bpb_bits(ext_pred, y_full)
@@ -327,6 +591,10 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         if base_router_bpb is not None:
             out["base_router_bpb"] = base_router_bpb
             out["base_router_segments"] = base_router_seg
+        if dyn_cfg and dyn_cfg.get("enabled"):
+            out["dynamic_eval_modules"] = list(dyn_cfg.get("modules") or ())
+        if bool(getattr(system, "stream_state_carry", False)):
+            out["stream_state_carry"] = True
         return out
     finally:
         for m in (system.base, system.wiki_shared, system.wiki_delta,
@@ -778,21 +1046,42 @@ def main():
         static_bits = torch_logits_to_bit_logits(dual[int(static_window)][:, 1:], tgt, head.temp("static"))
 
         fusion_bits, fusion_default, static_fusion_bits = head.fusion_from_bits(canb, ext_bits, static_bits)
-        # Corpus retrieval is non-parametric and frozen; live joint steps use a
-        # neutral placeholder unless a precomputed cache is supplied, while
-        # evaluation/scoring computes the exact causal retrieval bits.
+        router_ext_bits = dict(ext_bits)
+        extra_views_live = getattr(system, "extra_router_views", None) or []
+        if extra_views_live:
+            with torch.no_grad():
+                extra_lgs = {str(v["id"]): [] for v in extra_views_live}
+                for j in range(B):
+                    eo = system.extra_router_logits_for_segment(seg[j].detach().cpu().numpy())
+                    for v in extra_views_live:
+                        vid = str(v["id"])
+                        arr = eo.get(vid)
+                        if arr is None or len(arr) == 0:
+                            extra_lgs[vid].append(torch.zeros((T - 1, 256), dtype=torch.float32))
+                        else:
+                            extra_lgs[vid].append(torch.from_numpy(np.asarray(arr, dtype=np.float32)))
+                for v in extra_views_live:
+                    vid = str(v["id"])
+                    lg = torch.stack(extra_lgs[vid], 0).to(seg.device)
+                    router_ext_bits[vid] = torch_logits_to_bit_logits(lg, tgt, float(v.get("bit_temperature", 1.0)))
+        # Corpus retrieval is non-parametric/frozen: live joint steps use a
+        # neutral placeholder unless a precomputed cache is supplied; scoring
+        # and evaluation compute exact causal retrieval expert bits.
+        router_experts_live = cfg_ext.get("router", {}).get("experts") or []
+        retr_names_live = [str(n) for n in router_experts_live if str(n).startswith("corpus_memory")]
         retrieval_bits_live = None
-        if "corpus_memory" in (cfg_ext.get("router", {}).get("experts") or []):
-            retrieval_bits_live = torch.zeros((B, T, 8), device="cuda", dtype=torch.float32)
+        if retr_names_live:
+            if len(retr_names_live) == 1 and retr_names_live[0] == "corpus_memory":
+                retrieval_bits_live = torch.zeros((B, T - 1, 8), device="cuda", dtype=torch.float32)
+            else:
+                retrieval_bits_live = {nm: torch.zeros((B, T - 1, 8), device="cuda", dtype=torch.float32)
+                                       for nm in retr_names_live}
         z = head.router_expert_stack(static_bits, fusion_bits, fusion_default,
-                                     static_fusion_bits, ext_bits, canb,
-                                     retrieval_bits=retrieval_bits_live)  # [B,E,L,8]
+                                     static_fusion_bits, router_ext_bits, canb,
+                                     retrieval_bits=retrieval_bits_live)  # [B,E,T-1,8]
         E_router = z.shape[1]
-        z_flat = z.reshape(B, E_router, (T - 1) * 8)
-        z_full = F.pad(z_flat, (8, 0))
-        _per_bit = bool(system.external_config.get("router", {}).get("per_bit_positions", False))
-        r_flat = bayes_router_configured_torch(z_full, y_flat, head.alpha(), head.gamma(),
-                                               head.router_priors, per_bit_positions=_per_bit)
+        z_bits_full = F.pad(z, (0, 0, 1, 0))
+        r_flat = _route_expert_bits_torch(system, head, z_bits_full, y_full, seg)
         router_bits = r_flat.reshape(B, T, 8)
         _bce_router_bits = F.binary_cross_entropy_with_logits(
             router_bits[:, 1:, :], y_full[:, 1:, :], reduction="none")

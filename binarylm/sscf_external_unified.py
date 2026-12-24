@@ -540,7 +540,11 @@ def validate_external_hybrid_config(cfg):
     experts_route = router.get("experts")
     if not isinstance(experts_route, list) or not experts_route:
         raise ValueError("router.experts must be a non-empty list")
-    allowed = {"static_warm", "st", "fusion", "wb", "base", "online", "corpus_memory"} | fusion_names | static_fusion_names | ids
+    extra_ids = set()
+    if cfg.get("extra_router_views"):
+        from binarylm.sscf_unified import normalize_extra_router_views
+        extra_ids = {v["id"] for v in normalize_extra_router_views(cfg.get("extra_router_views"))}
+    allowed = {"static_warm", "st", "fusion", "wb", "base", "online", "corpus_memory", "corpus_memory_long", "corpus_memory_word_bigram"} | fusion_names | static_fusion_names | ids | extra_ids
     aliases = {"by": "bytelm", "byb": "bytelm"} if "bytelm" in ids else {}
     bad = [name for name in experts_route if aliases.get(name, name) not in allowed]
     if bad:
@@ -678,10 +682,17 @@ class BitFirstSymbioticHead:
                 zlist.append(fusion_bits[name])
             elif name == "base":
                 zlist.append(base_bits)
-            elif name == "corpus_memory":
+            elif str(name).startswith("corpus_memory"):
                 if retrieval_bits is None:
-                    raise ValueError("router expert corpus_memory requested without retrieval_bits")
-                zlist.append(retrieval_bits)
+                    raise ValueError(f"router expert {name} requested without retrieval_bits")
+                if isinstance(retrieval_bits, dict):
+                    if name not in retrieval_bits:
+                        raise ValueError(f"router expert {name} missing from retrieval_bits")
+                    zlist.append(retrieval_bits[name])
+                elif name == "corpus_memory":
+                    zlist.append(retrieval_bits)
+                else:
+                    raise ValueError(f"router expert {name} requires retrieval_bits dict")
             elif name == "online":
                 if online_bits is None:
                     raise ValueError("online router row requested without online_bits")
@@ -695,6 +706,24 @@ class BitFirstSymbioticHead:
         z = np.ascontiguousarray(np.stack(zlist, 0), dtype=np.float32)
         priors = router.get("priors")
         pr = np.asarray(priors, dtype=np.float32) if priors is not None else None
+        et_cfg = router.get("online_expert_temperature")
+        if et_cfg:
+            from binarylm.sscf_unified import online_expert_temperature_numpy, normalize_expert_temperature_config
+            et_norm = normalize_expert_temperature_config(et_cfg)
+            if et_norm.get("enabled"):
+                z = online_expert_temperature_numpy(z, y, et_norm)
+        cr_cfg = router.get("context_buckets")
+        if cr_cfg:
+            from binarylm.sscf_unified import (bayes_tier_router_context,
+                                               byte_context_classes_from_bits,
+                                               normalize_context_router_config)
+            cr_norm = normalize_context_router_config(cr_cfg)
+            if cr_norm.get("enabled"):
+                classes = byte_context_classes_from_bits(y)
+                return bayes_tier_router_context(
+                    z, y, float(router["alpha"]), float(router["gamma"]), pr, classes,
+                    alpha_bucket=cr_norm["alpha_bucket"], gamma_bucket=cr_norm["gamma_bucket"],
+                    beta=cr_norm["beta"], num_classes=cr_norm["num_classes"])
         if bool(router.get("per_bit_positions", False)):
             E, T = z.shape
             if T % 8 != 0:
@@ -733,6 +762,14 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         self.bit_first_head = BitFirstSymbioticHead(self.external_config)
         self.corpus_memory = None
         cm_cfg = self.external_config.get("corpus_memory")
+        env_cm = os.environ.get("SSCF_CORPUS_MEMORY_CONFIG")
+        if env_cm:
+            try:
+                _cj = json.loads(env_cm)
+                if isinstance(_cj, dict):
+                    cm_cfg = dict(cm_cfg or {}); cm_cfg.update(_cj)
+            except Exception:
+                pass
         if isinstance(cm_cfg, dict) and cm_cfg.get("enabled", True):
             from binarylm.sscf_unified import CausalCorpusMemory
             excl = cm_cfg.get("exclude_span", [17_500_000, 17_508_192])
@@ -744,7 +781,11 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 word_betas=cm_cfg.get("word_betas", (0.001, 0.02, 0.1)),
                 exclude_span=(int(excl[0]), int(excl[1])) if excl else (0, 0),
                 holdout_bytes=int(cm_cfg.get("holdout_bytes", 2_000_000)),
-                cache_dir=cm_cfg.get("cache_dir"))
+                cache_dir=cm_cfg.get("cache_dir"),
+                extra_corpus_paths=cm_cfg.get("extra_corpus_paths"),
+                long_orders=cm_cfg.get("long_orders"),
+                long_alpha=float(cm_cfg.get("long_alpha", 0.05)),
+                word_bigram_betas=cm_cfg.get("word_bigram_betas"))
         canonical = {
             "format": SSCFUnifiedSystem.FORMAT,
             "config": cfg_full,
@@ -839,8 +880,132 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                 self.external_config["router"]["per_bit_positions"] = True
             elif ev in ("0", "false", "no", "off"):
                 self.external_config["router"]["per_bit_positions"] = False
-        from binarylm.sscf_unified import normalize_online_adaptation_config
+        from binarylm.sscf_unified import (
+            normalize_online_adaptation_config, normalize_context_router_config,
+            normalize_expert_temperature_config, normalize_dynamic_eval_config,
+            normalize_extra_router_views)
         self.online_adaptation = normalize_online_adaptation_config(oa_cfg)
+        rcfg = self.external_config.setdefault("router", {})
+        # Context-bucket router (hierarchical per-bit + previous-byte-class)
+        cr_raw = rcfg.get("context_buckets", False)
+        env_cr = os.environ.get("SSCF_CONTEXT_ROUTER_CONFIG")
+        if env_cr:
+            try:
+                j = json.loads(env_cr)
+                if isinstance(j, dict):
+                    cr_raw = dict(cr_raw, **j) if isinstance(cr_raw, dict) else dict(j)
+            except Exception:
+                pass
+        env_cr_on = os.environ.get("SSCF_CONTEXT_ROUTER")
+        if env_cr_on is not None:
+            ev = env_cr_on.strip().lower()
+            if ev in ("1", "true", "yes", "on"):
+                cr_raw = dict(cr_raw, enabled=True) if isinstance(cr_raw, dict) else True
+            elif ev in ("0", "false", "no", "off"):
+                cr_raw = dict(cr_raw, enabled=False) if isinstance(cr_raw, dict) else False
+        self.context_router = normalize_context_router_config(cr_raw)
+        rcfg["context_buckets"] = self.context_router if self.context_router.get("enabled") else False
+        # Online per-expert temperature/Platt calibration
+        et_raw = rcfg.get("online_expert_temperature", False)
+        env_et = os.environ.get("SSCF_EXPERT_TEMP_CONFIG")
+        if env_et:
+            try:
+                j = json.loads(env_et)
+                if isinstance(j, dict):
+                    et_raw = dict(et_raw, **j) if isinstance(et_raw, dict) else dict(j)
+            except Exception:
+                pass
+        env_et_on = os.environ.get("SSCF_EXPERT_TEMP")
+        if env_et_on is not None:
+            ev = env_et_on.strip().lower()
+            if ev in ("1", "true", "yes", "on"):
+                et_raw = dict(et_raw, enabled=True) if isinstance(et_raw, dict) else True
+            elif ev in ("0", "false", "no", "off"):
+                et_raw = dict(et_raw, enabled=False) if isinstance(et_raw, dict) else False
+        self.expert_temperature = normalize_expert_temperature_config(et_raw)
+        rcfg["online_expert_temperature"] = self.expert_temperature if self.expert_temperature.get("enabled") else False
+        # Causal dynamic-evaluation of backbones (test-time SGD/AdamW)
+        de_raw = self.external_config.get("dynamic_eval", False)
+        env_de = os.environ.get("SSCF_DYNAMIC_EVAL_CONFIG")
+        if env_de:
+            try:
+                j = json.loads(env_de)
+                if isinstance(j, dict):
+                    de_raw = dict(de_raw, **j) if isinstance(de_raw, dict) else dict(j)
+            except Exception:
+                pass
+        env_de_on = os.environ.get("SSCF_DYNAMIC_EVAL")
+        if env_de_on is not None:
+            ev = env_de_on.strip().lower()
+            if ev in ("1", "true", "yes", "on"):
+                de_raw = dict(de_raw, enabled=True) if isinstance(de_raw, dict) else True
+            elif ev in ("0", "false", "no", "off"):
+                de_raw = dict(de_raw, enabled=False) if isinstance(de_raw, dict) else False
+        self.dynamic_eval = normalize_dynamic_eval_config(de_raw)
+        # Optional stream state carry across contiguous segments
+        sc_raw = self.external_config.get("stream_state_carry", False)
+        env_sc = os.environ.get("SSCF_STREAM_CARRY")
+        if env_sc is not None:
+            ev = env_sc.strip().lower()
+            if ev in ("1", "true", "yes", "on"):
+                sc_raw = True
+            elif ev in ("0", "false", "no", "off"):
+                sc_raw = False
+        self.stream_state_carry = bool(sc_raw)
+        # Optional extra inference-only router views (existing backbone weights)
+        ev_raw = self.external_config.get("extra_router_views") or []
+        env_ev = os.environ.get("SSCF_EXTRA_VIEWS")
+        if env_ev:
+            try:
+                j = json.loads(env_ev)
+                ev_raw = j
+            except Exception:
+                pass
+        self.extra_router_views = normalize_extra_router_views(ev_raw)
+        if self.extra_router_views:
+            self.external_config["extra_router_views"] = self.extra_router_views
+        env_retr = os.environ.get("SSCF_EXTRA_RETRIEVAL_EXPERTS")
+        extra_retr_names = [x.strip() for x in env_retr.split(",") if x.strip()] if env_retr else []
+        if self.extra_router_views or extra_retr_names:
+            experts_r = list(rcfg.get("experts") or [])
+            priors_r = list(rcfg.get("priors") or []) if rcfg.get("priors") is not None else None
+            for v in self.extra_router_views:
+                vid = str(v["id"])
+                if vid not in experts_r:
+                    experts_r.append(vid)
+                    if priors_r is not None:
+                        priors_r.append(0.0)
+            for vid in extra_retr_names:
+                if vid not in experts_r:
+                    experts_r.append(vid)
+                    if priors_r is not None:
+                        priors_r.append(0.0)
+            rcfg["experts"] = experts_r
+            if priors_r is not None:
+                rcfg["priors"] = priors_r
+        # Runtime self-extension plasticity/scratchpad overrides (existing params only)
+        if self.self_extension is not None:
+            se_rt = dict(self.external_config.get("self_extension_runtime") or {})
+            env_se = os.environ.get("SSCF_EXT_OVERRIDE")
+            if env_se:
+                try:
+                    j = json.loads(env_se)
+                    if isinstance(j, dict):
+                        se_rt.update(j)
+                except Exception:
+                    pass
+            env_rs = os.environ.get("SSCF_EXT_REASONING_STEPS")
+            if env_rs is not None:
+                se_rt["reasoning_steps"] = int(env_rs)
+            if "reasoning_steps" in se_rt:
+                rs = max(0, min(8, int(se_rt["reasoning_steps"])))
+                self.self_extension.reasoning_steps = rs
+                self.self_extension.cfg["reasoning_steps"] = rs
+            for k in ("fast_lr", "fast_decay", "fast_max_norm"):
+                if k in se_rt:
+                    val = float(se_rt[k])
+                    setattr(self.self_extension.plasticity, k.replace("fast_", ""), val)
+                    self.self_extension.cfg[k] = val
         if load_external:
             self.load_external_models()
         if verbose:
@@ -1165,6 +1330,38 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
                     raise ValueError(kind)
         return out
 
+    @torch.no_grad()
+    def extra_router_logits_for_segment(self, segment_bytes):
+        """Raw byte logits [T-1,256] for optional extra inference-only router views."""
+        extra_views = getattr(self, "extra_router_views", None) or []
+        if not extra_views:
+            return {}
+        if not self._backbones:
+            self.load_external_models()
+        seg = np.asarray(segment_bytes, dtype=np.uint8).reshape(-1)
+        T = len(seg)
+        if T <= 1:
+            return {str(v["id"]): np.zeros((0, 256), dtype=np.float32) for v in extra_views}
+        out = {}
+        for exp in extra_views:
+            kind = exp["kind"]
+            bid = "notokenlm" if kind == "notokenlm" else "bytelm"
+            if bid not in self._backbones:
+                self.load_external_models()
+            bkind, model = self._backbones[bid]
+            self._apply_external_view(model, exp)
+            try:
+                if kind == "notokenlm":
+                    ids = torch.from_numpy(seg[:-1].astype(np.int64))[None].to(self.device)
+                    logits = model(input_ids=ids).logits[0].float()
+                else:
+                    x = torch.from_numpy(seg.astype(np.int64))[None].to(self.device)
+                    logits = model._byte_logits(x)[0].float()[1:]
+            finally:
+                self._restore_external_view(bid, bkind, model)
+            out[str(exp["id"])] = logits.detach().cpu().numpy().astype(np.float32)
+        return out
+
     # -------- bit fusion + router --------
     def compute_bits_and_pred(self, segment_bytes, X, y, zbase, rawn=None,
                               canonical_logits=None, external_logits=None):
@@ -1264,7 +1461,7 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         return np.asarray(probs_to_bit_logits(probs, seg), dtype=np.float32).reshape(-1)
 
     @torch.no_grad()
-    def apply_cached_fusion_head_torch(self, router_bits, slots_full, retrieval_pack, y_full):
+    def apply_cached_fusion_head_torch(self, router_bits, slots_full, retrieval_pack, y_full, stream_carry=False):
         """Apply checkpointed cached-feature residual head to full router bits [B,T,8]."""
         if self.cached_fusion_head is None:
             return router_bits
@@ -1280,8 +1477,15 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         B, T, _ = router_bits.shape
         pred = router_bits.clone()
         if getattr(self, "online_adaptation", {}).get("enabled", False):
-            out_full = self.cached_fusion_head.forward_online(
-                X, router_bits.float(), y_full.float().to(dev), self.online_adaptation)
+            if stream_carry and B > 1:
+                Xs = X.reshape(1, B * T, 8, X.shape[-1])
+                rs = router_bits.float().reshape(1, B * T, 8)
+                ys = y_full.float().to(dev).reshape(1, B * T, 8)
+                out_full = self.cached_fusion_head.forward_online(
+                    Xs, rs, ys, self.online_adaptation).reshape(B, T, 8)
+            else:
+                out_full = self.cached_fusion_head.forward_online(
+                    X, router_bits.float(), y_full.float().to(dev), self.online_adaptation)
             pred[:, 1:, :] = out_full[:, 1:, :].to(dtype=router_bits.dtype)
         else:
             fin = self.cached_fusion_head.fin
@@ -1334,16 +1538,44 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             sw = fusion_default
             sw_source = "fusion_default"
         retrieval_pack = None
+        router_experts = self.external_config.get("router", {}).get("experts", [])
+        retr_names = [str(n) for n in router_experts if str(n).startswith("corpus_memory")]
+        retrieval_arg = retrieval_bits
         if self.corpus_memory is not None:
-            cm_needed = ("corpus_memory" in self.external_config["router"]["experts"]) or (self.cached_fusion_head is not None)
-            if cm_needed and retrieval_bits is None:
+            need_primary = ("corpus_memory" in retr_names) or (self.cached_fusion_head is not None)
+            if need_primary:
                 retrieval_pack = self.corpus_memory.scan([seg])
-                rb = retrieval_pack[0][retrieval_pack[0].shape[0] // 2]  # primary alpha=1.0 slot for [0.5,1.0,2.0]
-                retrieval_bits = np.ascontiguousarray(rb[0], dtype=np.float32).reshape(-1)
-            elif cm_needed and self.cached_fusion_head is not None:
-                retrieval_pack = self.corpus_memory.scan([seg])
-        pred = head.route(sw, fusion_bits, fusion_default, ext_bits, y,
-                          base_bits=None, online_bits=None, retrieval_bits=retrieval_bits)
+            if retr_names:
+                if len(retr_names) == 1 and retr_names[0] == "corpus_memory" and retrieval_pack is None and retrieval_bits is not None:
+                    retrieval_arg = retrieval_bits
+                else:
+                    rd = {}
+                    for nm in retr_names:
+                        if nm == "corpus_memory" and retrieval_pack is not None:
+                            idx_a = self.corpus_memory.alphas.index(1.0) if 1.0 in self.corpus_memory.alphas else 0
+                            arr = retrieval_pack[0][idx_a][0]
+                        elif nm == "corpus_memory" and retrieval_bits is not None:
+                            rd[nm] = np.ascontiguousarray(retrieval_bits, dtype=np.float32).reshape(-1)
+                            continue
+                        else:
+                            arr = self.corpus_memory.router_expert_bits([seg], nm)[0]
+                        rd[nm] = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+                    retrieval_arg = rd
+        route_ext_bits = ext_bits
+        if getattr(self, "extra_router_views", None):
+            extra_logits = self.extra_router_logits_for_segment(seg)
+            route_ext_bits = dict(ext_bits)
+            for v in self.extra_router_views:
+                vid = str(v["id"])
+                arr = extra_logits.get(vid)
+                if arr is None or len(arr) == 0:
+                    continue
+                temp = float(v.get("bit_temperature", 1.0))
+                probs = torch.softmax(temp * torch.from_numpy(np.asarray(arr, dtype=np.float32)), -1)
+                bits = probs_to_bit_logits(probs, seg)
+                route_ext_bits[vid] = np.asarray(bits, dtype=np.float32).reshape(-1)
+        pred = head.route(sw, fusion_bits, fusion_default, route_ext_bits, y,
+                          base_bits=None, online_bits=None, retrieval_bits=retrieval_arg)
         extras = {"static_warm": sw, "fusion": fusion_default,
                   "fusion_experts": fusion_bits, "external_bits": ext_bits,
                   "canonical_bits": canb, "portable_static_warm_proxy": static_warm_proxy,

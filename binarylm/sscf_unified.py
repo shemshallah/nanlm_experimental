@@ -374,7 +374,16 @@ def online_mix_adapt(X, y, zbase, mask, w_init, lr=0.02, eps=0.01):
 
 
 _CORPUS_MEMORY_CXX = r'''
-#include <bits/stdc++.h>
+#include <vector>
+#include <unordered_map>
+#include <fstream>
+#include <string>
+#include <sstream>
+#include <cmath>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstddef>
 using namespace std;
 extern "C" int sscf_corpus_context_scan(
     const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
@@ -560,6 +569,125 @@ extern "C" int sscf_corpus_word_scan(
     for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
     return 0;
 }
+
+static inline uint64_t sscf_mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL; return x ^ (x >> 31);
+}
+struct SscfWBState {
+    uint64_t prev_hash = 0, cur_hash = 0;
+    int cur_len = 0, ring_pos = 0;
+    long long cur_start = 0, prev_start = 0, prev_end = 0;
+    bool active = false;
+    uint8_t ring[64];
+};
+static inline void sscf_wb_advance(SscfWBState& st, uint8_t c, long long pos, int K, uint64_t powK1) {
+    if (sscf_is_bnd(c)) {
+        if (st.active) { st.prev_hash = st.cur_hash; st.prev_start = st.cur_start; st.prev_end = pos; }
+        st.active = false; st.cur_hash = 0; st.cur_len = 0; st.ring_pos = 0;
+    } else {
+        if (!st.active) { st.active = true; st.cur_hash = 0; st.cur_len = 0; st.ring_pos = 0; st.cur_start = pos; }
+        if (st.cur_len < K) {
+            st.ring[st.ring_pos] = c; st.ring_pos = (st.ring_pos + 1) % K; st.cur_len++;
+            st.cur_hash = st.cur_hash * 257ULL + (uint64_t)c + 1ULL;
+        } else {
+            uint8_t old = st.ring[st.ring_pos];
+            st.ring[st.ring_pos] = c; st.ring_pos = (st.ring_pos + 1) % K;
+            st.cur_hash = (st.cur_hash - (uint64_t)(old + 1) * powK1) * 257ULL + (uint64_t)c + 1ULL;
+        }
+    }
+}
+static inline uint64_t sscf_wb_key(const SscfWBState& st) {
+    return sscf_mix64(st.prev_hash) ^ (sscf_mix64(st.cur_hash + 0x517cc1b727220a95ULL) +
+           0x9e3779b97f4a7c15ULL + ((st.prev_hash << 6) ^ (st.cur_hash >> 2)));
+}
+extern "C" int sscf_corpus_word_bigram_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries, int K,
+    int n_betas, const double* betas, float* out_bits, int* out_meta) {
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<uint8_t> corpus(clen); fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    vector<uint8_t> calib(queries, queries + (size_t)N * T);
+    long long NB = (long long)N * T;
+    uint64_t powK1 = 1; for (int i = 0; i < K - 1; i++) powK1 *= 257ULL;
+    unordered_map<uint64_t, int> mp; mp.reserve((size_t)N * T + 10);
+    vector<int> qid((size_t)NB, -1);
+    vector<uint8_t> q_plen((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        SscfWBState st;
+        const uint8_t* s = &calib[(size_t)b * T];
+        if (T > 0) sscf_wb_advance(st, s[0], 0, K, powK1);
+        for (int i = 1; i < T; i++) {
+            if (st.prev_hash != 0 || st.cur_hash != 0) {
+                uint64_t key = sscf_wb_key(st);
+                auto it = mp.find(key); int id;
+                if (it == mp.end()) { id = (int)mp.size(); mp.emplace(key, id); } else id = it->second;
+                qid[(size_t)b * T + i] = id;
+                q_plen[(size_t)b * T + i] = (uint8_t)min(16, st.cur_len);
+            }
+            sscf_wb_advance(st, s[i], i, K, powK1);
+        }
+    }
+    int nk = (int)mp.size();
+    if (nk == 0) return 3;
+    const uint32_t BM = (1u << 23); vector<uint64_t> bloom((BM + 63) / 64, 0);
+    auto bh = [&](uint64_t x) { return (uint32_t)(sscf_mix64(x) & (BM - 1)); };
+    for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+    vector<uint32_t> counts((size_t)nk * 256, 0);
+    long long limit = clen - holdout;
+    {
+        SscfWBState st;
+        for (long long pos = 0; pos < limit; pos++) {
+            if ((st.prev_hash != 0 || st.cur_hash != 0) && pos >= 1) {
+                long long a = st.active ? max<long long>(st.cur_start, pos - (long long)K) : pos;
+                bool bad = (pos >= ex_lo && pos < ex_hi)
+                    || (pos > ex_lo && a < ex_hi && st.active)
+                    || (st.prev_end > ex_lo && st.prev_start < ex_hi);
+                if (!bad) {
+                    uint64_t key = sscf_wb_key(st);
+                    uint32_t x = bh(key);
+                    if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                        auto it = mp.find(key);
+                        if (it != mp.end()) counts[(size_t)it->second * 256 + corpus[pos]]++;
+                    }
+                }
+            }
+            sscf_wb_advance(st, corpus[pos], pos, K, powK1);
+        }
+    }
+    vector<int32_t> meta((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        for (int i = 1; i < T; i++) {
+            int id = qid[(size_t)b * T + i]; if (id < 0) continue;
+            uint32_t* cnt = &counts[(size_t)id * 256];
+            uint32_t tot = 0; for (int k = 0; k < 256; k++) tot += cnt[k];
+            if (tot == 0) continue;
+            uint64_t cum[257]; cum[0] = 0; for (int k = 0; k < 256; k++) cum[k+1] = cum[k] + cnt[k];
+            int y = calib[(size_t)b * T + i]; int pfx = 0; double m0s[8], m1s[8];
+            for (int bit = 0; bit < 8; bit++) {
+                int width = 1 << (8 - bit); int lo = pfx * width; int mid = lo + (width >> 1); int hi = lo + width;
+                m0s[bit] = (double)(cum[mid] - cum[lo]); m1s[bit] = (double)(cum[hi] - cum[mid]);
+                pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+            }
+            for (int bi = 0; bi < n_betas; bi++) {
+                double beta = betas[bi];
+                for (int bit = 0; bit < 8; bit++) {
+                    double p1 = (m1s[bit] + beta) / (m0s[bit] + m1s[bit] + 2.0 * beta);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1 - 1e-7) p1 = 1 - 1e-7;
+                    double full = log(p1 / (1 - p1)); if (full < -8) full = -8; if (full > 8) full = 8;
+                    out_bits[(size_t)bi * NB * 8 + ((size_t)b * T + i) * 8 + bit] = (float)full;
+                }
+            }
+            uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
+            meta[(size_t)b * T + i] = (int32_t)(((int)q_plen[(size_t)b * T + i] << 24) | cval);
+        }
+    }
+    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
+    return 0;
+}
 '''
 _CORPUS_MEMORY_LIB = None
 
@@ -595,6 +723,11 @@ def _get_corpus_memory_lib():
         ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
         ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.sscf_corpus_word_bigram_scan.restype = ctypes.c_int
+    lib.sscf_corpus_word_bigram_scan.argtypes = [
+        ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     _CORPUS_MEMORY_LIB = ("c", lib)
     return _CORPUS_MEMORY_LIB
 
@@ -602,16 +735,18 @@ def _get_corpus_memory_lib():
 class CausalCorpusMemory:
     """Strictly causal train-corpus suffix/word retrieval expert (unified component).
 
-    Context orders are interpolated with Dirichlet smoothing; word-prefix
-    completion counts are extracted in a separate corpus pass.  Only bytes
-    strictly before the target byte (and observed prefix bits of the current
-    byte) affect predictions.  Non-parametric and cacheable.
+    Supports multi-corpus train-only memory (concatenated with zero separators,
+    excluding the calibration span/holdout), arbitrary context orders, a
+    word-prefix completion expert, a separate long-context exact-match expert,
+    and word-bigram prefix expert.  Non-parametric and cacheable.
     """
     def __init__(self, corpus_path, orders=(2, 4, 6, 8, 10, 12, 16),
                  alphas=(0.5, 1.0, 2.0), word_K=16,
                  word_betas=(0.001, 0.02, 0.1),
                  exclude_span=(17_500_000, 17_508_192), holdout_bytes=2_000_000,
-                 cache_dir=None):
+                 cache_dir=None, extra_corpus_paths=None,
+                 long_orders=None, long_alpha=0.05,
+                 word_bigram_betas=None):
         self.corpus_path = str(corpus_path)
         self.orders = tuple(int(x) for x in orders)
         self.alphas = tuple(float(x) for x in alphas)
@@ -620,7 +755,23 @@ class CausalCorpusMemory:
         self.exclude_span = (int(exclude_span[0]), int(exclude_span[1])) if exclude_span else (0, 0)
         self.holdout_bytes = int(holdout_bytes)
         self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.extra_corpus_paths = tuple(str(p) for p in (extra_corpus_paths or ()))
+        self.long_orders = tuple(int(x) for x in (long_orders or ()))
+        self.long_alpha = float(long_alpha)
+        self.word_bigram_betas = tuple(float(x) for x in (word_bigram_betas or ()))
         self._mem = {}
+        self._combined_path = None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _extra_cfg_sig(self):
+        parts = []
+        for p in self.extra_corpus_paths:
+            try:
+                parts.append(f"{p}:{os.path.getsize(p)}")
+            except OSError:
+                parts.append(str(p))
+        return parts
 
     def _cache_key(self, segs: np.ndarray) -> str:
         h = hashlib.sha256()
@@ -630,9 +781,84 @@ class CausalCorpusMemory:
             h.update(f"{st.st_size}".encode())
         except OSError:
             pass
-        h.update(f"{self.orders}:{self.alphas}:{self.word_K}:{self.word_betas}:{self.exclude_span}:{self.holdout_bytes}".encode())
+        h.update(f"{self._extra_cfg_sig()}:{self.orders}:{self.alphas}:{self.word_K}:{self.word_betas}:{self.exclude_span}:{self.holdout_bytes}".encode())
         h.update(segs.tobytes())
         return h.hexdigest()
+
+    def _tagged_key(self, segs, tag, extra_sig=""):
+        h = hashlib.sha256()
+        h.update(f"{tag}:{extra_sig}:{self.corpus_path}:{self._extra_cfg_sig()}:{self.exclude_span}:{self.holdout_bytes}".encode())
+        h.update(segs.tobytes())
+        return h.hexdigest()
+
+    def _combined_corpus_path(self):
+        if not self.extra_corpus_paths:
+            return None
+        if self._combined_path and Path(self._combined_path).exists():
+            return self._combined_path
+        h = hashlib.sha256()
+        for p in (self.corpus_path,) + self.extra_corpus_paths:
+            st = os.stat(p)
+            h.update(f"{p}:{st.st_size}".encode())
+        h.update(f"{self.exclude_span}:{self.holdout_bytes}".encode())
+        base_dir = self.cache_dir if self.cache_dir is not None else Path(self.corpus_path).parent
+        base_dir.mkdir(parents=True, exist_ok=True)
+        out = base_dir / f"sscf_combined_corpus_{h.hexdigest()[:20]}.raw"
+        if not out.exists():
+            tmp = out.with_name(out.name + ".tmp")
+            total = os.path.getsize(self.corpus_path)
+            ex0, ex1 = self.exclude_span
+            keep_end = max(0, total - self.holdout_bytes)
+            ranges = []
+            if ex1 > ex0:
+                if ex0 > 0:
+                    ranges.append((0, min(ex0, keep_end)))
+                if ex1 < keep_end:
+                    ranges.append((ex1, keep_end))
+            else:
+                ranges.append((0, keep_end))
+            with open(tmp, "wb") as fo:
+                with open(self.corpus_path, "rb") as fi:
+                    for a, b in ranges:
+                        fi.seek(a); rem = max(0, b - a)
+                        while rem > 0:
+                            chunk = fi.read(min(1 << 20, rem))
+                            if not chunk:
+                                break
+                            fo.write(chunk); rem -= len(chunk)
+                fo.write(b"\x00" * 64)
+                for p in self.extra_corpus_paths:
+                    with open(p, "rb") as fi:
+                        while True:
+                            chunk = fi.read(1 << 20)
+                            if not chunk:
+                                break
+                            fo.write(chunk)
+                    fo.write(b"\x00" * 64)
+            os.replace(tmp, out)
+        self._combined_path = str(out)
+        return self._combined_path
+
+    def _active_corpus(self):
+        if not self.extra_corpus_paths:
+            return self.corpus_path, self.exclude_span, self.holdout_bytes
+        return self._combined_corpus_path(), (0, 0), 0
+
+    def _load_or_scan(self, segs, key, cache_path, scan_fn):
+        if key in self._mem:
+            return self._mem[key]
+        if cache_path is not None and cache_path.exists():
+            z = np.load(cache_path)
+            out = (np.asarray(z["bits"], dtype=np.float32), np.asarray(z["meta"], dtype=np.int32))
+            if out[0].shape[-1] == 8 and out[1].shape == segs.shape:
+                self._mem[key] = out
+                return out
+        out = scan_fn()
+        self._mem[key] = out
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(cache_path, bits=out[0], meta=out[1])
+        return out
 
     def scan(self, segments, use_cache=True):
         segs = np.asarray(segments, dtype=np.uint8)
@@ -659,14 +885,15 @@ class CausalCorpusMemory:
         if kind != "c":
             raise RuntimeError("corpus memory requires a C++ compiler (g++/clang++) for the embedded scanner")
         import ctypes
+        cpath, ex_span, holdout = self._active_corpus()
         orders = np.asarray(self.orders, dtype=np.int32)
         alphas = np.asarray(self.alphas, dtype=np.float64)
         betas = np.asarray(self.word_betas, dtype=np.float64)
         ctx_bits = np.zeros((len(self.alphas), N, T, 8), dtype=np.float32)
         ctx_meta = np.zeros((N, T), dtype=np.int32)
         rc = lib.sscf_corpus_context_scan(
-            self.corpus_path.encode(), ctypes.c_longlong(self.exclude_span[0]),
-            ctypes.c_longlong(self.exclude_span[1]), ctypes.c_longlong(self.holdout_bytes),
+            cpath.encode(), ctypes.c_longlong(ex_span[0]),
+            ctypes.c_longlong(ex_span[1]), ctypes.c_longlong(holdout),
             int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
             int(len(orders)), ctypes.c_void_p(orders.ctypes.data),
             int(len(alphas)), ctypes.c_void_p(alphas.ctypes.data),
@@ -676,8 +903,8 @@ class CausalCorpusMemory:
         word_bits = np.zeros((len(self.word_betas), N, T, 8), dtype=np.float32)
         word_meta = np.zeros((N, T), dtype=np.int32)
         rc = lib.sscf_corpus_word_scan(
-            self.corpus_path.encode(), ctypes.c_longlong(self.exclude_span[0]),
-            ctypes.c_longlong(self.exclude_span[1]), ctypes.c_longlong(self.holdout_bytes),
+            cpath.encode(), ctypes.c_longlong(ex_span[0]),
+            ctypes.c_longlong(ex_span[1]), ctypes.c_longlong(holdout),
             int(N), int(T), ctypes.c_void_p(segs.ctypes.data), int(self.word_K),
             int(len(betas)), ctypes.c_void_p(betas.ctypes.data),
             ctypes.c_void_p(word_bits.ctypes.data), ctypes.c_void_p(word_meta.ctypes.data))
@@ -699,6 +926,170 @@ class CausalCorpusMemory:
         ctx_bits, _cm, _wb, _wm = self.scan(segments)
         idx = self.alphas.index(1.0) if 1.0 in self.alphas else 0
         return ctx_bits[idx]
+
+    def _segments_array(self, segments):
+        segs = np.asarray(segments, dtype=np.uint8)
+        if segs.ndim == 1:
+            segs = segs[None, :]
+        if segs.ndim != 2:
+            raise ValueError("segments must be 1D or 2D uint8 array")
+        return np.ascontiguousarray(segs)
+
+    def scan_long(self, segments, use_cache=True):
+        if not self.long_orders:
+            raise ValueError("long corpus memory is not configured")
+        segs = self._segments_array(segments)
+        N, T = segs.shape
+        key = self._tagged_key(segs, "long", f"{self.long_orders}:{self.long_alpha}")
+        cache_path = (self.cache_dir / f"long_{key}.npz") if self.cache_dir is not None else None
+        def scan_fn():
+            kind, lib = _get_corpus_memory_lib()
+            if kind != "c":
+                raise RuntimeError("corpus memory requires a C++ compiler")
+            import ctypes
+            cpath, ex_span, holdout = self._active_corpus()
+            orders = np.asarray(self.long_orders, dtype=np.int32)
+            alphas = np.asarray([self.long_alpha], dtype=np.float64)
+            bits = np.zeros((1, N, T, 8), dtype=np.float32)
+            meta = np.zeros((N, T), dtype=np.int32)
+            rc = lib.sscf_corpus_context_scan(
+                cpath.encode(), ctypes.c_longlong(ex_span[0]), ctypes.c_longlong(ex_span[1]),
+                ctypes.c_longlong(holdout), int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+                int(len(orders)), ctypes.c_void_p(orders.ctypes.data), 1,
+                ctypes.c_void_p(alphas.ctypes.data), ctypes.c_void_p(bits.ctypes.data),
+                ctypes.c_void_p(meta.ctypes.data))
+            if rc != 0:
+                raise RuntimeError(f"long corpus memory scan failed: {rc}")
+            return bits[0], meta
+        if not use_cache:
+            return scan_fn()
+        return self._load_or_scan(segs, key, cache_path, scan_fn)
+
+    def scan_word_bigram(self, segments, use_cache=True):
+        if not self.word_bigram_betas:
+            raise ValueError("word-bigram corpus memory is not configured")
+        segs = self._segments_array(segments)
+        N, T = segs.shape
+        key = self._tagged_key(segs, "word_bigram", f"{self.word_K}:{self.word_bigram_betas}")
+        cache_path = (self.cache_dir / f"word_bigram_{key}.npz") if self.cache_dir is not None else None
+        def scan_fn():
+            kind, lib = _get_corpus_memory_lib()
+            if kind != "c":
+                raise RuntimeError("corpus memory requires a C++ compiler")
+            import ctypes
+            cpath, ex_span, holdout = self._active_corpus()
+            betas = np.asarray(self.word_bigram_betas, dtype=np.float64)
+            bits = np.zeros((len(betas), N, T, 8), dtype=np.float32)
+            meta = np.zeros((N, T), dtype=np.int32)
+            rc = lib.sscf_corpus_word_bigram_scan(
+                cpath.encode(), ctypes.c_longlong(ex_span[0]), ctypes.c_longlong(ex_span[1]),
+                ctypes.c_longlong(holdout), int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+                int(self.word_K), int(len(betas)), ctypes.c_void_p(betas.ctypes.data),
+                ctypes.c_void_p(bits.ctypes.data), ctypes.c_void_p(meta.ctypes.data))
+            if rc in (3, 5):
+                bits[:] = 0.0; meta[:] = 0
+            elif rc != 0:
+                raise RuntimeError(f"word-bigram corpus memory scan failed: {rc}")
+            return bits, meta
+        if not use_cache:
+            return scan_fn()
+        return self._load_or_scan(segs, key, cache_path, scan_fn)
+
+    def router_expert_bits(self, segments, name):
+        if name == "corpus_memory":
+            return self.bits_for_segments(segments)
+        if name == "corpus_memory_long":
+            bits, _meta = self.scan_long(segments)
+            return bits
+        if name == "corpus_memory_word_bigram":
+            bits, _meta = self.scan_word_bigram(segments)
+            return bits[0]
+        raise ValueError(f"unknown corpus memory expert: {name}")
+
+
+DEFAULT_DYNAMIC_EVAL_CONFIG = {
+    "enabled": False,
+    "modules": ("notokenlm", "bytelm"),
+    "lr": 1e-4,
+    "optimizer": "sgd",
+    "block": 256,
+    "steps": 1,
+    "max_grad_norm": 1.0,
+    "loss_scale": 1.0,
+    "weight_decay": 0.0,
+    "nt_views": "all",
+    "freeze_patcher": True,
+    "restore_after": True,
+}
+
+
+def normalize_dynamic_eval_config(cfg=None):
+    out = dict(DEFAULT_DYNAMIC_EVAL_CONFIG)
+    if isinstance(cfg, dict):
+        out.update({k: v for k, v in cfg.items() if k in out})
+    out["enabled"] = bool(out.get("enabled", False))
+    mods = out.get("modules") or ()
+    if isinstance(mods, str):
+        mods = [x.strip().lower() for x in mods.split(",") if x.strip()]
+    out["modules"] = tuple(str(x).strip().lower() for x in mods if str(x).strip())
+    bad = [m for m in out["modules"] if m not in ("canonical", "notokenlm", "bytelm")]
+    if bad:
+        raise ValueError(f"unknown dynamic-eval modules: {bad}")
+    out["lr"] = float(out.get("lr", 1e-4))
+    out["optimizer"] = str(out.get("optimizer", "sgd")).lower()
+    if out["optimizer"] not in ("sgd", "adamw"):
+        raise ValueError("dynamic_eval.optimizer must be 'sgd' or 'adamw'")
+    out["block"] = max(2, int(out.get("block", 256)))
+    out["steps"] = max(1, int(out.get("steps", 1)))
+    out["max_grad_norm"] = float(out.get("max_grad_norm", 1.0))
+    out["loss_scale"] = float(out.get("loss_scale", 1.0))
+    out["weight_decay"] = float(out.get("weight_decay", 0.0))
+    ntv = out.get("nt_views", "all")
+    if isinstance(ntv, str) and ntv.strip().lower() != "all":
+        ntv = [x.strip() for x in ntv.split(",") if x.strip()]
+    out["nt_views"] = ntv
+    out["freeze_patcher"] = bool(out.get("freeze_patcher", True))
+    out["restore_after"] = bool(out.get("restore_after", True))
+    if out["lr"] < 0 or out["loss_scale"] < 0:
+        raise ValueError("dynamic_eval lr/loss_scale must be non-negative")
+    return out
+
+
+def normalize_extra_router_views(cfg):
+    """Validate/normalize optional inference-only extra router views."""
+    if not cfg:
+        return []
+    if isinstance(cfg, (str, bytes)):
+        try:
+            cfg = json.loads(cfg)
+        except Exception:
+            return []
+    if isinstance(cfg, dict):
+        cfg = [dict(v, _name=k) if isinstance(v, dict) else v for k, v in cfg.items()]
+    if not isinstance(cfg, (list, tuple)):
+        return []
+    out = []
+    seen = set()
+    for i, v in enumerate(cfg):
+        if not isinstance(v, dict):
+            continue
+        kind = str(v.get("kind", "notokenlm"))
+        if kind not in ("notokenlm", "bytelm_local64"):
+            raise ValueError(f"unsupported extra router view kind: {kind}")
+        vid = str(v.get("id") or f"extra_{kind}_{i}")
+        if vid in seen:
+            raise ValueError(f"duplicate extra router view id: {vid}")
+        seen.add(vid)
+        v = dict(v); v["id"] = vid; v["kind"] = kind
+        v["bit_temperature"] = float(v.get("bit_temperature", 1.0))
+        if kind == "notokenlm":
+            if "theta" not in v:
+                raise ValueError(f"extra notokenlm view {vid} requires theta")
+            v["theta"] = float(v["theta"])
+        else:
+            v["local_window"] = int(v.get("local_window", 64))
+        out.append(v)
+    return out
 
 
 DEFAULT_ONLINE_ADAPTATION_CONFIG = {
@@ -889,6 +1280,194 @@ class CausalRetrievalFusionHead(torch.nn.Module):
                   (word0 * (wlen_i >= 6).float()).unsqueeze(-1),
                   (word0 * (wcnt_i < 100).float()).unsqueeze(-1)]
         return torch.cat(feats, -1).contiguous()
+
+
+DEFAULT_CONTEXT_ROUTER_CONFIG = {
+    "enabled": False,
+    "alpha_bucket": 1.0,
+    "gamma_bucket": 0.98,
+    "beta": 0.5,
+    "num_classes": 6,
+}
+
+
+def normalize_context_router_config(cfg=None):
+    out = dict(DEFAULT_CONTEXT_ROUTER_CONFIG)
+    if isinstance(cfg, bool):
+        out["enabled"] = bool(cfg)
+    elif isinstance(cfg, dict):
+        out.update({k: v for k, v in cfg.items() if k in out})
+    out["enabled"] = bool(out.get("enabled", False))
+    out["alpha_bucket"] = float(out.get("alpha_bucket", 1.0))
+    out["gamma_bucket"] = float(out.get("gamma_bucket", 0.98))
+    out["beta"] = float(out.get("beta", 0.5))
+    out["num_classes"] = max(1, int(out.get("num_classes", 6)))
+    if out["alpha_bucket"] < 0 or out["beta"] < 0:
+        raise ValueError("context router alpha_bucket/beta must be non-negative")
+    if not (0.0 < out["gamma_bucket"] <= 1.0):
+        raise ValueError("context router gamma_bucket must be in (0,1]")
+    return out
+
+
+DEFAULT_EXPERT_TEMPERATURE_CONFIG = {
+    "enabled": False,
+    "lr": 0.01,
+    "weight_decay": 0.01,
+    "per_bit": True,
+    "a_min": 0.25,
+    "a_max": 4.0,
+    "b_max": 4.0,
+}
+
+
+def normalize_expert_temperature_config(cfg=None):
+    out = dict(DEFAULT_EXPERT_TEMPERATURE_CONFIG)
+    if isinstance(cfg, bool):
+        out["enabled"] = bool(cfg)
+    elif isinstance(cfg, dict):
+        out.update({k: v for k, v in cfg.items() if k in out})
+    out["enabled"] = bool(out.get("enabled", False))
+    out["lr"] = float(out.get("lr", 0.01))
+    out["weight_decay"] = float(out.get("weight_decay", 0.01))
+    out["per_bit"] = bool(out.get("per_bit", True))
+    out["a_min"] = float(out.get("a_min", 0.25))
+    out["a_max"] = float(out.get("a_max", 4.0))
+    out["b_max"] = float(out.get("b_max", 4.0))
+    if out["lr"] < 0 or out["weight_decay"] < 0:
+        raise ValueError("expert temperature lr/weight_decay must be non-negative")
+    if not (0.0 < out["a_min"] < 1.0 < out["a_max"]):
+        raise ValueError("expert temperature requires 0 < a_min < 1 < a_max")
+    return out
+
+
+def byte_context_class(byte_values):
+    """Causal coarse byte class: space, lower, upper, digit, punct, other."""
+    b = np.asarray(byte_values, dtype=np.int32)
+    cls = np.full(b.shape, 4, dtype=np.int32)
+    cls[b == 32] = 0
+    cls[(b == 10) | (b == 13) | (b == 9)] = 0
+    cls[(b >= 97) & (b <= 122)] = 1
+    cls[(b >= 65) & (b <= 90)] = 2
+    cls[(b >= 48) & (b <= 57)] = 3
+    cls[(b >= 128)] = 5
+    return cls
+
+
+def byte_context_classes_from_bits(y_bits):
+    """Derive previous-byte context classes from causal target bit labels."""
+    y = np.asarray(y_bits, dtype=np.float32)
+    flat = y.reshape(-1)
+    T = flat.size // 8
+    bits = flat[:T * 8].reshape(T, 8) > 0.5
+    shifts = np.array([128, 64, 32, 16, 8, 4, 2, 1], dtype=np.int32)
+    bytes_arr = (bits.astype(np.int32) * shifts).sum(-1)
+    cls = np.zeros(T, dtype=np.int32)
+    if T > 1:
+        cls[1:] = byte_context_class(bytes_arr[:-1])
+    return cls
+
+
+def online_expert_temperature_numpy(z_experts, y, cfg=None):
+    """Causal per-expert online Platt/temperature adaptation (numpy path)."""
+    cfg = normalize_expert_temperature_config(cfg)
+    z = np.asarray(z_experts, dtype=np.float32)
+    if z.ndim == 1:
+        z = z[None, :]
+    if z.ndim == 3:
+        E0, T0, B0 = z.shape
+        if B0 != 8:
+            raise ValueError("z bit dimension must be 8")
+        z = z.reshape(E0, T0 * 8)
+    E, T8 = z.shape
+    if T8 % 8 != 0:
+        raise ValueError("z length must be divisible by 8")
+    T = T8 // 8
+    yb = np.asarray(y, dtype=np.float32).reshape(T, 8)
+    zb = z.reshape(E, T, 8)
+    per_bit = bool(cfg["per_bit"])
+    if per_bit:
+        a = np.ones((E, 8), dtype=np.float32); b = np.zeros((E, 8), dtype=np.float32)
+    else:
+        a = np.ones((E, 1), dtype=np.float32); b = np.zeros((E, 1), dtype=np.float32)
+    out = np.zeros_like(zb)
+    lr = float(cfg["lr"]); wd = float(cfg["weight_decay"])
+    a_min, a_max, b_max = float(cfg["a_min"]), float(cfg["a_max"]), float(cfg["b_max"])
+    for t in range(T):
+        zt = zb[:, t, :]  # [E,8]
+        zc = a * zt + b
+        out[:, t, :] = np.clip(zc, -30.0, 30.0)
+        p = 1.0 / (1.0 + np.exp(-np.clip(zc, -30.0, 30.0)))
+        err = p - yb[t][None, :]  # [E,8]
+        if per_bit:
+            ga = err * zt; gb = err
+        else:
+            ga = (err * zt).mean(-1, keepdims=True); gb = err.mean(-1, keepdims=True)
+        a = np.clip(a - lr * ga - lr * wd * (a - 1.0), a_min, a_max)
+        b = np.clip(b - lr * gb - lr * wd * b, -b_max, b_max)
+    return out.reshape(E, T8)
+
+
+def _log2sumexp2_np(x, axis=-1, keepdims=True):
+    m = np.max(x, axis=axis, keepdims=True)
+    s = np.sum(np.exp2(x - m), axis=axis, keepdims=True)
+    out = m + np.log2(np.maximum(s, 1e-30))
+    return out if keepdims else np.squeeze(out, axis=axis)
+
+
+def bayes_tier_router_context(z_experts, y, alpha, gamma, priors, context_classes,
+                              alpha_bucket=1.0, gamma_bucket=0.98, beta=0.5,
+                              num_classes=6):
+    """Hierarchical per-bit-position + previous-byte-class Bayesian router."""
+    z = np.asarray(z_experts, dtype=np.float32)
+    if z.ndim == 1:
+        z = z[None, :]
+    if z.ndim == 3:
+        E0, T0, B0 = z.shape
+        if B0 != 8:
+            raise ValueError("z bit dimension must be 8")
+        z = z.reshape(E0, T0 * 8)
+    E, T8 = z.shape
+    if T8 % 8 != 0:
+        raise ValueError("z length must be divisible by 8")
+    T = T8 // 8
+    yb = np.asarray(y, dtype=np.float32).reshape(T, 8)
+    zb = z.reshape(E, T, 8)  # [E,T,8]
+    if priors is None:
+        pr = np.zeros(E, dtype=np.float32); pr[0] = 1.0
+    else:
+        pr = np.asarray(priors, dtype=np.float32).copy()
+    lw = np.broadcast_to(pr[None, :, None], (8, E, 1)).copy()  # [8,E,1]
+    lw = lw - _log2sumexp2_np(lw, axis=1, keepdims=True)
+    bucket = np.zeros((8, num_classes, E), dtype=np.float32)
+    cc = np.asarray(context_classes, dtype=np.int64).reshape(-1)
+    if cc.size != T:
+        raise ValueError("context_classes length mismatch")
+    out = np.zeros((T, 8), dtype=np.float32)
+    for t in range(T):
+        c = int(cc[t])
+        eff = lw + float(beta) * bucket[:, c, :, None]  # [8,E,1]
+        eff = eff - _log2sumexp2_np(eff, axis=1, keepdims=True)
+        w = np.exp2(eff)[:, :, 0]  # [8,E]
+        zt = zb[:, t, :].T  # [8,E]
+        p = 1.0 / (1.0 + np.exp(-np.clip(zt, -30.0, 30.0)))
+        pmix = np.sum(w * p, axis=1)
+        pmix = np.clip(pmix, 1e-9, 1.0 - 1e-9)
+        out[t, :] = np.log(pmix / (1.0 - pmix))
+        yt = yb[t]  # [8]
+        pt = np.where(yt[:, None] > 0.5, p, 1.0 - p)
+        ll = np.log2(np.clip(pt, 1e-12, 1.0))  # [8,E]
+        lw = lw + float(alpha) * ll[:, :, None]
+        lw = lw - _log2sumexp2_np(lw, axis=1, keepdims=True)
+        if gamma < 1.0:
+            lw = lw * float(gamma)
+            lw = lw - _log2sumexp2_np(lw, axis=1, keepdims=True)
+        # update bucket offset for this byte class
+        bucket[:, c, :] = bucket[:, c, :] + float(alpha_bucket) * ll
+        bucket[:, c, :] -= bucket[:, c, :].mean(axis=1, keepdims=True)
+        if gamma_bucket < 1.0:
+            bucket[:, c, :] *= float(gamma_bucket)
+        bucket = np.clip(bucket, -8.0, 8.0)
+    return out.reshape(-1).astype(np.float32)
 
 
 def bayes_tier_router(z_experts, y, alpha=0.25, gamma=1.0, priors=None):

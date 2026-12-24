@@ -6,7 +6,7 @@ bit-head values stored in checkpoint config, and a CUDA-graphed stateful
 self-extension pass over the full 2048-byte calibration segments.
 """
 from __future__ import annotations
-import argparse, json, time
+import argparse, json, time, os
 from pathlib import Path
 import numpy as np
 import torch
@@ -22,7 +22,52 @@ def main():
     ap.add_argument("--cal-offset", type=int, default=17_500_000)
     ap.add_argument("--segment-bytes", type=int, default=2048)
     ap.add_argument("--out", default="")
+    ap.add_argument("--online-adapt", action="store_true", help="enable causal online fusion-head adaptation")
+    ap.add_argument("--online-adapt-config", default="", help="JSON config for online adaptation")
+    ap.add_argument("--per-bit-router", action="store_true", help="enable independent per-bit-position Bayesian router")
+    ap.add_argument("--context-router", action="store_true", help="enable hierarchical bit-position x previous-byte-class router")
+    ap.add_argument("--context-router-config", default="", help="JSON config for context router")
+    ap.add_argument("--expert-temp", action="store_true", help="enable online per-expert temperature/Platt calibration")
+    ap.add_argument("--expert-temp-config", default="", help="JSON config for expert temperature calibration")
+    ap.add_argument("--dynamic-eval", action="store_true", help="enable causal blockwise dynamic evaluation of backbones")
+    ap.add_argument("--dynamic-eval-config", default="", help="JSON config for dynamic evaluation")
+    ap.add_argument("--stream-carry", action="store_true", help="carry router/online-head/extension state across contiguous segments")
+    ap.add_argument("--extra-views", default="", help="JSON list of extra inference-only router views")
+    ap.add_argument("--ext-reasoning-steps", type=int, default=-1, help="override self-extension latent reasoning steps")
+    ap.add_argument("--ext-override", default="", help="JSON runtime overrides for self-extension plasticity")
+    ap.add_argument("--corpus-memory-config", default="", help="JSON override for corpus_memory config")
+    ap.add_argument("--extra-retrieval-experts", default="", help="comma-separated extra named retrieval router experts")
     a = ap.parse_args()
+    if a.online_adapt:
+        os.environ["SSCF_ONLINE_ADAPT"] = "1"
+    if a.online_adapt_config:
+        os.environ["SSCF_ONLINE_ADAPT_CONFIG"] = a.online_adapt_config
+    if a.per_bit_router:
+        os.environ["SSCF_PER_BIT_ROUTER"] = "1"
+    if a.context_router:
+        os.environ["SSCF_CONTEXT_ROUTER"] = "1"
+    if a.context_router_config:
+        os.environ["SSCF_CONTEXT_ROUTER_CONFIG"] = a.context_router_config
+    if a.expert_temp:
+        os.environ["SSCF_EXPERT_TEMP"] = "1"
+    if a.expert_temp_config:
+        os.environ["SSCF_EXPERT_TEMP_CONFIG"] = a.expert_temp_config
+    if a.dynamic_eval:
+        os.environ["SSCF_DYNAMIC_EVAL"] = "1"
+    if a.dynamic_eval_config:
+        os.environ["SSCF_DYNAMIC_EVAL_CONFIG"] = a.dynamic_eval_config
+    if a.stream_carry:
+        os.environ["SSCF_STREAM_CARRY"] = "1"
+    if a.extra_views:
+        os.environ["SSCF_EXTRA_VIEWS"] = a.extra_views
+    if a.ext_reasoning_steps >= 0:
+        os.environ["SSCF_EXT_REASONING_STEPS"] = str(a.ext_reasoning_steps)
+    if a.ext_override:
+        os.environ["SSCF_EXT_OVERRIDE"] = a.ext_override
+    if a.corpus_memory_config:
+        os.environ["SSCF_CORPUS_MEMORY_CONFIG"] = a.corpus_memory_config
+    if a.extra_retrieval_experts:
+        os.environ["SSCF_EXTRA_RETRIEVAL_EXPERTS"] = a.extra_retrieval_experts
     t0 = time.monotonic()
     system = SSCFUnifiedExternalByteSystem(a.checkpoint, device="cuda", verbose=True, load_external=True)
     head = JointBitHead(system.external_config, system.portable_static_config).cuda().eval()

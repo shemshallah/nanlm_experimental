@@ -161,6 +161,110 @@ def bayes_router_torch(z: torch.Tensor, y: torch.Tensor,
     return torch.log(pmix / (1.0 - pmix))
 
 
+def _log2sumexp2_torch(x, dim=-1, keepdim=True):
+    m = x.amax(dim=dim, keepdim=True)
+    return m + torch.log2(torch.exp2(x - m).sum(dim=dim, keepdim=True).clamp_min(1e-30))
+
+
+def online_expert_temperature_torch(z_bits: torch.Tensor, y_bits: torch.Tensor,
+                                    cfg: Optional[Dict[str, Any]] = None) -> torch.Tensor:
+    """Causal per-example online Platt/temperature calibration on expert bits.
+
+    z_bits/y_bits shapes are [B,E,T,8] and [B,T,8]. Output for byte t uses
+    parameters updated only from bytes < t; updates from byte t affect t+1+.
+    State updates are detached; gradients flow through z_bits for training.
+    """
+    cfg = cfg or {}
+    per_bit = bool(cfg.get("per_bit", True))
+    lr = float(cfg.get("lr", 0.01))
+    wd = float(cfg.get("weight_decay", 0.01))
+    a_min = float(cfg.get("a_min", 0.25)); a_max = float(cfg.get("a_max", 4.0))
+    b_max = float(cfg.get("b_max", 4.0))
+    z = z_bits.float(); y = y_bits.float()
+    B, E, T, _ = z.shape
+    if per_bit:
+        a = torch.ones((B, E, 8), device=z.device, dtype=torch.float32)
+        b = torch.zeros((B, E, 8), device=z.device, dtype=torch.float32)
+    else:
+        a = torch.ones((B, E, 1), device=z.device, dtype=torch.float32)
+        b = torch.zeros((B, E, 1), device=z.device, dtype=torch.float32)
+    outs = []
+    for t in range(T):
+        zt = z[:, :, t, :]
+        zc = a * zt + b
+        outs.append(zc.clamp(-30.0, 30.0))
+        with torch.no_grad():
+            p = torch.sigmoid(zc.detach().clamp(-30.0, 30.0))
+            err = p - y[:, t, :].unsqueeze(1)
+            if per_bit:
+                ga = err * zt.detach(); gb = err
+            else:
+                ga = (err * zt.detach()).mean(-1, keepdim=True); gb = err.mean(-1, keepdim=True)
+            a = (a - lr * ga - lr * wd * (a - 1.0)).clamp(a_min, a_max)
+            b = (b - lr * gb - lr * wd * b).clamp(-b_max, b_max)
+    return torch.stack(outs, dim=2)
+
+
+def bayes_router_context_torch(z: torch.Tensor, y: torch.Tensor,
+                               alpha: torch.Tensor, gamma: torch.Tensor,
+                               priors: torch.Tensor, context_classes: torch.Tensor,
+                               context_cfg: Optional[Dict[str, Any]] = None) -> torch.Tensor:
+    """Hierarchical per-bit-position + previous-byte-class Bayesian router.
+
+    State updates are causal and detached; gradients flow through z to the
+    current byte's mixture probabilities (so joint training remains compatible).
+    """
+    cfg = context_cfg or {}
+    alpha_bucket = float(cfg.get("alpha_bucket", 1.0))
+    gamma_bucket = float(cfg.get("gamma_bucket", 0.98))
+    beta = float(cfg.get("beta", 0.5))
+    C = max(1, int(cfg.get("num_classes", 6)))
+    if z.ndim != 3:
+        raise ValueError(f"expected z [B,E,N], got {tuple(z.shape)}")
+    B, E, N = z.shape
+    if N % 8 != 0:
+        raise ValueError("context router requires N divisible by 8")
+    T = N // 8
+    zc = z.float().clamp(-30.0, 30.0).reshape(B, E, T, 8).permute(0, 3, 1, 2).contiguous()
+    cc = context_classes.long().reshape(B, T)
+    a_val = float(alpha.detach().float().reshape(-1)[0].item()) if torch.is_tensor(alpha) else float(alpha)
+    g_val = float(gamma.detach().float().reshape(-1)[0].item()) if torch.is_tensor(gamma) else float(gamma)
+    with torch.no_grad():
+        pri = priors.float().view(1, 1, E).expand(B, 8, E).clone()
+        lw = pri - _log2sumexp2_torch(pri, dim=-1, keepdim=True)
+        bucket = torch.zeros((B, 8, C, E), device=z.device, dtype=torch.float32)
+    outs = []
+    for t in range(T):
+        with torch.no_grad():
+            c = cc[:, t]
+            cidx = c.view(B, 1, 1, 1).expand(B, 8, 1, E)
+            bo = bucket.gather(2, cidx).squeeze(2)
+            eff = lw + beta * bo
+            eff = eff - _log2sumexp2_torch(eff, dim=-1, keepdim=True)
+            w = torch.exp2(eff)
+        zt = zc[:, :, :, t]
+        p = torch.sigmoid(zt)
+        pmix = (w * p).sum(dim=-1).clamp(1e-9, 1.0 - 1e-9)
+        outs.append(torch.log(pmix / (1.0 - pmix)))
+        with torch.no_grad():
+            yt = y.float().reshape(B, T, 8)[:, t, :]
+            pd = p.detach()
+            pt = torch.where(yt.unsqueeze(-1) > 0.5, pd, 1.0 - pd).clamp_min(1e-12)
+            ll = torch.log2(pt)
+            lw = lw + a_val * ll
+            lw = lw - _log2sumexp2_torch(lw, dim=-1, keepdim=True)
+            if g_val < 1.0:
+                lw = lw * g_val
+                lw = lw - _log2sumexp2_torch(lw, dim=-1, keepdim=True)
+            oh = F.one_hot(c, num_classes=C).float().view(B, 1, C, 1)
+            bucket = bucket + oh * (alpha_bucket * ll).unsqueeze(2)
+            bucket = bucket - bucket.mean(dim=-1, keepdim=True)
+            if gamma_bucket < 1.0:
+                bucket = bucket * (1.0 - oh * (1.0 - gamma_bucket))
+            bucket = bucket.clamp(-8.0, 8.0)
+    return torch.stack(outs, dim=1).reshape(B, N)
+
+
 def bayes_router_configured_torch(z: torch.Tensor, y: torch.Tensor,
                                   alpha: torch.Tensor, gamma: torch.Tensor,
                                   priors: torch.Tensor, chunk: int = 512,
@@ -334,10 +438,17 @@ class JointBitHead(nn.Module):
                 zlist.append(fusion_bits[name])
             elif name == "base":
                 zlist.append(canb)
-            elif name == "corpus_memory":
+            elif str(name).startswith("corpus_memory"):
                 if retrieval_bits is None:
-                    raise ValueError("router expert corpus_memory requested without retrieval_bits")
-                zlist.append(retrieval_bits)
+                    raise ValueError(f"router expert {name} requested without retrieval_bits")
+                if isinstance(retrieval_bits, dict):
+                    if name not in retrieval_bits:
+                        raise ValueError(f"router expert {name} missing from retrieval_bits")
+                    zlist.append(retrieval_bits[name])
+                elif name == "corpus_memory":
+                    zlist.append(retrieval_bits)
+                else:
+                    raise ValueError(f"router expert {name} requires retrieval_bits dict")
             elif name in ext_bits:
                 zlist.append(ext_bits[name])
             elif name in ("by", "byb") and "bytelm" in ext_bits:
