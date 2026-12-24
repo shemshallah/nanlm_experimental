@@ -1,7 +1,7 @@
 import os, time, math, json
 import numpy as np, torch, torch.nn as nn, torch.nn.functional as F
-from binarylm.sscf_external_unified import external_view_specs
-from binarylm.sscf_joint_diff import torch_logits_to_bit_logits, bytes_to_bits, bayes_router_torch
+from binarylm.sscf_external_unified import SSCFUnifiedExternalByteSystem, external_view_specs
+from binarylm.sscf_joint_diff import JointBitHead, torch_logits_to_bit_logits, bytes_to_bits, bayes_router_torch
 LN2=math.log(2.0); dev=torch.device('cuda')
 torch.backends.cuda.matmul.allow_tf32=False
 def build_features(router, experts, ctx_bits, ctx_meta, word_bits, word_meta, y):
@@ -41,6 +41,55 @@ def bpb_mask(pred,y,mask=None):
     l=F.binary_cross_entropy_with_logits(pred.float(),y.float(),reduction='none')
     if mask is not None: l=l[mask]
     return float(l.mean().item()/LN2*8.0)
+
+def eval_calib(ckpt_path):
+    ck=torch.load('/home/ubuntu/data/ckpt/sscf_unified_arch1/sscf_unified_external_byte_joint_best.pt',map_location='cpu',weights_only=False)
+    ext=ck['config']['external_hybrid']; ps=ck['config'].get('portable_static',{})
+    lgs=torch.load('/home/ubuntu/data/calib_arch1_logits.pt',map_location='cpu')
+    mm=np.memmap('/home/ubuntu/data/v3data/wiki.train.raw',mode='r',dtype=np.uint8)
+    cal_lo=17_500_000; B=4; T=2048
+    segs=np.stack([np.asarray(mm[cal_lo+j*T:cal_lo+(j+1)*T],dtype=np.uint8).copy() for j in range(B)])
+    seg=torch.from_numpy(segs.astype(np.int64)); tgt=seg[:,1:]; y=bytes_to_bits(seg)
+    view_t={str(v['id']):float(v.get('bit_temperature',1.0)) for v in external_view_specs(ext)}
+    def bits(k,temp): return F.pad(torch_logits_to_bit_logits(lgs[k],tgt,temp),(0,0,1,0))
+    canb=bits('canonical',float(ext['canonical'].get('bit_temperature',1.0)))
+    nt={vid:bits(vid,view_t[vid]) for vid in view_t if vid.startswith('notokenlm')}
+    by56=bits('bytelm56',view_t['bytelm56']); static=bits('bytelm64',float(ps.get('bit_temperature',1.0)))
+    fusion={}
+    for fe in ext.get('fusion_experts') or []:
+        name=str(fe.get('name','wb')); fb=float(fe.get('canonical_weight',0.0))*canb
+        for vid,w in (fe.get('external_weights') or {}).items(): fb=fb+float(w)*(nt[vid] if vid in nt else by56)
+        fusion[name]=fb
+    experts={'static':static,'canonical':canb,'bytelm56':by56}; experts.update(nt); experts.update(fusion)
+    head=JointBitHead(ext,ps).eval()
+    ext_bits={v['id']:experts[v['id']] for v in external_view_specs(ext)}
+    fbs,fd,sfb=head.fusion_from_bits(canb,ext_bits,static)
+    z=head.router_expert_stack(static,fbs,fd,sfb,ext_bits,canb)
+    zf=F.pad(z.reshape(B,z.shape[1],(T-1)*8),(8,0))
+    yf=bytes_to_bits(seg).reshape(B,T*8)
+    Rbase=bayes_router_torch(zf,yf,head.alpha(),head.gamma(),head.router_priors).reshape(B,T,8).to(dev).float()
+    slots=F.pad(head.expert_slots_for_extension(static,canb,ext_bits,fbs),(0,0,1,0)).to(dev)
+    ctx_bits=[]
+    for ai in [2,3,4]:
+        arr=np.fromfile(f'/home/ubuntu/data/retr3_a{ai}.f32',dtype=np.float32).reshape(B,T,8)
+        ctx_bits.append(torch.from_numpy(arr).to(dev))
+    ctx_meta=torch.from_numpy(np.fromfile('/home/ubuntu/data/retr3_meta.i32',dtype=np.int32).reshape(B,T)).to(dev)
+    word_bits=[]
+    for bi in [0,2,4]:
+        arr=np.fromfile(f'/home/ubuntu/data/wretr_b{bi}.f32',dtype=np.float32).reshape(B,T,8)
+        word_bits.append(torch.from_numpy(arr).to(dev))
+    word_meta=torch.from_numpy(np.fromfile('/home/ubuntu/data/wretr_meta.i32',dtype=np.int32).reshape(B,T)).to(dev)
+    Yg=y.to(dev).float()
+    def bp(z): return float(F.binary_cross_entropy_with_logits(z.float(),Yg).item()/LN2*8)
+    print('CALIB Rbase full',round(bp(Rbase),6),'tail',round(float(F.binary_cross_entropy_with_logits(Rbase[:,1:],Yg[:,1:]).item()/LN2*8),6),flush=True)
+    X=build_features(Rbase,slots,ctx_bits,ctx_meta,word_bits,word_meta,y.to(dev))
+    obj=torch.load(ckpt_path,map_location='cpu',weights_only=False)
+    model=Head(obj['fin'],obj['hid']).to(dev); model.load_state_dict(obj['state_dict']); model.eval()
+    with torch.no_grad():
+        pred=model(X.reshape(-1,obj['fin']),Rbase.reshape(-1)).reshape(B,T,8)
+    print('CALIB head full',round(bp(pred),6),'tail',round(float(F.binary_cross_entropy_with_logits(pred[:,1:],Yg[:,1:]).item()/LN2*8),6),flush=True)
+    return pred
+
 def main():
     cache=torch.load('/home/ubuntu/data/arch1_wikishard_cache.pt',map_location='cpu',weights_only=False)
     router=cache['router_bits'].to(dev); experts=cache['expert_bits'].to(dev); y=cache['y_bits'].to(dev)
@@ -85,4 +134,7 @@ def main():
                 best=(vv,s+1); torch.save({'state_dict':model.state_dict(),'fin':fin,'hid':128,'step':s+1,'val_bpb':vv},'/home/ubuntu/data/fusion_retr_head.pt')
     torch.save({'state_dict':model.state_dict(),'fin':fin,'hid':128,'step':steps,'val_bpb':bpb_mask(model(Xva_flat,Rva_flat),Yva_flat)},'/home/ubuntu/data/fusion_retr_head_last.pt')
     print('BEST',best,flush=True)
+    for pth in ['/home/ubuntu/data/fusion_retr_head.pt','/home/ubuntu/data/fusion_retr_head_last.pt']:
+        if os.path.exists(pth):
+            print('EVAL',pth,flush=True); eval_calib(pth)
 if __name__=='__main__': main()
