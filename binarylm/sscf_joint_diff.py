@@ -295,7 +295,8 @@ class JointBitHead(nn.Module):
 
     def router_expert_stack(self, static_bits: torch.Tensor, fusion_bits: Dict[str, torch.Tensor],
                             fusion_default: torch.Tensor, static_fusion_bits: Dict[str, torch.Tensor],
-                            ext_bits: Dict[str, torch.Tensor], canb: torch.Tensor) -> torch.Tensor:
+                            ext_bits: Dict[str, torch.Tensor], canb: torch.Tensor,
+                            retrieval_bits: Optional[torch.Tensor] = None) -> torch.Tensor:
         zlist: List[torch.Tensor] = []
         for name in self.router_cfg["experts"]:
             if name in ("static_warm", "st"):
@@ -313,6 +314,10 @@ class JointBitHead(nn.Module):
                 zlist.append(fusion_bits[name])
             elif name == "base":
                 zlist.append(canb)
+            elif name == "corpus_memory":
+                if retrieval_bits is None:
+                    raise ValueError("router expert corpus_memory requested without retrieval_bits")
+                zlist.append(retrieval_bits)
             elif name in ext_bits:
                 zlist.append(ext_bits[name])
             elif name in ("by", "byb") and "bytelm" in ext_bits:

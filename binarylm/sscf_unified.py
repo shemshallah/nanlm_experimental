@@ -98,19 +98,28 @@ def delta_rule_chunked(q, k, v, decay, beta, S, chunk=64, detach_state=False):
         df = decay.float() if torch.is_tensor(decay) else torch.tensor(decay, device=q.device, dtype=torch.float32)
         bf = beta.float() if torch.is_tensor(beta) else torch.tensor(beta, device=q.device, dtype=torch.float32)
         outs = []
+        # Precompute the small causal decay/mask matrices once per chunk length
+        # instead of rebuilding them for every chunk (typically 32x per forward).
+        chunk_cache = {}
         i = 0
         while i < L:
             j = min(i + chunk, L)
             n = j - i
+            cached = chunk_cache.get(n)
+            if cached is None:
+                idx = torch.arange(n, device=q.device)
+                diff = idx[:, None] - idx[None, :] - 1
+                P = torch.where(diff >= 0, df.pow(diff.clamp(min=0).float()),
+                                torch.zeros((n, n), device=q.device, dtype=torch.float32))
+                alphas = df.pow(idx.float())
+                f = df.pow(torch.arange(n - 1, -1, -1, device=q.device).float())
+                cached = (P, alphas[None, :, None], f[None, None, :], df ** n)
+                chunk_cache[n] = cached
+            P, alphas_b, f_b, dfn = cached
             qc = qf[:, i:j]; kc = kf[:, i:j]; vc = vf[:, i:j]
-            idx = torch.arange(n, device=q.device)
-            diff = idx[:, None] - idx[None, :] - 1
-            P = torch.where(diff >= 0, df.pow(diff.clamp(min=0).float()),
-                            torch.zeros((n, n), device=q.device, dtype=torch.float32))
-            alphas = df.pow(idx.float())
             A = bf * torch.tril(torch.bmm(kc, kc.transpose(1, 2)) * P, -1)
             KS = torch.bmm(kc, Sf)
-            rhs = bf * (vc - alphas[None, :, None] * KS)
+            rhs = bf * (vc - alphas_b * KS)
             U = rhs - torch.bmm(A, rhs)
             Ap = torch.bmm(A, A)
             kpower = 2
@@ -121,10 +130,9 @@ def delta_rule_chunked(q, k, v, decay, beta, S, chunk=64, detach_state=False):
                     Ap = torch.bmm(Ap, Ap)
             QS = torch.bmm(qc, Sf)
             Bm = torch.tril(torch.bmm(qc, kc.transpose(1, 2)) * P, -1)
-            R = alphas[None, :, None] * QS + torch.bmm(Bm, U)
+            R = alphas_b * QS + torch.bmm(Bm, U)
             outs.append(R.to(out_dtype))
-            f = df.pow(torch.arange(n - 1, -1, -1, device=q.device).float())
-            Sf = (df ** n) * Sf + torch.bmm(kc.transpose(1, 2) * f[None, None, :], U)
+            Sf = dfn * Sf + torch.bmm(kc.transpose(1, 2) * f_b, U)
             if detach_state:
                 Sf = Sf.detach()
             i = j
@@ -363,6 +371,220 @@ def online_mix_adapt(X, y, zbase, mask, w_init, lr=0.02, eps=0.01):
         ag += x * x
         w += lr * err * x / np.sqrt(ag)
     return out
+
+
+_CORPUS_MEMORY_CXX = r'''
+#include <bits/stdc++.h>
+using namespace std;
+extern "C" int sscf_corpus_context_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries,
+    int n_orders, const int* orders,
+    int n_alphas, const double* alphas,
+    float* out_bits, int* out_meta) {
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<uint8_t> corpus(clen);
+    fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    vector<uint8_t> calib(queries, queries + (size_t)N * T);
+    long long NB = (long long)N * T;
+    vector<vector<float>> probs(n_alphas, vector<float>((size_t)NB * 256, 1.0f / 256.0f));
+    vector<int32_t> meta((size_t)NB, 0);
+    vector<uint64_t> pow257(256); pow257[0] = 1;
+    for (int i = 1; i < 256; i++) pow257[i] = pow257[i-1] * 257ULL;
+    long long limit = clen - holdout;
+    for (int oi = 0; oi < n_orders; oi++) {
+        int L = orders[oi];
+        if (L <= 0 || L >= T) continue;
+        unordered_map<uint64_t, int> mp; mp.reserve((size_t)N * (T - L) + 10);
+        vector<int> qid((size_t)NB, -1);
+        for (int b = 0; b < N; b++) {
+            uint64_t h = 0; const uint8_t* s = &calib[(size_t)b * T];
+            for (int i = 0; i < L; i++) h = h * 257ULL + s[i];
+            for (int i = L; i < T; i++) {
+                auto it = mp.find(h); int id;
+                if (it == mp.end()) { id = (int)mp.size(); mp.emplace(h, id); } else id = it->second;
+                qid[(size_t)b * T + i] = id;
+                if (i + 1 < T) h = (h - (uint64_t)s[i-L] * pow257[L-1]) * 257ULL + s[i];
+            }
+        }
+        int nk = (int)mp.size(); if (nk == 0) continue;
+        const uint32_t BM = (1u << 23);
+        vector<uint64_t> bloom((BM + 63) / 64, 0);
+        auto bh = [&](uint64_t x) { return (uint32_t)((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL & (BM - 1)); };
+        for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+        vector<uint32_t> counts((size_t)nk * 256, 0);
+        if (limit > L) {
+            uint64_t h = 0; for (int i = 0; i < L; i++) h = h * 257ULL + corpus[i];
+            for (long long pos = L; pos < limit; pos++) {
+                bool bad = (pos >= ex_lo && (pos - L) < ex_hi);
+                if (!bad) {
+                    uint32_t x = bh(h);
+                    if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                        auto it = mp.find(h);
+                        if (it != mp.end()) counts[(size_t)it->second * 256 + corpus[pos]]++;
+                    }
+                }
+                if (pos + 1 < limit) h = (h - (uint64_t)corpus[pos-L] * pow257[L-1]) * 257ULL + corpus[pos];
+            }
+        }
+        for (int b = 0; b < N; b++) {
+            for (int i = L; i < T; i++) {
+                int id = qid[(size_t)b * T + i]; if (id < 0) continue;
+                uint32_t* cnt = &counts[(size_t)id * 256];
+                uint32_t tot = 0; for (int k = 0; k < 256; k++) tot += cnt[k];
+                if (tot == 0) continue;
+                size_t idx = (size_t)b * T + i;
+                for (int c = 0; c < n_alphas; c++) {
+                    float* p = &probs[c][idx * 256];
+                    double inv = 1.0 / ((double)tot + alphas[c]);
+                    for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + alphas[c] * (double)p[v]) * inv);
+                }
+                uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
+                meta[idx] = (int32_t)((L << 24) | cval);
+            }
+        }
+    }
+    size_t ob = 0;
+    for (int c = 0; c < n_alphas; c++) {
+        for (int b = 0; b < N; b++) {
+            for (int i = 0; i < T; i++) {
+                size_t idx = (size_t)b * T + i;
+                if (i == 0) { for (int bit = 0; bit < 8; bit++) out_bits[ob + idx*8 + bit] = 0.0f; continue; }
+                const float* p = &probs[c][idx * 256];
+                double cs[257]; cs[0] = 0; for (int v = 0; v < 256; v++) cs[v+1] = cs[v] + (double)p[v];
+                int y = calib[idx]; int pfx = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int width = 1 << (8 - bit); int lo = pfx * width; int mid = lo + (width >> 1); int hi = lo + width;
+                    double m0 = cs[mid] - cs[lo], m1 = cs[hi] - cs[mid];
+                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1 - 1e-7) p1 = 1 - 1e-7;
+                    double full = log(p1 / (1 - p1)); if (full < -8) full = -8; if (full > 8) full = 8;
+                    out_bits[ob + idx * 8 + bit] = (float)full;
+                    pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+        }
+        ob += (size_t)NB * 8;
+    }
+    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
+    return 0;
+}
+'''
+_CORPUS_MEMORY_LIB = None
+
+
+def _get_corpus_memory_lib():
+    global _CORPUS_MEMORY_LIB
+    if _CORPUS_MEMORY_LIB is not None:
+        return _CORPUS_MEMORY_LIB
+    import ctypes
+    tmp = Path(tempfile.mkdtemp(prefix="sscf_corpus_mem_"))
+    src = tmp / "corpus_mem.cpp"; so = tmp / "corpus_mem.so"
+    src.write_text(_CORPUS_MEMORY_CXX)
+    built = False
+    for cc in ("g++", "clang++", "c++"):
+        try:
+            subprocess.run([cc, "-O3", "-std=c++17", "-shared", "-fPIC", str(src), "-o", str(so)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            built = True; break
+        except Exception:
+            continue
+    if not built:
+        _CORPUS_MEMORY_LIB = ("py", None)
+        return _CORPUS_MEMORY_LIB
+    lib = ctypes.CDLL(str(so))
+    lib.sscf_corpus_context_scan.restype = ctypes.c_int
+    lib.sscf_corpus_context_scan.argtypes = [
+        ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p]
+    _CORPUS_MEMORY_LIB = ("c", lib)
+    return _CORPUS_MEMORY_LIB
+
+
+class CausalCorpusMemory:
+    """Strictly causal train-corpus suffix retrieval expert (unified component).
+
+    For each byte position it builds an interpolated multi-order suffix count
+    distribution from a train-only corpus (excluding the calibration span and
+    holdout) and converts it to conditional bit logits.  Only bytes strictly
+    before the target byte are used to look up corpus contexts; for bit b only
+    already-observed prefix bits of the target byte are consumed.  The corpus
+    memory is non-parametric (no model parameters) and can cache scan results.
+    """
+    def __init__(self, corpus_path, orders=(2, 4, 6, 8, 10, 12, 16), alpha=1.0,
+                 exclude_span=(17_500_000, 17_508_192), holdout_bytes=2_000_000,
+                 cache_dir=None):
+        self.corpus_path = str(corpus_path)
+        self.orders = tuple(int(x) for x in orders)
+        self.alpha = float(alpha)
+        self.exclude_span = (int(exclude_span[0]), int(exclude_span[1])) if exclude_span else (0, 0)
+        self.holdout_bytes = int(holdout_bytes)
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        self._mem = {}
+
+    def _cache_key(self, segs: np.ndarray) -> str:
+        h = hashlib.sha256()
+        h.update(self.corpus_path.encode())
+        try:
+            st = os.stat(self.corpus_path)
+            h.update(f"{st.st_size}:{int(st.st_mtime)}".encode())
+        except OSError:
+            pass
+        h.update(f"{self.orders}:{self.alpha}:{self.exclude_span}:{self.holdout_bytes}".encode())
+        h.update(segs.tobytes())
+        return h.hexdigest()
+
+    def scan(self, segments, use_cache=True):
+        segs = np.asarray(segments, dtype=np.uint8)
+        if segs.ndim == 1:
+            segs = segs[None, :]
+        if segs.ndim != 2:
+            raise ValueError("segments must be 1D or 2D uint8 array")
+        segs = np.ascontiguousarray(segs)
+        N, T = segs.shape
+        key = self._cache_key(segs)
+        if use_cache and key in self._mem:
+            return self._mem[key]
+        cache_path = (self.cache_dir / f"{key}.npz") if self.cache_dir is not None else None
+        if use_cache and cache_path is not None and cache_path.exists():
+            z = np.load(cache_path)
+            out = (np.asarray(z["bits"], dtype=np.float32), np.asarray(z["meta"], dtype=np.int32))
+            if out[0].shape == (N, T, 8) and out[1].shape == (N, T):
+                self._mem[key] = out
+                return out
+        kind, lib = _get_corpus_memory_lib()
+        if kind != "c":
+            raise RuntimeError("corpus memory requires a C++ compiler (g++/clang++) for the embedded scanner")
+        import ctypes
+        orders = np.asarray(self.orders, dtype=np.int32)
+        alphas = np.asarray([self.alpha], dtype=np.float64)
+        out_bits = np.zeros((1, N, T, 8), dtype=np.float32)
+        out_meta = np.zeros((N, T), dtype=np.int32)
+        rc = lib.sscf_corpus_context_scan(
+            self.corpus_path.encode(), ctypes.c_longlong(self.exclude_span[0]),
+            ctypes.c_longlong(self.exclude_span[1]), ctypes.c_longlong(self.holdout_bytes),
+            int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+            int(len(orders)), ctypes.c_void_p(orders.ctypes.data),
+            1, ctypes.c_void_p(alphas.ctypes.data),
+            ctypes.c_void_p(out_bits.ctypes.data), ctypes.c_void_p(out_meta.ctypes.data))
+        if rc != 0:
+            raise RuntimeError(f"corpus memory scan failed with code {rc}")
+        out = (out_bits[0], out_meta)
+        if use_cache:
+            self._mem[key] = out
+            if cache_path is not None:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(cache_path, bits=out[0], meta=out[1])
+        return out
+
+    def bits_for_segments(self, segments):
+        bits, _meta = self.scan(segments)
+        return bits
 
 
 def bayes_tier_router(z_experts, y, alpha=0.25, gamma=1.0, priors=None):

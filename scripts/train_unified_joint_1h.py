@@ -278,8 +278,15 @@ def evaluate_unified(system: SSCFUnifiedExternalByteSystem, head: JointBitHead,
         static_bits = torch_logits_to_bit_logits(dual[int(static_window)][:, 1:], tgt, float(head.temp("static")))
 
         fusion_bits, fusion_default, static_fusion_bits = head.fusion_from_bits(canb, ext_bits, static_bits)
+        retrieval_bits = None
+        if "corpus_memory" in (system.external_config.get("router", {}).get("experts") or []):
+            if system.corpus_memory is None:
+                raise RuntimeError("router uses corpus_memory but checkpoint has no enabled corpus_memory config")
+            rb_np = system.corpus_memory.bits_for_segments(calib_seg.detach().cpu().numpy())
+            retrieval_bits = torch.from_numpy(np.asarray(rb_np[:, 1:, :], dtype=np.float32)).to(device=seg.device, dtype=torch.float32)
         z = head.router_expert_stack(static_bits, fusion_bits, fusion_default,
-                                     static_fusion_bits, ext_bits, canb)  # [B,E,L,8]
+                                     static_fusion_bits, ext_bits, canb,
+                                     retrieval_bits=retrieval_bits)  # [B,E,L,8]
         E = z.shape[1]
         z_flat = z.reshape(B, E, L * 8)
         z_full = F.pad(z_flat, (8, 0))                 # prepend zero first byte like inference
@@ -742,8 +749,15 @@ def main():
         static_bits = torch_logits_to_bit_logits(dual[int(static_window)][:, 1:], tgt, head.temp("static"))
 
         fusion_bits, fusion_default, static_fusion_bits = head.fusion_from_bits(canb, ext_bits, static_bits)
+        # Corpus retrieval is non-parametric and frozen; live joint steps use a
+        # neutral placeholder unless a precomputed cache is supplied, while
+        # evaluation/scoring computes the exact causal retrieval bits.
+        retrieval_bits_live = None
+        if "corpus_memory" in (cfg_ext.get("router", {}).get("experts") or []):
+            retrieval_bits_live = torch.zeros((B, T, 8), device="cuda", dtype=torch.float32)
         z = head.router_expert_stack(static_bits, fusion_bits, fusion_default,
-                                     static_fusion_bits, ext_bits, canb)  # [B,E,L,8]
+                                     static_fusion_bits, ext_bits, canb,
+                                     retrieval_bits=retrieval_bits_live)  # [B,E,L,8]
         E_router = z.shape[1]
         z_flat = z.reshape(B, E_router, (T - 1) * 8)
         z_full = F.pad(z_flat, (8, 0))

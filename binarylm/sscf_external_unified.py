@@ -540,7 +540,7 @@ def validate_external_hybrid_config(cfg):
     experts_route = router.get("experts")
     if not isinstance(experts_route, list) or not experts_route:
         raise ValueError("router.experts must be a non-empty list")
-    allowed = {"static_warm", "st", "fusion", "wb", "base", "online"} | fusion_names | static_fusion_names | ids
+    allowed = {"static_warm", "st", "fusion", "wb", "base", "online", "corpus_memory"} | fusion_names | static_fusion_names | ids
     aliases = {"by": "bytelm", "byb": "bytelm"} if "bytelm" in ids else {}
     bad = [name for name in experts_route if aliases.get(name, name) not in allowed]
     if bad:
@@ -648,7 +648,7 @@ class BitFirstSymbioticHead:
         return fusion_bits, fusion_default
 
     def route(self, st, fusion_bits, fusion_default, ext_bits, y,
-              base_bits=None, online_bits=None):
+              base_bits=None, online_bits=None, retrieval_bits=None):
         router = self.cfg["router"]
         static_fusion_bits = {}
         for sfe in (self.cfg.get("static_fusion_experts") or []):
@@ -678,6 +678,10 @@ class BitFirstSymbioticHead:
                 zlist.append(fusion_bits[name])
             elif name == "base":
                 zlist.append(base_bits)
+            elif name == "corpus_memory":
+                if retrieval_bits is None:
+                    raise ValueError("router expert corpus_memory requested without retrieval_bits")
+                zlist.append(retrieval_bits)
             elif name == "online":
                 if online_bits is None:
                     raise ValueError("online router row requested without online_bits")
@@ -716,6 +720,18 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             raise ValueError("external-byte checkpoint lacks config.external_hybrid")
         self.external_config = validate_external_hybrid_config(ext_cfg)
         self.bit_first_head = BitFirstSymbioticHead(self.external_config)
+        self.corpus_memory = None
+        cm_cfg = self.external_config.get("corpus_memory")
+        if isinstance(cm_cfg, dict) and cm_cfg.get("enabled", True):
+            from binarylm.sscf_unified import CausalCorpusMemory
+            excl = cm_cfg.get("exclude_span", [17_500_000, 17_508_192])
+            self.corpus_memory = CausalCorpusMemory(
+                cm_cfg.get("corpus_path", "/home/ubuntu/data/v3data/wiki.train.raw"),
+                orders=cm_cfg.get("orders", (2, 4, 6, 8, 10, 12, 16)),
+                alpha=float(cm_cfg.get("alpha", 1.0)),
+                exclude_span=(int(excl[0]), int(excl[1])) if excl else (0, 0),
+                holdout_bytes=int(cm_cfg.get("holdout_bytes", 2_000_000)),
+                cache_dir=cm_cfg.get("cache_dir"))
         canonical = {
             "format": SSCFUnifiedSystem.FORMAT,
             "config": cfg_full,
@@ -1190,8 +1206,14 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             probs = torch.softmax(temp * logits[0].float(), dim=-1).cpu()
         return np.asarray(probs_to_bit_logits(probs, seg), dtype=np.float32).reshape(-1)
 
+    def corpus_memory_bits_for_segments(self, segments):
+        if self.corpus_memory is None:
+            return None
+        return self.corpus_memory.bits_for_segments(segments)
+
     def compute_portable_bits_and_pred(self, segment_bytes, y, canonical_logits=None,
-                                       external_logits=None, static_warm_proxy="syn20"):
+                                       external_logits=None, static_warm_proxy="syn20",
+                                       retrieval_bits=None):
         """M3-free portable v5/v6 inference path.
 
         Replaces the cached M3 ``static_warm`` expert with a reproducible fusion
@@ -1226,8 +1248,11 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         else:
             sw = fusion_default
             sw_source = "fusion_default"
+        if retrieval_bits is None and self.corpus_memory is not None and "corpus_memory" in self.external_config["router"]["experts"]:
+            rb = self.corpus_memory.bits_for_segments([seg])[0]
+            retrieval_bits = np.ascontiguousarray(rb, dtype=np.float32).reshape(-1)
         pred = head.route(sw, fusion_bits, fusion_default, ext_bits, y,
-                          base_bits=None, online_bits=None)
+                          base_bits=None, online_bits=None, retrieval_bits=retrieval_bits)
         extras = {"static_warm": sw, "fusion": fusion_default,
                   "fusion_experts": fusion_bits, "external_bits": ext_bits,
                   "canonical_bits": canb, "portable_static_warm_proxy": static_warm_proxy,
@@ -1238,10 +1263,12 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
         return pred, extras
 
     def score_segment_portable(self, segment_bytes, y, canonical_logits=None,
-                               external_logits=None, static_warm_proxy="syn20"):
+                               external_logits=None, static_warm_proxy="syn20",
+                               retrieval_bits=None):
         pred, extras = self.compute_portable_bits_and_pred(
             segment_bytes, y, canonical_logits=canonical_logits,
-            external_logits=external_logits, static_warm_proxy=static_warm_proxy)
+            external_logits=external_logits, static_warm_proxy=static_warm_proxy,
+            retrieval_bits=retrieval_bits)
         return {"bit_logits": pred, "bpb": bpb(pred, np.asarray(y, dtype=np.float32)),
                 "extras": extras}
 
