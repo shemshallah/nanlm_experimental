@@ -200,7 +200,7 @@ def main():
     ap.add_argument("--no-bf16", action="store_true")
     # Bit core
     ap.add_argument("--d-model", type=int, default=1024)
-    ap.add_argument("--n-layers", type=int, default=3)
+    ap.add_argument("--n-layers", type=int, default=2)
     ap.add_argument("--n-heads", type=int, default=8)
     ap.add_argument("--head-dim", type=int, default=64)
     ap.add_argument("--mlp-hidden", type=int, default=2048)
@@ -210,7 +210,7 @@ def main():
     # Fresh NoTokenLM feeder
     ap.add_argument("--nt-d-model", type=int, default=256)
     ap.add_argument("--nt-layers", type=int, default=1)
-    ap.add_argument("--nt-heads", type=int, default=4)
+    ap.add_argument("--nt-heads", type=int, default=2)
     ap.add_argument("--nt-head-dim", type=int, default=16)
     ap.add_argument("--nt-mlp-hidden", type=int, default=512)
     ap.add_argument("--nt-conv-kernel", type=int, default=5)
@@ -218,8 +218,8 @@ def main():
     ap.add_argument("--nt-chunk", type=int, default=256)
     # Fresh ByTeLM feeder
     ap.add_argument("--bt-d-model", type=int, default=256)
-    ap.add_argument("--bt-layers", type=int, default=2)
-    ap.add_argument("--bt-heads", type=int, default=4)
+    ap.add_argument("--bt-layers", type=int, default=1)
+    ap.add_argument("--bt-heads", type=int, default=2)
     ap.add_argument("--bt-head-dim", type=int, default=16)
     ap.add_argument("--bt-mlp-hidden", type=int, default=512)
     ap.add_argument("--bt-conv-kernel", type=int, default=3)
