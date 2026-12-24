@@ -115,4 +115,6 @@ for tag,cfgd in [
     def setup_dyn(c=cfgd): sys.dynamic_eval=normalize_dynamic_eval_config(c)
     run(tag,setup_dyn)
 run('combo_online0.05_stream_theta12_22',combo(online={'enabled':True,'lr':0.05},stream=True,views=[view('extra_nt_theta12','notokenlm',theta=1.2),view('extra_nt_theta22','notokenlm',theta=2.2)]))
+run('combo_online0.05_stream_theta11_12_22',combo(online={'enabled':True,'lr':0.05},stream=True,views=[view('extra_nt_theta11','notokenlm',theta=1.1),view('extra_nt_theta12','notokenlm',theta=1.2),view('extra_nt_theta22','notokenlm',theta=2.2)]))
+run('combo_online0.05_stream_theta12_21_22',combo(online={'enabled':True,'lr':0.05},stream=True,views=[view('extra_nt_theta12','notokenlm',theta=1.2),view('extra_nt_theta21','notokenlm',theta=2.1),view('extra_nt_theta22','notokenlm',theta=2.2)]))
 print('PHASE3_DONE',len(results),flush=True)
