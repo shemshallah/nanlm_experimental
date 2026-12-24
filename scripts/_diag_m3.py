@@ -30,6 +30,15 @@ for j in range(B):
  pref=f'train_calib__{j}'
  X=np.asarray(bundle[pref+'__X'],dtype=np.float32); y=np.asarray(bundle[pref+'__y'],dtype=np.float32); zb=np.asarray(bundle[pref+'__zbase'],dtype=np.float32); rawn=np.asarray(bundle[pref+'__rawn'],dtype=np.float32)
  ext={k:v[j] for k,v in ext_all.items()}
+ if j==0:
+  _se_save=sys.self_extension
+  print('DIAG_PRIORS', sys.external_config['router']['priors'], 'headcfg_is', sys.bit_first_head.cfg is sys.external_config, flush=True)
+  sys.self_extension=None
+  T=len(segs[j]); zeros=np.zeros((T-1,256),dtype=np.float32)
+  extz={k:zeros for k in ext}
+  rzz=sys.score_segment(segs[j], X, y, zb, rawn=rawn, canonical_logits=zeros, external_logits=extz)
+  print('DIAG_ZERO_SCORE',round(float(rzz['bpb']),6),flush=True)
+  sys.self_extension=_se_save
  res=sys.score_segment(segs[j], X, y, zb, rawn=rawn, canonical_logits=can_np[j], external_logits=ext)
  st=zb+np.concatenate([X,rawn],1)@sys.m3_warm_w
  print('M3',pref,'score',round(float(res['bpb']),6),'st_bpb',round(float(__import__('binarylm.sscf_unified',fromlist=['bpb']).bpb(st,y)),6),'pred_vs_st_rel',round(float(np.std(res['bit_logits']-st)),4),flush=True)
