@@ -264,13 +264,17 @@ class BitFirstCore(nn.Module):
     def __init__(self, d_model: int = 1024, n_layers: int = 3,
                  n_heads: int = 8, head_dim: int = 64,
                  mlp_hidden: int = 2048, conv_kernel: int = 5,
-                 head_hid: int = 256, chunk: int = 256):
+                 head_hid: int = 256, chunk: int = 256,
+                 hash_buckets: int = 1000000, hash_dim: int = 64,
+                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 4, 6, 8, 10, 12, 14, 15)):
         super().__init__()
         self.config = dict(
             d_model=int(d_model), n_layers=int(n_layers),
             n_heads=int(n_heads), head_dim=int(head_dim),
             mlp_hidden=int(mlp_hidden), conv_kernel=int(conv_kernel),
             head_hid=int(head_hid), chunk=int(chunk),
+            hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
+            hash_offsets=tuple(int(x) for x in hash_offsets),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -281,6 +285,10 @@ class BitFirstCore(nn.Module):
                           conv_kernel=conv_kernel, chunk=chunk)
             for _ in range(int(n_layers))
         ])
+        self.hash_mem = HashedContextMemory(
+            int(hash_buckets), int(hash_dim), offsets=hash_offsets)
+        self.hash_proj = nn.Linear(int(hash_dim), d, bias=False)
+        self.alpha_hash = nn.Parameter(torch.zeros(1))
         self.norm_out = nn.LayerNorm(d)
         self.bit_head = ConditionalBitHead(d, hid=head_hid)
 
@@ -289,6 +297,7 @@ class BitFirstCore(nn.Module):
         x = x0
         for blk in self.blocks:
             x = blk(x)
+        x = x + self.alpha_hash * self.hash_proj(self.hash_mem(input_bits))
         return self.norm_out(x + x0)
 
     def forward_hidden_bits(self, input_bits: torch.Tensor,
@@ -527,10 +536,14 @@ class SymbioticFusionHead(nn.Module):
     """
 
     def __init__(self, core_dim: int, nt_dim: int, bt_dim: int,
-                 hid: int = 128, n_retrieval_channels: int = 3):
+                 hid: int = 128, n_retrieval_channels: int = 3,
+                 hash_buckets: int = 1137500, hash_dim: int = 64,
+                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15)):
         super().__init__()
-        self.config = dict(hid=int(hid),
-                           n_retrieval_channels=int(n_retrieval_channels))
+        self.config = dict(
+            hid=int(hid), n_retrieval_channels=int(n_retrieval_channels),
+            hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
+            hash_offsets=tuple(int(x) for x in hash_offsets))
         h = int(hid)
         self.n_retrieval_channels = int(n_retrieval_channels)
         self.core_proj = nn.Linear(int(core_dim), h, bias=False)
@@ -547,6 +560,11 @@ class SymbioticFusionHead(nn.Module):
         self.out_w = nn.Parameter(torch.randn(8, h) * (h ** -0.5))
         self.out_b = nn.Parameter(torch.zeros(8))
         nn.init.normal_(self.bit_pos, std=0.02)
+        # Large sparse fusion-side context memory (bit-core-conditioned).
+        self.hash_mem = HashedContextMemory(
+            int(hash_buckets), int(hash_dim), offsets=hash_offsets)
+        self.hash_proj = nn.Linear(int(hash_dim), h, bias=False)
+        self.alpha_hash = nn.Parameter(torch.zeros(1))
 
     def project(self, h_core: torch.Tensor, h_nt: torch.Tensor,
                 h_bt: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -556,7 +574,8 @@ class SymbioticFusionHead(nn.Module):
                           pb: torch.Tensor, target_prefix: torch.Tensor,
                           core_logits: torch.Tensor,
                           retr_logits: Optional[torch.Tensor] = None,
-                          retr_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+                          retr_mask: Optional[torch.Tensor] = None,
+                          hash_feat: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, T, _ = pc.shape
         dev = pc.device
         R = self.n_retrieval_channels
@@ -570,6 +589,8 @@ class SymbioticFusionHead(nn.Module):
             mask = (torch.ones((B, T), device=dev, dtype=pc.dtype)
                     if retr_mask is None else retr_mask.to(pc.dtype))
         u = pc + pn + pb
+        if hash_feat is not None:
+            u = u + self.alpha_hash * hash_feat.to(u.dtype)
         outs = []
         for b in range(8):
             p = torch.zeros_like(target_prefix)
@@ -634,18 +655,24 @@ class BitFirstUnifiedLM(nn.Module):
                  notokenlm_config: Optional[dict] = None,
                  bytelm_config: Optional[dict] = None,
                  fusion_hid: int = 128,
-                 n_retrieval_channels: int = 3):
+                 n_retrieval_channels: int = 3,
+                 fusion_hash_buckets: int = 1137500,
+                 fusion_hash_dim: int = 64,
+                 fusion_hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15)):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
         bytelm_config = dict(bytelm_config or {})
         self.config = dict(
-            architecture="bitfirst_unified_gla_v4_symbiotic_300m",
+            architecture="bitfirst_unified_gla_v5_symbiotic_300m_distributed",
             core_config=core_config,
             notokenlm_config=notokenlm_config,
             bytelm_config=bytelm_config,
             fusion_hid=int(fusion_hid),
             n_retrieval_channels=int(n_retrieval_channels),
+            fusion_hash_buckets=int(fusion_hash_buckets),
+            fusion_hash_dim=int(fusion_hash_dim),
+            fusion_hash_offsets=tuple(int(x) for x in fusion_hash_offsets),
         )
         self.bit_core = BitFirstCore(**core_config)
         self.notokenlm = FreshNoTokenLM(**notokenlm_config)
@@ -655,7 +682,10 @@ class BitFirstUnifiedLM(nn.Module):
             int(self.notokenlm.config["d_model"]),
             int(self.bytelm.config["d_model"]),
             hid=int(fusion_hid),
-            n_retrieval_channels=int(n_retrieval_channels))
+            n_retrieval_channels=int(n_retrieval_channels),
+            hash_buckets=int(fusion_hash_buckets),
+            hash_dim=int(fusion_hash_dim),
+            hash_offsets=fusion_hash_offsets)
 
     def forward_components(self, input_bits: torch.Tensor,
                            target_bits: torch.Tensor,
@@ -666,8 +696,10 @@ class BitFirstUnifiedLM(nn.Module):
         h_nt = self.notokenlm.encode_bits(input_bits)
         h_bt = self.bytelm.encode_bits(input_bits)
         pc, pn, pb = self.fusion.project(h_core, h_nt, h_bt)
+        hash_feat = self.fusion.hash_proj(self.fusion.hash_mem(input_bits))
         final_logits = self.fusion.forward_projected(
-            pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask)
+            pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
+            hash_feat=hash_feat)
         if return_aux:
             return final_logits, {
                 "core_logits": core_logits,
@@ -700,11 +732,14 @@ class BitFirstUnifiedLM(nn.Module):
             hn = self.notokenlm.encode_bits(bits)[:, -1:, :]
             hb = self.bytelm.encode_bits(bits)[:, -1:, :]
             pc, pn, pb = self.fusion.project(hc, hn, hb)
+            hash_feat = self.fusion.hash_proj(
+                self.fusion.hash_mem(bits)[:, -1:, :])
             prefix = torch.zeros((bits.shape[0], 1, 8), device=dev, dtype=torch.float32)
             nxt = torch.zeros((bits.shape[0], 1, 8), device=dev, dtype=torch.float32)
             for b in range(8):
                 cl = self.bit_core.bit_head.logits_step(hc, prefix)
-                fl = self.fusion.forward_projected(pc, pn, pb, prefix, cl)
+                fl = self.fusion.forward_projected(pc, pn, pb, prefix, cl,
+                                                   hash_feat=hash_feat)
                 logit = fl[..., b].reshape(bits.shape[0])
                 if greedy:
                     bit = (logit > 0).float()
@@ -741,7 +776,7 @@ def param_breakdown(model: nn.Module) -> dict:
 # ---------------------------------------------------------------------------
 # Single-checkpoint schema
 # ---------------------------------------------------------------------------
-CHECKPOINT_FORMAT = "sscf-bitfirst-unified-v4"
+CHECKPOINT_FORMAT = "sscf-bitfirst-unified-v5"
 
 
 def save_unified_checkpoint(path, model: nn.Module, meta: dict) -> None:
@@ -772,6 +807,9 @@ def load_unified_checkpoint(path, device="cpu"):
         bytelm_config=cfg.get("bytelm_config"),
         fusion_hid=int(cfg.get("fusion_hid", 128)),
         n_retrieval_channels=int(cfg.get("n_retrieval_channels", 3)),
+        fusion_hash_buckets=int(cfg.get("fusion_hash_buckets", 1137500)),
+        fusion_hash_dim=int(cfg.get("fusion_hash_dim", 64)),
+        fusion_hash_offsets=tuple(cfg.get("fusion_hash_offsets", (0,1,2,3,4,5,7,9,11,13,15))),
     )
     model.load_state_dict(payload["weights"], strict=True)
     model.to(device)

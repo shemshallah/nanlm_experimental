@@ -25,7 +25,8 @@ from binarylm.bitfirst_unified import (
 
 TINY_CFG = dict(
     core_config=dict(d_model=32, n_layers=2, n_heads=2, head_dim=8,
-                     mlp_hidden=64, conv_kernel=3, head_hid=32, chunk=8),
+                     mlp_hidden=64, conv_kernel=3, head_hid=32, chunk=8,
+                     hash_buckets=128, hash_dim=8, hash_offsets=(0, 1, 2)),
     notokenlm_config=dict(d_model=16, n_layers=1, n_heads=2, head_dim=8,
                           mlp_hidden=32, conv_kernel=3, patch_sizes=(2, 4),
                           chunk=4, hash_buckets=256, hash_dim=8,
@@ -36,6 +37,9 @@ TINY_CFG = dict(
                        hash_offsets=(0, 1, 2)),
     fusion_hid=16,
     n_retrieval_channels=3,
+    fusion_hash_buckets=128,
+    fusion_hash_dim=8,
+    fusion_hash_offsets=(0, 1, 2),
 )
 
 
@@ -68,9 +72,11 @@ def test_all_fresh_components_present():
     assert type(m.bytelm).__name__ == "FreshByTeLM"
     assert m.notokenlm.config["architecture"].startswith("fresh_notokenlm")
     assert m.bytelm.config["architecture"].startswith("fresh_bytelm")
-    assert m.config["architecture"].startswith("bitfirst_unified_gla_v4")
+    assert m.config["architecture"].startswith("bitfirst_unified_gla_v5")
+    assert m.bit_core.hash_mem.table.weight.shape == (128, 8)
     assert m.notokenlm.hash_mem.table.weight.shape == (256, 8)
     assert m.bytelm.hash_mem.table.weight.shape == (256, 8)
+    assert m.fusion.hash_mem.table.weight.shape == (128, 8)
     # Orthogonal projection init: rows/cols of core_proj should be orthogonal.
     W = m.fusion.core_proj.weight.detach().float()
     g = W @ W.T if W.shape[0] <= W.shape[1] else W.T @ W
@@ -151,7 +157,8 @@ def test_orthogonality_and_symbiotic_gradients():
                 continue
             assert nz > 0, f"no gradient reached {name} at step {step}"
         if step == 1:
-            assert grad_nz(sparse_ps[0]) > 0.0
+            for sp in sparse_ps:
+                assert grad_nz(sp) > 0.0, "no gradient reached a sparse hash table"
         opt_d.step()
         opt_s.step()
 

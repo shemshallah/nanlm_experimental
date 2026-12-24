@@ -57,6 +57,8 @@ def build_model_cfg(a) -> dict:
         n_heads=int(a.n_heads), head_dim=int(a.head_dim),
         mlp_hidden=int(a.mlp_hidden), conv_kernel=int(a.conv_kernel),
         head_hid=int(a.head_hid), chunk=int(a.chunk),
+        hash_buckets=int(a.core_hash_buckets), hash_dim=int(a.core_hash_dim),
+        hash_offsets=tuple(int(x) for x in str(a.core_hash_offsets).split(",") if x.strip()),
     )
     nt_patch = tuple(int(x) for x in str(a.nt_patch_sizes).split(",") if x.strip())
     nt_cfg = dict(
@@ -77,9 +79,14 @@ def build_model_cfg(a) -> dict:
         hash_buckets=int(a.bt_hash_buckets), hash_dim=int(a.bt_hash_dim),
         hash_offsets=tuple(int(x) for x in str(a.bt_hash_offsets).split(",") if x.strip()),
     )
-    return dict(core_config=core_cfg, notokenlm_config=nt_cfg,
-                bytelm_config=bt_cfg, fusion_hid=int(a.fusion_hid),
-                n_retrieval_channels=int(a.retrieval_channels))
+    return dict(
+        core_config=core_cfg, notokenlm_config=nt_cfg,
+        bytelm_config=bt_cfg, fusion_hid=int(a.fusion_hid),
+        n_retrieval_channels=int(a.retrieval_channels),
+        fusion_hash_buckets=int(a.fusion_hash_buckets),
+        fusion_hash_dim=int(a.fusion_hash_dim),
+        fusion_hash_offsets=tuple(int(x) for x in str(a.fusion_hash_offsets).split(",") if x.strip()),
+    )
 
 
 def make_noise_mirror_batch(B: int, T: int, rng: np.random.Generator,
@@ -270,13 +277,16 @@ def main():
     ap.add_argument("--no-bf16", action="store_true")
     # Bit core
     ap.add_argument("--d-model", type=int, default=1024)
-    ap.add_argument("--n-layers", type=int, default=2)
+    ap.add_argument("--n-layers", type=int, default=3)
     ap.add_argument("--n-heads", type=int, default=8)
     ap.add_argument("--head-dim", type=int, default=64)
     ap.add_argument("--mlp-hidden", type=int, default=2048)
     ap.add_argument("--conv-kernel", type=int, default=5)
     ap.add_argument("--head-hid", type=int, default=256)
     ap.add_argument("--chunk", type=int, default=256)
+    ap.add_argument("--core-hash-buckets", type=int, default=1000000)
+    ap.add_argument("--core-hash-dim", type=int, default=64)
+    ap.add_argument("--core-hash-offsets", default="0,1,2,4,6,8,10,12,14,15")
     # Fresh NoTokenLM feeder
     ap.add_argument("--nt-d-model", type=int, default=256)
     ap.add_argument("--nt-layers", type=int, default=1)
@@ -286,7 +296,7 @@ def main():
     ap.add_argument("--nt-conv-kernel", type=int, default=5)
     ap.add_argument("--nt-patch-sizes", default="4,16")
     ap.add_argument("--nt-chunk", type=int, default=256)
-    ap.add_argument("--nt-hash-buckets", type=int, default=2850000)
+    ap.add_argument("--nt-hash-buckets", type=int, default=1000000)
     ap.add_argument("--nt-hash-dim", type=int, default=64)
     ap.add_argument("--nt-hash-offsets", default="0,1,2,3,7,11,15")
     # Fresh ByTeLM feeder
@@ -299,10 +309,13 @@ def main():
     ap.add_argument("--bt-dilations", default="1,2,4,8")
     ap.add_argument("--bt-patch-size", type=int, default=8)
     ap.add_argument("--bt-chunk", type=int, default=256)
-    ap.add_argument("--bt-hash-buckets", type=int, default=1912000)
+    ap.add_argument("--bt-hash-buckets", type=int, default=1300000)
     ap.add_argument("--bt-hash-dim", type=int, default=48)
     ap.add_argument("--bt-hash-offsets", default="0,1,2,3,4,5,6,7,8")
     ap.add_argument("--fusion-hid", type=int, default=128)
+    ap.add_argument("--fusion-hash-buckets", type=int, default=1137500)
+    ap.add_argument("--fusion-hash-dim", type=int, default=64)
+    ap.add_argument("--fusion-hash-offsets", default="0,1,2,3,4,5,7,9,11,13,15")
     # Frontier causal multi-channel char-context + word-bigram retrieval
     ap.add_argument("--retrieval-pool", default="/home/ubuntu/data/retr_pool_v4_shards")
     ap.add_argument("--retrieval-pool-frac", type=float, default=0.25)
@@ -401,12 +414,16 @@ def main():
         "transformer_present": False,
         "notokenlm_present": True,
         "notokenlm_fresh_implementation": True,
+        "bit_core_sparse_hash_memory": dict(
+            buckets=int(a.core_hash_buckets), dim=int(a.core_hash_dim)),
         "notokenlm_sparse_hash_memory": dict(
             buckets=int(a.nt_hash_buckets), dim=int(a.nt_hash_dim)),
         "bytelm_present": True,
         "bytelm_fresh_implementation": True,
         "bytelm_sparse_hash_memory": dict(
             buckets=int(a.bt_hash_buckets), dim=int(a.bt_hash_dim)),
+        "fusion_sparse_hash_memory": dict(
+            buckets=int(a.fusion_hash_buckets), dim=int(a.fusion_hash_dim)),
         "target_param_scale": 300_000_000,
         "word_char_retrieval_present": bool(pool_feats_cpu is not None or calib_retr is not None),
         "retrieval_nonparametric_frozen": True,
