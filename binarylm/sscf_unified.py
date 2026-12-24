@@ -688,6 +688,91 @@ extern "C" int sscf_corpus_word_bigram_scan(
     for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
     return 0;
 }
+
+extern "C" int sscf_corpus_adaptive_scan(
+    int N, int T, const unsigned char* queries,
+    int n_orders, const int* orders,
+    int n_alphas, const double* alphas,
+    float* out_bits, int* out_meta) {
+    if (N <= 0 || T <= 0 || n_orders <= 0) return 1;
+    long long NB = (long long)N * T;
+    for (long long i = 0; i < NB * 8; i++) out_bits[i] = 0.0f;
+    for (long long i = 0; i < NB; i++) out_meta[i] = 0;
+    int maxT = T + 2;
+    vector<uint64_t> pow257(maxT + 1); pow257[0] = 1;
+    for (int i = 1; i <= maxT; i++) pow257[i] = pow257[i-1] * 257ULL;
+    vector<double> p((size_t)n_alphas * 256);
+    vector<uint64_t> cum(257);
+    for (int b = 0; b < N; b++) {
+        const uint8_t* s = queries + (size_t)b * T;
+        vector<vector<int>> qid(n_orders, vector<int>(T, -1));
+        vector<int> nk(n_orders, 0);
+        for (int oi = 0; oi < n_orders; oi++) {
+            int L = orders[oi];
+            if (L <= 0 || L >= T) continue;
+            unordered_map<uint64_t, int> mp; mp.reserve((size_t)T * 2 + 10);
+            auto get_id = [&](uint64_t h) -> int {
+                auto it = mp.find(h);
+                if (it != mp.end()) return it->second;
+                int id = (int)mp.size(); mp.emplace(h, id); return id;
+            };
+            uint64_t h = 0;
+            for (int i = 0; i < L; i++) h = h * 257ULL + (uint64_t)s[i] + 1ULL;
+            for (int i = L; i < T; i++) {
+                qid[oi][i] = get_id(h);
+                if (i + 1 < T) {
+                    h = (h - ((uint64_t)s[i - L] + 1ULL) * pow257[L - 1]) * 257ULL + (uint64_t)s[i] + 1ULL;
+                }
+            }
+            nk[oi] = (int)mp.size();
+        }
+        vector<vector<uint32_t>> counts(n_orders);
+        for (int oi = 0; oi < n_orders; oi++) counts[oi].assign((size_t)nk[oi] * 256, 0);
+        for (int i = 0; i < T; i++) {
+            for (int c = 0; c < n_alphas; c++)
+                for (int v = 0; v < 256; v++) p[(size_t)c * 256 + v] = 1.0 / 256.0;
+            int maxL = 0; uint32_t maxcov = 0;
+            for (int oi = 0; oi < n_orders; oi++) {
+                int id = qid[oi][i]; if (id < 0) continue;
+                uint32_t* cnt = &counts[oi][(size_t)id * 256];
+                uint32_t tot = 0;
+                for (int v = 0; v < 256; v++) tot += cnt[v];
+                if (tot == 0) continue;
+                int L = orders[oi]; if (L > maxL) maxL = L; if (tot > maxcov) maxcov = tot;
+                for (int c = 0; c < n_alphas; c++) {
+                    double alpha = alphas[c];
+                    double inv = 1.0 / ((double)tot + alpha);
+                    double* pp = &p[(size_t)c * 256];
+                    for (int v = 0; v < 256; v++) pp[v] = ((double)cnt[v] + alpha * pp[v]) * inv;
+                }
+            }
+            int y = s[i];
+            for (int c = 0; c < n_alphas; c++) {
+                const double* pp = &p[(size_t)c * 256];
+                cum[0] = 0.0;
+                for (int v = 0; v < 256; v++) cum[v + 1] = cum[v] + pp[v];
+                int pfx = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int width = 1 << (8 - bit); int lo = pfx * width; int mid = lo + (width >> 1); int hi = lo + width;
+                    double m0 = cum[mid] - cum[lo], m1 = cum[hi] - cum[mid];
+                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1.0 - 1e-7) p1 = 1.0 - 1e-7;
+                    double full = log(p1 / (1.0 - p1));
+                    if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
+                    out_bits[((size_t)c * NB + (size_t)b * T + i) * 8 + bit] = (float)full;
+                    pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+            uint32_t cval = maxcov > 0xffffffu ? 0xffffffu : maxcov;
+            out_meta[(size_t)b * T + i] = (int32_t)((maxL << 24) | (int)cval);
+            for (int oi = 0; oi < n_orders; oi++) {
+                int id = qid[oi][i]; if (id < 0) continue;
+                counts[oi][(size_t)id * 256 + s[i]]++;
+            }
+        }
+    }
+    return 0;
+}
 '''
 _CORPUS_MEMORY_LIB = None
 
@@ -728,6 +813,11 @@ def _get_corpus_memory_lib():
         ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
         ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.sscf_corpus_adaptive_scan.restype = ctypes.c_int
+    lib.sscf_corpus_adaptive_scan.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p]
     _CORPUS_MEMORY_LIB = ("c", lib)
     return _CORPUS_MEMORY_LIB
 
@@ -746,7 +836,8 @@ class CausalCorpusMemory:
                  exclude_span=(17_500_000, 17_508_192), holdout_bytes=2_000_000,
                  cache_dir=None, extra_corpus_paths=None,
                  long_orders=None, long_alpha=0.05,
-                 word_bigram_betas=None):
+                 word_bigram_betas=None,
+                 adaptive_orders=None, adaptive_alphas=None):
         self.corpus_path = str(corpus_path)
         self.orders = tuple(int(x) for x in orders)
         self.alphas = tuple(float(x) for x in alphas)
@@ -759,6 +850,8 @@ class CausalCorpusMemory:
         self.long_orders = tuple(int(x) for x in (long_orders or ()))
         self.long_alpha = float(long_alpha)
         self.word_bigram_betas = tuple(float(x) for x in (word_bigram_betas or ()))
+        self.adaptive_orders = tuple(int(x) for x in (adaptive_orders or ()))
+        self.adaptive_alphas = tuple(float(x) for x in (adaptive_alphas or ()))
         self._mem = {}
         self._combined_path = None
         if self.cache_dir is not None:
@@ -1028,6 +1121,35 @@ class CausalCorpusMemory:
                 bits[:] = 0.0; meta[:] = 0
             elif rc != 0:
                 raise RuntimeError(f"word-bigram corpus memory scan failed: {rc}")
+            return bits, meta
+        if not use_cache:
+            return scan_fn()
+        return self._load_or_scan(segs, key, cache_path, scan_fn)
+
+    def scan_adaptive(self, segments, use_cache=True):
+        """Causal in-stream adaptive PPM scan (only already-observed stream bytes)."""
+        if not self.adaptive_orders:
+            raise ValueError("adaptive in-stream memory is not configured")
+        segs = self._segments_array(segments)
+        N, T = segs.shape
+        key = self._tagged_key(segs, "adaptive", f"{self.adaptive_orders}:{self.adaptive_alphas}")
+        cache_path = (self.cache_dir / f"adaptive_{key}.npz") if self.cache_dir is not None else None
+        def scan_fn():
+            kind, lib = _get_corpus_memory_lib()
+            if kind != "c":
+                raise RuntimeError("corpus memory requires a C++ compiler")
+            import ctypes
+            orders = np.asarray(self.adaptive_orders, dtype=np.int32)
+            alphas = np.asarray(self.adaptive_alphas, dtype=np.float64)
+            bits = np.zeros((len(alphas), N, T, 8), dtype=np.float32)
+            meta = np.zeros((N, T), dtype=np.int32)
+            rc = lib.sscf_corpus_adaptive_scan(
+                int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+                int(len(orders)), ctypes.c_void_p(orders.ctypes.data),
+                int(len(alphas)), ctypes.c_void_p(alphas.ctypes.data),
+                ctypes.c_void_p(bits.ctypes.data), ctypes.c_void_p(meta.ctypes.data))
+            if rc != 0:
+                raise RuntimeError(f"adaptive corpus memory scan failed: {rc}")
             return bits, meta
         if not use_cache:
             return scan_fn()
