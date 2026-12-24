@@ -86,14 +86,31 @@ run('online0.05_et_shared',combo(online={'enabled':True,'lr':0.05},et={'enabled'
 run('best_combo_online0.05_et_stream_theta',combo(online={'enabled':True,'lr':0.05},et={'enabled':True,'lr':0.01,'per_bit':False},stream=True,views=[view('extra_nt_theta12','notokenlm',theta=1.2),view('extra_nt_theta22','notokenlm',theta=2.2)]))
 run('best_combo_online0.1_et_stream_theta',combo(online={'enabled':True,'lr':0.1},et={'enabled':True,'lr':0.01,'per_bit':False},stream=True,views=[view('extra_nt_theta12','notokenlm',theta=1.2),view('extra_nt_theta22','notokenlm',theta=2.2)]))
 run('extra_nt_theta1.1_1.2_2.2',combo(views=[view('extra_nt_theta11','notokenlm',theta=1.1),view('extra_nt_theta12','notokenlm',theta=1.2),view('extra_nt_theta22','notokenlm',theta=2.2)]))
-# dynamic eval fixed (training mode for cudnn GRU backward)
+# multi-corpus retrieval (before dynamic eval so it completes first)
+extra_paths=[]
+for pat in ['/home/ubuntu/data/public_mix/train_*.raw','/home/ubuntu/data/extra/train_code_extra.raw']:
+    for fp in sorted(glob.glob(pat)):
+        try:
+            if os.path.isfile(fp) and os.path.getsize(fp)>0: extra_paths.append(fp)
+        except OSError: pass
+if extra_paths:
+    def setup_multicorpus():
+        base_cm_local=sys.corpus_memory
+        args=dict(corpus_path=base_cm.corpus_path,orders=base_cm.orders,alphas=base_cm.alphas,
+            word_K=base_cm.word_K,word_betas=base_cm.word_betas,exclude_span=base_cm.exclude_span,
+            holdout_bytes=base_cm.holdout_bytes,cache_dir=str(base_cm.cache_dir) if base_cm.cache_dir else None,
+            extra_corpus_paths=tuple(extra_paths),long_orders=base_cm.long_orders,
+            long_alpha=base_cm.long_alpha,word_bigram_betas=base_cm.word_bigram_betas)
+        sys.corpus_memory=CausalCorpusMemory(**args)
+    run('retr_multicorpus',setup_multicorpus)
+# dynamic eval fixed (training mode for cudnn GRU backward; block1024 for speed)
 for tag,cfgd in [
  ('dynfix_canonical_lr1e-4',{'enabled':True,'modules':['canonical'],'lr':1e-4,'block':256,'steps':1,'optimizer':'sgd'}),
  ('dynfix_canonical_lr3e-4',{'enabled':True,'modules':['canonical'],'lr':3e-4,'block':256,'steps':1,'optimizer':'sgd'}),
- ('dynfix_nt_lr1e-5',{'enabled':True,'modules':['notokenlm'],'lr':1e-5,'block':256,'steps':1,'optimizer':'sgd'}),
- ('dynfix_nt_lr3e-5',{'enabled':True,'modules':['notokenlm'],'lr':3e-5,'block':256,'steps':1,'optimizer':'sgd'}),
- ('dynfix_bytelm_lr1e-5',{'enabled':True,'modules':['bytelm'],'lr':1e-5,'block':256,'steps':1,'optimizer':'sgd'}),
- ('dynfix_nt_bytelm_lr1e-5',{'enabled':True,'modules':['notokenlm','bytelm'],'lr':1e-5,'block':256,'steps':1,'optimizer':'sgd'}),
+ ('dynfix_nt_lr1e-5_b1024',{'enabled':True,'modules':['notokenlm'],'nt_views':'notokenlm_ft18','lr':1e-5,'block':1024,'steps':1,'optimizer':'sgd'}),
+ ('dynfix_nt_lr3e-5_b1024',{'enabled':True,'modules':['notokenlm'],'nt_views':'notokenlm_ft18','lr':3e-5,'block':1024,'steps':1,'optimizer':'sgd'}),
+ ('dynfix_bytelm_lr1e-5_b1024',{'enabled':True,'modules':['bytelm'],'lr':1e-5,'block':1024,'steps':1,'optimizer':'sgd'}),
+ ('dynfix_nt_bytelm_lr1e-5_b1024',{'enabled':True,'modules':['notokenlm','bytelm'],'nt_views':'notokenlm_ft18','lr':1e-5,'block':1024,'steps':1,'optimizer':'sgd'}),
 ]:
     def setup_dyn(c=cfgd): sys.dynamic_eval=normalize_dynamic_eval_config(c)
     run(tag,setup_dyn)
