@@ -353,6 +353,9 @@ def _collect_dynamic_backbone_logits(system, seg_all, nt_views, bytm_views,
     if not selected:
         return None
     modules_to_manage = [system.base, system.wiki_shared, system.wiki_delta, nt_model, by_model]
+    prev_modes = {id(m): (m, m.training) for m in modules_to_manage}
+    for m in modules_to_manage:
+        m.train()
     orig_rg = {}
     for mod in modules_to_manage:
         for p in mod.parameters():
@@ -446,6 +449,8 @@ def _collect_dynamic_backbone_logits(system, seg_all, nt_views, bytm_views,
                     p.copy_(base_cpu[id(p)])
         for p, rg in orig_rg.items():
             p.requires_grad_(rg)
+        for _id, (m, mode) in prev_modes.items():
+            m.train(mode)
         torch.cuda.empty_cache() if torch.cuda.is_available() else None
     can_all = torch.stack(can_list, 0)
     nt_all = {k: torch.stack(v, 0) for k, v in nt_lists.items()}
