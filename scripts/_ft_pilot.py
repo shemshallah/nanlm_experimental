@@ -26,6 +26,7 @@ def main():
     ap.add_argument("--seed", type=int, default=9001)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--neighbor-frac", type=float, default=0.0)
+    ap.add_argument("--focus-file", default="")
     ap.add_argument("--out-dir", default="/home/ubuntu/data/ft_pilot_bytm")
     ap.add_argument("--no-autocast", action="store_true")
     ap.add_argument("--init-state", default="")
@@ -89,6 +90,8 @@ def main():
         if off + 2048 <= CAL_LO or off >= CAL_HI:
             nb.append(off)
     nb = np.array(nb, dtype=np.int64)
+    if a.focus_file:
+        nb = np.array([int(x) for x in json.load(open(a.focus_file))], dtype=np.int64)
     print("DATA", len(allowed), "neighbor_chunks", len(nb), "neighbor_frac", a.neighbor_frac, flush=True)
     best = base_mean; best_step = 0; hist = []; t0 = time.monotonic()
     ac = not a.no_autocast
