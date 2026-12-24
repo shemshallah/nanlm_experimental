@@ -728,7 +728,9 @@ class SSCFUnifiedExternalByteSystem(SSCFUnifiedSystem):
             self.corpus_memory = CausalCorpusMemory(
                 cm_cfg.get("corpus_path", "/home/ubuntu/data/v3data/wiki.train.raw"),
                 orders=cm_cfg.get("orders", (2, 4, 6, 8, 10, 12, 16)),
-                alpha=float(cm_cfg.get("alpha", 1.0)),
+                alphas=cm_cfg.get("alphas", (0.5, 1.0, 2.0)),
+                word_K=int(cm_cfg.get("word_K", 16)),
+                word_betas=cm_cfg.get("word_betas", (0.001, 0.02, 0.1)),
                 exclude_span=(int(excl[0]), int(excl[1])) if excl else (0, 0),
                 holdout_bytes=int(cm_cfg.get("holdout_bytes", 2_000_000)),
                 cache_dir=cm_cfg.get("cache_dir"))
