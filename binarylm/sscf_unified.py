@@ -203,125 +203,6 @@ class HashContextStream50M_v3(nn.Module):
         return logits, hf, (hidden, new_prefix, S)
 
 
-class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(dim))
-        self.eps = float(eps)
-
-    def forward(self, x):
-        xf = x.float()
-        y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
-        return (y * self.weight.float()).to(x.dtype)
-
-
-def _rope_cache(seq_len: int, head_dim: int, device, base: float = 10000.0, dtype=torch.float32):
-    inv = 1.0 / (base ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
-    t = torch.arange(seq_len, device=device, dtype=torch.float32)
-    ang = t[:, None] * inv[None, :]
-    return torch.cos(ang).to(dtype), torch.sin(ang).to(dtype)
-
-
-def _apply_rope(x, cos, sin):
-    # x [B,H,T,hd], cos/sin [T, hd/2]
-    x1, x2 = x[..., 0::2], x[..., 1::2]
-    c = cos[None, None, :, :].to(x.dtype)
-    s = sin[None, None, :, :].to(x.dtype)
-    y1 = x1 * c - x2 * s
-    y2 = x1 * s + x2 * c
-    return torch.stack((y1, y2), dim=-1).flatten(-2)
-
-
-class CausalByteTransformerBlock(nn.Module):
-    def __init__(self, d_model: int, n_heads: int, mlp_mult: int = 4, rope_base: float = 10000.0):
-        super().__init__()
-        self.d_model = int(d_model)
-        self.n_heads = int(n_heads)
-        self.head_dim = self.d_model // self.n_heads
-        self.rope_base = float(rope_base)
-        self.n1 = RMSNorm(d_model)
-        self.q_proj = nn.Linear(d_model, d_model, bias=False)
-        self.k_proj = nn.Linear(d_model, d_model, bias=False)
-        self.v_proj = nn.Linear(d_model, d_model, bias=False)
-        self.o_proj = nn.Linear(d_model, d_model, bias=False)
-        self.n2 = RMSNorm(d_model)
-        hidden = int(round(d_model * mlp_mult))
-        self.up_proj = nn.Linear(d_model, hidden, bias=False)
-        self.down_proj = nn.Linear(hidden, d_model, bias=False)
-
-    def forward(self, x, cos, sin):
-        B, T, D = x.shape
-        h = self.n1(x)
-        q = self.q_proj(h).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(h).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(h).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        q = _apply_rope(q, cos, sin)
-        k = _apply_rope(k, cos, sin)
-        att = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        att = att.transpose(1, 2).contiguous().view(B, T, D)
-        x = x + self.o_proj(att)
-        h2 = self.n2(x)
-        x = x + self.down_proj(F.silu(self.up_proj(h2)))
-        return x
-
-
-class CausalByteTransformer(nn.Module):
-    """Fresh dense causal byte-level transformer for the 50M canonical slot.
-
-    Interface matches HashContextStream50M_v3.forward_hidden: returns
-    (logits [B,L,256], hidden [B,L,d_model], state).  Logits at position k
-    predict the byte following input byte k.  No state is needed for the
-    prefix-based stream context path (canonical_state_carry stays disabled).
-    """
-
-    def __init__(self, d_model: int = 640, n_layers: int = 10, n_heads: int = 10,
-                 mlp_mult: int = 4, dropout: float = 0.0, rope_base: float = 10000.0,
-                 max_len: int = 8192):
-        super().__init__()
-        self.d_model = int(d_model)
-        self.n_layers = int(n_layers)
-        self.n_heads = int(n_heads)
-        self.max_len = int(max_len)
-        self.dropout = float(dropout)
-        self.gradient_checkpointing = False
-        self.tok_emb = nn.Embedding(256, self.d_model)
-        nn.init.normal_(self.tok_emb.weight, 0.0, 0.02)
-        self.blocks = nn.ModuleList([
-            CausalByteTransformerBlock(self.d_model, self.n_heads, mlp_mult, rope_base)
-            for _ in range(self.n_layers)
-        ])
-        self.norm_f = RMSNorm(self.d_model)
-        self.head = nn.Linear(self.d_model, 256, bias=False)
-        # GPT-2-style residual scaling on output projections
-        std = 0.02 / math.sqrt(max(1, 2 * self.n_layers))
-        for blk in self.blocks:
-            nn.init.normal_(blk.o_proj.weight, 0.0, std)
-            nn.init.normal_(blk.down_proj.weight, 0.0, std)
-        nn.init.normal_(self.head.weight, 0.0, 0.02)
-
-    def forward_hidden(self, x_prev, state=None, detach_state=False):
-        B, L = x_prev.shape
-        if L > self.max_len:
-            # Keep positional cache bounded; evaluation contexts stay <= ~3.1k.
-            raise ValueError(f"sequence length {L} exceeds transformer max_len {self.max_len}")
-        h = self.tok_emb(x_prev)
-        if self.dropout > 0 and self.training:
-            h = F.dropout(h, p=self.dropout, training=True)
-        cos, sin = _rope_cache(L, self.d_model // self.n_heads, x_prev.device, 10000.0, dtype=h.dtype)
-        for blk in self.blocks:
-            if self.training and self.gradient_checkpointing:
-                h = torch.utils.checkpoint.checkpoint(blk, h, cos, sin, use_reentrant=False)
-            else:
-                h = blk(h, cos, sin)
-        h = self.norm_f(h)
-        logits = self.head(h)
-        return logits, h, None
-
-    def forward(self, x_prev, state=None, detach_state=False):
-        logits, h, st = self.forward_hidden(x_prev, state=state, detach_state=detach_state)
-        return logits, st
-
-
 class HybridExpert(nn.Module):
     """Causal wiki adapter expert: depthwise conv k=5 over hidden history + GRU-128 + head."""
     def __init__(self, Din=608, hidden=128, kernel=5):
@@ -2914,12 +2795,7 @@ class SSCFUnifiedSystem:
             if want_sha and _sha256_file(base_path) != want_sha:
                 raise ValueError("Frozen base checkpoint SHA256 does not match unified checkpoint metadata")
             base_sd = payload["weights"] if isinstance(payload, dict) and "weights" in payload else payload
-        base_cls = str(base_meta.get("class", "HashContextStream50M_v3"))
-        if base_cls in ("CausalByteTransformer", "FreshByteTransformer50M"):
-            bcfg = dict(base_meta.get("model_config") or {})
-            self.base = CausalByteTransformer(**bcfg).to(self.device)
-        else:
-            self.base = HashContextStream50M_v3(chunk=int(base_meta.get("chunk", 64))).to(self.device)
+        self.base = HashContextStream50M_v3(chunk=int(base_meta.get("chunk", 64))).to(self.device)
         self.base.load_state_dict(base_sd, strict=True)
         self.base.eval()
         for p in self.base.parameters():
@@ -2931,10 +2807,9 @@ class SSCFUnifiedSystem:
         if self.m3_warm_w.shape != (int(self.feature_spec["feature_dim"]),):
             raise ValueError("m3_warm_w shape mismatch")
         wcfg = self.config.get("wiki_adapter", self.DEFAULT_CONFIG["wiki_adapter"])
-        w_din = int(wcfg.get("din", 608))
-        self.wiki_shared = HybridExpert(Din=w_din, hidden=int(wcfg.get("hidden", 128)),
+        self.wiki_shared = HybridExpert(hidden=int(wcfg.get("hidden", 128)),
                                         kernel=int(wcfg.get("kernel", 5))).to(self.device)
-        self.wiki_delta = HybridExpert(Din=w_din, hidden=int(wcfg.get("hidden", 128)),
+        self.wiki_delta = HybridExpert(hidden=int(wcfg.get("hidden", 128)),
                                        kernel=int(wcfg.get("kernel", 5))).to(self.device)
         self.wiki_shared.load_state_dict(w["wiki_shared"], strict=True)
         self.wiki_delta.load_state_dict(w["wiki_delta_wiki"], strict=True)
