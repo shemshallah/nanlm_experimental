@@ -106,16 +106,17 @@ def main():
                     JT.set_nt_view(nt_model, v)
                     out = nt_model(input_ids=x_prev).logits
                     nt_map[str(v["id"])] = out[:, P:P + T - 1, :].float().contiguous()
-                # bytelm dual with global prefix patches but position-preserving local decode
+                # bytelm dual: limited 256B prefix patches + position-preserving local decode
                 P_bt = min(P, 256)
                 L_bt = min(128, P_bt)
+                bt_seq = seg_t[:, P - P_bt:]
                 p = int(getattr(by_model, "pool_factor", 4))
-                bsz, length = seg_t.shape
+                bsz, length = bt_seq.shape
                 past = (length // p) * p
-                emb = by_model.encode_patches(seg_t[:, :past])
+                emb = by_model.encode_patches(bt_seq[:, :past])
                 h_seq = by_model.patch_transformer(emb)
                 extra = 1 if length > past else 0
-                cond_p = torch.zeros(bsz, past // p + extra, by_model.d_model, device=seg_t.device, dtype=h_seq.dtype)
+                cond_p = torch.zeros(bsz, past // p + extra, by_model.d_model, device=bt_seq.device, dtype=h_seq.dtype)
                 if extra:
                     cond_p[:, 1:, :] = h_seq
                 elif cond_p.shape[1] > 1:
@@ -126,17 +127,17 @@ def main():
                 for w in sorted(set([int(v.get("local_window", static_window)) for v in bytm_views] + [static_window])):
                     JT.set_bytm_window(by_model, w)
                     if L_bt <= 0:
-                        out = dec.decode(cond_bytes, seg_t)
+                        out = dec.decode(cond_bytes, bt_seq)
                         dual[w] = out[:, 1:T, :].float().contiguous()
                     else:
-                        dec_seq = seg_t[:, P - L_bt:]
-                        dec_cond = cond_bytes[:, P - L_bt:]
+                        dec_seq = bt_seq[:, P_bt - L_bt:]
+                        dec_cond = cond_bytes[:, P_bt - L_bt:]
                         old_pe = dec.pos.pe
                         old_fwd = dec.pos.forward
                         dloc = int(getattr(dec, "local_d_model", old_pe.shape[2]))
-                        pos = torch.arange(-L_bt, T, dtype=torch.float32, device=seg_t.device).unsqueeze(1)
-                        div = torch.exp(torch.arange(0, dloc, 2, dtype=torch.float32, device=seg_t.device) * (-math.log(10000.0) / dloc))
-                        pe_new = torch.zeros(L_bt + T, dloc, device=seg_t.device)
+                        pos = torch.arange(-L_bt, T, dtype=torch.float32, device=bt_seq.device).unsqueeze(1)
+                        div = torch.exp(torch.arange(0, dloc, 2, dtype=torch.float32, device=bt_seq.device) * (-math.log(10000.0) / dloc))
+                        pe_new = torch.zeros(L_bt + T, dloc, device=bt_seq.device)
                         pe_new[:, 0::2] = torch.sin(pos * div)
                         pe_new[:, 1::2] = torch.cos(pos * div)
                         dec.pos.pe = pe_new[None]
