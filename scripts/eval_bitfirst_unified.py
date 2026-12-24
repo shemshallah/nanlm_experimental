@@ -29,16 +29,17 @@ from binarylm.bitfirst_unified import (
 
 def compute_retrieval_feats(wiki: str, segments: np.ndarray, cal_lo: int,
                             cal_hi: int, holdout: int,
-                            orders, ctx_alpha: float, wb_beta: float) -> np.ndarray:
+                            orders, ctx_alphas, wb_beta: float) -> np.ndarray:
     from binarylm.sscf_unified import CausalCorpusMemory
     cm = CausalCorpusMemory(
-        str(wiki), orders=tuple(orders), alphas=(float(ctx_alpha),),
+        str(wiki), orders=tuple(orders), alphas=tuple(float(x) for x in ctx_alphas),
         word_K=16, word_betas=(), word_bigram_betas=(float(wb_beta),),
         exclude_span=(int(cal_lo), int(cal_hi)),
         holdout_bytes=int(holdout), cache_dir=None)
     ctx, _ = cm.scan(segments, use_cache=False)
     wb, _ = cm.scan_word_bigram(segments, use_cache=False)
-    return np.stack([ctx[0], wb[0]], axis=2).astype(np.float32)
+    chans = [ctx[i] for i in range(ctx.shape[0])] + [wb[0]]
+    return np.stack(chans, axis=2).astype(np.float32)
 
 
 def main():
@@ -49,9 +50,9 @@ def main():
     ap.add_argument("--cal-hi", type=int, default=17_508_192)
     ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
     ap.add_argument("--segment-bytes", type=int, default=2048)
-    ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v3.npz")
+    ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v4.npz")
     ap.add_argument("--retrieval-orders", default="2,4,6,8,10,12,16")
-    ap.add_argument("--retrieval-ctx-alpha", type=float, default=2.0)
+    ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
     ap.add_argument("--retrieval-wb-beta", type=float, default=0.02)
     ap.add_argument("--no-retrieval", action="store_true")
     ap.add_argument("--out", default="")
@@ -67,20 +68,21 @@ def main():
         for j in range(4)
     ])
     retr = None
-    if not a.no_retrieval and int(getattr(model.fusion, "n_retrieval_channels", 0)) > 0:
+    R = int(getattr(model.fusion, "n_retrieval_channels", 0))
+    if not a.no_retrieval and R > 0:
         cache = Path(a.retrieval_calib_cache) if a.retrieval_calib_cache else None
+        feats = None
         if cache is not None and cache.exists():
             z = np.load(cache)
-            feats = np.asarray(z["feats"], dtype=np.float32)
-            if feats.shape[:2] != calib.shape:
-                feats = None
-        else:
-            feats = None
+            cand = np.asarray(z["feats"], dtype=np.float32)
+            if cand.shape[:2] == calib.shape and cand.shape[2] == R:
+                feats = cand
         if feats is None:
             orders = [int(x) for x in str(a.retrieval_orders).split(",") if x.strip()]
+            ctx_alphas = [float(x) for x in str(a.retrieval_ctx_alphas).split(",") if x.strip()]
             feats = compute_retrieval_feats(
                 a.wiki_train, calib, a.cal_offset, a.cal_hi, a.holdout_bytes,
-                orders, a.retrieval_ctx_alpha, a.retrieval_wb_beta)
+                orders, ctx_alphas, a.retrieval_wb_beta)
             if cache is not None:
                 cache.parent.mkdir(parents=True, exist_ok=True)
                 np.savez_compressed(cache, bytes=calib, feats=feats)

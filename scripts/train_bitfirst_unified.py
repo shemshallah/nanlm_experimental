@@ -64,6 +64,8 @@ def build_model_cfg(a) -> dict:
         n_heads=int(a.nt_heads), head_dim=int(a.nt_head_dim),
         mlp_hidden=int(a.nt_mlp_hidden), conv_kernel=int(a.nt_conv_kernel),
         patch_sizes=nt_patch, chunk=int(a.nt_chunk),
+        hash_buckets=int(a.nt_hash_buckets), hash_dim=int(a.nt_hash_dim),
+        hash_offsets=tuple(int(x) for x in str(a.nt_hash_offsets).split(",") if x.strip()),
     )
     bt_dil = tuple(int(x) for x in str(a.bt_dilations).split(",") if x.strip())
     bt_cfg = dict(
@@ -72,10 +74,12 @@ def build_model_cfg(a) -> dict:
         mlp_hidden=int(a.bt_mlp_hidden), conv_kernel=int(a.bt_conv_kernel),
         dilations=bt_dil, patch_size=int(a.bt_patch_size),
         chunk=int(a.bt_chunk),
+        hash_buckets=int(a.bt_hash_buckets), hash_dim=int(a.bt_hash_dim),
+        hash_offsets=tuple(int(x) for x in str(a.bt_hash_offsets).split(",") if x.strip()),
     )
     return dict(core_config=core_cfg, notokenlm_config=nt_cfg,
                 bytelm_config=bt_cfg, fusion_hid=int(a.fusion_hid),
-                n_retrieval_channels=2)
+                n_retrieval_channels=int(a.retrieval_channels))
 
 
 def make_noise_mirror_batch(B: int, T: int, rng: np.random.Generator,
@@ -126,34 +130,100 @@ class CorpusBitsSampler:
 
 def compute_retrieval_feats(wiki: str, segments: np.ndarray, cal_lo: int,
                             cal_hi: int, holdout: int,
-                            orders, ctx_alpha: float, wb_beta: float) -> np.ndarray:
-    """Channels: [char context (alpha), word-bigram (beta)] -> [N,T,2,8]."""
+                            orders, ctx_alphas, wb_beta: float) -> np.ndarray:
+    """Channels: char context alphas + word-bigram beta -> [N,T,R,8]."""
     from binarylm.sscf_unified import CausalCorpusMemory
     cm = CausalCorpusMemory(
-        str(wiki), orders=tuple(orders), alphas=(float(ctx_alpha),),
+        str(wiki), orders=tuple(orders), alphas=tuple(float(x) for x in ctx_alphas),
         word_K=16, word_betas=(), word_bigram_betas=(float(wb_beta),),
         exclude_span=(int(cal_lo), int(cal_hi)),
         holdout_bytes=int(holdout), cache_dir=None)
     ctx, _ = cm.scan(segments, use_cache=False)
     wb, _ = cm.scan_word_bigram(segments, use_cache=False)
-    return np.stack([ctx[0], wb[0]], axis=2).astype(np.float32)
+    chans = [ctx[i] for i in range(ctx.shape[0])] + [wb[0]]
+    return np.stack(chans, axis=2).astype(np.float32)
 
 
-def load_calib_retrieval(a, calib: np.ndarray) -> torch.Tensor:
+def _ctx_alphas(a):
+    vals = [float(x) for x in str(a.retrieval_ctx_alphas).split(",") if x.strip()]
+    return vals if vals else [2.0]
+
+
+def load_calib_retrieval(a, calib: np.ndarray, R: int) -> torch.Tensor:
     cache = Path(a.retrieval_calib_cache) if a.retrieval_calib_cache else None
     if cache is not None and cache.exists():
         z = np.load(cache)
         feats = np.asarray(z["feats"], dtype=np.float32)
-        if feats.shape[:2] == calib.shape:
+        if feats.shape[:2] == calib.shape and feats.shape[2] == R:
             return torch.from_numpy(feats).cuda()
     orders = [int(x) for x in str(a.retrieval_orders).split(",") if x.strip()]
     feats = compute_retrieval_feats(
         a.wiki_train, calib, a.cal_lo, a.cal_hi, a.holdout_bytes,
-        orders, a.retrieval_ctx_alpha, a.retrieval_wb_beta)
+        orders, _ctx_alphas(a), a.retrieval_wb_beta)
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(cache, bytes=calib, feats=feats)
     return torch.from_numpy(feats).cuda()
+
+
+class UnifiedOptimizer:
+    """One optimizer facade: AdamW for dense params + SparseAdam for hash tables."""
+
+    def __init__(self, dense_groups, sparse_params, lr, betas=(0.9, 0.95),
+                 eps=1e-8):
+        self.dense = torch.optim.AdamW(dense_groups, lr=lr, betas=betas, eps=eps)
+        self.sparse = (torch.optim.SparseAdam(sparse_params, lr=lr,
+                                              betas=betas, eps=eps)
+                       if sparse_params else None)
+
+    @property
+    def param_groups(self):
+        groups = list(self.dense.param_groups)
+        if self.sparse is not None:
+            groups = groups + list(self.sparse.param_groups)
+        return groups
+
+    def zero_grad(self, set_to_none: bool = True):
+        self.dense.zero_grad(set_to_none=set_to_none)
+        if self.sparse is not None:
+            self.sparse.zero_grad(set_to_none=set_to_none)
+
+    def step(self):
+        self.dense.step()
+        if self.sparse is not None:
+            self.sparse.step()
+
+
+def load_retrieval_pool(a):
+    p = Path(a.retrieval_pool) if a.retrieval_pool else None
+    if p is None or not p.exists():
+        return None, None
+    files = sorted(p.glob("*.npz")) if p.is_dir() else [p]
+    parts_b, parts_f = [], []
+    R_expected = int(a.retrieval_channels)
+    for f in files:
+        z = np.load(f)
+        b = np.asarray(z["bytes"], dtype=np.uint8)
+        ft = np.asarray(z["feats"], dtype=np.float32)
+        if b.shape[1] != a.seq + 1 or ft.shape[1] != a.seq + 1:
+            continue
+        if ft.ndim != 4 or ft.shape[2] != R_expected:
+            continue
+        parts_b.append(b)
+        parts_f.append(ft)
+    if not parts_b:
+        return None, None
+    n = sum(x.shape[0] for x in parts_b)
+    pool_b = np.empty((n, a.seq + 1), dtype=np.uint8)
+    pool_f = np.empty((n, a.seq + 1, R_expected, 8), dtype=np.float32)
+    off = 0
+    for b, ft in zip(parts_b, parts_f):
+        ln = b.shape[0]
+        pool_b[off:off + ln] = b
+        pool_f[off:off + ln] = ft
+        off += ln
+    del parts_b, parts_f
+    return pool_b, pool_f
 
 
 def set_corpus_lr(opt: torch.optim.Optimizer, step_in_stage: int,
@@ -216,6 +286,9 @@ def main():
     ap.add_argument("--nt-conv-kernel", type=int, default=5)
     ap.add_argument("--nt-patch-sizes", default="4,16")
     ap.add_argument("--nt-chunk", type=int, default=256)
+    ap.add_argument("--nt-hash-buckets", type=int, default=2850000)
+    ap.add_argument("--nt-hash-dim", type=int, default=64)
+    ap.add_argument("--nt-hash-offsets", default="0,1,2,3,7,11,15")
     # Fresh ByTeLM feeder
     ap.add_argument("--bt-d-model", type=int, default=256)
     ap.add_argument("--bt-layers", type=int, default=1)
@@ -226,14 +299,18 @@ def main():
     ap.add_argument("--bt-dilations", default="1,2,4,8")
     ap.add_argument("--bt-patch-size", type=int, default=8)
     ap.add_argument("--bt-chunk", type=int, default=256)
+    ap.add_argument("--bt-hash-buckets", type=int, default=1912000)
+    ap.add_argument("--bt-hash-dim", type=int, default=48)
+    ap.add_argument("--bt-hash-offsets", default="0,1,2,3,4,5,6,7,8")
     ap.add_argument("--fusion-hid", type=int, default=128)
-    # Cached causal word/char n-gram retrieval channels
-    ap.add_argument("--retrieval-pool", default="/home/ubuntu/data/retr_pool_v3.npz")
+    # Frontier causal multi-channel char-context + word-bigram retrieval
+    ap.add_argument("--retrieval-pool", default="/home/ubuntu/data/retr_pool_v4_shards")
     ap.add_argument("--retrieval-pool-frac", type=float, default=0.25)
-    ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v3.npz")
+    ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v4.npz")
     ap.add_argument("--retrieval-orders", default="2,4,6,8,10,12,16")
-    ap.add_argument("--retrieval-ctx-alpha", type=float, default=2.0)
+    ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
     ap.add_argument("--retrieval-wb-beta", type=float, default=0.02)
+    ap.add_argument("--retrieval-channels", type=int, default=3)
     a = ap.parse_args()
 
     torch.manual_seed(int(a.seed))
@@ -258,13 +335,17 @@ def main():
                                "checkpoint_format": CHECKPOINT_FORMAT,
                                "resume": str(a.resume or "")}), flush=True)
 
-    decay, no_decay = [], []
-    for p in model.parameters():
-        (decay if p.ndim >= 2 else no_decay).append(p)
-    opt = torch.optim.AdamW(
+    decay, no_decay, sparse_params, clip_params = [], [], [], []
+    for name, p in model.named_parameters():
+        if "hash_mem.table.weight" in name:
+            sparse_params.append(p)
+        else:
+            (decay if p.ndim >= 2 else no_decay).append(p)
+            clip_params.append(p)
+    opt = UnifiedOptimizer(
         [{"params": decay, "weight_decay": float(a.weight_decay)},
          {"params": no_decay, "weight_decay": 0.0}],
-        lr=float(a.stage1_lr), betas=(0.9, 0.95), eps=1e-8,
+        sparse_params, lr=float(a.stage1_lr), betas=(0.9, 0.95), eps=1e-8,
     )
     base_lr = float(a.stage1_lr)
     train_model = model
@@ -279,21 +360,19 @@ def main():
     ])
     corpus = CorpusBitsSampler(a.wiki_train, a.seq, a.cal_lo, a.cal_hi,
                                a.holdout_bytes, a.seed)
-    # Retrieval cache: fixed precomputed pool rows + precomputed calib features.
+    # Frontier retrieval cache: large multi-channel precomputed training pool.
     pool_bytes = pool_feats_cpu = None
-    pool_feats_gpu = None
-    if a.retrieval_pool_frac > 0 and a.retrieval_pool and Path(a.retrieval_pool).exists():
-        zp = np.load(a.retrieval_pool)
-        pool_bytes = np.asarray(zp["bytes"], dtype=np.uint8)
-        pool_feats_cpu = np.asarray(zp["feats"], dtype=np.float32)
-        if pool_bytes.shape[1] == a.seq + 1 and pool_feats_cpu.shape[1] == a.seq + 1:
-            pool_feats_gpu = torch.from_numpy(pool_feats_cpu).cuda()
-            print("RETRIEVAL_POOL", json.dumps({"rows": int(pool_bytes.shape[0]),
-                  "seq": int(a.seq), "frac": float(a.retrieval_pool_frac)}), flush=True)
-        else:
-            print("RETRIEVAL_POOL_SHAPE_SKIP", pool_bytes.shape, pool_feats_cpu.shape, flush=True)
-            pool_bytes = pool_feats_cpu = None
-    calib_retr = load_calib_retrieval(a, calib) if a.retrieval_pool_frac > 0 else None
+    if a.retrieval_pool_frac > 0 and a.retrieval_pool:
+        pool_bytes, pool_feats_cpu = load_retrieval_pool(a)
+    if pool_bytes is not None:
+        print("RETRIEVAL_POOL", json.dumps({
+            "rows": int(pool_bytes.shape[0]),
+            "mb": round(float(pool_bytes.nbytes) / 1e6, 2),
+            "seq": int(a.seq),
+            "channels": int(pool_feats_cpu.shape[-2]),
+            "frac": float(a.retrieval_pool_frac)}), flush=True)
+    R = int(pool_feats_cpu.shape[-2]) if pool_feats_cpu is not None else int(a.retrieval_channels)
+    calib_retr = load_calib_retrieval(a, calib, R) if a.retrieval_pool_frac > 0 else None
     if calib_retr is not None:
         print("CALIB_RETRIEVAL", tuple(calib_retr.shape), flush=True)
 
@@ -322,10 +401,16 @@ def main():
         "transformer_present": False,
         "notokenlm_present": True,
         "notokenlm_fresh_implementation": True,
+        "notokenlm_sparse_hash_memory": dict(
+            buckets=int(a.nt_hash_buckets), dim=int(a.nt_hash_dim)),
         "bytelm_present": True,
         "bytelm_fresh_implementation": True,
-        "word_char_retrieval_present": bool(pool_feats_gpu is not None or calib_retr is not None),
+        "bytelm_sparse_hash_memory": dict(
+            buckets=int(a.bt_hash_buckets), dim=int(a.bt_hash_dim)),
+        "target_param_scale": 300_000_000,
+        "word_char_retrieval_present": bool(pool_feats_cpu is not None or calib_retr is not None),
         "retrieval_nonparametric_frozen": True,
+        "retrieval_pool_mb": round(float(pool_bytes.nbytes) / 1e6, 2) if pool_bytes is not None else 0.0,
         "orthogonality": {"orthogonal_projection_init": True,
                            "ortho_weight": float(a.ortho_weight)},
         "corpus_ingestion": "raw bytes -> MSB-first 8-bit stream via bytes_to_bits_torch",
@@ -339,11 +424,12 @@ def main():
         "cal_span": [int(a.cal_lo), int(a.cal_hi)],
         "holdout_bytes": int(a.holdout_bytes),
         "retrieval_config": {
-            "channels": ["char_context_alpha" + str(a.retrieval_ctx_alpha),
-                         "word_bigram_beta" + str(a.retrieval_wb_beta)],
+            "channels": [f"char_context_alpha{x}" for x in _ctx_alphas(a)]
+                        + [f"word_bigram_beta{a.retrieval_wb_beta}"],
             "orders": a.retrieval_orders,
             "pool_fraction": float(a.retrieval_pool_frac),
             "pool_rows": int(pool_bytes.shape[0]) if pool_bytes is not None else 0,
+            "pool_mb": round(float(pool_bytes.nbytes) / 1e6, 2) if pool_bytes is not None else 0.0,
         },
     }
 
@@ -366,7 +452,7 @@ def main():
             bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
             loss = bce + float(a.ortho_weight) * aux["ortho_loss"]
             loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(a.grad_clip))
+            gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
             opt.step()
             global_step += 1
             with torch.no_grad():
@@ -411,22 +497,22 @@ def main():
     # Stage 2: normal corpus bits with cached causal retrieval channels
     t_stage2 = time.monotonic()
     rng_pool = np.random.default_rng(int(a.seed) + 303)
-    R = 2
     for s2_step in range(int(a.steps)):
         lr = set_corpus_lr(opt, s2_step, int(a.steps), float(a.lr),
                            float(a.min_lr), int(a.warmup))
         rows = corpus.sample_rows(a.batch)
         retr_batch = None
         retr_mask = None
-        if pool_feats_gpu is not None and a.retrieval_pool_frac > 0:
+        if pool_feats_cpu is not None and a.retrieval_pool_frac > 0:
             n_pool = max(1, int(round(a.batch * float(a.retrieval_pool_frac))))
             n_pool = min(n_pool, a.batch)
             idx = rng_pool.integers(0, pool_bytes.shape[0], size=n_pool)
             rows[:n_pool] = pool_bytes[idx]
             retr_batch = torch.zeros((a.batch, a.seq, R, 8), device=device,
                                      dtype=torch.float32)
-            retr_batch[:n_pool] = pool_feats_gpu[torch.from_numpy(idx).cuda(),
-                                                 1:a.seq + 1].float()
+            retr_feats = torch.from_numpy(
+                np.ascontiguousarray(pool_feats_cpu[idx, 1:a.seq + 1])).to(device)
+            retr_batch[:n_pool] = retr_feats
             retr_mask = torch.zeros((a.batch, a.seq), device=device, dtype=torch.float32)
             retr_mask[:n_pool] = 1.0
         raw_batch = torch.from_numpy(rows).to(device)
@@ -442,7 +528,7 @@ def main():
         bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
         loss = bce + float(a.ortho_weight) * aux["ortho_loss"]
         loss.backward()
-        gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(a.grad_clip))
+        gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
         opt.step()
         global_step += 1
 

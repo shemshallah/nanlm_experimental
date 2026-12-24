@@ -304,6 +304,45 @@ class BitFirstCore(nn.Module):
 # ---------------------------------------------------------------------------
 # Fresh NoTokenLM feeder (self-contained fresh tokenless hierarchy)
 # ---------------------------------------------------------------------------
+class HashedContextMemory(nn.Module):
+    """Large sparse causal hashed-context embedding memory.
+
+    Keys are computed only from observed input bytes at positions <= t using
+    fixed causal offsets; the large embedding table uses sparse gradients so it
+    adds parameter capacity without dense per-step optimizer cost.
+    """
+
+    def __init__(self, num_buckets: int, dim: int,
+                 offsets: Tuple[int, ...] = (0, 1, 2, 3, 7, 11, 15)):
+        super().__init__()
+        self.num_buckets = int(num_buckets)
+        self.dim = int(dim)
+        self.offsets = tuple(int(x) for x in offsets)
+        self.table = nn.Embedding(self.num_buckets, self.dim, sparse=True)
+        nn.init.normal_(self.table.weight, std=0.02)
+        self.norm = nn.LayerNorm(self.dim)
+        self.register_buffer(
+            "bit_weights",
+            torch.tensor([128.0, 64.0, 32.0, 16.0, 8.0, 4.0, 2.0, 1.0]),
+            persistent=False,
+        )
+
+    def keys(self, input_bits: torch.Tensor) -> torch.Tensor:
+        b = (input_bits.float() * self.bit_weights.to(input_bits.device)).sum(-1).long()
+        B, T = b.shape
+        h = torch.zeros((B, T), dtype=torch.long, device=b.device)
+        for j, k in enumerate(self.offsets):
+            if k == 0:
+                sh = b
+            else:
+                sh = F.pad(b[:, :T - k], (k, 0), value=0)
+            h = (h * 1000003 + sh * (251 + 2 * j) + (9176 + 37 * j)) % self.num_buckets
+        return h
+
+    def forward(self, input_bits: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.table(self.keys(input_bits)))
+
+
 class TokenlessLocalBlock(nn.Module):
     def __init__(self, dim: int, mlp_hidden: int, conv_kernel: int = 5):
         super().__init__()
@@ -350,19 +389,28 @@ class TokenlessPatchScale(nn.Module):
 
 
 class FreshNoTokenLM(nn.Module):
-    """Fresh tokenless hierarchical byte/patch feeder (no transformers)."""
+    """Fresh tokenless hierarchical byte/patch feeder (no transformers).
+
+    Includes a large sparse hashed tokenless-context memory table; active
+    lookups are cheap and sparse gradients keep training fast while the
+    unified weight set holds substantially larger conditional capacity.
+    """
 
     def __init__(self, d_model: int = 256, n_layers: int = 1,
                  n_heads: int = 4, head_dim: int = 16,
                  mlp_hidden: int = 512, conv_kernel: int = 5,
-                 patch_sizes: Tuple[int, ...] = (4, 16), chunk: int = 256):
+                 patch_sizes: Tuple[int, ...] = (4, 16), chunk: int = 256,
+                 hash_buckets: int = 2850000, hash_dim: int = 64,
+                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 7, 11, 15)):
         super().__init__()
         self.config = dict(
-            architecture="fresh_notokenlm_tokenless_hierarchy_v2",
+            architecture="fresh_notokenlm_tokenless_hierarchy_v3",
             d_model=int(d_model), n_layers=int(n_layers),
             n_heads=int(n_heads), head_dim=int(head_dim),
             mlp_hidden=int(mlp_hidden), conv_kernel=int(conv_kernel),
             patch_sizes=tuple(int(p) for p in patch_sizes), chunk=int(chunk),
+            hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
+            hash_offsets=tuple(int(x) for x in hash_offsets),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -377,6 +425,10 @@ class FreshNoTokenLM(nn.Module):
                                 chunk=chunk)
             for p in tuple(patch_sizes)
         ])
+        self.hash_mem = HashedContextMemory(
+            int(hash_buckets), int(hash_dim), offsets=hash_offsets)
+        self.hash_proj = nn.Linear(int(hash_dim), d, bias=False)
+        self.alpha_hash = nn.Parameter(torch.zeros(1))
         self.norm_out = nn.LayerNorm(d)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
@@ -386,6 +438,7 @@ class FreshNoTokenLM(nn.Module):
             x = blk(x)
         for scale in self.patch_scales:
             x = scale(x)
+        x = x + self.alpha_hash * self.hash_proj(self.hash_mem(input_bits))
         return self.norm_out(x + x0)
 
 
@@ -417,15 +470,19 @@ class FreshByTeLM(nn.Module):
                  n_heads: int = 4, head_dim: int = 16,
                  mlp_hidden: int = 512, conv_kernel: int = 3,
                  dilations: Tuple[int, ...] = (1, 2, 4, 8),
-                 patch_size: int = 8, chunk: int = 256):
+                 patch_size: int = 8, chunk: int = 256,
+                 hash_buckets: int = 1912000, hash_dim: int = 48,
+                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8)):
         super().__init__()
         self.config = dict(
-            architecture="fresh_bytelm_dilated_patch_v1",
+            architecture="fresh_bytelm_dilated_patch_v2",
             d_model=int(d_model), n_layers=int(n_layers),
             n_heads=int(n_heads), head_dim=int(head_dim),
             mlp_hidden=int(mlp_hidden), conv_kernel=int(conv_kernel),
             dilations=tuple(int(x) for x in dilations),
             patch_size=int(patch_size), chunk=int(chunk),
+            hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
+            hash_offsets=tuple(int(x) for x in hash_offsets),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -438,6 +495,10 @@ class FreshByTeLM(nn.Module):
         ])
         self.patch_scale = TokenlessPatchScale(d, patch_size, n_heads=n_heads,
                                                head_dim=head_dim, chunk=chunk)
+        self.hash_mem = HashedContextMemory(
+            int(hash_buckets), int(hash_dim), offsets=hash_offsets)
+        self.hash_proj = nn.Linear(int(hash_dim), d, bias=False)
+        self.alpha_hash = nn.Parameter(torch.zeros(1))
         self.norm_out = nn.LayerNorm(d)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
@@ -446,6 +507,7 @@ class FreshByTeLM(nn.Module):
         for blk in self.local_blocks:
             x = blk(x)
         x = self.patch_scale(x)
+        x = x + self.alpha_hash * self.hash_proj(self.hash_mem(input_bits))
         return self.norm_out(x + x0)
 
 
@@ -465,7 +527,7 @@ class SymbioticFusionHead(nn.Module):
     """
 
     def __init__(self, core_dim: int, nt_dim: int, bt_dim: int,
-                 hid: int = 128, n_retrieval_channels: int = 2):
+                 hid: int = 128, n_retrieval_channels: int = 3):
         super().__init__()
         self.config = dict(hid=int(hid),
                            n_retrieval_channels=int(n_retrieval_channels))
@@ -572,13 +634,13 @@ class BitFirstUnifiedLM(nn.Module):
                  notokenlm_config: Optional[dict] = None,
                  bytelm_config: Optional[dict] = None,
                  fusion_hid: int = 128,
-                 n_retrieval_channels: int = 2):
+                 n_retrieval_channels: int = 3):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
         bytelm_config = dict(bytelm_config or {})
         self.config = dict(
-            architecture="bitfirst_unified_gla_v3_symbiotic_all",
+            architecture="bitfirst_unified_gla_v4_symbiotic_300m",
             core_config=core_config,
             notokenlm_config=notokenlm_config,
             bytelm_config=bytelm_config,
@@ -679,7 +741,7 @@ def param_breakdown(model: nn.Module) -> dict:
 # ---------------------------------------------------------------------------
 # Single-checkpoint schema
 # ---------------------------------------------------------------------------
-CHECKPOINT_FORMAT = "sscf-bitfirst-unified-v3"
+CHECKPOINT_FORMAT = "sscf-bitfirst-unified-v4"
 
 
 def save_unified_checkpoint(path, model: nn.Module, meta: dict) -> None:
@@ -709,7 +771,7 @@ def load_unified_checkpoint(path, device="cpu"):
         notokenlm_config=cfg.get("notokenlm_config"),
         bytelm_config=cfg.get("bytelm_config"),
         fusion_hid=int(cfg.get("fusion_hid", 128)),
-        n_retrieval_channels=int(cfg.get("n_retrieval_channels", 2)),
+        n_retrieval_channels=int(cfg.get("n_retrieval_channels", 3)),
     )
     model.load_state_dict(payload["weights"], strict=True)
     model.to(device)
@@ -734,7 +796,7 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
         rl = rm = None
         if retr_logits is not None:
             r_arr = torch.as_tensor(retr_logits, device=device, dtype=torch.float32)
-            R = int(getattr(model.fusion, "n_retrieval_channels", 2))
+            R = int(getattr(model.fusion, "n_retrieval_channels", 3))
             if r_arr.ndim == 4:
                 r_arr = r_arr.reshape(-1, R, 8)[1:]  # drop byte 0 of row 0
             elif r_arr.ndim == 3:

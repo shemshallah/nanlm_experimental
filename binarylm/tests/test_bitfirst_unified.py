@@ -28,12 +28,14 @@ TINY_CFG = dict(
                      mlp_hidden=64, conv_kernel=3, head_hid=32, chunk=8),
     notokenlm_config=dict(d_model=16, n_layers=1, n_heads=2, head_dim=8,
                           mlp_hidden=32, conv_kernel=3, patch_sizes=(2, 4),
-                          chunk=4),
+                          chunk=4, hash_buckets=256, hash_dim=8,
+                          hash_offsets=(0, 1, 2)),
     bytelm_config=dict(d_model=16, n_layers=1, n_heads=2, head_dim=8,
                        mlp_hidden=32, conv_kernel=3, dilations=(1, 2),
-                       patch_size=2, chunk=4),
+                       patch_size=2, chunk=4, hash_buckets=256, hash_dim=8,
+                       hash_offsets=(0, 1, 2)),
     fusion_hid=16,
-    n_retrieval_channels=2,
+    n_retrieval_channels=3,
 )
 
 
@@ -66,7 +68,9 @@ def test_all_fresh_components_present():
     assert type(m.bytelm).__name__ == "FreshByTeLM"
     assert m.notokenlm.config["architecture"].startswith("fresh_notokenlm")
     assert m.bytelm.config["architecture"].startswith("fresh_bytelm")
-    assert m.config["architecture"].startswith("bitfirst_unified_gla_v3")
+    assert m.config["architecture"].startswith("bitfirst_unified_gla_v4")
+    assert m.notokenlm.hash_mem.table.weight.shape == (256, 8)
+    assert m.bytelm.hash_mem.table.weight.shape == (256, 8)
     # Orthogonal projection init: rows/cols of core_proj should be orthogonal.
     W = m.fusion.core_proj.weight.detach().float()
     g = W @ W.T if W.shape[0] <= W.shape[1] else W.T @ W
@@ -100,7 +104,7 @@ def test_strict_causal_bits_and_prefix():
     assert float((base[:, 6:] - out3[:, 6:]).abs().max()) == 0.0
     # Retrieval mask=0 must make retrieval logits irrelevant.
     B, T = inp.shape[:2]
-    r = torch.randn(B, T, 2, 8)
+    r = torch.randn(B, T, 3, 8)
     mask = torch.zeros(B, T)
     with torch.no_grad():
         a = m.forward_bits(inp, tgt, retr_logits=r, retr_mask=mask)
@@ -114,10 +118,25 @@ def test_orthogonality_and_symbiotic_gradients():
     seg = torch.randint(0, 256, (2, 17))
     bits = bytes_to_bits_torch(seg)
     inp, tgt = bits[:, :-1], bits[:, 1:]
-    r = torch.randn(2, inp.shape[1], 2, 8)
+    r = torch.randn(2, inp.shape[1], 3, 8)
     mask = torch.ones(2, inp.shape[1])
+    sparse_names = [n for n, _ in m.named_parameters() if "hash_mem.table.weight" in n]
+    sparse_ps = [dict(m.named_parameters())[n] for n in sparse_names]
+    dense_ps = [p for n, p in m.named_parameters() if n not in sparse_names]
+    opt_d = torch.optim.SGD(dense_ps, lr=0.01)
+    opt_s = torch.optim.SparseAdam(sparse_ps, lr=0.01)
+
+    def grad_nz(p):
+        g = p.grad
+        if g is None:
+            return 0.0
+        if g.is_sparse:
+            g = g.coalesce().values()
+        return float(g.abs().sum())
+
     for step in range(2):
-        m.zero_grad(set_to_none=True)
+        opt_d.zero_grad(set_to_none=True)
+        opt_s.zero_grad(set_to_none=True)
         logits, aux = m.forward_components(inp, tgt, retr_logits=r,
                                            retr_mask=mask, return_aux=True)
         loss = (torch.nn.functional.binary_cross_entropy_with_logits(logits, tgt)
@@ -126,13 +145,15 @@ def test_orthogonality_and_symbiotic_gradients():
         loss.backward()
         for name in ("bit_core", "notokenlm", "bytelm", "fusion"):
             mod = getattr(m, name)
-            nz = sum(1 for p in mod.parameters()
-                     if p.grad is not None and float(p.grad.abs().sum()) > 0.0)
+            nz = sum(1 for p in mod.parameters() if grad_nz(p) > 0.0)
+            if step == 0 and name in ("notokenlm", "bytelm"):
+                # hash-table grads activate once the ReZero hash gate moves.
+                continue
             assert nz > 0, f"no gradient reached {name} at step {step}"
-        with torch.no_grad():
-            for p in m.parameters():
-                if p.grad is not None:
-                    p -= 0.01 * p.grad
+        if step == 1:
+            assert grad_nz(sparse_ps[0]) > 0.0
+        opt_d.step()
+        opt_s.step()
 
 
 def test_single_checkpoint_schema_has_no_canonical_or_external(tmp_path):
@@ -167,7 +188,7 @@ def test_calib_eval_deterministic_and_bit_first():
     assert len(segs1) == 4 and segs1 == segs2
     assert bpb1 > 0.0
     # With matching retrieval tensor shape, deterministic eval still works.
-    retr = torch.zeros(4, 16, 2, 8)
+    retr = torch.zeros(4, 16, 3, 8)
     bpb3, segs3 = evaluate_train_calib_bpb(m, calib, device="cpu", retr_logits=retr)
     bpb4, segs4 = evaluate_train_calib_bpb(m, calib, device="cpu", retr_logits=retr)
     assert abs(bpb3 - bpb4) < 1e-7 and segs3 == segs4
