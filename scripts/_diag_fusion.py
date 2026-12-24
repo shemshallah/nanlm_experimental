@@ -37,7 +37,7 @@ for i in range(24):
 tr_z=torch.stack(tr_z,0); tr_y=torch.stack(tr_y,0)
 N=tr_z.shape[0]; E=len(names); dev='cuda'
 zall=tr_z.permute(0,2,3,1,4).reshape(-1,E,8).float().to(dev)
-yall=tr_y.permute(0,2,1,3).reshape(-1,8).float().to(dev)
+yall=tr_y.reshape(-1,8).float().to(dev)
 zc=zb.permute(1,2,0,3).reshape(-1,E,8).float().to(dev)
 yc=yb.reshape(-1,8).float().to(dev)
 print('shapes',zall.shape,yall.shape,zc.shape,flush=True)
