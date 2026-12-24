@@ -67,13 +67,11 @@ with torch.no_grad():
  slots_full=F.pad(slots,(0,0,1,0))
  ext_pred=ext_eval.run_full(router_bits.contiguous()[:,None] if False else torch.nn.functional.pad(router_bits,(0,0,1,0))[:,:, :].contiguous(), slots_full.contiguous(), y_full.contiguous()) if False else None
  # Correct ext eval needs router bits [B,T,8] including first byte zero? eval pads z to T; use bytes_to_bits(seg) full with first bits from pad zero.
- rb_full=torch.cat([torch.zeros(B,1,8,device='cuda'),router_bits],1)
- ext_pred=ext_eval.run_full(rb_full.contiguous(),slots_full.contiguous(),y_full.contiguous())[:,1:,:]
- print('MANUAL router',round(bit_bpb(router_bits),6),'ext',round(bit_bpb(ext_pred),6),flush=True)
+ print('MANUAL router_tail',round(bit_bpb(router_bits),6),flush=True)
 # oracle bitwise expert selector
 expert_logits=[torch_logits_to_bit_logits(logits[k],tgt,1.0) for k in logits]
 stack=torch.stack(expert_logits,0) # E,B,L,8
-losses=F.binary_cross_entropy_with_logits(stack,yb.unsqueeze(0),reduction='none')
+losses=F.binary_cross_entropy_with_logits(stack,yb.unsqueeze(0).expand_as(stack),reduction='none')
 print('ORACLE_MIN_BIT',round(float(losses.amin(0).mean().item()/LN2*8.0),6),'best_experts',{k:round(bit_bpb(bl),6) for k,bl in zip(logits.keys(),expert_logits)},flush=True)
 # probability-level mixtures (byte distributions)
 def probs_mix_bpb(names,weights=None,temps=True):
