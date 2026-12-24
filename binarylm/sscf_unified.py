@@ -874,7 +874,12 @@ class CausalCorpusMemory:
             h.update(f"{st.st_size}".encode())
         except OSError:
             pass
-        h.update(f"{self._extra_cfg_sig()}:{self.orders}:{self.alphas}:{self.word_K}:{self.word_betas}:{self.exclude_span}:{self.holdout_bytes}".encode())
+        extra = ""
+        if self.word_bigram_betas:
+            extra += f":wb{self.word_bigram_betas}"
+        if self.adaptive_orders:
+            extra += f":ad{self.adaptive_orders}:{self.adaptive_alphas}"
+        h.update(f"{self._extra_cfg_sig()}:{self.orders}:{self.alphas}:{self.word_K}:{self.word_betas}:{self.exclude_span}:{self.holdout_bytes}{extra}".encode())
         h.update(segs.tobytes())
         return h.hexdigest()
 
@@ -964,6 +969,8 @@ class CausalCorpusMemory:
         key = self._cache_key(segs)
         if use_cache and key in self._mem:
             return self._mem[key]
+        n_ctx_exp = len(self.alphas) + (len(self.adaptive_alphas) if self.adaptive_orders else 0)
+        n_word_exp = len(self.word_betas) + (len(self.word_bigram_betas) if self.word_bigram_betas else 0)
         cache_path = (self.cache_dir / f"{key}.npz") if self.cache_dir is not None else None
         if use_cache and cache_path is not None and cache_path.exists():
             z = np.load(cache_path)
@@ -971,7 +978,7 @@ class CausalCorpusMemory:
                    np.asarray(z["ctx_meta"], dtype=np.int32),
                    np.asarray(z["word_bits"], dtype=np.float32),
                    np.asarray(z["word_meta"], dtype=np.int32))
-            if out[0].shape == (len(self.alphas), N, T, 8) and out[1].shape == (N, T) and out[2].shape == (len(self.word_betas), N, T, 8):
+            if out[0].shape == (n_ctx_exp, N, T, 8) and out[1].shape == (N, T) and out[2].shape == (n_word_exp, N, T, 8):
                 self._mem[key] = out
                 return out
         kind, lib = _get_corpus_memory_lib()
@@ -1005,6 +1012,12 @@ class CausalCorpusMemory:
             word_bits[:] = 0.0; word_meta[:] = 0
         elif rc != 0:
             raise RuntimeError(f"corpus word memory scan failed with code {rc}")
+        if self.word_bigram_betas:
+            wb_bits, _wb_meta = self.scan_word_bigram(segs, use_cache=False)
+            word_bits = np.ascontiguousarray(np.concatenate([word_bits, wb_bits], axis=0))
+        if self.adaptive_orders:
+            ad_bits, _ad_meta = self.scan_adaptive(segs, use_cache=False)
+            ctx_bits = np.ascontiguousarray(np.concatenate([ctx_bits, ad_bits], axis=0))
         out = (ctx_bits, ctx_meta, word_bits, word_meta)
         if use_cache:
             self._mem[key] = out
