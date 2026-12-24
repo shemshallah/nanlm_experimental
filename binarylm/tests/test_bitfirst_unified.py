@@ -1,7 +1,8 @@
-"""Unit tests for the single-weight bit-first unified architecture.
+"""Unit tests for the single-weight bit-first unified symbiotic architecture.
 
-Covers the canonical-free bit core, the fresh transformer-free NoTokenLM
-feeder, strict bit/byte causality, and the one-checkpoint schema.
+Covers canonical-free bit core, fresh transformer-free NoTokenLM and ByTeLM
+feeders, causal residual fusion with word/char retrieval features,
+orthogonality regularization, strict causality, and one-checkpoint schema.
 """
 from __future__ import annotations
 
@@ -27,9 +28,12 @@ TINY_CFG = dict(
                      mlp_hidden=64, conv_kernel=3, head_hid=32, chunk=8),
     notokenlm_config=dict(d_model=16, n_layers=1, n_heads=2, head_dim=8,
                           mlp_hidden=32, conv_kernel=3, patch_sizes=(2, 4),
-                          head_hid=16, chunk=4),
+                          chunk=4),
+    bytelm_config=dict(d_model=16, n_layers=1, n_heads=2, head_dim=8,
+                       mlp_hidden=32, conv_kernel=3, dilations=(1, 2),
+                       patch_size=2, chunk=4),
     fusion_hid=16,
-    gate_bias=-2.0,
+    n_retrieval_channels=2,
 )
 
 
@@ -50,16 +54,24 @@ def test_byte_to_bits_path():
         np.array([0, 128, 254, 1, 255], dtype=np.uint8))))
 
 
-def test_fresh_notokenlm_component_present():
+def test_all_fresh_components_present():
     m = _tiny_model()
-    assert hasattr(m, "bit_core") and hasattr(m, "notokenlm") and hasattr(m, "fusion")
+    for name in ("bit_core", "notokenlm", "bytelm", "fusion"):
+        assert hasattr(m, name)
     bd = param_breakdown(m)
-    assert bd["bit_core"] > 0 and bd["notokenlm"] > 0 and bd["fusion"] > 0
+    for name in ("bit_core", "notokenlm", "bytelm", "fusion"):
+        assert bd[name] > 0
     assert bd["total"] == param_count(m)
-    # Fresh implementation has no vendored/external classes or HF config.
     assert type(m.notokenlm).__name__ == "FreshNoTokenLM"
-    assert not hasattr(m.notokenlm, "config.json")  # no external artifact hook
-    assert m.config["architecture"].startswith("bitfirst_unified_gla_v2")
+    assert type(m.bytelm).__name__ == "FreshByTeLM"
+    assert m.notokenlm.config["architecture"].startswith("fresh_notokenlm")
+    assert m.bytelm.config["architecture"].startswith("fresh_bytelm")
+    assert m.config["architecture"].startswith("bitfirst_unified_gla_v3")
+    # Orthogonal projection init: rows/cols of core_proj should be orthogonal.
+    W = m.fusion.core_proj.weight.detach().float()
+    g = W @ W.T if W.shape[0] <= W.shape[1] else W.T @ W
+    eye = torch.eye(g.shape[0])
+    assert float((g - eye).abs().max()) < 1e-4
 
 
 def test_strict_causal_bits_and_prefix():
@@ -86,12 +98,46 @@ def test_strict_causal_bits_and_prefix():
     assert float((base[:, 5, 4:] - out3[:, 5, 4:]).abs().max()) > 0.0
     assert float((base[:, :5] - out3[:, :5]).abs().max()) == 0.0
     assert float((base[:, 6:] - out3[:, 6:]).abs().max()) == 0.0
+    # Retrieval mask=0 must make retrieval logits irrelevant.
+    B, T = inp.shape[:2]
+    r = torch.randn(B, T, 2, 8)
+    mask = torch.zeros(B, T)
+    with torch.no_grad():
+        a = m.forward_bits(inp, tgt, retr_logits=r, retr_mask=mask)
+        b = m.forward_bits(inp, tgt, retr_logits=-r, retr_mask=mask)
+    assert float((a - b).abs().max()) == 0.0
+
+
+def test_orthogonality_and_symbiotic_gradients():
+    torch.manual_seed(9)
+    m = _tiny_model().train()
+    seg = torch.randint(0, 256, (2, 17))
+    bits = bytes_to_bits_torch(seg)
+    inp, tgt = bits[:, :-1], bits[:, 1:]
+    r = torch.randn(2, inp.shape[1], 2, 8)
+    mask = torch.ones(2, inp.shape[1])
+    for step in range(2):
+        m.zero_grad(set_to_none=True)
+        logits, aux = m.forward_components(inp, tgt, retr_logits=r,
+                                           retr_mask=mask, return_aux=True)
+        loss = (torch.nn.functional.binary_cross_entropy_with_logits(logits, tgt)
+                + 0.02 * aux["ortho_loss"])
+        assert torch.isfinite(aux["ortho_loss"]) and float(aux["ortho_loss"]) >= 0.0
+        loss.backward()
+        for name in ("bit_core", "notokenlm", "bytelm", "fusion"):
+            mod = getattr(m, name)
+            nz = sum(1 for p in mod.parameters()
+                     if p.grad is not None and float(p.grad.abs().sum()) > 0.0)
+            assert nz > 0, f"no gradient reached {name} at step {step}"
+        with torch.no_grad():
+            for p in m.parameters():
+                if p.grad is not None:
+                    p -= 0.01 * p.grad
 
 
 def test_single_checkpoint_schema_has_no_canonical_or_external(tmp_path):
     torch.manual_seed(1)
     m = new_bitfirst_model_from_noise(TINY_CFG)
-    assert param_count(m) > 0
     path = tmp_path / "bitfirst.pt"
     save_unified_checkpoint(path, m, {"single_weight_set": True})
     payload = torch.load(path, map_location="cpu", weights_only=False)
@@ -100,11 +146,10 @@ def test_single_checkpoint_schema_has_no_canonical_or_external(tmp_path):
     assert "wiki_shared" not in payload["weights"]
     assert "external_state_dicts" not in payload["weights"]
     assert "canonical" not in payload["config"]
-    assert "core_config" in payload["config"]
     assert "notokenlm_config" in payload["config"]
-    assert any(k.startswith("notokenlm.") for k in payload["weights"])
-    meta = payload["meta"]
-    assert meta["single_weight_set"] is True
+    assert "bytelm_config" in payload["config"]
+    for pref in ("bit_core.", "notokenlm.", "bytelm.", "fusion."):
+        assert any(k.startswith(pref) for k in payload["weights"])
     m2, meta2 = load_unified_checkpoint(path, device="cpu")
     assert meta2["single_weight_set"] is True
     for k, v in m.state_dict().items():
@@ -121,3 +166,12 @@ def test_calib_eval_deterministic_and_bit_first():
     assert abs(bpb1 - bpb2) < 1e-7
     assert len(segs1) == 4 and segs1 == segs2
     assert bpb1 > 0.0
+    # With matching retrieval tensor shape, deterministic eval still works.
+    retr = torch.zeros(4, 16, 2, 8)
+    bpb3, segs3 = evaluate_train_calib_bpb(m, calib, device="cpu", retr_logits=retr)
+    bpb4, segs4 = evaluate_train_calib_bpb(m, calib, device="cpu", retr_logits=retr)
+    assert abs(bpb3 - bpb4) < 1e-7 and segs3 == segs4
+    mask0 = torch.zeros(1, 63)
+    bpb5, segs5 = evaluate_train_calib_bpb(m, calib, device="cpu", retr_logits=retr,
+                                           retr_mask=mask0)
+    assert abs(bpb5 - bpb1) < 1e-6 and segs5 == segs1

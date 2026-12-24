@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Reload and evaluate the single-weight bit-first unified checkpoint.
+"""Reload and evaluate the single-weight bit-first unified symbiotic checkpoint.
 
-Selection/scoring uses train_calib__0..3 only.  Strict causal conditional-bit
-BPB is computed from raw bytes -> MSB-first bits through the unified path.
+Selection/scoring uses train_calib__0..3 only.  Conditional-bit BPB is computed
+through the unified byte->bits path; cached causal char-context and word-bigram
+retrieval channels (train-only corpus, calibration span/holdout excluded) feed
+the same bit-core residual fusion head.
 """
 from __future__ import annotations
 
@@ -25,12 +27,33 @@ from binarylm.bitfirst_unified import (
 )
 
 
+def compute_retrieval_feats(wiki: str, segments: np.ndarray, cal_lo: int,
+                            cal_hi: int, holdout: int,
+                            orders, ctx_alpha: float, wb_beta: float) -> np.ndarray:
+    from binarylm.sscf_unified import CausalCorpusMemory
+    cm = CausalCorpusMemory(
+        str(wiki), orders=tuple(orders), alphas=(float(ctx_alpha),),
+        word_K=16, word_betas=(), word_bigram_betas=(float(wb_beta),),
+        exclude_span=(int(cal_lo), int(cal_hi)),
+        holdout_bytes=int(holdout), cache_dir=None)
+    ctx, _ = cm.scan(segments, use_cache=False)
+    wb, _ = cm.scan_word_bigram(segments, use_cache=False)
+    return np.stack([ctx[0], wb[0]], axis=2).astype(np.float32)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--wiki-train", default="/home/ubuntu/data/v3data/wiki.train.raw")
     ap.add_argument("--cal-offset", type=int, default=17_500_000)
+    ap.add_argument("--cal-hi", type=int, default=17_508_192)
+    ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
     ap.add_argument("--segment-bytes", type=int, default=2048)
+    ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v3.npz")
+    ap.add_argument("--retrieval-orders", default="2,4,6,8,10,12,16")
+    ap.add_argument("--retrieval-ctx-alpha", type=float, default=2.0)
+    ap.add_argument("--retrieval-wb-beta", type=float, default=0.02)
+    ap.add_argument("--no-retrieval", action="store_true")
     ap.add_argument("--out", default="")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
@@ -43,7 +66,27 @@ def main():
                        a.cal_offset + (j + 1) * a.segment_bytes], dtype=np.uint8).copy()
         for j in range(4)
     ])
-    bpb, segs = evaluate_train_calib_bpb(model, calib, device=device)
+    retr = None
+    if not a.no_retrieval and int(getattr(model.fusion, "n_retrieval_channels", 0)) > 0:
+        cache = Path(a.retrieval_calib_cache) if a.retrieval_calib_cache else None
+        if cache is not None and cache.exists():
+            z = np.load(cache)
+            feats = np.asarray(z["feats"], dtype=np.float32)
+            if feats.shape[:2] != calib.shape:
+                feats = None
+        else:
+            feats = None
+        if feats is None:
+            orders = [int(x) for x in str(a.retrieval_orders).split(",") if x.strip()]
+            feats = compute_retrieval_feats(
+                a.wiki_train, calib, a.cal_offset, a.cal_hi, a.holdout_bytes,
+                orders, a.retrieval_ctx_alpha, a.retrieval_wb_beta)
+            if cache is not None:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(cache, bytes=calib, feats=feats)
+        retr = torch.from_numpy(feats).to(device)
+    bpb, segs = evaluate_train_calib_bpb(
+        model, calib, device=device, retr_logits=retr)
     out = {
         "checkpoint": a.checkpoint,
         "format": CHECKPOINT_FORMAT,

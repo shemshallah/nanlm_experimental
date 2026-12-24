@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Train the single-weight bit-first unified SSCF model from noise -> mirroring -> corpus bits.
+"""Train the single-weight bit-first unified symbiotic SSCF model.
 
-Pipeline (one train-only path, one model, one final bit-BPB loss, one weight set):
+One train-only path, one unified conditional-bit BPB objective (+ orthogonality
+regularizer), all components jointly trained and saved in one checkpoint:
 
-  Stage 1 (from-noise mirroring): random uniform source bytes are emitted through
-    the unified corpus->bits ingestion path under the mirror law
-    ``next_byte = bit_reverse(current_byte)``.  All layers train jointly until the
-    model begins mirroring the incoming bit stream (bit accuracy and exact-byte
-    mirror accuracy thresholds), starting from random/noise weights.
-  Stage 2 (normal bit corpus): switch to WikiText-103 train bytes converted to
-    the same MSB-first bit stream, excluding the calibration span
-    [cal_lo, cal_hi) and fixed train-only holdout.  All layers remain jointly
-    trained under the single conditional-bit BPB objective.
+  Stage 1 (from-noise mirroring): random uniform source bytes streamed as bits
+    under x_{t+1} = bit_reverse(x_t); all components initialized from noise and
+    trained jointly until mirroring starts.
+  Stage 2 (normal corpus bits): WikiText-103 train bytes converted through the
+    same corpus->bits path; excludes the calibration span and train-tail
+    holdout.  BitFirstCore + fresh NoTokenLM + fresh ByTeLM + bit-core
+    conditional residual fusion + optional cached causal char/word n-gram
+    retrieval channels train jointly under one final bit BPB loss.
 
-There is no canonical branch, no external NoTokenLM/bytelm backbone, no
-transformer, and no second weight set.  The best train-calib checkpoint is
-written atomically to one unified file in ``sscf-bitfirst-unified-v1`` format.
+No canonical branch, no external pretrained/vendored architecture, no
+transformers, no transformer.  One self-contained checkpoint format
+``sscf-bitfirst-unified-v3``.
 """
 from __future__ import annotations
 
@@ -46,8 +46,6 @@ from binarylm.bitfirst_unified import (
 )
 
 LN2 = math.log(2.0)
-
-# bit-order mirror table: byte -> byte with its 8 bits reversed
 _REV_TABLE = np.array(
     [int(f"{i:08b}"[::-1], 2) for i in range(256)], dtype=np.uint8
 )
@@ -55,34 +53,33 @@ _REV_TABLE = np.array(
 
 def build_model_cfg(a) -> dict:
     core_cfg = dict(
-        d_model=int(a.d_model),
-        n_layers=int(a.n_layers),
-        n_heads=int(a.n_heads),
-        head_dim=int(a.head_dim),
-        mlp_hidden=int(a.mlp_hidden),
-        conv_kernel=int(a.conv_kernel),
-        head_hid=int(a.head_hid),
-        chunk=int(a.chunk),
+        d_model=int(a.d_model), n_layers=int(a.n_layers),
+        n_heads=int(a.n_heads), head_dim=int(a.head_dim),
+        mlp_hidden=int(a.mlp_hidden), conv_kernel=int(a.conv_kernel),
+        head_hid=int(a.head_hid), chunk=int(a.chunk),
     )
-    nt_patch_sizes = tuple(int(x) for x in str(a.nt_patch_sizes).split(",") if x.strip())
+    nt_patch = tuple(int(x) for x in str(a.nt_patch_sizes).split(",") if x.strip())
     nt_cfg = dict(
-        d_model=int(a.nt_d_model),
-        n_layers=int(a.nt_layers),
-        n_heads=int(a.nt_heads),
-        head_dim=int(a.nt_head_dim),
-        mlp_hidden=int(a.nt_mlp_hidden),
-        conv_kernel=int(a.nt_conv_kernel),
-        patch_sizes=nt_patch_sizes,
-        head_hid=int(a.nt_head_hid),
-        chunk=int(a.nt_chunk),
+        d_model=int(a.nt_d_model), n_layers=int(a.nt_layers),
+        n_heads=int(a.nt_heads), head_dim=int(a.nt_head_dim),
+        mlp_hidden=int(a.nt_mlp_hidden), conv_kernel=int(a.nt_conv_kernel),
+        patch_sizes=nt_patch, chunk=int(a.nt_chunk),
+    )
+    bt_dil = tuple(int(x) for x in str(a.bt_dilations).split(",") if x.strip())
+    bt_cfg = dict(
+        d_model=int(a.bt_d_model), n_layers=int(a.bt_layers),
+        n_heads=int(a.bt_heads), head_dim=int(a.bt_head_dim),
+        mlp_hidden=int(a.bt_mlp_hidden), conv_kernel=int(a.bt_conv_kernel),
+        dilations=bt_dil, patch_size=int(a.bt_patch_size),
+        chunk=int(a.bt_chunk),
     )
     return dict(core_config=core_cfg, notokenlm_config=nt_cfg,
-                fusion_hid=int(a.fusion_hid), gate_bias=float(a.gate_bias))
+                bytelm_config=bt_cfg, fusion_hid=int(a.fusion_hid),
+                n_retrieval_channels=2)
 
 
 def make_noise_mirror_batch(B: int, T: int, rng: np.random.Generator,
                             device: str):
-    """Random noise source bytes streamed under x_{t+1} = reverse_bits(x_t)."""
     src = rng.integers(0, 256, size=(B, 1), dtype=np.uint8)
     seq = np.empty((B, T + 1), dtype=np.uint8)
     seq[:, 0::2] = src
@@ -93,7 +90,7 @@ def make_noise_mirror_batch(B: int, T: int, rng: np.random.Generator,
 
 
 class CorpusBitsSampler:
-    """Train-only corpus sampler that converts raw bytes to the unified bit stream."""
+    """Train-only corpus sampler converting packed bytes to the unified bit stream."""
 
     def __init__(self, path: str, seq: int, cal_lo: int, cal_hi: int,
                  holdout_bytes: int, seed: int):
@@ -108,22 +105,55 @@ class CorpusBitsSampler:
             raise ValueError("corpus too short for requested sequence/holdout")
         self.rng = np.random.default_rng(int(seed) + 7919)
 
-    def sample_bits_batch(self, B: int, device: str):
-        offs = self.rng.integers(0, self.max_start, size=int(B), dtype=np.int64)
-        # Reject any row overlapping the forbidden calibration span.
+    def sample_rows(self, n: int) -> np.ndarray:
+        offs = self.rng.integers(0, self.max_start, size=int(n), dtype=np.int64)
         while True:
             bad = (offs + self.seq + 1 > self.cal_lo) & (offs < self.cal_hi)
             if not bool(bad.any()):
                 break
             offs[bad] = self.rng.integers(0, self.max_start,
                                           size=int(bad.sum()), dtype=np.int64)
-        rows = np.stack([
+        return np.stack([
             np.asarray(self.wiki[int(o):int(o) + self.seq + 1], dtype=np.uint8)
             for o in offs
         ])
-        raw = torch.from_numpy(rows).to(device)
-        bits = bytes_to_bits_torch(raw)
+
+    def sample_bits_batch(self, B: int, device: str):
+        rows = self.sample_rows(B)
+        bits = bytes_to_bits_torch(torch.from_numpy(rows).to(device))
         return bits[:, :-1].contiguous(), bits[:, 1:].contiguous()
+
+
+def compute_retrieval_feats(wiki: str, segments: np.ndarray, cal_lo: int,
+                            cal_hi: int, holdout: int,
+                            orders, ctx_alpha: float, wb_beta: float) -> np.ndarray:
+    """Channels: [char context (alpha), word-bigram (beta)] -> [N,T,2,8]."""
+    from binarylm.sscf_unified import CausalCorpusMemory
+    cm = CausalCorpusMemory(
+        str(wiki), orders=tuple(orders), alphas=(float(ctx_alpha),),
+        word_K=16, word_betas=(), word_bigram_betas=(float(wb_beta),),
+        exclude_span=(int(cal_lo), int(cal_hi)),
+        holdout_bytes=int(holdout), cache_dir=None)
+    ctx, _ = cm.scan(segments, use_cache=False)
+    wb, _ = cm.scan_word_bigram(segments, use_cache=False)
+    return np.stack([ctx[0], wb[0]], axis=2).astype(np.float32)
+
+
+def load_calib_retrieval(a, calib: np.ndarray) -> torch.Tensor:
+    cache = Path(a.retrieval_calib_cache) if a.retrieval_calib_cache else None
+    if cache is not None and cache.exists():
+        z = np.load(cache)
+        feats = np.asarray(z["feats"], dtype=np.float32)
+        if feats.shape[:2] == calib.shape:
+            return torch.from_numpy(feats).cuda()
+    orders = [int(x) for x in str(a.retrieval_orders).split(",") if x.strip()]
+    feats = compute_retrieval_feats(
+        a.wiki_train, calib, a.cal_lo, a.cal_hi, a.holdout_bytes,
+        orders, a.retrieval_ctx_alpha, a.retrieval_wb_beta)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(cache, bytes=calib, feats=feats)
+    return torch.from_numpy(feats).cuda()
 
 
 def set_corpus_lr(opt: torch.optim.Optimizer, step_in_stage: int,
@@ -144,50 +174,66 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wiki-train", default="/home/ubuntu/data/v3data/wiki.train.raw")
     ap.add_argument("--out", default="/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt")
-    ap.add_argument("--resume", default="", help="optional existing single checkpoint to continue corpus-bit training")
+    ap.add_argument("--resume", default="")
     ap.add_argument("--cal-lo", type=int, default=17_500_000)
     ap.add_argument("--cal-hi", type=int, default=17_508_192)
     ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
     ap.add_argument("--calib-seg-bytes", type=int, default=2048)
-    ap.add_argument("--steps", type=int, default=15000, help="Stage-2 corpus optimizer steps")
+    ap.add_argument("--steps", type=int, default=15000)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--seq", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=20261224)
     ap.add_argument("--lr", type=float, default=4e-4)
     ap.add_argument("--min-lr", type=float, default=4e-5)
-    ap.add_argument("--warmup", type=int, default=50)
+    ap.add_argument("--warmup", type=int, default=100)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--grad-clip", type=float, default=1.0)
-    ap.add_argument("--stage1-max-steps", type=int, default=400)
+    ap.add_argument("--ortho-weight", type=float, default=0.02)
+    ap.add_argument("--stage1-max-steps", type=int, default=100)
     ap.add_argument("--stage1-lr", type=float, default=1e-3)
     ap.add_argument("--stage1-bit-acc", type=float, default=0.95)
     ap.add_argument("--stage1-exact-acc", type=float, default=0.60)
     ap.add_argument("--stage1-check-every", type=int, default=1)
-    ap.add_argument("--eval-every", type=int, default=250)
-    ap.add_argument("--log-every", type=int, default=25)
+    ap.add_argument("--eval-every", type=int, default=500)
+    ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--no-bf16", action="store_true")
+    # Bit core
     ap.add_argument("--d-model", type=int, default=1024)
-    ap.add_argument("--n-layers", type=int, default=4)
+    ap.add_argument("--n-layers", type=int, default=3)
     ap.add_argument("--n-heads", type=int, default=8)
     ap.add_argument("--head-dim", type=int, default=64)
     ap.add_argument("--mlp-hidden", type=int, default=2048)
     ap.add_argument("--conv-kernel", type=int, default=5)
     ap.add_argument("--head-hid", type=int, default=256)
     ap.add_argument("--chunk", type=int, default=256)
-    # Fresh self-contained NoTokenLM feeder (new implementation; no transformers)
-    ap.add_argument("--nt-d-model", type=int, default=384)
-    ap.add_argument("--nt-layers", type=int, default=2)
+    # Fresh NoTokenLM feeder
+    ap.add_argument("--nt-d-model", type=int, default=256)
+    ap.add_argument("--nt-layers", type=int, default=1)
     ap.add_argument("--nt-heads", type=int, default=4)
-    ap.add_argument("--nt-head-dim", type=int, default=32)
-    ap.add_argument("--nt-mlp-hidden", type=int, default=1024)
+    ap.add_argument("--nt-head-dim", type=int, default=16)
+    ap.add_argument("--nt-mlp-hidden", type=int, default=512)
     ap.add_argument("--nt-conv-kernel", type=int, default=5)
     ap.add_argument("--nt-patch-sizes", default="4,16")
-    ap.add_argument("--nt-head-hid", type=int, default=128)
-    ap.add_argument("--nt-chunk", type=int, default=128)
-    # Bit-core-conditioned gated fusion of the NoTokenLM feeder
+    ap.add_argument("--nt-chunk", type=int, default=256)
+    # Fresh ByTeLM feeder
+    ap.add_argument("--bt-d-model", type=int, default=256)
+    ap.add_argument("--bt-layers", type=int, default=2)
+    ap.add_argument("--bt-heads", type=int, default=4)
+    ap.add_argument("--bt-head-dim", type=int, default=16)
+    ap.add_argument("--bt-mlp-hidden", type=int, default=512)
+    ap.add_argument("--bt-conv-kernel", type=int, default=3)
+    ap.add_argument("--bt-dilations", default="1,2,4,8")
+    ap.add_argument("--bt-patch-size", type=int, default=8)
+    ap.add_argument("--bt-chunk", type=int, default=256)
     ap.add_argument("--fusion-hid", type=int, default=128)
-    ap.add_argument("--gate-bias", type=float, default=-2.0)
+    # Cached causal word/char n-gram retrieval channels
+    ap.add_argument("--retrieval-pool", default="/home/ubuntu/data/retr_pool_v3.npz")
+    ap.add_argument("--retrieval-pool-frac", type=float, default=0.25)
+    ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v3.npz")
+    ap.add_argument("--retrieval-orders", default="2,4,6,8,10,12,16")
+    ap.add_argument("--retrieval-ctx-alpha", type=float, default=2.0)
+    ap.add_argument("--retrieval-wb-beta", type=float, default=0.02)
     a = ap.parse_args()
 
     torch.manual_seed(int(a.seed))
@@ -210,8 +256,7 @@ def main():
     print("MODEL", json.dumps({"config": model.config, "params": n_params,
                                "param_breakdown": breakdown,
                                "checkpoint_format": CHECKPOINT_FORMAT,
-                               "resume": str(a.resume or "")}),
-          flush=True)
+                               "resume": str(a.resume or "")}), flush=True)
 
     decay, no_decay = [], []
     for p in model.parameters():
@@ -222,12 +267,10 @@ def main():
         lr=float(a.stage1_lr), betas=(0.9, 0.95), eps=1e-8,
     )
     base_lr = float(a.stage1_lr)
-
     train_model = model
     if not a.no_compile:
         train_model = torch.compile(model, mode="default")
 
-    # Calibration bytes: loaded only for train-only selection/scoring, never trained on.
     raw = np.memmap(a.wiki_train, mode="r", dtype=np.uint8)
     calib = np.stack([
         np.asarray(raw[a.cal_lo + j * a.calib_seg_bytes:
@@ -236,8 +279,23 @@ def main():
     ])
     corpus = CorpusBitsSampler(a.wiki_train, a.seq, a.cal_lo, a.cal_hi,
                                a.holdout_bytes, a.seed)
-    noise_rng = np.random.default_rng(int(a.seed) + 101)
-    rng = np.random.default_rng(int(a.seed) + 202)
+    # Retrieval cache: fixed precomputed pool rows + precomputed calib features.
+    pool_bytes = pool_feats_cpu = None
+    pool_feats_gpu = None
+    if a.retrieval_pool_frac > 0 and a.retrieval_pool and Path(a.retrieval_pool).exists():
+        zp = np.load(a.retrieval_pool)
+        pool_bytes = np.asarray(zp["bytes"], dtype=np.uint8)
+        pool_feats_cpu = np.asarray(zp["feats"], dtype=np.float32)
+        if pool_bytes.shape[1] == a.seq + 1 and pool_feats_cpu.shape[1] == a.seq + 1:
+            pool_feats_gpu = torch.from_numpy(pool_feats_cpu).cuda()
+            print("RETRIEVAL_POOL", json.dumps({"rows": int(pool_bytes.shape[0]),
+                  "seq": int(a.seq), "frac": float(a.retrieval_pool_frac)}), flush=True)
+        else:
+            print("RETRIEVAL_POOL_SHAPE_SKIP", pool_bytes.shape, pool_feats_cpu.shape, flush=True)
+            pool_bytes = pool_feats_cpu = None
+    calib_retr = load_calib_retrieval(a, calib) if a.retrieval_pool_frac > 0 else None
+    if calib_retr is not None:
+        print("CALIB_RETRIEVAL", tuple(calib_retr.shape), flush=True)
 
     out_path = Path(a.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -264,9 +322,14 @@ def main():
         "transformer_present": False,
         "notokenlm_present": True,
         "notokenlm_fresh_implementation": True,
-        "notokenlm_role": "tokenless hierarchical byte/patch feeder into core-conditioned gated bit residual; not final override",
+        "bytelm_present": True,
+        "bytelm_fresh_implementation": True,
+        "word_char_retrieval_present": bool(pool_feats_gpu is not None or calib_retr is not None),
+        "retrieval_nonparametric_frozen": True,
+        "orthogonality": {"orthogonal_projection_init": True,
+                           "ortho_weight": float(a.ortho_weight)},
         "corpus_ingestion": "raw bytes -> MSB-first 8-bit stream via bytes_to_bits_torch",
-        "loss": "single conditional-bit BPB (BCE with logits) jointly over bit core + fresh NoTokenLM + fusion",
+        "loss": "one unified conditional-bit BPB objective + orthogonality decorrelation regularizer; all components jointly trained",
         "train_calib_eval": "contiguous 4x2048 train-calib bytes; byte0 uniform 8-bit prior; bit-first causal",
         "seed": int(existing_meta.get("seed", a.seed)),
         "params": int(n_params),
@@ -275,16 +338,21 @@ def main():
         "train_corpus": str(a.wiki_train),
         "cal_span": [int(a.cal_lo), int(a.cal_hi)],
         "holdout_bytes": int(a.holdout_bytes),
+        "retrieval_config": {
+            "channels": ["char_context_alpha" + str(a.retrieval_ctx_alpha),
+                         "word_bigram_beta" + str(a.retrieval_wb_beta)],
+            "orders": a.retrieval_orders,
+            "pool_fraction": float(a.retrieval_pool_frac),
+            "pool_rows": int(pool_bytes.shape[0]) if pool_bytes is not None else 0,
+        },
     }
 
-    # ------------------------------------------------------------------
-    # Stage 1: from-noise mirroring warmup (all layers jointly trained)
-    # ------------------------------------------------------------------
+    # Stage 1: from-noise mirroring
     if not a.resume:
-        ema_bit = 0.0
-        ema_exact = 0.0
-        stage1_done = False
+        ema_bit = ema_exact = 0.0
         bit_acc = exact_acc = 0.0
+        stage1_done = False
+        noise_rng = np.random.default_rng(int(a.seed) + 101)
         for s1_step in range(int(a.stage1_max_steps)):
             warm = min(20, max(1, int(a.stage1_max_steps)))
             lr = base_lr * float(min(1.0, (s1_step + 1) / warm))
@@ -294,8 +362,9 @@ def main():
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
                                     enabled=use_bf16):
-                logits = train_model.forward_bits(inp, tgt)
-            loss = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+                logits, aux = train_model.forward_components(inp, tgt, return_aux=True)
+            bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+            loss = bce + float(a.ortho_weight) * aux["ortho_loss"]
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(a.grad_clip))
             opt.step()
@@ -311,7 +380,9 @@ def main():
                     ema_exact = 0.8 * ema_exact + 0.2 * exact_acc
             if s1_step % int(a.log_every) == 0 or bit_acc >= a.stage1_bit_acc:
                 print("S1", json.dumps({
-                    "step": s1_step + 1, "loss_bpb": round(float(loss.item()) / LN2 * 8.0, 5),
+                    "step": s1_step + 1,
+                    "loss_bpb": round(float(bce.item()) / LN2 * 8.0, 5),
+                    "ortho_loss": round(float(aux["ortho_loss"].item()), 5),
                     "bit_acc": round(bit_acc, 5), "exact_acc": round(exact_acc, 5),
                     "ema_bit": round(ema_bit, 5), "ema_exact": round(ema_exact, 5),
                     "lr": lr, "grad_norm": round(float(gn), 4),
@@ -320,15 +391,14 @@ def main():
                     and bit_acc >= a.stage1_bit_acc
                     and exact_acc >= a.stage1_exact_acc):
                 stage1_done = True
-                stage1_hist.update({"steps": s1_step + 1,
-                                    "bit_acc": bit_acc, "exact_acc": exact_acc,
-                                    "ema_bit": ema_bit, "ema_exact": ema_exact})
+                stage1_hist.update({"steps": s1_step + 1, "bit_acc": bit_acc,
+                                    "exact_acc": exact_acc, "ema_bit": ema_bit,
+                                    "ema_exact": ema_exact})
                 break
         if not stage1_done:
-            stage1_hist.update({"steps": int(a.stage1_max_steps),
-                                "bit_acc": bit_acc, "exact_acc": exact_acc,
-                                "ema_bit": ema_bit, "ema_exact": ema_exact,
-                                "hit_threshold": False})
+            stage1_hist.update({"steps": int(a.stage1_max_steps), "bit_acc": bit_acc,
+                                "exact_acc": exact_acc, "ema_bit": ema_bit,
+                                "ema_exact": ema_exact, "hit_threshold": False})
             print("S1_MAX_NO_THRESHOLD", json.dumps(stage1_hist), flush=True)
         else:
             stage1_hist.update({"hit_threshold": True})
@@ -338,21 +408,39 @@ def main():
                                                 "best_train_calib_bpb": best_bpb}), flush=True)
     print("STAGE2_CORPUS_BITS_START", flush=True)
 
-    # ------------------------------------------------------------------
-    # Stage 2: normal corpus bits, one unified BPB objective
-    # ------------------------------------------------------------------
+    # Stage 2: normal corpus bits with cached causal retrieval channels
     t_stage2 = time.monotonic()
-    last_eval = None
-    prev_eval_step = 0
+    rng_pool = np.random.default_rng(int(a.seed) + 303)
+    R = 2
     for s2_step in range(int(a.steps)):
         lr = set_corpus_lr(opt, s2_step, int(a.steps), float(a.lr),
                            float(a.min_lr), int(a.warmup))
-        inp, tgt = corpus.sample_bits_batch(a.batch, device)
+        rows = corpus.sample_rows(a.batch)
+        retr_batch = None
+        retr_mask = None
+        if pool_feats_gpu is not None and a.retrieval_pool_frac > 0:
+            n_pool = max(1, int(round(a.batch * float(a.retrieval_pool_frac))))
+            n_pool = min(n_pool, a.batch)
+            idx = rng_pool.integers(0, pool_bytes.shape[0], size=n_pool)
+            rows[:n_pool] = pool_bytes[idx]
+            retr_batch = torch.zeros((a.batch, a.seq, R, 8), device=device,
+                                     dtype=torch.float32)
+            retr_batch[:n_pool] = pool_feats_gpu[torch.from_numpy(idx).cuda(),
+                                                 1:a.seq + 1].float()
+            retr_mask = torch.zeros((a.batch, a.seq), device=device, dtype=torch.float32)
+            retr_mask[:n_pool] = 1.0
+        raw_batch = torch.from_numpy(rows).to(device)
+        bits = bytes_to_bits_torch(raw_batch)
+        inp = bits[:, :-1].contiguous()
+        tgt = bits[:, 1:].contiguous()
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
                                 enabled=use_bf16):
-            logits = train_model.forward_bits(inp, tgt)
-        loss = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+            logits, aux = train_model.forward_components(
+                inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
+                return_aux=True)
+        bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+        loss = bce + float(a.ortho_weight) * aux["ortho_loss"]
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(a.grad_clip))
         opt.step()
@@ -360,8 +448,9 @@ def main():
 
         do_eval = ((s2_step + 1) % int(a.eval_every) == 0)
         if do_eval:
-            ev_bpb, ev_seg = evaluate_train_calib_bpb(model, calib, device=device)
-            last_eval = ev_bpb
+            calib_logits = calib_retr if (calib_retr is not None) else None
+            ev_bpb, ev_seg = evaluate_train_calib_bpb(
+                model, calib, device=device, retr_logits=calib_logits)
             elapsed2 = time.monotonic() - t_stage2
             print("EVAL", json.dumps({
                 "stage2_step": s2_step + 1, "global_step": global_step,
@@ -394,7 +483,8 @@ def main():
             elapsed2 = time.monotonic() - t_stage2
             print("S2", json.dumps({
                 "stage2_step": s2_step + 1, "global_step": global_step,
-                "loss_bpb": round(float(loss.item()) / LN2 * 8.0, 5),
+                "loss_bpb": round(float(bce.item()) / LN2 * 8.0, 5),
+                "ortho_loss": round(float(aux["ortho_loss"].item()), 5),
                 "lr": lr, "grad_norm": round(float(gn), 4),
                 "elapsed_sec": round(elapsed2, 2),
                 "bytes_seen": int((s2_step + 1) * a.batch * a.seq),
@@ -402,17 +492,16 @@ def main():
                 "best_train_calib_bpb": best_bpb if best_step >= 0 else None,
             }), flush=True)
 
-    # Ensure a checkpoint exists even if no eval point was reached.
     if best_step < 0:
-        ev_bpb, ev_seg = evaluate_train_calib_bpb(model, calib, device=device)
+        ev_bpb, ev_seg = evaluate_train_calib_bpb(
+            model, calib, device=device,
+            retr_logits=calib_retr if calib_retr is not None else None)
         best_bpb, best_segments, best_step = ev_bpb, ev_seg, global_step
         best_stage2_step = int(a.steps)
         meta = dict(meta_common)
         meta.update({
-            "step": int(global_step),
-            "stage2_step": int(best_stage2_step),
-            "stage1": stage1_hist,
-            "train_calib_bpb": float(best_bpb),
+            "step": int(global_step), "stage2_step": int(best_stage2_step),
+            "stage1": stage1_hist, "train_calib_bpb": float(best_bpb),
             "train_calib_segments": [float(x) for x in best_segments],
             "best_step": int(best_step),
             "elapsed_sec": round(time.monotonic() - started, 2),
