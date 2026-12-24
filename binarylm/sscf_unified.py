@@ -1181,7 +1181,7 @@ static inline u64 sscf_rag_thash(const u8* p, int a, int b) {
 extern "C" int sscf_corpus_rag_scan(
     const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
     int N, int T, const unsigned char* queries,
-    int group_rows, int chunk_bytes, int win_bytes, int topk, int neg_word,
+    int group_rows, int chunk_bytes, int win_bytes, int topk, double neg_word,
     float* out_bits, int* out_meta) {
     const int NCH = 3;
     long long NB = (long long)N * T;
@@ -1555,7 +1555,7 @@ def _get_corpus_memory_lib():
     lib.sscf_corpus_rag_scan.argtypes = [
         ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
         ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double,
         ctypes.c_void_p, ctypes.c_void_p]
     _CORPUS_MEMORY_LIB = ("c", lib)
     return _CORPUS_MEMORY_LIB
