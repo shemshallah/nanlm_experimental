@@ -175,7 +175,7 @@ def main():
     if a.extra_offsets:
         nears = [int(x) for x in json.load(open(a.extra_offsets))]
         offsets = nears + offsets
-        a.n_groups = len(offsets) // 4
+        a.n_groups = len(offsets)
     queries_np = np.concatenate([
         np.stack([np.asarray(raw[off + j * T:off + (j + 1) * T], dtype=np.uint8).copy() for j in range(4)], 0)
         for off in offsets], 0)
