@@ -44,7 +44,6 @@ struct CountMap {
     int find(u64 h) const { auto it=mp.find(h); return it==mp.end()?-1:it->second; }
 };
 struct Post { int doc; u16 tf; };
-static inline void apply_counts(vector<float>& p, const vector<Post>& pl, const vector<int>* q? ) {}
 
 int main(int argc, char** argv){
     int CHUNK = argc>1 ? atoi(argv[1]) : 64;
