@@ -1791,7 +1791,8 @@ class CausalCorpusMemory:
         """Return context bit logits for the primary context expert."""
         ctx_bits, _cm, _wb, _wm = self.scan(segments)
         if self.retrieval_v2:
-            return ctx_bits[0]
+            idx = 1 if ctx_bits.shape[0] > 1 else 0
+            return ctx_bits[idx]
         idx = self.alphas.index(1.0) if 1.0 in self.alphas else 0
         return ctx_bits[idx]
 

@@ -187,7 +187,7 @@ class OfflineCalib:
         retrieval_bits = {}
         retr_names = [str(n) for n in cfg["router"]["experts"] if str(n).startswith("corpus_memory")]
         if retr_names:
-            aidx = 0 if self.retrieval_v2 else next((i for i, a in enumerate(cfg["corpus_memory"]["alphas"]) if abs(float(a) - 1.0) < 1e-9), 0)
+            aidx = next((i for i, a in enumerate(cfg["corpus_memory"]["alphas"]) if abs(float(a) - 1.0) < 1e-9), 0)
             slice_ = slice(None) if self.align else slice(1, None)
             for nm in retr_names:
                 if nm == "corpus_memory":
@@ -295,7 +295,7 @@ class OfflineCalib:
         outs.update({"ext:" + k: v for k, v in ext_bits.items()})
         outs.update({"router_ext:" + k: v for k, v in router_ext_bits.items()})
         outs.update({"fusion:" + k: v for k, v in fusion_bits.items()})
-        aidx = 0 if self.retrieval_v2 else next((i for i, a in enumerate(cfg["corpus_memory"]["alphas"]) if abs(float(a) - 1.0) < 1e-9), 0)
+        aidx = next((i for i, a in enumerate(cfg["corpus_memory"]["alphas"]) if abs(float(a) - 1.0) < 1e-9), 0)
         slice_ = slice(None) if self.align else slice(1, None)
         for i in range(self.ctx_bits.shape[0]):
             arr = self.ctx_bits[i][:, slice_, :]

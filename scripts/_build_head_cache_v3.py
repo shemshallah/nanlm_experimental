@@ -100,10 +100,7 @@ def bit_and_slots(system, head, seg_np, nt_views, bytm_views, extra_views, stati
         rd = None
         retr_names = [str(n) for n in system.external_config.get("router", {}).get("experts") or [] if str(n).startswith("corpus_memory")]
         if retr_names:
-            if getattr(system.corpus_memory, "retrieval_v2", False):
-                aidx = 0
-            else:
-                aidx = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
+            aidx = system.corpus_memory.alphas.index(1.0) if 1.0 in system.corpus_memory.alphas else 0
             sl = slice(None) if align else slice(1, None)
             if len(retr_names) == 1 and retr_names[0] == "corpus_memory":
                 rd = torch.from_numpy(np.asarray(ctx_bits[aidx][:, sl, :], dtype=np.float32)).to(seg_t.device)
