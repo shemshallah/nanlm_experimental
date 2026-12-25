@@ -115,15 +115,16 @@ extern "C" int sscf_corpus_local_mix_scan(
         }
         int nk = (int)mp.size(); od.nk = nk;
         if (nk > 0) {
-            const u32 BM = (1u << 23);
+            u32 BM = (1u << 23);
+            while (BM < (u32)nk * 32u && BM < (1u << 28)) BM <<= 1;
             vector<u64> bloom((BM + 63) / 64, 0);
-            auto bh = [&](u64 x) {
-                return (u32)((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL & (BM - 1));
+            auto bh = [&](u64 x) -> u32 {
+                return (u32)((((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL)) & (u64)(BM - 1));
             };
             for (auto& kv : mp) { u32 x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
             od.dists.resize(nk);
             od.dtot.assign(nk, 0);
-            const bool use_dense = (nk <= 65536);
+            const bool use_dense = (nk <= 65536) || (L <= 4 && nk <= 1000000);
             vector<u32> dense;
             if (use_dense) dense.assign((size_t)nk * 256, 0);
             if (limit > L) {
