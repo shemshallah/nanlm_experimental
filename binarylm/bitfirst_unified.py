@@ -209,6 +209,36 @@ class OrthoHouseholderMix(nn.Module):
         return x + self.alpha * (reflected - x)
 
 
+class OrthogonalLoRAExperts(nn.Module):
+    """Minimal-parameter conditional low-rank expert mixture with orthogonal init."""
+
+    def __init__(self, dim: int, n_experts: int = 8, rank: int = 8,
+                 top_k: int = 2):
+        super().__init__()
+        self.dim = int(dim)
+        self.n_experts = int(n_experts)
+        self.rank = int(rank)
+        self.top_k = min(int(top_k), self.n_experts)
+        self.router = nn.Linear(self.dim, self.n_experts, bias=False)
+        nn.init.orthogonal_(self.router.weight)
+        self.down = nn.Parameter(torch.empty(self.n_experts, self.rank, self.dim))
+        self.up = nn.Parameter(torch.empty(self.n_experts, self.dim, self.rank))
+        for e in range(self.n_experts):
+            nn.init.orthogonal_(self.down[e])
+            nn.init.orthogonal_(self.up[e])
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        logits = self.router(x)  # [B,T,E]
+        topv, topi = torch.topk(logits, k=self.top_k, dim=-1)
+        topv = torch.softmax(topv, dim=-1)
+        gate = torch.zeros_like(logits).scatter(-1, topi, topv)
+        h = torch.einsum("btd,erd->bter", x, self.down)
+        y = torch.einsum("bter,edr->bted", F.gelu(h), self.up)
+        y = (y * gate.unsqueeze(-1)).sum(dim=-2)
+        return x + self.alpha * y
+
+
 class BitFieldBlock(nn.Module):
     """Causal local conv + gated linear-attention memory + SwiGLU MLP."""
 
@@ -226,12 +256,14 @@ class BitFieldBlock(nn.Module):
         self.alpha_mem = nn.Parameter(torch.zeros(1))
         self.alpha_mlp = nn.Parameter(torch.zeros(1))
         self.ortho_mix = OrthoHouseholderMix(dim)
+        self.moe = OrthogonalLoRAExperts(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mem * self.mem(self.norm_mem(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
         x = self.ortho_mix(x)
+        x = self.moe(x)
         return x
 
 
@@ -405,11 +437,13 @@ class TokenlessLocalBlock(nn.Module):
         self.alpha_conv = nn.Parameter(torch.zeros(1))
         self.alpha_mlp = nn.Parameter(torch.zeros(1))
         self.ortho_mix = OrthoHouseholderMix(dim)
+        self.moe = OrthogonalLoRAExperts(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
-        return self.ortho_mix(x)
+        x = self.ortho_mix(x)
+        return self.moe(x)
 
 
 class TokenlessPatchScale(nn.Module):
@@ -515,11 +549,13 @@ class ByTeLocalBlock(nn.Module):
         self.alpha_conv = nn.Parameter(torch.zeros(1))
         self.alpha_mlp = nn.Parameter(torch.zeros(1))
         self.ortho_mix = OrthoHouseholderMix(dim)
+        self.moe = OrthogonalLoRAExperts(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
-        return self.ortho_mix(x)
+        x = self.ortho_mix(x)
+        return self.moe(x)
 
 
 class FreshByTeLM(nn.Module):
@@ -906,7 +942,8 @@ def load_unified_checkpoint(path, device="cpu"):
                 weights[k] = nw
     missing, unexpected = model.load_state_dict(weights, strict=False)
     allowed_missing = {"fusion.retr_linear", "fusion.core_scale", "fusion.core_bias"}
-    allowed_suffixes = (".ortho_mix.v", ".ortho_mix.alpha")
+    allowed_suffixes = (".ortho_mix.v", ".ortho_mix.alpha",
+                        ".moe.down", ".moe.up", ".moe.router.weight", ".moe.alpha")
     if unexpected or any(k not in allowed_missing and not k.endswith(allowed_suffixes)
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
