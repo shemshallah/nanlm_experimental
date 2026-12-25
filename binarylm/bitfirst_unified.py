@@ -268,8 +268,9 @@ class BitFirstCore(nn.Module):
                  head_hid: int = 256, chunk: int = 256,
                  hash_buckets: int = 8000000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 4, 6, 8, 10, 12, 14, 15),
-                 hash_views: int = 4):
+                 hash_views: int = 4, refine_passes: int = 1):
         super().__init__()
+        self.refine_passes = max(1, int(refine_passes))
         self.config = dict(
             d_model=int(d_model), n_layers=int(n_layers),
             n_heads=int(n_heads), head_dim=int(head_dim),
@@ -278,6 +279,7 @@ class BitFirstCore(nn.Module):
             hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
             hash_offsets=tuple(int(x) for x in hash_offsets),
             hash_views=int(hash_views),
+            refine_passes=int(refine_passes),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -299,8 +301,9 @@ class BitFirstCore(nn.Module):
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
         x0 = self.bit_encoder(input_bits.float())
         x = x0
-        for blk in self.blocks:
-            x = blk(x)
+        for _ in range(max(1, int(self.refine_passes))):
+            for blk in self.blocks:
+                x = blk(x)
         hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
                        training=self.training)
         x = x + self.alpha_hash * hf
