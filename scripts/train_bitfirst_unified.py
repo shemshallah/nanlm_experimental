@@ -252,6 +252,8 @@ def main():
     ap.add_argument("--wiki-train", default="/home/ubuntu/data/v3data/wiki.train.raw")
     ap.add_argument("--out", default="/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt")
     ap.add_argument("--resume", default="")
+    ap.add_argument("--reset-retrieval-fusion", action="store_true",
+                    help="on resume, zero retrieval-specific fusion weights to recalibrate on clean pool")
     ap.add_argument("--cal-lo", type=int, default=17_500_000)
     ap.add_argument("--cal-hi", type=int, default=17_508_192)
     ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
@@ -341,6 +343,13 @@ def main():
     if a.resume:
         model, existing_meta = load_unified_checkpoint(a.resume, device=device)
         model = model.to(device)
+        if a.reset_retrieval_fusion:
+            Rm = int(model.fusion.n_retrieval_channels)
+            with torch.no_grad():
+                model.fusion.retr_linear.zero_()
+                if model.fusion.scalar_proj.weight.shape[1] >= 2 + Rm:
+                    model.fusion.scalar_proj.weight[:, 2:2 + Rm].zero_()
+            print("RESET_RETRIEVAL_FUSION", flush=True)
     else:
         model = new_bitfirst_model_from_noise(cfg).to(device)
     n_params = param_count(model)

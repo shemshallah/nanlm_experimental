@@ -565,6 +565,8 @@ class SymbioticFusionHead(nn.Module):
         )
         self.out_w = nn.Parameter(torch.randn(8, h) * (h ** -0.5))
         self.out_b = nn.Parameter(torch.zeros(8))
+        # Direct per-bit retrieval blending weights (zero-init; trained cleanly).
+        self.retr_linear = nn.Parameter(torch.zeros(8, self.n_retrieval_channels))
         nn.init.normal_(self.bit_pos, std=0.02)
         # Large sparse fusion-side context memory (bit-core-conditioned).
         self.hash_mem = HashedContextMemory(
@@ -611,7 +613,10 @@ class SymbioticFusionHead(nn.Module):
             feat = self.net(z)
             delta = (feat * self.out_w[b].view(1, 1, -1)).sum(-1) + self.out_b[b]
             delta = 4.0 * torch.tanh(delta / 4.0)
-            outs.append(core_logits[..., b] + delta)
+            retr_lin = (self.retr_linear[b].view(1, 1, -1)
+                        * retr[..., :, b].to(u.dtype)
+                        * mask.unsqueeze(-1).to(u.dtype)).sum(-1)
+            outs.append(core_logits[..., b] + delta + retr_lin)
         return torch.stack(outs, dim=-1)
 
     @staticmethod
@@ -824,7 +829,10 @@ def load_unified_checkpoint(path, device="cpu"):
         fusion_hash_dim=int(cfg.get("fusion_hash_dim", 8)),
         fusion_hash_offsets=tuple(cfg.get("fusion_hash_offsets", (0,1,2,3,4,5,7,9,11,13,15))),
     )
-    model.load_state_dict(payload["weights"], strict=True)
+    missing, unexpected = model.load_state_dict(payload["weights"], strict=False)
+    allowed_missing = {"fusion.retr_linear"}
+    if unexpected or any(k not in allowed_missing for k in missing):
+        raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)
     return model, dict(payload.get("meta") or {})
 
