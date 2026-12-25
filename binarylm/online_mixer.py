@@ -125,7 +125,7 @@ extern "C" int sscf_online_mixer_scan(
         vector<int> WB(n_modes);
         for (int mi = 0; mi < n_modes; mi++) {
             if (mode_bucket_kind[mi] >= 100) { WB[mi] = 0; continue; }
-            int B = max(1, min(8, mode_buckets[mi]));
+            int B = max(1, min(32, mode_buckets[mi]));
             WB[mi] = B;
             size_t sz = (size_t)8 * B * n_experts;
             W[mi].assign(sz, 0.0);
@@ -266,8 +266,21 @@ extern "C" int sscf_online_mixer_scan(
                         if (match_len_cur >= 4) cls = (match_len_cur < 7) ? 1 : ((match_len_cur < 13) ? 2 : 3);
                         bk = cls % B;
                     } else if (kind == 3) {
-                        // prefix/bit bucket
                         bk = ((t > 0) ? (byte_class(s[t - 1]) & 1) : 0) % B;
+                    } else if (kind == 4) {
+                        bk = ((t > 0) ? ((int)s[t - 1] & (B - 1)) : 0) % B;
+                    } else if (kind == 5) {
+                        int cls = (t > 0) ? byte_class(s[t - 1]) : 0;
+                        int mt = (match_len_cur >= 4) ? 1 : 0;
+                        bk = (cls + mt * 5) % B;
+                    } else if (kind == 6) {
+                        bk = ((t > 0) ? (((int)s[t - 1] >> 4) & 15) : 0) % B;
+                    } else if (kind == 7) {
+                        int cls = (t > 0) ? (byte_class(s[t - 1]) & 1) : 0;
+                        int mt = (match_len_cur >= 4) ? 1 : 0;
+                        bk = (cls + mt * 2) % B;
+                    } else if (kind == 8) {
+                        bk = pfx % B;
                     }
                     size_t base_idx = ((size_t)b * B + bk) * n_experts;
                     double* w = &W[mi][base_idx];
