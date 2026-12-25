@@ -22,6 +22,7 @@ one self-contained checkpoint (format ``sscf-bitfirst-unified-v3``).
 """
 from __future__ import annotations
 
+import math
 from typing import Optional, Tuple
 
 import numpy as np
@@ -441,6 +442,7 @@ class FreshNoTokenLM(nn.Module):
         self.hash_proj = nn.Linear(int(hash_dim), d, bias=False)
         self.alpha_hash = nn.Parameter(torch.zeros(1))
         self.norm_out = nn.LayerNorm(d)
+        self.bit_head = ConditionalBitHead(d, hid=128)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
         x0 = self.bit_encoder(input_bits.float())
@@ -453,6 +455,11 @@ class FreshNoTokenLM(nn.Module):
                        training=self.training)
         x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
+
+    def forward_hidden_bits(self, input_bits: torch.Tensor,
+                            target_bits: torch.Tensor):
+        h = self.encode_bits(input_bits)
+        return h, self.bit_head(h, target_bits)
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +520,7 @@ class FreshByTeLM(nn.Module):
         self.hash_proj = nn.Linear(int(hash_dim), d, bias=False)
         self.alpha_hash = nn.Parameter(torch.zeros(1))
         self.norm_out = nn.LayerNorm(d)
+        self.bit_head = ConditionalBitHead(d, hid=128)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
         x0 = self.bit_encoder(input_bits.float())
@@ -524,6 +532,11 @@ class FreshByTeLM(nn.Module):
                        training=self.training)
         x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
+
+    def forward_hidden_bits(self, input_bits: torch.Tensor,
+                            target_bits: torch.Tensor):
+        h = self.encode_bits(input_bits)
+        return h, self.bit_head(h, target_bits)
 
 
 # ---------------------------------------------------------------------------
@@ -705,8 +718,8 @@ class BitFirstUnifiedLM(nn.Module):
                            retr_mask: Optional[torch.Tensor] = None,
                            return_aux: bool = False):
         h_core, core_logits = self.bit_core.forward_hidden_bits(input_bits, target_bits)
-        h_nt = self.notokenlm.encode_bits(input_bits)
-        h_bt = self.bytelm.encode_bits(input_bits)
+        h_nt, nt_logits = self.notokenlm.forward_hidden_bits(input_bits, target_bits)
+        h_bt, bt_logits = self.bytelm.forward_hidden_bits(input_bits, target_bits)
         pc, pn, pb = self.fusion.project(h_core, h_nt, h_bt)
         if self.training:
             pc = F.dropout(pc, p=0.15)
@@ -721,6 +734,8 @@ class BitFirstUnifiedLM(nn.Module):
         if return_aux:
             return final_logits, {
                 "core_logits": core_logits,
+                "nt_logits": nt_logits,
+                "bt_logits": bt_logits,
                 "ortho_loss": self.fusion.orthogonal_loss(pc, pn, pb),
             }
         return final_logits
@@ -831,7 +846,9 @@ def load_unified_checkpoint(path, device="cpu"):
     )
     missing, unexpected = model.load_state_dict(payload["weights"], strict=False)
     allowed_missing = {"fusion.retr_linear"}
-    if unexpected or any(k not in allowed_missing for k in missing):
+    allowed_prefixes = ("notokenlm.bit_head.", "bytelm.bit_head.")
+    if unexpected or any(k not in allowed_missing and not k.startswith(allowed_prefixes)
+                         for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)
     return model, dict(payload.get("meta") or {})
@@ -878,18 +895,22 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
         logits = logits.float()
         y = tgt.float()
         bce = F.binary_cross_entropy_with_logits(
-            logits, y, reduction="none").sum(dim=-1)[0]
+            logits, y, reduction="none").sum(dim=-1)[0] / math.log(2.0)
         first = torch.full((1,), 8.0, device=logits.device)
         losses = torch.cat([first, bce], dim=0).reshape(4, seg_bytes)
         mean_bpb = float(losses.mean().item())
         segments = [float(x) for x in losses.mean(dim=1).tolist()]
         if return_breakdown:
             out = {"bpb": mean_bpb, "segments": segments}
-            if core_logits is not None:
+            for key, lg in (("core_bpb", core_logits),
+                            ("nt_bpb", aux.get("nt_logits") if core_logits is not None else None),
+                            ("bt_bpb", aux.get("bt_logits") if core_logits is not None else None)):
+                if lg is None:
+                    continue
                 cb = F.binary_cross_entropy_with_logits(
-                    core_logits.float(), y, reduction="none").sum(dim=-1)[0]
+                    lg.float(), y, reduction="none").sum(dim=-1)[0] / math.log(2.0)
                 cl = torch.cat([first, cb], dim=0).reshape(4, seg_bytes)
-                out["core_bpb"] = float(cl.mean().item())
+                out[key] = float(cl.mean().item())
             return out
         return mean_bpb, segments
     finally:
