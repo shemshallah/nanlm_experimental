@@ -7,10 +7,11 @@
 > [`scripts/train_bitfirst_unified.py`](../scripts/train_bitfirst_unified.py),
 > evaluator [`scripts/eval_bitfirst_unified.py`](../scripts/eval_bitfirst_unified.py),
 > and documentation [`SSCF_EXTERNAL_BYTE.md`](SSCF_EXTERNAL_BYTE.md).  It has no
-> canonical branch, no transformer, no external pretrained weights, and a fresh
-> self-contained transformer-free NoTokenLM feeder (hierarchical tokenless
-> byte/patch memory) that feeds the bit core only through a core-conditioned
-> gated residual; everything is one `sscf-bitfirst-unified-v2` weight set.
+> canonical branch, no transformer, no external pretrained weights, and fresh
+> self-contained transformer-free NoTokenLM/ByTeLM feeders that feed the bit
+> core only through a core-conditioned orthogonal residual with distributed
+> sparse context memory and a 3-channel causal char/word-bigram retrieval
+> memory; everything is one `sscf-bitfirst-unified-v5` ~300M weight set.
 
 The promoted research entry point is [NaNGenesis v3.41](research/v3.22/README_v341.md): native raw-bit prediction at 50M and 128M, with resonant associative memory, signed prediction, aligned feedback, categorical residuals and learned episodic retrieval. CPU continuation and exact restart are verified; GPU acceptance is pending. See the linked guide for the Kaggle trainer and evidence. The historical v1.x GPU work below is a separate earlier lineage, not the current architecture.
 
