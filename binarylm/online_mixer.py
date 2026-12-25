@@ -7,11 +7,15 @@ bits < b (through the base logits / match prefix), and online counts updated
 strictly after each observed bit/byte.
 
 Local experts added online per stream:
-  - 6 gapped/sparse byte-context count models (including a lowercase context)
-  - 4 bit-level context count models (orders 0..3 over preceding bytes + prefix)
-  - 1 local exact match model predicting continuation of recent repeated phrases
+  - 13 byte-context count models: 6 gapped/sparse (including a lowercase
+    context) plus 7 contiguous orders 1,2,3,4,5,6,8
+  - 5 bit-level context count models (orders 0..4 over preceding bytes + prefix)
+  - 1 local match model (longest continuation among recent repeated contexts)
+  - 1 word-prefix completion count model
   - bias feature
-Existing corpus/adaptive base logits are also mixer experts.
+Existing corpus/adaptive base logits are also mixer experts.  The base
+experts are un-clamped up to +/-30 (previously +/-8) to preserve strong
+corpus channels.
 Mixer weights are adapted prequentially with AdaGrad logistic updates, indexed
 by bit position and an optional causal feature bucket (previous-byte class or
 match-length bucket).
@@ -90,16 +94,48 @@ static inline int byte_class(u8 c) {
     return 4;
 }
 
-static const int BYTE_OFF[6][4] = {
-    {1, 2, 3, 5}, {1, 3, 5, 7}, {2, 3, 4, 0},
-    {1, 4, 8, 0}, {1, 2, 4, 8}, {1, 2, 3, 0}
+static const int N_BYTE_EXP = 13;
+static const int N_BIT_EXP = 5;
+static const int N_LOCAL_EXPERTS = 21; // 13 byte + 5 bit + 1 match + 1 bias + 1 word
+static const int BYTE_OFF[13][8] = {
+    {1, 2, 3, 5, 0, 0, 0, 0}, {1, 3, 5, 7, 0, 0, 0, 0},
+    {2, 3, 4, 0, 0, 0, 0, 0}, {1, 4, 8, 0, 0, 0, 0, 0},
+    {1, 2, 4, 8, 0, 0, 0, 0}, {1, 2, 3, 0, 0, 0, 0, 0},
+    {1, 0, 0, 0, 0, 0, 0, 0}, {1, 2, 0, 0, 0, 0, 0, 0},
+    {1, 2, 3, 0, 0, 0, 0, 0}, {1, 2, 3, 4, 0, 0, 0, 0},
+    {1, 2, 3, 4, 5, 0, 0, 0}, {1, 2, 3, 4, 5, 6, 0, 0},
+    {1, 2, 3, 4, 5, 6, 7, 8}
 };
-static const int BYTE_LEN[6] = {4, 4, 3, 3, 4, 3};
-static const int BYTE_LOWER[6] = {0, 0, 0, 0, 0, 1};
-static const double BYTE_BETA[6] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
-static const int N_BYTE_EXP = 6;
-static const int BIT_ORDERS[4] = {0, 1, 2, 3};
-static const int N_BIT_EXP = 4;
+static const int BYTE_LEN[13] = {4, 4, 3, 3, 4, 3, 1, 2, 3, 4, 5, 6, 8};
+static const int BYTE_LOWER[13] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+static const double BYTE_BETA[13] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+                                     0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+static const int BIT_ORDERS[5] = {0, 1, 2, 3, 4};
+static const int MATCH_CANDS = 8;
+
+static inline u64 bit_ctx_key(int om, int ord, int b, int pfx,
+                              const u8* s, int t) {
+    u64 h = (u64)((b << 8) | pfx);
+    for (int j = 1; j <= ord; j++)
+        h = h * 1000003ULL + (u64)s[t - j] + 1ULL;
+    return mix64(h ^ ((u64)(om + 1) << 56));
+}
+
+static inline float bit_ctx_logit(
+    const unordered_map<u64, pair<u32, u32>>& bm, int om, int ord,
+    int b, int pfx, const u8* s, int t) {
+    if (t < ord) return 0.0f;
+    u64 h = bit_ctx_key(om, ord, b, pfx, s, t);
+    auto it = bm.find(h);
+    if (it == bm.end()) return 0.0f;
+    double n0 = (double)it->second.first, n1 = (double)it->second.second;
+    double p1 = (n1 + 0.5) / (n0 + n1 + 1.0);
+    double lg = log(p1 / (1.0 - p1));
+    if (lg < -5.0) lg = -5.0; if (lg > 5.0) lg = 5.0;
+    return (float)lg;
+}
+
+struct MatchCands { int p[MATCH_CANDS]; int n = 0; };
 
 extern "C" int sscf_online_mixer_scan(
     int N, int T, const unsigned char* queries,
@@ -108,11 +144,14 @@ extern "C" int sscf_online_mixer_scan(
     const double* mode_lr, const float* init_w,
     float* out_bits, int* out_meta) {
     if (N <= 0 || T <= 1 || n_modes <= 0) return 1;
-    const int n_experts = n_base + N_BYTE_EXP + N_BIT_EXP + 1 + 1;
-    const int local_byte_base = n_base;
-    const int local_bit_base = n_base + N_BYTE_EXP;
-    const int match_expert_idx = n_base + N_BYTE_EXP + N_BIT_EXP;
-    const int bias_expert_idx = match_expert_idx + 1;
+    const int n_experts = n_base + N_LOCAL_EXPERTS;
+    const int old_byte_base = n_base;
+    const int old_bit_base = n_base + 6;
+    const int match_expert_idx = n_base + 10;
+    const int bias_expert_idx = n_base + 11;
+    const int new_byte_base = n_base + 12;
+    const int new_bit_idx = n_base + 19;
+    const int word_expert_idx = n_base + 20;
     const double eps = 1e-5;
 
     #pragma omp parallel for schedule(dynamic, 1)
@@ -143,10 +182,15 @@ extern "C" int sscf_online_mixer_scan(
         for (int m = 0; m < N_BYTE_EXP; m++) byte_maps[m].reserve(2048);
         vector<unordered_map<u64, pair<u32, u32>>> bit_maps(N_BIT_EXP);
         for (int m = 0; m < N_BIT_EXP; m++) bit_maps[m].reserve(4096);
-        unordered_map<u64, int> match_map;
+        unordered_map<u64, MatchCands> match_map;
         match_map.reserve(2048);
+        unordered_map<u64, SmallCounts> word_map;
+        word_map.reserve(1024);
+        u64 word_hash = 0;
+        int word_len = 0;
         vector<float> x(n_experts);
         vector<float> byte_logit((size_t)N_BYTE_EXP * 8);
+        float word_logit[8];
         int match_len_cur = 0;
 
         for (int t = 0; t < T; t++) {
@@ -178,7 +222,7 @@ extern "C" int sscf_online_mixer_scan(
                 } else
                     for (int b = 0; b < 8; b++) byte_logit[(size_t)m * 8 + b] = 0.0f;
             }
-            // Match model state from history only.
+            // Match model state from history only (pick longest of recent candidates).
             int match_pred = -1;
             match_len_cur = 0;
             if (t >= 4) {
@@ -186,16 +230,36 @@ extern "C" int sscf_online_mixer_scan(
                 for (int j = 4; j >= 1; j--) h = h * 1315423911ULL + (u64)s[t - j] + 1ULL;
                 auto it = match_map.find(h);
                 if (it != match_map.end()) {
-                    int p = it->second; // stored candidate next-byte index
-                    if (p >= 0 && p < t) {
+                    int best_p = -1, best_len = 0;
+                    for (int ci = 0; ci < it->second.n; ci++) {
+                        int p = it->second.p[ci];
+                        if (p <= 0 || p >= t) continue;
                         int len = 4;
-                        while (len < 64 && t - 1 - len >= 0 && p - 1 - len >= 0 &&
+                        while (len < 128 && t - 1 - len >= 0 && p - 1 - len >= 0 &&
                                s[t - 1 - len] == s[p - 1 - len]) len++;
-                        match_len_cur = len;
-                        if (p < T) match_pred = (int)s[p];
+                        if (len > best_len) { best_len = len; best_p = p; }
+                    }
+                    if (best_p >= 0 && best_p < T) {
+                        match_len_cur = best_len;
+                        match_pred = (int)s[best_p];
                     }
                 }
-                match_map[h] = t;
+                MatchCands &mc = match_map[h];
+                if (mc.n < MATCH_CANDS) mc.p[mc.n++] = t;
+                else {
+                    for (int ci = 1; ci < MATCH_CANDS; ci++) mc.p[ci - 1] = mc.p[ci];
+                    mc.p[MATCH_CANDS - 1] = t;
+                }
+            }
+            // Word-prefix model key (history bytes since last non-word byte).
+            u64 wkey = mix64(word_hash * 1000003ULL +
+                             (u64)word_len * 0x9e3779b97f4a7c15ULL + 0x51ULL);
+            {
+                auto wit = word_map.find(wkey);
+                if (wit != word_map.end())
+                    byte_expert_logits(wit->second, y, 0.5, word_logit);
+                else
+                    for (int b = 0; b < 8; b++) word_logit[b] = 0.0f;
             }
             int pfx = 0;
             for (int b = 0; b < 8; b++) {
@@ -207,29 +271,16 @@ extern "C" int sscf_online_mixer_scan(
                     if (brow && (!base_mask || base_mask[c])) {
                         v = brow[((size_t)t * n_base + c) * 8 + b];
                         if (!isfinite(v)) v = 0.0f;
-                        if (v < -8.0f) v = -8.0f; if (v > 8.0f) v = 8.0f;
+                        if (v < -30.0f) v = -30.0f; if (v > 30.0f) v = 30.0f;
                     }
                     x[e] = v;
                 }
-                // local byte context experts
-                for (int m = 0; m < N_BYTE_EXP; m++) x[e++] = byte_logit[(size_t)m * 8 + b];
-                // local bit context experts
-                for (int om = 0; om < N_BIT_EXP; om++, e++) {
-                    int ord = BIT_ORDERS[om];
-                    if (t < ord) { x[e] = 0.0f; continue; }
-                    u64 h = (u64)((b << 8) | pfx);
-                    for (int j = 1; j <= ord; j++) h = h * 1000003ULL + (u64)s[t - j] + 1ULL;
-                    h = mix64(h ^ ((u64)(om + 1) << 56));
-                    auto it = bit_maps[om].find(h);
-                    if (it == bit_maps[om].end()) x[e] = 0.0f;
-                    else {
-                        double n0 = (double)it->second.first, n1 = (double)it->second.second;
-                        double p1 = (n1 + 0.5) / (n0 + n1 + 1.0);
-                        double lg = log(p1 / (1.0 - p1));
-                        if (lg < -5.0) lg = -5.0; if (lg > 5.0) lg = 5.0;
-                        x[e] = (float)lg;
-                    }
-                }
+                // original 6 local byte-context experts
+                for (int m = 0; m < 6; m++) x[e++] = byte_logit[(size_t)m * 8 + b];
+                // original 4 local bit-context experts
+                for (int om = 0; om < 4; om++, e++)
+                    x[e] = bit_ctx_logit(bit_maps[om], om, BIT_ORDERS[om],
+                                         b, pfx, s, t);
                 // match expert
                 if (match_pred >= 0) {
                     int pred = match_pred;
@@ -245,8 +296,16 @@ extern "C" int sscf_online_mixer_scan(
                         x[e++] = (float)(pbit ? strength : -strength);
                     } else x[e++] = 0.0f;
                 } else x[e++] = 0.0f;
-                // bias
+                // bias (kept at its historical index)
                 x[e++] = 1.0f;
+                // additional contiguous byte-context experts m=6..12
+                for (int m = 6; m < N_BYTE_EXP; m++)
+                    x[e++] = byte_logit[(size_t)m * 8 + b];
+                // additional bit context order-4 expert
+                x[e++] = bit_ctx_logit(bit_maps[4], 4, BIT_ORDERS[4],
+                                       b, pfx, s, t);
+                // word-prefix expert
+                x[e++] = word_logit[b];
                 // prediction and causal update for every mode
                 for (int mi = 0; mi < n_modes; mi++) {
                     int kind = mode_bucket_kind[mi];
@@ -305,9 +364,7 @@ extern "C" int sscf_online_mixer_scan(
                 for (int om = 0; om < N_BIT_EXP; om++) {
                     int ord = BIT_ORDERS[om];
                     if (t < ord) continue;
-                    u64 h = (u64)((b << 8) | pfx);
-                    for (int j = 1; j <= ord; j++) h = h * 1000003ULL + (u64)s[t - j] + 1ULL;
-                    h = mix64(h ^ ((u64)(om + 1) << 56));
+                    u64 h = bit_ctx_key(om, ord, b, pfx, s, t);
                     auto &ab = bit_maps[om][h];
                     if (ybit) { if (ab.second < 1000000000u) ab.second++; }
                     else { if (ab.first < 1000000000u) ab.first++; }
@@ -317,6 +374,16 @@ extern "C" int sscf_online_mixer_scan(
             // Update local byte context counts after observing full byte.
             for (int m = 0; m < N_BYTE_EXP; m++)
                 if (bvalid[m]) byte_maps[m][bkeys[m]].add(y);
+            word_map[wkey].add(y);
+            if ((y >= 'a' && y <= 'z') || (y >= 'A' && y <= 'Z') ||
+                (y >= '0' && y <= '9') || y == '\'') {
+                u8 lc = lower_ascii(y);
+                word_hash = word_hash * 1000003ULL + (u64)lc + 17ULL;
+                if (word_len < 24) word_len++;
+            } else {
+                word_hash = 0;
+                word_len = 0;
+            }
             if (out_meta) out_meta[(size_t)row * T + t] = match_len_cur;
         }
     }
@@ -351,8 +418,17 @@ def get_lib():
 def scan_online_mixer(segments: np.ndarray, base_logits: np.ndarray,
                       mode_configs: Sequence[dict],
                       base_mask: Optional[Sequence[int]] = None,
-                      init_weights: Optional[np.ndarray] = None):
-    """Return (bits [M,N,T,8] float32, meta [N,T] int32 match lengths)."""
+                      init_weights: Optional[np.ndarray] = None,
+                      uniform_base_init: bool = False):
+    """Return (bits [M,N,T,8] float32, meta [N,T] int32 match lengths).
+
+    Expert indices 0..n_base-1 are base logits, 20..25 (n_base=20) original
+    byte/bit/local experts, 30 match, 31 bias; newly added contiguous/word
+    experts follow at n_base+12..n_base+20.  Raw expert indices used by old
+    configs therefore stay stable.  With ``uniform_base_init=True`` and no
+    explicit ``init_weights``, all base channels start with equal weight
+    1/n_base, avoiding the cold-start 0-logit penalty.
+    """
     segs = np.asarray(segments, dtype=np.uint8)
     if segs.ndim == 1:
         segs = segs[None, :]
@@ -382,13 +458,18 @@ def scan_online_mixer(segments: np.ndarray, base_logits: np.ndarray,
     kinds = np.ascontiguousarray(np.array(kinds_list, dtype=np.int32))
     lrs = np.ascontiguousarray(np.array(lrs_list, dtype=np.float64))
     init = None
-    n_experts = n_base + 6 + 4 + 1 + 1
+    n_experts = n_base + 21
     if init_weights is not None:
         iw = np.asarray(init_weights, dtype=np.float32)
         if iw.ndim == 1:
             iw = np.tile(iw[None, :], (8, 1))
         if iw.shape != (8, n_experts):
             raise ValueError(f"init_weights must be [8,{n_experts}] or [{n_experts}]")
+        init = np.ascontiguousarray(iw, dtype=np.float32)
+    elif uniform_base_init:
+        iw = np.zeros((8, n_experts), dtype=np.float32)
+        if n_base > 0:
+            iw[:, :n_base] = 1.0 / float(n_base)
         init = np.ascontiguousarray(iw, dtype=np.float32)
     out = np.zeros((n_modes, N, T, 8), dtype=np.float32)
     meta = np.zeros((N, T), dtype=np.int32)

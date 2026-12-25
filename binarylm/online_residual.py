@@ -40,7 +40,7 @@ extern "C" int sscf_online_residual_mix(
     const float* retr_logits,   // [N,T,C,8]
     const int* retr_mask,       // [C]
     const float* target_bits,   // [N,T,8]
-    double lr, int buckets,
+    double lr, int buckets, int initial_prev_byte,
     float* out_logits) {        // [N,T,8]
     if (N <= 0 || T <= 0 || buckets < 1 || buckets > 8) return 1;
     const int E = 2 + C + 1; // base, core, C retrieval channels, bias
@@ -55,27 +55,27 @@ extern "C" int sscf_online_residual_mix(
         const float* crow = core_logits + (size_t)row * T * 8;
         const float* rrow = retr_logits + (size_t)row * T * C * 8;
         const float* yrow = target_bits + (size_t)row * T * 8;
-        int prev_byte = 0;
+        int prev_byte = initial_prev_byte & 255;
         for (int t = 0; t < T; t++) {
-            int bk = (t == 0) ? 0 : (cls5((u8)prev_byte) % buckets);
+            int bk = cls5((u8)prev_byte) % buckets;
             // Reconstruct current observed target byte at end of byte for next class.
             int cur_byte = 0;
             for (int b = 0; b < 8; b++) {
                 int e = 0;
                 double bv = (double)brow[(size_t)t * 8 + b];
                 if (!isfinite(bv)) bv = 0.0;
-                bv = max(-8.0, min(8.0, bv));
+                bv = max(-60.0, min(60.0, bv));
                 x[e++] = bv;
                 double cv = (double)crow[(size_t)t * 8 + b];
                 if (!isfinite(cv)) cv = 0.0;
-                cv = max(-8.0, min(8.0, cv));
+                cv = max(-60.0, min(60.0, cv));
                 x[e++] = cv;
                 for (int c = 0; c < C; c++, e++) {
                     double rv = 0.0;
                     if (!retr_mask || retr_mask[c]) {
                         rv = (double)rrow[((size_t)t * C + c) * 8 + b];
                         if (!isfinite(rv)) rv = 0.0;
-                        rv = max(-8.0, min(8.0, rv));
+                        rv = max(-60.0, min(60.0, rv));
                     }
                     x[e] = rv;
                 }
@@ -125,7 +125,7 @@ def get_lib():
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_double, ctypes.c_int,
+        ctypes.c_double, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p,
     ]
     _LIB = lib
@@ -136,7 +136,8 @@ def online_residual_mix(base_logits: np.ndarray, core_logits: np.ndarray,
                         retr_logits: Optional[np.ndarray],
                         target_bits: np.ndarray,
                         retr_mask: Optional[Sequence[int]] = None,
-                        lr: float = 0.02, buckets: int = 5) -> np.ndarray:
+                        lr: float = 0.02, buckets: int = 5,
+                        initial_prev_byte: int = 0) -> np.ndarray:
     """Return causally online-residual-mixed logits [N,T,8] float32."""
     if base_logits.ndim == 2:
         base_logits = base_logits[None]
@@ -163,6 +164,7 @@ def online_residual_mix(base_logits: np.ndarray, core_logits: np.ndarray,
         ctypes.c_void_p(base.ctypes.data), ctypes.c_void_p(core.ctypes.data),
         ctypes.c_void_p(r.ctypes.data), ctypes.c_void_p(rm.ctypes.data),
         ctypes.c_void_p(y.ctypes.data), float(lr), int(buckets),
+        int(initial_prev_byte),
         ctypes.c_void_p(out.ctypes.data))
     if rc != 0:
         raise RuntimeError(f"online residual mix failed rc={rc}")
