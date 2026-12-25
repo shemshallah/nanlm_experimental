@@ -265,7 +265,7 @@ class BitFirstCore(nn.Module):
                  n_heads: int = 8, head_dim: int = 64,
                  mlp_hidden: int = 2048, conv_kernel: int = 5,
                  head_hid: int = 256, chunk: int = 256,
-                 hash_buckets: int = 1000000, hash_dim: int = 64,
+                 hash_buckets: int = 8000000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 4, 6, 8, 10, 12, 14, 15)):
         super().__init__()
         self.config = dict(
@@ -297,7 +297,7 @@ class BitFirstCore(nn.Module):
         x = x0
         for blk in self.blocks:
             x = blk(x)
-        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.1,
+        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
                        training=self.training)
         x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
@@ -411,7 +411,7 @@ class FreshNoTokenLM(nn.Module):
                  n_heads: int = 4, head_dim: int = 16,
                  mlp_hidden: int = 512, conv_kernel: int = 5,
                  patch_sizes: Tuple[int, ...] = (4, 16), chunk: int = 256,
-                 hash_buckets: int = 2850000, hash_dim: int = 64,
+                 hash_buckets: int = 8000000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 7, 11, 15)):
         super().__init__()
         self.config = dict(
@@ -449,7 +449,7 @@ class FreshNoTokenLM(nn.Module):
             x = blk(x)
         for scale in self.patch_scales:
             x = scale(x)
-        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.1,
+        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
                        training=self.training)
         x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
@@ -484,7 +484,7 @@ class FreshByTeLM(nn.Module):
                  mlp_hidden: int = 512, conv_kernel: int = 3,
                  dilations: Tuple[int, ...] = (1, 2, 4, 8),
                  patch_size: int = 8, chunk: int = 256,
-                 hash_buckets: int = 1912000, hash_dim: int = 48,
+                 hash_buckets: int = 7800000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8)):
         super().__init__()
         self.config = dict(
@@ -520,7 +520,7 @@ class FreshByTeLM(nn.Module):
         for blk in self.local_blocks:
             x = blk(x)
         x = self.patch_scale(x)
-        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.1,
+        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
                        training=self.training)
         x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
@@ -543,7 +543,7 @@ class SymbioticFusionHead(nn.Module):
 
     def __init__(self, core_dim: int, nt_dim: int, bt_dim: int,
                  hid: int = 128, n_retrieval_channels: int = 3,
-                 hash_buckets: int = 1137500, hash_dim: int = 64,
+                 hash_buckets: int = 9100000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15)):
         super().__init__()
         self.config = dict(
@@ -610,6 +610,7 @@ class SymbioticFusionHead(nn.Module):
                  + self.scalar_proj(sc))
             feat = self.net(z)
             delta = (feat * self.out_w[b].view(1, 1, -1)).sum(-1) + self.out_b[b]
+            delta = 4.0 * torch.tanh(delta / 4.0)
             outs.append(core_logits[..., b] + delta)
         return torch.stack(outs, dim=-1)
 
@@ -662,8 +663,8 @@ class BitFirstUnifiedLM(nn.Module):
                  bytelm_config: Optional[dict] = None,
                  fusion_hid: int = 128,
                  n_retrieval_channels: int = 3,
-                 fusion_hash_buckets: int = 1137500,
-                 fusion_hash_dim: int = 64,
+                 fusion_hash_buckets: int = 9100000,
+                 fusion_hash_dim: int = 8,
                  fusion_hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15)):
         super().__init__()
         core_config = dict(core_config or {})
@@ -702,8 +703,12 @@ class BitFirstUnifiedLM(nn.Module):
         h_nt = self.notokenlm.encode_bits(input_bits)
         h_bt = self.bytelm.encode_bits(input_bits)
         pc, pn, pb = self.fusion.project(h_core, h_nt, h_bt)
+        if self.training:
+            pc = F.dropout(pc, p=0.15)
+            pn = F.dropout(pn, p=0.15)
+            pb = F.dropout(pb, p=0.15)
         hash_feat = F.dropout(
-            self.fusion.hash_proj(self.fusion.hash_mem(input_bits)), p=0.1,
+            self.fusion.hash_proj(self.fusion.hash_mem(input_bits)), p=0.3,
             training=self.training)
         final_logits = self.fusion.forward_projected(
             pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
@@ -815,8 +820,8 @@ def load_unified_checkpoint(path, device="cpu"):
         bytelm_config=cfg.get("bytelm_config"),
         fusion_hid=int(cfg.get("fusion_hid", 128)),
         n_retrieval_channels=int(cfg.get("n_retrieval_channels", 3)),
-        fusion_hash_buckets=int(cfg.get("fusion_hash_buckets", 1137500)),
-        fusion_hash_dim=int(cfg.get("fusion_hash_dim", 64)),
+        fusion_hash_buckets=int(cfg.get("fusion_hash_buckets", 9100000)),
+        fusion_hash_dim=int(cfg.get("fusion_hash_dim", 8)),
         fusion_hash_offsets=tuple(cfg.get("fusion_hash_offsets", (0,1,2,3,4,5,7,9,11,13,15))),
     )
     model.load_state_dict(payload["weights"], strict=True)

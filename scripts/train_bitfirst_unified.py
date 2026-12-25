@@ -266,7 +266,7 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--ortho-weight", type=float, default=0.2)
-    ap.add_argument("--aux-core-weight", type=float, default=0.5,
+    ap.add_argument("--aux-core-weight", type=float, default=1.0,
                     help="weight of auxiliary bit-core BPB loss keeping the primary bit path strong")
     ap.add_argument("--stage1-max-steps", type=int, default=100)
     ap.add_argument("--stage1-lr", type=float, default=1e-3)
@@ -286,8 +286,8 @@ def main():
     ap.add_argument("--conv-kernel", type=int, default=5)
     ap.add_argument("--head-hid", type=int, default=256)
     ap.add_argument("--chunk", type=int, default=256)
-    ap.add_argument("--core-hash-buckets", type=int, default=1000000)
-    ap.add_argument("--core-hash-dim", type=int, default=64)
+    ap.add_argument("--core-hash-buckets", type=int, default=8000000)
+    ap.add_argument("--core-hash-dim", type=int, default=8)
     ap.add_argument("--core-hash-offsets", default="0,1,2,4,6,8,10,12,14,15")
     # Fresh NoTokenLM feeder
     ap.add_argument("--nt-d-model", type=int, default=256)
@@ -298,8 +298,8 @@ def main():
     ap.add_argument("--nt-conv-kernel", type=int, default=5)
     ap.add_argument("--nt-patch-sizes", default="4,16")
     ap.add_argument("--nt-chunk", type=int, default=256)
-    ap.add_argument("--nt-hash-buckets", type=int, default=1000000)
-    ap.add_argument("--nt-hash-dim", type=int, default=64)
+    ap.add_argument("--nt-hash-buckets", type=int, default=8000000)
+    ap.add_argument("--nt-hash-dim", type=int, default=8)
     ap.add_argument("--nt-hash-offsets", default="0,1,2,3,7,11,15")
     # Fresh ByTeLM feeder
     ap.add_argument("--bt-d-model", type=int, default=256)
@@ -311,12 +311,12 @@ def main():
     ap.add_argument("--bt-dilations", default="1,2,4,8")
     ap.add_argument("--bt-patch-size", type=int, default=8)
     ap.add_argument("--bt-chunk", type=int, default=256)
-    ap.add_argument("--bt-hash-buckets", type=int, default=1300000)
-    ap.add_argument("--bt-hash-dim", type=int, default=48)
+    ap.add_argument("--bt-hash-buckets", type=int, default=7800000)
+    ap.add_argument("--bt-hash-dim", type=int, default=8)
     ap.add_argument("--bt-hash-offsets", default="0,1,2,3,4,5,6,7,8")
     ap.add_argument("--fusion-hid", type=int, default=128)
-    ap.add_argument("--fusion-hash-buckets", type=int, default=1137500)
-    ap.add_argument("--fusion-hash-dim", type=int, default=64)
+    ap.add_argument("--fusion-hash-buckets", type=int, default=9100000)
+    ap.add_argument("--fusion-hash-dim", type=int, default=8)
     ap.add_argument("--fusion-hash-offsets", default="0,1,2,3,4,5,7,9,11,13,15")
     # Frontier causal multi-channel char-context + word-bigram retrieval
     ap.add_argument("--retrieval-pool", default="/home/ubuntu/data/retr_pool_v4_shards")
