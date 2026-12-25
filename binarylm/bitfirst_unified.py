@@ -1303,7 +1303,8 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                              bayes_gamma: float = 0.999,
                              online_residual: bool = False,
                              online_residual_lr: float = 0.02,
-                             online_residual_buckets: int = 5):
+                             online_residual_buckets: int = 5,
+                             online_residual_mask=None):
     """Exact causal conditional-bit BPB on train_calib__0..3 (4 x 2048)."""
     was_training = model.training
     model.eval()
@@ -1364,8 +1365,15 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                     rm_np = rm.detach().float().cpu().numpy().reshape(-1)
                     r_np = r_np * rm_np[None, :, None, None]
                 rmask_t = getattr(model.fusion, "retrieval_mask", None)
-                if rmask_t is not None:
-                    rmask_list = [float(x) for x in rmask_t.detach().float().cpu().tolist()]
+                R_eff = int(rl.shape[2])
+                rmask_list = ([float(x) for x in rmask_t.detach().float().cpu().tolist()]
+                              if rmask_t is not None else [1.0] * R_eff)
+                if online_residual_mask is not None:
+                    extra = [float(x) for x in online_residual_mask]
+                    if len(extra) != R_eff:
+                        raise ValueError(
+                            f"online_residual_mask length {len(extra)} != R={R_eff}")
+                    rmask_list = [a * b for a, b in zip(rmask_list, extra)]
             out_np = online_residual_mix(
                 base_np, core_np, r_np, y_np, retr_mask=rmask_list,
                 lr=float(online_residual_lr),

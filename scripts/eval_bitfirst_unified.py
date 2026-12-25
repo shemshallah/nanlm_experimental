@@ -64,20 +64,29 @@ def main():
                     action="store_true", default=None)
     ap.add_argument("--no-online-residual", dest="online_residual",
                     action="store_false")
-    ap.add_argument("--online-residual-lr", type=float, default=0.02)
-    ap.add_argument("--online-residual-buckets", type=int, default=5)
+    ap.add_argument("--online-residual-lr", type=float, default=None)
+    ap.add_argument("--online-residual-buckets", type=int, default=None)
+    ap.add_argument("--online-residual-mask", default="")
     ap.add_argument("--out", default="")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
     device = a.device if (a.device != "cuda" or torch.cuda.is_available()) else "cpu"
     model, meta = load_unified_checkpoint(a.checkpoint, device=device)
     model.eval()
+    ep = meta.get("eval_postprocess") if isinstance(meta, dict) else None
+    if not isinstance(ep, dict):
+        ep = {}
     if a.online_residual is None:
-        ep = meta.get("eval_postprocess") if isinstance(meta, dict) else None
-        if isinstance(ep, dict) and "online_residual" in ep:
-            a.online_residual = bool(ep["online_residual"])
-        else:
-            a.online_residual = False
+        a.online_residual = bool(ep.get("online_residual", False))
+    if a.online_residual_lr is None:
+        a.online_residual_lr = float(ep.get("online_residual_lr", 0.02))
+    if a.online_residual_buckets is None:
+        a.online_residual_buckets = int(ep.get("online_residual_buckets", 5))
+    res_mask = None
+    if str(a.online_residual_mask).strip():
+        res_mask = [float(x) for x in str(a.online_residual_mask).split(",") if x.strip()]
+    elif "online_residual_mask" in ep and ep["online_residual_mask"] is not None:
+        res_mask = [float(x) for x in ep["online_residual_mask"]]
     raw = np.memmap(a.wiki_train, mode="r", dtype=np.uint8)
     calib = np.stack([
         np.asarray(raw[a.cal_offset + j * a.segment_bytes:
@@ -125,7 +134,8 @@ def main():
         bayes_gamma=float(a.bayes_gamma),
         online_residual=bool(a.online_residual),
         online_residual_lr=float(a.online_residual_lr),
-        online_residual_buckets=int(a.online_residual_buckets))
+        online_residual_buckets=int(a.online_residual_buckets),
+        online_residual_mask=res_mask)
     out = {
         "checkpoint": a.checkpoint,
         "format": CHECKPOINT_FORMAT,
@@ -135,6 +145,7 @@ def main():
         "online_residual": bool(a.online_residual),
         "online_residual_lr": float(a.online_residual_lr),
         "online_residual_buckets": int(a.online_residual_buckets),
+        "online_residual_mask": res_mask,
         "params": param_count(model),
         "param_breakdown": param_breakdown(model),
         "meta": meta,
