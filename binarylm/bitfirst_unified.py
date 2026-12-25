@@ -926,6 +926,10 @@ class SymbioticFusionHead(nn.Module):
                 ])
             else:
                 self.temp_long_blocks = None
+            self.temp_input_proj = nn.Linear(8, dt, bias=False)
+            nn.init.zeros_(self.temp_input_proj.weight)
+            self.temp_u_proj = nn.Linear(h, dt, bias=False)
+            nn.init.zeros_(self.temp_u_proj.weight)
             self.temp_out_norm = nn.LayerNorm(dt)
             self.temp_h_proj = nn.ModuleList([
                 nn.Linear(dt, h, bias=False) for _ in range(8)
@@ -949,6 +953,8 @@ class SymbioticFusionHead(nn.Module):
             self.temp_in_norm = None
             self.temp_blocks = None
             self.temp_long_blocks = None
+            self.temp_input_proj = None
+            self.temp_u_proj = None
             self.temp_out_norm = None
             self.temp_h_proj = None
             self.temp_out = None
@@ -985,7 +991,9 @@ class SymbioticFusionHead(nn.Module):
 
     def _temporal_features(self, retr: torch.Tensor, core_logits: torch.Tensor,
                            target_prefix: torch.Tensor,
-                           mask: torch.Tensor) -> torch.Tensor:
+                           mask: torch.Tensor,
+                           input_bits: Optional[torch.Tensor] = None,
+                           u_hidden: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Build strictly bit-causal temporal retrieval state [B,T,8,dt]."""
         B, T, R, _ = retr.shape
         dtype = retr.dtype
@@ -1016,6 +1024,14 @@ class SymbioticFusionHead(nn.Module):
         bit_emb = (self.temp_bit_emb.to(x.dtype).view(1, 8, -1)
                    .expand(B, T, 8, -1).reshape(B, T * 8, -1))
         x = self.temp_in_norm(x + bit_emb)
+        if input_bits is not None and self.temp_input_proj is not None:
+            ip = self.temp_input_proj(input_bits.to(x.dtype))
+            x = x + (ip.unsqueeze(2).expand(B, T, 8, -1)
+                     .reshape(B, T * 8, -1))
+        if u_hidden is not None and self.temp_u_proj is not None:
+            up = self.temp_u_proj(u_hidden.to(x.dtype))
+            x = x + (up.unsqueeze(2).expand(B, T, 8, -1)
+                     .reshape(B, T * 8, -1))
         for blk in self.temp_blocks:
             x = blk(x)
         if self.temp_long_blocks is not None:
@@ -1029,7 +1045,8 @@ class SymbioticFusionHead(nn.Module):
                           core_logits: torch.Tensor,
                           retr_logits: Optional[torch.Tensor] = None,
                           retr_mask: Optional[torch.Tensor] = None,
-                          hash_feat: Optional[torch.Tensor] = None) -> torch.Tensor:
+                          hash_feat: Optional[torch.Tensor] = None,
+                          input_bits: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, T, _ = pc.shape
         dev = pc.device
         R = self.n_retrieval_channels
@@ -1046,8 +1063,10 @@ class SymbioticFusionHead(nn.Module):
         u = pc + pn + pb
         if hash_feat is not None and self.fusion_hash_enabled:
             u = u + self.alpha_hash * hash_feat.to(u.dtype)
-        temp_ctx = (self._temporal_features(retr, core_logits, target_prefix, mask)
-                    if self.temporal_dim > 0 else None)
+        temp_ctx = (self._temporal_features(
+            retr, core_logits, target_prefix, mask,
+            input_bits=input_bits, u_hidden=u)
+            if self.temporal_dim > 0 else None)
         outs = []
         for b in range(8):
             p = torch.zeros_like(target_prefix)
@@ -1250,7 +1269,7 @@ class BitFirstUnifiedLM(nn.Module):
             if (self.fusion.fusion_hash_enabled and self.fusion.include_hash_memory) else None)
         final_logits = self.fusion.forward_projected(
             pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
-            hash_feat=hash_feat)
+            hash_feat=hash_feat, input_bits=input_bits)
         if return_aux:
             return final_logits, {
                 "core_logits": core_logits,
@@ -1290,8 +1309,9 @@ class BitFirstUnifiedLM(nn.Module):
             nxt = torch.zeros((bits.shape[0], 1, 8), device=dev, dtype=torch.float32)
             for b in range(8):
                 cl = self.bit_core.bit_head.logits_step(hc, prefix)
-                fl = self.fusion.forward_projected(pc, pn, pb, prefix, cl,
-                                                   hash_feat=hash_feat)
+                fl = self.fusion.forward_projected(
+                    pc, pn, pb, prefix, cl, hash_feat=hash_feat,
+                    input_bits=bits[:, -1:, :])
                 logit = fl[..., b].reshape(bits.shape[0])
                 if greedy:
                     bit = (logit > 0).float()
