@@ -10,12 +10,12 @@
 > canonical branch, no transformer, no external pretrained weights, and fresh
 > self-contained transformer-free NoTokenLM/ByTeLM feeders that feed the bit
 > core only through a core-conditioned orthogonal residual with distributed
-> sparse context memory and an expanded 10-channel causal char-context /
-> hierarchical-word-ngram retrieval memory (Witten-Bell dynamic smoothing);
-> everything is one `sscf-bitfirst-unified-v5` 302.5M-parameter weight set.
-> Current promoted true train-calib result: **1.421032 bits/byte** (honest
-> gap +0.421032 to sub-1.0; 0.997596 relied on prohibited/lost external
-> pretrained weights). See `SSCF_EXTERNAL_BYTE.md` for full evidence.
+> sparse context memory and an expanded 20-channel causal char/word retrieval
+> and adaptive in-stream PPM context-mixing memory; everything is one
+> `sscf-bitfirst-unified-v5` 302.5M-parameter weight set. Current promoted
+> true train-calib result: **1.366644 bits/byte** (honest gap +0.366644 to
+> sub-1.0; 0.997596 relied on prohibited/lost external pretrained weights).
+> See `SSCF_EXTERNAL_BYTE.md` for full evidence and A6000-only scaling notes.
 
 The promoted research entry point is [NaNGenesis v3.41](research/v3.22/README_v341.md): native raw-bit prediction at 50M and 128M, with resonant associative memory, signed prediction, aligned feedback, categorical residuals and learned episodic retrieval. CPU continuation and exact restart are verified; GPU acceptance is pending. See the linked guide for the Kaggle trainer and evidence. The historical v1.x GPU work below is a separate earlier lineage, not the current architecture.
 
