@@ -56,8 +56,9 @@ def compute_new_channels(corpus_path: str, queries: np.ndarray,
         corpus_path, orders=CHAR_ORDERS, alphas=tuple(),
         word_K=WORD_K, word_betas=(), exclude_span=(ex_lo, ex_hi),
         holdout_bytes=holdout, cache_dir=None)
-    arows = np.array([CHAR_ALPHAS] * len(CHAR_ORDERS), dtype=np.float64).T
-    # arows shape [n_channels, n_orders]
+    arows = np.ascontiguousarray(
+        np.array([CHAR_ALPHAS] * len(CHAR_ORDERS), dtype=np.float64).T)
+    # arows shape [n_channels, n_orders], C-contiguous for the ctypes scanner
     ctx_bits, _ = cm.scan_ctx_matrix(q, CHAR_ORDERS, arows, use_cache=False)
     ctx_bits = np.ascontiguousarray(ctx_bits, dtype=np.float32)
 

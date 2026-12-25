@@ -1882,8 +1882,8 @@ class CausalCorpusMemory:
         """Causal context scan with per-channel, per-order smoothing coefficients."""
         segs = self._segments_array(segments)
         N, T = segs.shape
-        orders_a = np.asarray(orders, dtype=np.int32)
-        mat = np.asarray(alpha_matrix, dtype=np.float64)
+        orders_a = np.ascontiguousarray(orders, dtype=np.int32)
+        mat = np.ascontiguousarray(alpha_matrix, dtype=np.float64)
         if mat.ndim != 2 or mat.shape[1] != len(orders_a):
             raise ValueError("alpha_matrix must be [n_channels, n_orders]")
         kind, lib = _get_corpus_memory_lib()
