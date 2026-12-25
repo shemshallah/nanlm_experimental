@@ -60,6 +60,7 @@ def build_model_cfg(a) -> dict:
         head_hid=int(a.head_hid), chunk=int(a.chunk),
         hash_buckets=int(a.core_hash_buckets), hash_dim=int(a.core_hash_dim),
         hash_offsets=tuple(int(x) for x in str(a.core_hash_offsets).split(",") if x.strip()),
+        use_frontier=not bool(a.disable_frontier_modules),
     )
     nt_patch = tuple(int(x) for x in str(a.nt_patch_sizes).split(",") if x.strip())
     nt_cfg = dict(
@@ -69,6 +70,7 @@ def build_model_cfg(a) -> dict:
         patch_sizes=nt_patch, chunk=int(a.nt_chunk),
         hash_buckets=int(a.nt_hash_buckets), hash_dim=int(a.nt_hash_dim),
         hash_offsets=tuple(int(x) for x in str(a.nt_hash_offsets).split(",") if x.strip()),
+        use_frontier=not bool(a.disable_frontier_modules),
     )
     bt_dil = tuple(int(x) for x in str(a.bt_dilations).split(",") if x.strip())
     bt_cfg = dict(
@@ -79,6 +81,7 @@ def build_model_cfg(a) -> dict:
         chunk=int(a.bt_chunk),
         hash_buckets=int(a.bt_hash_buckets), hash_dim=int(a.bt_hash_dim),
         hash_offsets=tuple(int(x) for x in str(a.bt_hash_offsets).split(",") if x.strip()),
+        use_frontier=not bool(a.disable_frontier_modules),
     )
     mask_vals = [float(x) for x in str(a.retrieval_channel_mask).split(",") if x.strip()]
     mask = tuple(mask_vals) if mask_vals else None
@@ -388,6 +391,8 @@ def main():
                     help="route all dense parameters to AdamW (disable Muon for this run)")
     ap.add_argument("--enable-frontier-modules", action="store_true",
                     help="activate delta memory, orthogonal mixers and MoE branches")
+    ap.add_argument("--disable-frontier-modules", action="store_true",
+                    help="bypass delta memory/orthogonal mixer/MoE branches (faster scaling path)")
     ap.add_argument("--enable-bayes-fusion", action="store_true",
                     help="activate learned Bayesian probability-space mixture head")
     ap.add_argument("--wsd-schedule", action="store_true",
@@ -412,7 +417,8 @@ def main():
     existing_meta = {}
     if a.resume:
         expand_R = int(a.expand_retrieval_channels) if a.expand_retrieval_channels > 0 else None
-        frontier_override = True if a.enable_frontier_modules else None
+        frontier_override = (True if a.enable_frontier_modules
+                             else (False if a.disable_frontier_modules else None))
         bayes_override = True if a.enable_bayes_fusion else None
         mask_vals = ([float(x) for x in str(a.retrieval_channel_mask).split(",") if x.strip()]
                      if str(a.retrieval_channel_mask).strip() else None)
