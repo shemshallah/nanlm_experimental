@@ -343,3 +343,12 @@ def test_temporal_fusion_zero_init_and_causal():
     with torch.no_grad():
         ot3 = temp.forward_bits(inp, tgt3, retr_logits=retr, retr_mask=mask)
     assert float((ot[..., 3] - ot3[..., 3]).abs().max()) == 0.0
+    # Long-range temporal stage is zero-impact at initialization.
+    cfg_long = dict(cfg_t)
+    cfg_long.update(fusion_temporal_long_dilations=(8, 16),
+                    fusion_temporal_long_layers=1)
+    longm = BitFirstUnifiedLM(**cfg_long).eval()
+    longm.load_state_dict(temp.state_dict(), strict=False)
+    with torch.no_grad():
+        ol = longm.forward_bits(inp, tgt, retr_logits=retr, retr_mask=mask)
+    assert float((ol - ot).abs().max()) == 0.0

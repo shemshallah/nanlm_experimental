@@ -198,27 +198,77 @@ runtime files; A6000 only; train-calib selection only; panels never opened):
   `eval_postprocess` and applied automatically by
   `scripts/eval_bitfirst_unified.py`.
 
-## Promoted checkpoint (v24 + online residual)
+## Temporal retrieval fusion architecture refinement (v25-v27)
+
+The fusion head was upgraded again entirely inside
+`binarylm/bitfirst_unified.py` with a **causal bit-time temporal retrieval
+encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
+
+- Flattens the 8 conditional bits of every byte into a strictly causal
+  byte-major bit-time sequence (`step=(t,b)` precedes `(t,b+1)`), and builds
+  per-bit features from masked retrieval channel logits, core logit, mask,
+  target prefix bits `< b` (zeroed beyond `b`), and channel summary statistics
+  (mean/std/max/min).  No future bit or future-byte retrieval logits are
+  visible; `target bit b` independence and future causality verified.
+- **Short-range stage**: dim 96, 2 causal dilated depthwise-conv + SwiGLU
+  blocks with dilations `[1,2,4,8,16,32]` bits, ReZero gates initialized at 0.
+- **Long-range stage**: optional 2 further blocks with dilations
+  `[64,128,256,512,1024]` bits (zero-impact initialized, added by v26).
+- **Side channels**: zero-initialized projections of the observed input byte
+  bits and the fusion hidden state into the temporal encoder, broadcast across
+  the byte's 8 bit-time steps (added by v27).
+- Temporal state is fused via zero-initialized per-bit projections into the
+  fusion hidden (`temp_h_proj`), a bounded residual (`temp_out`), and a masked
+  softmax attention mixture over core + retrieval logits (`temp_attn` /
+  `temp_attn_scale`).  At initialization the branch is exactly zero-impact:
+  loading a pre-temporal checkpoint reproduces its logits bit-for-bit
+  (parity maxdiff 0.0 on GPU/CPU tests).
+- All temporal parameters remain in the one unified `state_dict` and one
+  checkpoint schema; total params **303,652,217** (temporal branch ≈0.79M
+  active params on top of v24).
+
+### v25-v27 progression (train-calib true BPB, bits/byte)
+
+- v25 short temporal encoder from v24 (fusion-only, lr 4e-5, 800 steps):
+  base **1.332316** training eval (reloaded **1.332323**); with prior residual
+  mask **1.327712**.  Gain over v24 base **0.00878**.
+- v26 + long-range stage from v25 (600 steps, lr 3e-5): base **1.329108**
+  (best step 400; later steps slightly worse, best retained).
+- v27 + input-byte/hidden side channels from v26 (500 steps, lr 3e-5): base
+  **1.327214** training eval (reloaded **1.327221**); with tuned causal
+  residual mixer (mask = static channels 0..9 with channel 5 off + raw local
+  experts 36..39, lr 0.015, 5 class buckets): **1.3235619068**; segments
+  `[1.275118, 1.367813, 1.364670, 1.286648]`.
+- v28 joint fine-tune from v27 degraded (step 300 1.327681) and was rejected;
+  v24/v27 residual mask tuning selected static+raw4 (excluding adaptive
+  10..19, localmix 20..31, and neural mixer modes 32..35) on train-calib.
+- Gain of v27 base over v24 base: **0.01388**; promoted v27 residual score
+  lowers v24 promoted score by **0.010437** and v20 by **0.023846**.
+
+## Promoted checkpoint (v27 temporal + online residual)
 
 - Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Version: `v24-joint-v7d-online-residual-1333999`; params **302,865,145**;
-  file size **1,211,559,963 bytes**.
-- SHA-256: `86a0d3703db376a4c825d062d264a29a2697b910d764c65fd2dfed32b54e549f`
-- Base fused BPB (no residual): 1.341111 reloaded / 1.341099 training eval.
-- Promoted BPB (with causal online residual): **1.3339989185** (`[1.2879746,
-  1.3761704, 1.3761837, 1.2956667]`), report
-  `final_eval_v24_true.json`; base report `final_eval_v24_base.json`.
+- Version: `v27-temporal-side-online-residual-1323562`; params **303,652,217**;
+  file size **1,214,749,461 bytes**.
+- SHA-256: `ddeb4c50f54237f152646a91f87f979e01f03a3c544ddc30407518503fde6be0`
+- Base fused BPB (no residual): **1.327221** reloaded / **1.327214** training
+  eval; segments `[1.277582, 1.372133, 1.366947, 1.292224]`.
+- Promoted BPB (with causal online residual): **1.3235619068** (`[1.2751176,
+  1.3678129, 1.3646697, 1.2866476]`), report `final_eval_v27_true.json`; base
+  report `final_eval_v27_base.json`.
 - Backups preserved:
+  - v27 promoted copy: `sscf_bitfirst_unified_v27_1323562.pt`, SHA-256
+    `ddeb4c50f54237f152646a91f87f979e01f03a3c544ddc30407518503fde6be0`.
+  - v24 1.333999: `sscf_bitfirst_unified_v24_1333999.pt`, SHA-256
+    `86a0d3703db376a4c825d062d264a29a2697b910d764c65fd2dfed32b54e549f`.
   - v20 1.347408: `sscf_bitfirst_unified_v20_1347408.pt`, SHA-256
     `453f77520f2896950d19d558c250de8bb11d3169b1c908e4cc04eef3c3d53aa6`.
-  - v24 promoted copy: `sscf_bitfirst_unified_v24_1333999.pt`, same SHA-256.
   - Earlier v14/v8/early backups preserved as listed above.
 - `eval_postprocess` checkpoint meta stores `online_residual=True`,
-  `lr=0.015`, `buckets=5`, and the 40-channel residual mask; auto-selected v7d
+  `lr=0.015`, `buckets=5`, and the 40-channel residual mask
+  (`[1]*5,0,[1]*4` at 0..9, zeros 10..35, ones 36..39); auto-selected v7d
   calibration cache is `/home/ubuntu/work/retr_calib_v7d.npz`; if the cache is
   absent the evaluator rebuilds exact v7d features via
-  `binarylm.bitfirst_unified.build_v7d_features` (promoted-checkpoint meta
-  retains the pre-merge descriptive string `binarylm.v7d_features...`; the
-  evaluator dispatches to the unified function by schema).  End-to-end
-  evaluation with a fresh cache path (forcing full feature rebuild, no cached
-  tensors) reproduced **1.3339989185** exactly (`final_eval_v24_nocache.json`).
+  `binarylm.bitfirst_unified.build_v7d_features`.  End-to-end evaluation with
+  a fresh cache path previously reproduced the cached result exactly
+  (`final_eval_v24_nocache.json`), and the v7d builder is unchanged.
