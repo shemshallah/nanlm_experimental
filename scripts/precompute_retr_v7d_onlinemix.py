@@ -60,7 +60,7 @@ FINAL_MASK = None
 
 
 def localmix_rows(rows: np.ndarray) -> np.ndarray:
-    from binarylm.corpus_local_mixer import scan_corpus_local_mix
+    from binarylm.bitfirst_unified import scan_corpus_local_mix
     out, _ = scan_corpus_local_mix(
         MASK, rows, alphas=LOCAL_ALPHAS, wlocals=LOCAL_WLOCALS,
         exclude_span=(17_500_000, 17_508_192), holdout_bytes=2_000_000)
@@ -68,7 +68,7 @@ def localmix_rows(rows: np.ndarray) -> np.ndarray:
 
 
 def online_rows(rows: np.ndarray, v7b20: np.ndarray, lm12: np.ndarray) -> np.ndarray:
-    from binarylm.online_mixer import scan_online_mixer
+    from binarylm.bitfirst_unified import scan_online_mixer
     base = np.ascontiguousarray(np.concatenate([v7b20, lm12], axis=2), dtype=np.float32)
     bits, _ = scan_online_mixer(
         rows, base, MIX_CONFIGS, base_mask=BASE_MASK, uniform_base_init=True)
@@ -130,8 +130,7 @@ def build_pool(out_dir: Path):
 
 
 def build_calib(out_path: Path):
-    from binarylm.online_mixer import scan_online_mixer
-    from binarylm.corpus_local_mixer import scan_corpus_local_mix
+    from binarylm.bitfirst_unified import scan_online_mixer, scan_corpus_local_mix
     z = np.load(CAL7B)
     segs = np.asarray(z["bytes"], dtype=np.uint8).reshape(4, 2048)
     old = np.asarray(z["feats"], dtype=np.float32)  # [4,2048,20,8]

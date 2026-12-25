@@ -23,7 +23,7 @@ NEW_NAMES = ["online_mix_k3_b2", "online_mix_k1_b5", "online_mix_plain",
 
 
 def build_calib(out_path: Path):
-    from binarylm.online_mixer import scan_online_mixer
+    from binarylm.bitfirst_unified import scan_online_mixer
     z = np.load(CAL7B)
     segs = np.asarray(z["bytes"], dtype=np.uint8).reshape(4, 2048)
     old = np.asarray(z["feats"], dtype=np.float32)
@@ -41,7 +41,7 @@ def build_calib(out_path: Path):
 
 
 def build_shard(index: int, out_dir: Path, v7b_dir: Path):
-    from binarylm.online_mixer import scan_online_mixer
+    from binarylm.bitfirst_unified import scan_online_mixer
     out_path = out_dir / f"shard_{index:02d}.npz"
     if out_path.exists():
         z = np.load(out_path)

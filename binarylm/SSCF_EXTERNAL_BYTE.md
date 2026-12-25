@@ -141,10 +141,12 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Online context-mixing front end + v7d features (v21-v24)
 
-A new causal online context-mixing stack was built and integrated (A6000 only;
-train-calib selection only; panels never opened):
+A new causal online context-mixing stack was built and integrated directly in
+the single unified module **`binarylm/bitfirst_unified.py`** (no separate
+runtime files; A6000 only; train-calib selection only; panels never opened):
 
-- **`binarylm/online_mixer.py`**: PAQ-style bit-level AdaGrad logistic mixer
+- **Unified online mixer (`scan_online_mixer` / `online_residual_mix` /
+  `scan_corpus_local_mix` / `build_v7d_features`)**: PAQ-style bit-level AdaGrad logistic mixer
   over base logits plus local experts: 6 gapped/sparse byte contexts including
   lowercase, contiguous order-1/order-2 byte contexts, 4 bit-context count
   experts (orders 0..3), a longest-match continuation expert over up to 8
@@ -154,7 +156,7 @@ train-calib selection only; panels never opened):
   start).  Standalone calibration raw BPB improved from old **1.47276** to
   **1.46444** (uniform base init, lr 0.09) and **1.44960** when 12 count-level
   corpus+local channels are supplied as base experts (class buckets, lr 0.04).
-- **`binarylm/corpus_local_mixer.py`**: count-level context mixer combining
+- **Count-level corpus/local mixer (`scan_corpus_local_mix`)**: context mixer combining
   exact train-corpus next-byte counts (masked pool corpus; calib span + 2MB
   holdout excluded) with strictly causal in-stream local counts at orders
   1..32 using Witten-Bell-style interpolation (4 local weights x 3 dynamic
@@ -162,7 +164,7 @@ train-calib selection only; panels never opened):
   recurrence into sparse contributions; strict calibration equivalence max
   abs diff 4.8e-7 vs the original implementation.  Raw best single channel
   1.54128.
-- **`binarylm/online_residual.py`**: top-level strictly prequential AdaGrad
+- **Top-level residual mixer (`online_residual_mix`)**: strictly prequential AdaGrad
   logistic residual mixer over fused logit, bit-core logit and selected
   retrieval/local expert logits, indexed by bit position x previous-byte class
   (5 classes); initialized to identity on the fused logit, reset per stream,
@@ -173,8 +175,8 @@ train-calib selection only; panels never opened):
   hard25 selection (3,072 rows, 3.15MB); calibration cache
   `retr_calib_v7d.npz` uses one flat 8192-byte causal stream for adaptive /
   count-local / online-mixer channels and per-segment static scans (matching
-  v7b cache semantics).  `binarylm/v7d_features.py` rebuilds all 40 channels
-  deterministically and was verified **bit-identical (max abs diff 0.0)** to
+  v7b cache semantics).  `binarylm.bitfirst_unified.build_v7d_features`
+  rebuilds all 40 channels deterministically and was verified **bit-identical (max abs diff 0.0)** to
   the cached calibration tensors, making the promoted checkpoint
   self-contained/reproducible without cached features.
 
@@ -215,6 +217,8 @@ train-calib selection only; panels never opened):
   `lr=0.015`, `buckets=5`, and the 40-channel residual mask; auto-selected v7d
   calibration cache is `/home/ubuntu/work/retr_calib_v7d.npz`; if the cache is
   absent the evaluator rebuilds exact v7d features via
-  `binarylm.v7d_features.build_v7d_features`.  End-to-end evaluation with a
-  fresh cache path (forcing full feature rebuild, no cached tensors) reproduced
-  **1.3339989185** exactly (`final_eval_v24_nocache.json`).
+  `binarylm.bitfirst_unified.build_v7d_features` (promoted-checkpoint meta
+  retains the pre-merge descriptive string `binarylm.v7d_features...`; the
+  evaluator dispatches to the unified function by schema).  End-to-end
+  evaluation with a fresh cache path (forcing full feature rebuild, no cached
+  tensors) reproduced **1.3339989185** exactly (`final_eval_v24_nocache.json`).

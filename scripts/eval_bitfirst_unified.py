@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from binarylm.bitfirst_unified import (
     CHECKPOINT_FORMAT,
+    build_v7d_features,
     evaluate_train_calib_bpb,
     load_unified_checkpoint,
     param_breakdown,
@@ -122,7 +123,6 @@ def main():
                 feats = cand
         if feats is None:
             if R == 40:
-                from binarylm.v7d_features import build_v7d_features
                 feats = build_v7d_features(
                     calib, raw_path=a.wiki_train,
                     mask_path=a.mask_corpus, cal_lo=a.cal_offset,

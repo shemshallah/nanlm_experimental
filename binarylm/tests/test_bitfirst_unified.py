@@ -253,9 +253,11 @@ def test_expanded_retrieval_migration_mask_and_causal_bayes(tmp_path):
 
 
 def test_online_context_mixing_frontend_is_causal(tmp_path):
-    from binarylm.online_mixer import scan_online_mixer
-    from binarylm.online_residual import online_residual_mix
-    from binarylm.corpus_local_mixer import scan_corpus_local_mix
+    from binarylm.bitfirst_unified import (
+        online_residual_mix,
+        scan_corpus_local_mix,
+        scan_online_mixer,
+    )
     rng = np.random.default_rng(11)
     # Synthetic train-only corpus file for the count-level mixer.
     corpus = rng.integers(97, 106, size=2048, dtype=np.uint8)

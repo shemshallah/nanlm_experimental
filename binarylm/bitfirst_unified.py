@@ -22,8 +22,12 @@ one self-contained checkpoint (format ``sscf-bitfirst-unified-v3``).
 """
 from __future__ import annotations
 
+import ctypes
 import math
-from typing import Optional, Tuple
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -1353,7 +1357,6 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                 E_tensor, tgt, prior_log_weights=prior,
                 alpha=float(bayes_alpha), gamma=float(bayes_gamma))
         if online_residual and core_logits is not None:
-            from binarylm.online_residual import online_residual_mix
             base_np = logits.detach().float().cpu().numpy()
             core_np = core_logits.detach().float().cpu().numpy()
             y_np = tgt.detach().float().cpu().numpy()
@@ -1399,3 +1402,1063 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
         return mean_bpb, segments
     finally:
         model.train(was_training)
+
+# ===========================================================================
+# Unified causal online context mixing front end
+# (bit-level online mixer, count-level corpus/local mixer, prequential
+# top-level residual mixer) and deterministic v7d feature builder.  All of
+# these live in the single unified module; no separate runtime modules.
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Causal bit-level online context mixer
+# ---------------------------------------------------------------------------
+_ONLINE_MIXER_CXX = r'''
+#include <vector>
+#include <unordered_map>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <algorithm>
+#include <cstring>
+#include <omp.h>
+using namespace std;
+using u8 = uint8_t; using u32 = uint32_t; using u64 = uint64_t;
+
+static inline u64 mix64(u64 x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+static inline u8 lower_ascii(u8 c) { return (c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; }
+
+struct SmallCounts {
+    vector<pair<u8, u32>> v;
+    void add(u8 c) {
+        for (auto &p : v) if (p.first == c) { if (p.second < 1000000000u) p.second++; return; }
+        if (v.size() < 256) v.push_back({c, 1});
+    }
+};
+
+static inline void byte_expert_logits(const SmallCounts& sc, u8 y, double beta,
+                                      float* out8) {
+    // Conditional bit logits from sparse byte counts + symmetric beta prior.
+    // y supplies only prefix bits < b, so each output bit is causal.
+    for (int b = 0; b < 8; b++) {
+        int width = 1 << (8 - b);
+        int pfx = (b == 0) ? 0 : ((int)y >> (8 - b));
+        int lo = pfx * width, mid = lo + (width >> 1), hi = lo + width;
+        double m0 = 0.0, m1 = 0.0;
+        for (const auto& p : sc.v) {
+            int v = (int)p.first;
+            if (v >= lo && v < hi) {
+                if (v < mid) m0 += (double)p.second; else m1 += (double)p.second;
+            }
+        }
+        double tot = m0 + m1;
+        double logit = 0.0;
+        if (tot > 0.0) {
+            double p1 = (m1 + beta) / (tot + 2.0 * beta);
+            if (p1 < 1e-6) p1 = 1e-6; if (p1 > 1.0 - 1e-6) p1 = 1.0 - 1e-6;
+            logit = log(p1 / (1.0 - p1));
+            if (logit < -6.0) logit = -6.0; if (logit > 6.0) logit = 6.0;
+        }
+        out8[b] = (float)logit;
+    }
+}
+
+static inline int byte_class(u8 c) {
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') return 0;
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 2;
+    if (c >= '0' && c <= '9') return 3;
+    return 4;
+}
+
+static const int N_BYTE_EXP = 8;
+static const int N_BIT_EXP = 4;
+static const int N_LOCAL_EXPERTS = 14; // 8 byte + 4 bit + 1 match + 1 bias
+static const int BYTE_OFF[8][4] = {
+    {1, 2, 3, 5}, {1, 3, 5, 7}, {2, 3, 4, 0}, {1, 4, 8, 0},
+    {1, 2, 4, 8}, {1, 2, 3, 0}, {1, 0, 0, 0}, {1, 2, 0, 0}
+};
+static const int BYTE_LEN[8] = {4, 4, 3, 3, 4, 3, 1, 2};
+static const int BYTE_LOWER[8] = {0, 0, 0, 0, 0, 1, 0, 0};
+static const double BYTE_BETA[8] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+static const int BIT_ORDERS[4] = {0, 1, 2, 3};
+static const int MATCH_CANDS = 8;
+
+static inline u64 bit_ctx_key(int om, int ord, int b, int pfx,
+                              const u8* s, int t) {
+    u64 h = (u64)((b << 8) | pfx);
+    for (int j = 1; j <= ord; j++)
+        h = h * 1000003ULL + (u64)s[t - j] + 1ULL;
+    return mix64(h ^ ((u64)(om + 1) << 56));
+}
+
+static inline float bit_ctx_logit(
+    const unordered_map<u64, pair<u32, u32>>& bm, int om, int ord,
+    int b, int pfx, const u8* s, int t) {
+    if (t < ord) return 0.0f;
+    u64 h = bit_ctx_key(om, ord, b, pfx, s, t);
+    auto it = bm.find(h);
+    if (it == bm.end()) return 0.0f;
+    double n0 = (double)it->second.first, n1 = (double)it->second.second;
+    double p1 = (n1 + 0.5) / (n0 + n1 + 1.0);
+    double lg = log(p1 / (1.0 - p1));
+    if (lg < -5.0) lg = -5.0; if (lg > 5.0) lg = 5.0;
+    return (float)lg;
+}
+
+struct MatchCands { int p[MATCH_CANDS]; int n = 0; };
+
+extern "C" int sscf_online_mixer_scan(
+    int N, int T, const unsigned char* queries,
+    int n_base, const float* base_logits, const int* base_mask,
+    int n_modes, const int* mode_buckets, const int* mode_bucket_kind,
+    const double* mode_lr, const float* init_w,
+    float* out_bits, int* out_meta) {
+    if (N <= 0 || T <= 1 || n_modes <= 0) return 1;
+    const int n_experts = n_base + N_LOCAL_EXPERTS;
+    const int old_byte_base = n_base;
+    const int old_bit_base = n_base + 6;
+    const int match_expert_idx = n_base + 10;
+    const int bias_expert_idx = n_base + 11;
+    const int new_byte_base = n_base + 12;
+    const double eps = 1e-5;
+
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int row = 0; row < N; row++) {
+        const u8* s = queries + (size_t)row * T;
+        const float* brow = base_logits ? (base_logits + (size_t)row * T * n_base * 8) : nullptr;
+        // Per-mode weight and AdaGrad accumulators:
+        // [8 bits][bucket][n_experts]
+        vector<vector<double>> W(n_modes), G2(n_modes);
+        vector<int> WB(n_modes);
+        for (int mi = 0; mi < n_modes; mi++) {
+            if (mode_bucket_kind[mi] >= 100) { WB[mi] = 0; continue; }
+            int B = max(1, min(32, mode_buckets[mi]));
+            WB[mi] = B;
+            size_t sz = (size_t)8 * B * n_experts;
+            W[mi].assign(sz, 0.0);
+            G2[mi].assign(sz, 1e-6);
+            if (init_w) {
+                for (int b = 0; b < 8; b++)
+                    for (int bk = 0; bk < B; bk++)
+                        for (int e = 0; e < n_experts; e++)
+                            W[mi][((size_t)b * B + bk) * n_experts + e] =
+                                (double)init_w[(size_t)b * n_experts + e];
+            }
+        }
+        // Online local models
+        vector<unordered_map<u64, SmallCounts>> byte_maps(N_BYTE_EXP);
+        for (int m = 0; m < N_BYTE_EXP; m++) byte_maps[m].reserve(2048);
+        vector<unordered_map<u64, pair<u32, u32>>> bit_maps(N_BIT_EXP);
+        for (int m = 0; m < N_BIT_EXP; m++) bit_maps[m].reserve(4096);
+        unordered_map<u64, MatchCands> match_map;
+        match_map.reserve(2048);
+        vector<float> x(n_experts);
+        vector<float> byte_logit((size_t)N_BYTE_EXP * 8);
+        int match_len_cur = 0;
+
+        for (int t = 0; t < T; t++) {
+            u8 y = s[t];
+            // Compute local byte-context keys for this position (history only).
+            u64 bkeys[N_BYTE_EXP];
+            bool bvalid[N_BYTE_EXP];
+            for (int m = 0; m < N_BYTE_EXP; m++) {
+                int maxoff = 0;
+                for (int j = 0; j < BYTE_LEN[m]; j++)
+                    maxoff = max(maxoff, BYTE_OFF[m][j]);
+                bvalid[m] = (t >= maxoff);
+                u64 h = 0;
+                if (bvalid[m]) {
+                    for (int j = 0; j < BYTE_LEN[m]; j++) {
+                        u8 c = s[t - BYTE_OFF[m][j]];
+                        if (BYTE_LOWER[m]) c = lower_ascii(c);
+                        h = h * 1000003ULL + (u64)c + 17ULL;
+                    }
+                    h = mix64(h ^ (u64)(m + 1) * 0x9e3779b97f4a7c15ULL);
+                } else h = 0;
+                bkeys[m] = h;
+                if (bvalid[m]) {
+                    auto it = byte_maps[m].find(h);
+                    if (it != byte_maps[m].end())
+                        byte_expert_logits(it->second, y, BYTE_BETA[m], &byte_logit[(size_t)m * 8]);
+                    else
+                        for (int b = 0; b < 8; b++) byte_logit[(size_t)m * 8 + b] = 0.0f;
+                } else
+                    for (int b = 0; b < 8; b++) byte_logit[(size_t)m * 8 + b] = 0.0f;
+            }
+            // Match model state from history only (pick longest of recent candidates).
+            int match_pred = -1;
+            match_len_cur = 0;
+            if (t >= 4) {
+                u64 h = 0;
+                for (int j = 4; j >= 1; j--) h = h * 1315423911ULL + (u64)s[t - j] + 1ULL;
+                auto it = match_map.find(h);
+                if (it != match_map.end()) {
+                    int best_p = -1, best_len = 0;
+                    for (int ci = 0; ci < it->second.n; ci++) {
+                        int p = it->second.p[ci];
+                        if (p <= 0 || p >= t) continue;
+                        int len = 4;
+                        while (len < 128 && t - 1 - len >= 0 && p - 1 - len >= 0 &&
+                               s[t - 1 - len] == s[p - 1 - len]) len++;
+                        if (len > best_len) { best_len = len; best_p = p; }
+                    }
+                    if (best_p >= 0 && best_p < T) {
+                        match_len_cur = best_len;
+                        match_pred = (int)s[best_p];
+                    }
+                }
+                MatchCands &mc = match_map[h];
+                if (mc.n < MATCH_CANDS) mc.p[mc.n++] = t;
+                else {
+                    for (int ci = 1; ci < MATCH_CANDS; ci++) mc.p[ci - 1] = mc.p[ci];
+                    mc.p[MATCH_CANDS - 1] = t;
+                }
+            }
+            int pfx = 0;
+            for (int b = 0; b < 8; b++) {
+                int ybit = (y >> (7 - b)) & 1;
+                // base experts
+                int e = 0;
+                for (int c = 0; c < n_base; c++, e++) {
+                    float v = 0.0f;
+                    if (brow && (!base_mask || base_mask[c])) {
+                        v = brow[((size_t)t * n_base + c) * 8 + b];
+                        if (!isfinite(v)) v = 0.0f;
+                        if (v < -30.0f) v = -30.0f; if (v > 30.0f) v = 30.0f;
+                    }
+                    x[e] = v;
+                }
+                // original 6 local byte-context experts
+                for (int m = 0; m < 6; m++) x[e++] = byte_logit[(size_t)m * 8 + b];
+                // local bit-context experts (orders 0..3)
+                for (int om = 0; om < N_BIT_EXP; om++, e++)
+                    x[e] = bit_ctx_logit(bit_maps[om], om, BIT_ORDERS[om],
+                                         b, pfx, s, t);
+                // match expert
+                if (match_pred >= 0) {
+                    int pred = match_pred;
+                    bool pref_ok = true;
+                    for (int pb = 0; pb < b; pb++) {
+                        int want = (pred >> (7 - pb)) & 1;
+                        int got = (y >> (7 - pb)) & 1;
+                        if (want != got) { pref_ok = false; break; }
+                    }
+                    if (pref_ok) {
+                        double strength = min(6.0, 1.25 + 0.45 * (double)match_len_cur);
+                        int pbit = (pred >> (7 - b)) & 1;
+                        x[e++] = (float)(pbit ? strength : -strength);
+                    } else x[e++] = 0.0f;
+                } else x[e++] = 0.0f;
+                // bias (kept at its historical index)
+                x[e++] = 1.0f;
+                // additional contiguous byte-context experts: order 1, order 2
+                for (int m = 6; m < N_BYTE_EXP; m++)
+                    x[e++] = byte_logit[(size_t)m * 8 + b];
+                // prediction and causal update for every mode
+                for (int mi = 0; mi < n_modes; mi++) {
+                    int kind = mode_bucket_kind[mi];
+                    if (kind >= 100) {
+                        int ee = kind - 100;
+                        if (ee < 0) ee = 0; if (ee >= n_experts) ee = n_experts - 1;
+                        out_bits[(((size_t)mi * N + row) * T + t) * 8 + b] = x[ee];
+                        continue;
+                    }
+                    int B = WB[mi];
+                    int bk = 0;
+                    if (kind == 1) {
+                        int cls = (t > 0) ? byte_class(s[t - 1]) : 0;
+                        bk = cls % B;
+                    } else if (kind == 2) {
+                        int cls = 0;
+                        if (match_len_cur >= 4) cls = (match_len_cur < 7) ? 1 : ((match_len_cur < 13) ? 2 : 3);
+                        bk = cls % B;
+                    } else if (kind == 3) {
+                        bk = ((t > 0) ? (byte_class(s[t - 1]) & 1) : 0) % B;
+                    } else if (kind == 4) {
+                        bk = ((t > 0) ? ((int)s[t - 1] & (B - 1)) : 0) % B;
+                    } else if (kind == 5) {
+                        int cls = (t > 0) ? byte_class(s[t - 1]) : 0;
+                        int mt = (match_len_cur >= 4) ? 1 : 0;
+                        bk = (cls + mt * 5) % B;
+                    } else if (kind == 6) {
+                        bk = ((t > 0) ? (((int)s[t - 1] >> 4) & 15) : 0) % B;
+                    } else if (kind == 7) {
+                        int cls = (t > 0) ? (byte_class(s[t - 1]) & 1) : 0;
+                        int mt = (match_len_cur >= 4) ? 1 : 0;
+                        bk = (cls + mt * 2) % B;
+                    } else if (kind == 8) {
+                        bk = pfx % B;
+                    }
+                    size_t base_idx = ((size_t)b * B + bk) * n_experts;
+                    double* w = &W[mi][base_idx];
+                    double* g2 = &G2[mi][base_idx];
+                    double z = 0.0;
+                    for (int ee = 0; ee < n_experts; ee++) z += w[ee] * (double)x[ee];
+                    if (z > 15.0) z = 15.0; if (z < -15.0) z = -15.0;
+                    out_bits[(((size_t)mi * N + row) * T + t) * 8 + b] = (float)z;
+                    double p = 1.0 / (1.0 + exp(-z));
+                    double err = (double)ybit - p;
+                    double lr = mode_lr[mi];
+                    for (int ee = 0; ee < n_experts; ee++) {
+                        double xe = (double)x[ee];
+                        g2[ee] += xe * xe;
+                        double upd = lr * err * xe / sqrt(g2[ee] + eps);
+                        double nw = w[ee] + upd;
+                        if (nw > 12.0) nw = 12.0; if (nw < -12.0) nw = -12.0;
+                        w[ee] = nw;
+                    }
+                }
+                // Update bit-level context maps after predicting this bit.
+                for (int om = 0; om < N_BIT_EXP; om++) {
+                    int ord = BIT_ORDERS[om];
+                    if (t < ord) continue;
+                    u64 h = bit_ctx_key(om, ord, b, pfx, s, t);
+                    auto &ab = bit_maps[om][h];
+                    if (ybit) { if (ab.second < 1000000000u) ab.second++; }
+                    else { if (ab.first < 1000000000u) ab.first++; }
+                }
+                pfx = (pfx << 1) | ybit;
+            }
+            // Update local byte context counts after observing full byte.
+            for (int m = 0; m < N_BYTE_EXP; m++)
+                if (bvalid[m]) byte_maps[m][bkeys[m]].add(y);
+            if (out_meta) out_meta[(size_t)row * T + t] = match_len_cur;
+        }
+    }
+    return 0;
+}
+'''
+
+_ONLINE_MIXER_LIB = None
+
+
+def _get_online_mixer_lib():
+    global _ONLINE_MIXER_LIB
+    if _ONLINE_MIXER_LIB is not None:
+        return _ONLINE_MIXER_LIB
+    tmp = Path(tempfile.mkdtemp(prefix="sscf_online_mix_"))
+    src = tmp / "om.cpp"; so = tmp / "om.so"
+    src.write_text(_ONLINE_MIXER_CXX)
+    subprocess.run(["g++", "-O3", "-march=native", "-std=c++17", "-fopenmp",
+                    "-shared", "-fPIC", str(src), "-o", str(so)], check=True)
+    lib = ctypes.CDLL(str(so))
+    lib.sscf_online_mixer_scan.restype = ctypes.c_int
+    lib.sscf_online_mixer_scan.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    _ONLINE_MIXER_LIB = lib
+    return lib
+
+
+def scan_online_mixer(segments: np.ndarray, base_logits: np.ndarray,
+                      mode_configs: Sequence[dict],
+                      base_mask: Optional[Sequence[int]] = None,
+                      init_weights: Optional[np.ndarray] = None,
+                      uniform_base_init: bool = False):
+    """Return (bits [M,N,T,8] float32, meta [N,T] int32 match lengths).
+
+    For n_base=20 expert indices are 0..19 base, 20..25 original byte experts,
+    26..29 bit experts, 30 match, 31 bias, 32 contiguous order-1, 33 order-2
+    (new experts start at n_base+12).  Raw expert indices used by old configs
+    therefore stay stable.  With ``uniform_base_init=True`` and no explicit
+    ``init_weights``, all base channels start with equal weight 1/n_base,
+    avoiding the cold-start 0-logit penalty.
+    """
+    segs = np.asarray(segments, dtype=np.uint8)
+    if segs.ndim == 1:
+        segs = segs[None, :]
+    segs = np.ascontiguousarray(segs)
+    N, T = segs.shape
+    bl = np.ascontiguousarray(base_logits, dtype=np.float32)
+    if bl.ndim != 4 or bl.shape[0] != N or bl.shape[1] != T or bl.shape[3] != 8:
+        raise ValueError(f"base_logits must be [N,T,C,8], got {bl.shape}")
+    n_base = int(bl.shape[2])
+    if base_mask is None:
+        bm = np.ones((n_base,), dtype=np.int32)
+    else:
+        bm = np.ascontiguousarray(np.asarray(base_mask, dtype=np.int32))
+        if len(bm) != n_base:
+            raise ValueError("base_mask length mismatch")
+    n_modes = len(mode_configs)
+    buckets = np.ascontiguousarray(np.array([int(c.get("buckets", 1)) for c in mode_configs], dtype=np.int32))
+    kinds_list = []
+    lrs_list = []
+    for c in mode_configs:
+        if "raw_expert" in c:
+            kinds_list.append(100 + int(c["raw_expert"]))
+            lrs_list.append(0.0)
+        else:
+            kinds_list.append(int(c.get("bucket_kind", 0)))
+            lrs_list.append(float(c.get("lr", 0.08)))
+    kinds = np.ascontiguousarray(np.array(kinds_list, dtype=np.int32))
+    lrs = np.ascontiguousarray(np.array(lrs_list, dtype=np.float64))
+    init = None
+    n_experts = n_base + 14
+    if init_weights is not None:
+        iw = np.asarray(init_weights, dtype=np.float32)
+        if iw.ndim == 1:
+            iw = np.tile(iw[None, :], (8, 1))
+        if iw.shape != (8, n_experts):
+            raise ValueError(f"init_weights must be [8,{n_experts}] or [{n_experts}]")
+        init = np.ascontiguousarray(iw, dtype=np.float32)
+    elif uniform_base_init:
+        iw = np.zeros((8, n_experts), dtype=np.float32)
+        if n_base > 0:
+            iw[:, :n_base] = 1.0 / float(n_base)
+        init = np.ascontiguousarray(iw, dtype=np.float32)
+    out = np.zeros((n_modes, N, T, 8), dtype=np.float32)
+    meta = np.zeros((N, T), dtype=np.int32)
+    rc = _get_online_mixer_lib().sscf_online_mixer_scan(
+        int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+        int(n_base), ctypes.c_void_p(bl.ctypes.data),
+        ctypes.c_void_p(bm.ctypes.data) if bm is not None else None,
+        int(n_modes), ctypes.c_void_p(buckets.ctypes.data),
+        ctypes.c_void_p(kinds.ctypes.data), ctypes.c_void_p(lrs.ctypes.data),
+        ctypes.c_void_p(init.ctypes.data) if init is not None else None,
+        ctypes.c_void_p(out.ctypes.data), ctypes.c_void_p(meta.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"online mixer scan failed rc={rc}")
+    return out, meta
+
+
+# ---------------------------------------------------------------------------
+# Count-level corpus-prior + in-stream local context mixer
+# ---------------------------------------------------------------------------
+_CORPUS_LOCAL_MIXER_CXX = r'''
+#include <vector>
+#include <unordered_map>
+#include <fstream>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+#include <omp.h>
+using namespace std;
+using u8 = uint8_t; using u16 = uint16_t; using u32 = uint32_t; using u64 = uint64_t;
+
+struct SmallCounts {
+    vector<pair<u8, u32>> v; // byte -> count (sorted after corpus build)
+    inline void add(u8 c) {
+        for (auto& p : v) if (p.first == c) { if (p.second < 1000000000u) p.second++; return; }
+        if (v.size() < 256) {
+            if (v.empty()) v.reserve(4);
+            v.push_back({c, 1});
+        }
+    }
+};
+
+static inline bool has_byte(const SmallCounts& sc, u8 b) {
+    auto it = lower_bound(sc.v.begin(), sc.v.end(), b,
+        [](const pair<u8, u32>& p, u8 val) { return p.first < val; });
+    return it != sc.v.end() && it->first == b;
+}
+
+struct OrderData {
+    int L = 0, nk = 0;
+    vector<int> qid;
+    vector<SmallCounts> dists; // sparse corpus next-byte distributions by id
+    vector<u32> dtot;
+    vector<int> ddist;
+};
+
+struct PresentRef {
+    int oi, id;
+    u32 totc;
+    int distc;
+    const SmallCounts* dc;
+    const SmallCounts* lc;
+};
+
+extern "C" int sscf_corpus_local_mix_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries,
+    int n_orders, const int* orders,
+    int n_ch, const double* alphas, const double* wlocals,
+    float* out_bits, int* out_meta) {
+    if (N <= 0 || T <= 1 || n_orders <= 0 || n_ch <= 0) return 1;
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<u8> corpus((size_t)clen);
+    fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    long long limit = clen - holdout;
+    int max_order = 1;
+    for (int i = 0; i < n_orders; i++) max_order = max(max_order, orders[i]);
+    vector<u64> pow257((size_t)max(max_order + 2, 512));
+    pow257[0] = 1;
+    for (int i = 1; i < (int)pow257.size(); i++) pow257[i] = pow257[i-1] * 257ULL;
+    const long long NB = (long long)N * T;
+    vector<u8> calib(queries, queries + (size_t)NB);
+    vector<OrderData> OD(n_orders);
+    const bool prof = getenv("CLMIX_PROFILE") != nullptr;
+    double t_start = prof ? omp_get_wtime() : 0.0;
+
+    #pragma omp parallel for schedule(dynamic)
+    for (int oi = 0; oi < n_orders; oi++) {
+        int L = orders[oi];
+        OrderData od; od.L = L;
+        if (L <= 0 || L >= T) { OD[oi] = std::move(od); continue; }
+        od.qid.assign((size_t)NB, -1);
+        unordered_map<u64, int> mp;
+        mp.reserve((size_t)N * (T - L) + 10);
+        for (int b = 0; b < N; b++) {
+            u64 h = 0; const u8* s = &calib[(size_t)b * T];
+            for (int i = 0; i < L; i++) h = h * 257ULL + s[i];
+            for (int i = L; i < T; i++) {
+                auto it = mp.find(h); int id;
+                if (it == mp.end()) { id = (int)mp.size(); mp.emplace(h, id); }
+                else id = it->second;
+                od.qid[(size_t)b * T + i] = id;
+                if (i + 1 < T)
+                    h = (h - (u64)s[i-L] * pow257[L-1]) * 257ULL + s[i];
+            }
+        }
+        int nk = (int)mp.size(); od.nk = nk;
+        if (nk > 0) {
+            u32 BM = (1u << 23);
+            while (BM < (u32)nk * 32u && BM < (1u << 28)) BM <<= 1;
+            vector<u64> bloom((BM + 63) / 64, 0);
+            auto bh = [&](u64 x) -> u32 {
+                return (u32)((((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL)) & (u64)(BM - 1));
+            };
+            for (auto& kv : mp) { u32 x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+            od.dists.resize(nk);
+            od.dtot.assign(nk, 0);
+            const bool use_dense = (nk <= 65536) || (L <= 4 && nk <= 1000000);
+            vector<u32> dense;
+            if (use_dense) dense.assign((size_t)nk * 256, 0);
+            if (limit > L) {
+                u64 h = 0; for (int i = 0; i < L; i++) h = h * 257ULL + corpus[i];
+                for (long long pos = L; pos < limit; pos++) {
+                    bool bad = (pos >= ex_lo && (pos - L) < ex_hi);
+                    if (!bad) {
+                        u32 x = bh(h);
+                        if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                            auto it = mp.find(h);
+                            if (it != mp.end()) {
+                                int id = it->second;
+                                if (use_dense) {
+                                    u32& cell = dense[(size_t)id * 256 + corpus[(size_t)pos]];
+                                    if (cell < 0xffffffffu) cell++;
+                                } else {
+                                    od.dists[id].add(corpus[(size_t)pos]);
+                                    if (od.dtot[id] < 0xffffffffu) od.dtot[id]++;
+                                }
+                            }
+                        }
+                    }
+                    if (pos + 1 < limit)
+                        h = (h - (u64)corpus[(size_t)(pos-L)] * pow257[L-1]) * 257ULL + corpus[(size_t)pos];
+                }
+            }
+            od.ddist.assign(nk, 0);
+            if (use_dense) {
+                for (int id = 0; id < nk; id++) {
+                    u32 tot = 0;
+                    auto& v = od.dists[id].v;
+                    const u32* rowc = &dense[(size_t)id * 256];
+                    for (int c = 0; c < 256; c++) {
+                        u32 cnt = rowc[c];
+                        if (cnt) { v.push_back({(u8)c, cnt}); tot += cnt; }
+                    }
+                    od.dtot[id] = tot;
+                    od.ddist[id] = (int)v.size();
+                }
+            } else {
+                for (int id = 0; id < nk; id++) {
+                    auto& v = od.dists[id].v;
+                    if (v.empty()) continue;
+                    sort(v.begin(), v.end(),
+                         [](const pair<u8, u32>& a, const pair<u8, u32>& b) { return a.first < b.first; });
+                    od.ddist[id] = (int)v.size();
+                }
+            }
+        }
+        OD[oi] = std::move(od);
+    }
+    double t_orders = prof ? omp_get_wtime() : 0.0;
+    if (prof) fprintf(stderr, "[clmix] corpus_orders_sec %.3f\\n", t_orders - t_start);
+
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int row = 0; row < N; row++) {
+        const u8* s = &calib[(size_t)row * T];
+        vector<unordered_map<int, SmallCounts>> local(n_orders);
+        for (int oi = 0; oi < n_orders; oi++) local[oi].reserve(T / 4 + 16);
+        vector<double> acc((size_t)n_ch * 256, 0.0);
+        vector<double> suffix((size_t)n_ch, 1.0);
+        PresentRef present[128];
+        double local_totl[128];
+        int local_new[128];
+        vector<double> cum(257);
+        for (int i = 0; i < T; i++) {
+            int maxL_used = 0; u32 maxcov = 0;
+            int np = 0;
+            for (int oi = 0; oi < n_orders && np < 128; oi++) {
+                OrderData& od = OD[oi];
+                int id = od.qid[(size_t)row * T + i];
+                if (id < 0) continue;
+                const SmallCounts* dc = od.ddist[id] ? &od.dists[id] : nullptr;
+                auto lit = local[oi].find(id);
+                const SmallCounts* lc = (lit != local[oi].end() && !lit->second.v.empty())
+                                        ? &lit->second : nullptr;
+                if (!dc && !lc) continue;
+                PresentRef& rf = present[np];
+                rf.oi = oi; rf.id = id;
+                rf.totc = od.dtot[id]; rf.distc = od.ddist[id];
+                rf.dc = dc; rf.lc = lc;
+                if (od.L > maxL_used) maxL_used = od.L;
+                if (rf.totc > maxcov) maxcov = rf.totc;
+                double totl = 0.0; int lnew = 0;
+                if (lc) {
+                    for (const auto& pr : lc->v) {
+                        totl += (double)pr.second;
+                        if (dc) {
+                            auto it = lower_bound(dc->v.begin(), dc->v.end(), pr.first,
+                                [](const pair<u8, u32>& p, u8 val) { return p.first < val; });
+                            if (it == dc->v.end() || it->first != pr.first) lnew++;
+                        } else lnew++;
+                    }
+                }
+                local_totl[np] = totl; local_new[np] = lnew;
+                np++;
+            }
+            fill(acc.begin(), acc.end(), 0.0);
+            fill(suffix.begin(), suffix.end(), 1.0);
+            for (int p = np - 1; p >= 0; p--) {
+                PresentRef& rf = present[p];
+                double totl = local_totl[p];
+                int lnew = local_new[p];
+                for (int c = 0; c < n_ch; c++) {
+                    double tot = (double)rf.totc;
+                    int dist = rf.distc;
+                    double wl = wlocals[c];
+                    if (wl != 0.0 && rf.lc) {
+                        tot += wl * totl;
+                        dist += lnew;
+                    }
+                    double alpha = alphas[c];
+                    if (alpha < 0.0) alpha = (-alpha) * (double)dist;
+                    if (alpha < 1e-9) alpha = 1e-9;
+                    double inv = 1.0 / (tot + alpha);
+                    double a = alpha * inv, b = inv;
+                    double weight = b * suffix[c];
+                    double* ac = &acc[(size_t)c * 256];
+                    if (rf.dc) {
+                        for (const auto& pr : rf.dc->v)
+                            ac[pr.first] += weight * (double)pr.second;
+                    }
+                    if (wl != 0.0 && rf.lc) {
+                        double wwl = weight * wl;
+                        for (const auto& pr : rf.lc->v)
+                            ac[pr.first] += wwl * (double)pr.second;
+                    }
+                    suffix[c] *= a;
+                }
+            }
+            int y = s[i];
+            for (int c = 0; c < n_ch; c++) {
+                double* ac = &acc[(size_t)c * 256];
+                double init = suffix[c] * (1.0 / 256.0);
+                cum[0] = 0.0;
+                for (int v = 0; v < 256; v++) {
+                    double pv = ac[v] + init;
+                    ac[v] = pv;
+                    cum[v+1] = cum[v] + pv;
+                }
+                int pfx = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int width = 1 << (8 - bit); int lo = pfx * width;
+                    int mid = lo + (width >> 1), hi = lo + width;
+                    double m0 = cum[mid] - cum[lo], m1 = cum[hi] - cum[mid];
+                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1.0 - 1e-7) p1 = 1.0 - 1e-7;
+                    double full = log(p1 / (1.0 - p1));
+                    if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
+                    out_bits[(((size_t)c * N + row) * T + i) * 8 + bit] = (float)full;
+                    pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+            if (out_meta) out_meta[(size_t)row * T + i] = (int32_t)((min(maxL_used, 255) << 24) |
+                (maxcov > 0xffffff ? 0xffffff : maxcov));
+            for (int oi = 0; oi < n_orders; oi++) {
+                OrderData& od = OD[oi];
+                int id = od.qid[(size_t)row * T + i];
+                if (id >= 0) local[oi][id].add((u8)y);
+            }
+        }
+    }
+    if (prof) fprintf(stderr, "[clmix] row_phase_sec %.3f\\n", omp_get_wtime() - t_orders);
+    return 0;
+}
+'''
+
+_CORPUS_LOCAL_MIXER_LIB = None
+
+
+def _get_corpus_local_mixer_lib():
+    global _CORPUS_LOCAL_MIXER_LIB
+    if _CORPUS_LOCAL_MIXER_LIB is not None:
+        return _CORPUS_LOCAL_MIXER_LIB
+    tmp = Path(tempfile.mkdtemp(prefix="sscf_clmix_"))
+    src = tmp / "clmix.cpp"; so = tmp / "clmix.so"
+    src.write_text(_CORPUS_LOCAL_MIXER_CXX)
+    subprocess.run(["g++", "-O3", "-march=native", "-std=c++17", "-fopenmp",
+                    "-shared", "-fPIC", str(src), "-o", str(so)], check=True)
+    lib = ctypes.CDLL(str(so))
+    lib.sscf_corpus_local_mix_scan.restype = ctypes.c_int
+    lib.sscf_corpus_local_mix_scan.argtypes = [
+        ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    _CORPUS_LOCAL_MIXER_LIB = lib
+    return lib
+
+
+def scan_corpus_local_mix(corpus_path: str, segments: np.ndarray,
+                          orders: Sequence[int] = (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32),
+                          alphas: Sequence[float] = (-4.0, -6.0, -8.0),
+                          wlocals: Sequence[float] = (1.0, 1.0, 1.0),
+                          exclude_span=(17_500_000, 17_508_192),
+                          holdout_bytes: int = 2_000_000):
+    if len(alphas) != len(wlocals):
+        raise ValueError("alphas and wlocals must have equal length")
+    segs = np.asarray(segments, dtype=np.uint8)
+    if segs.ndim == 1:
+        segs = segs[None, :]
+    segs = np.ascontiguousarray(segs)
+    N, T = segs.shape
+    oa = np.ascontiguousarray(np.asarray(orders, dtype=np.int32))
+    aa = np.ascontiguousarray(np.asarray(alphas, dtype=np.float64))
+    wa = np.ascontiguousarray(np.asarray(wlocals, dtype=np.float64))
+    out = np.zeros((len(aa), N, T, 8), dtype=np.float32)
+    meta = np.zeros((N, T), dtype=np.int32)
+    rc = _get_corpus_local_mixer_lib().sscf_corpus_local_mix_scan(
+        str(corpus_path).encode(), ctypes.c_longlong(exclude_span[0]),
+        ctypes.c_longlong(exclude_span[1]), ctypes.c_longlong(holdout_bytes),
+        int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+        int(len(oa)), ctypes.c_void_p(oa.ctypes.data),
+        int(len(aa)), ctypes.c_void_p(aa.ctypes.data), ctypes.c_void_p(wa.ctypes.data),
+        ctypes.c_void_p(out.ctypes.data), ctypes.c_void_p(meta.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"corpus local mix scan failed rc={rc}")
+    return out, meta
+
+
+# ---------------------------------------------------------------------------
+# Top-level causal online logistic residual mixer
+# ---------------------------------------------------------------------------
+_ONLINE_RESIDUAL_CXX = r'''
+#include <vector>
+#include <cmath>
+#include <cstdint>
+#include <algorithm>
+using namespace std;
+using u8 = uint8_t;
+
+static inline int cls5(u8 c) {
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') return 0;
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 2;
+    if (c >= '0' && c <= '9') return 3;
+    return 4;
+}
+
+extern "C" int sscf_online_residual_mix(
+    int N, int T, int C,
+    const float* base_logits,   // [N,T,8]
+    const float* core_logits,   // [N,T,8]
+    const float* retr_logits,   // [N,T,C,8]
+    const int* retr_mask,       // [C]
+    const float* target_bits,   // [N,T,8]
+    double lr, int buckets, int initial_prev_byte,
+    float* out_logits) {        // [N,T,8]
+    if (N <= 0 || T <= 0 || buckets < 1 || buckets > 8) return 1;
+    const int E = 2 + C + 1; // base, core, C retrieval channels, bias
+    for (int row = 0; row < N; row++) {
+        vector<double> W((size_t)8 * buckets * E, 0.0);
+        vector<double> G((size_t)8 * buckets * E, 1e-6);
+        for (int b = 0; b < 8; b++)
+            for (int bk = 0; bk < buckets; bk++)
+                W[((size_t)b * buckets + bk) * E + 0] = 1.0;
+        vector<double> x((size_t)E);
+        const float* brow = base_logits + (size_t)row * T * 8;
+        const float* crow = core_logits + (size_t)row * T * 8;
+        const float* rrow = retr_logits + (size_t)row * T * C * 8;
+        const float* yrow = target_bits + (size_t)row * T * 8;
+        int prev_byte = initial_prev_byte & 255;
+        for (int t = 0; t < T; t++) {
+            int bk = cls5((u8)prev_byte) % buckets;
+            // Reconstruct current observed target byte at end of byte for next class.
+            int cur_byte = 0;
+            for (int b = 0; b < 8; b++) {
+                int e = 0;
+                double bv = (double)brow[(size_t)t * 8 + b];
+                if (!isfinite(bv)) bv = 0.0;
+                bv = max(-60.0, min(60.0, bv));
+                x[e++] = bv;
+                double cv = (double)crow[(size_t)t * 8 + b];
+                if (!isfinite(cv)) cv = 0.0;
+                cv = max(-60.0, min(60.0, cv));
+                x[e++] = cv;
+                for (int c = 0; c < C; c++, e++) {
+                    double rv = 0.0;
+                    if (!retr_mask || retr_mask[c]) {
+                        rv = (double)rrow[((size_t)t * C + c) * 8 + b];
+                        if (!isfinite(rv)) rv = 0.0;
+                        rv = max(-60.0, min(60.0, rv));
+                    }
+                    x[e] = rv;
+                }
+                x[e++] = 1.0; // bias
+                size_t si = ((size_t)b * buckets + bk) * E;
+                double* w = &W[si];
+                double* g2 = &G[si];
+                double z = 0.0;
+                for (int ee = 0; ee < E; ee++) z += w[ee] * x[ee];
+                if (z > 20.0) z = 20.0; if (z < -20.0) z = -20.0;
+                out_logits[((size_t)row * T + t) * 8 + b] = (float)z;
+                double y = (double)yrow[(size_t)t * 8 + b];
+                double p = 1.0 / (1.0 + exp(-z));
+                double err = y - p;
+                for (int ee = 0; ee < E; ee++) {
+                    double xe = x[ee];
+                    g2[ee] += xe * xe;
+                    double nw = w[ee] + lr * err * xe / sqrt(g2[ee] + 1e-5);
+                    if (nw > 12.0) nw = 12.0; if (nw < -12.0) nw = -12.0;
+                    w[ee] = nw;
+                }
+                int yb = (y > 0.5) ? 1 : 0;
+                cur_byte = (cur_byte << 1) | yb;
+            }
+            prev_byte = cur_byte;
+        }
+    }
+    return 0;
+}
+'''
+
+_ONLINE_RESIDUAL_LIB = None
+
+
+def _get_online_residual_lib():
+    global _ONLINE_RESIDUAL_LIB
+    if _ONLINE_RESIDUAL_LIB is not None:
+        return _ONLINE_RESIDUAL_LIB
+    tmp = Path(tempfile.mkdtemp(prefix="sscf_online_resid_"))
+    src = tmp / "or.cpp"; so = tmp / "or.so"
+    src.write_text(_ONLINE_RESIDUAL_CXX)
+    subprocess.run(["g++", "-O3", "-march=native", "-std=c++17",
+                    "-shared", "-fPIC", str(src), "-o", str(so)], check=True)
+    lib = ctypes.CDLL(str(so))
+    lib.sscf_online_residual_mix.restype = ctypes.c_int
+    lib.sscf_online_residual_mix.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_double, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    _ONLINE_RESIDUAL_LIB = lib
+    return lib
+
+
+def online_residual_mix(base_logits: np.ndarray, core_logits: np.ndarray,
+                        retr_logits: Optional[np.ndarray],
+                        target_bits: np.ndarray,
+                        retr_mask: Optional[Sequence[int]] = None,
+                        lr: float = 0.02, buckets: int = 5,
+                        initial_prev_byte: int = 0) -> np.ndarray:
+    """Return causally online-residual-mixed logits [N,T,8] float32."""
+    if base_logits.ndim == 2:
+        base_logits = base_logits[None]
+        core_logits = core_logits[None]
+        target_bits = target_bits[None]
+        if retr_logits is not None and retr_logits.ndim == 3:
+            retr_logits = retr_logits[None]
+    base = np.ascontiguousarray(base_logits, dtype=np.float32)
+    core = np.ascontiguousarray(core_logits, dtype=np.float32)
+    y = np.ascontiguousarray(target_bits, dtype=np.float32)
+    N, T, _ = base.shape
+    if retr_logits is None:
+        r = np.zeros((N, T, 0, 8), dtype=np.float32)
+    else:
+        r = np.ascontiguousarray(retr_logits, dtype=np.float32)
+    C = int(r.shape[2])
+    if retr_mask is None:
+        rm = np.ones((C,), dtype=np.int32)
+    else:
+        rm = np.ascontiguousarray(np.asarray(retr_mask, dtype=np.int32))
+    out = np.zeros((N, T, 8), dtype=np.float32)
+    rc = _get_online_residual_lib().sscf_online_residual_mix(
+        int(N), int(T), int(C),
+        ctypes.c_void_p(base.ctypes.data), ctypes.c_void_p(core.ctypes.data),
+        ctypes.c_void_p(r.ctypes.data), ctypes.c_void_p(rm.ctypes.data),
+        ctypes.c_void_p(y.ctypes.data), float(lr), int(buckets),
+        int(initial_prev_byte),
+        ctypes.c_void_p(out.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"online residual mix failed rc={rc}")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Deterministic self-contained v7d retrieval/online-mixing feature builder
+# ---------------------------------------------------------------------------
+RAW = "/home/ubuntu/data/v3data/wiki.train.raw"
+MASK = "/home/ubuntu/data/v3data/wiki.train.maskedpool.raw"
+CAL_LO = 17_500_000
+CAL_HI = 17_508_192
+HOLDOUT = 2_000_000
+
+LEGACY_ORDERS = (2, 4, 6, 8, 10, 12, 16)
+CHAR_ORDERS = (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32)
+CHAR_ALPHAS = (-8.0, -16.0, 4.0)
+WORD4_PARAMS = (-4.0, -4.0, -2.0, -4.0)
+ADAPT_CONFIGS = [
+    ((1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32), (-4.0, -8.0, -16.0)),
+    ((1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32), (-2.0, -3.0, -6.0, -12.0)),
+    ((1, 2, 3, 4, 6, 8, 12, 16), (-2.0, -4.0, -8.0)),
+]
+V7B_NAMES = [
+    "char_context_alpha1.0", "char_context_alpha2.0", "word_bigram_beta0.02",
+    "char_wb_dyn8", "char_wb_dyn16", "char_alpha4",
+    "word_hier_prefix", "word_hier_bigram", "word_hier_trigram", "word_hier_fourgram",
+    "adaptive_stream_alpha-4", "adaptive_stream_alpha-8", "adaptive_stream_alpha-16",
+    "adaptive_stream_alpha-2", "adaptive_stream_alpha-3", "adaptive_stream_alpha-6",
+    "adaptive_stream_alpha-12", "adaptive_short_alpha-2", "adaptive_short_alpha-4",
+    "adaptive_short_alpha-8",
+]
+LOCAL_ALPHAS = [-4.0, -6.0, -8.0] * 4
+LOCAL_WLOCALS = [0.0] * 3 + [1.0] * 3 + [2.0] * 3 + [4.0] * 3
+LOCAL_NAMES = [
+    f"corpus_local_w{w:g}_a{a:g}"
+    for w in (0.0, 1.0, 2.0, 4.0) for a in (-4.0, -6.0, -8.0)
+]
+BASE_N = 32
+BASE_MASK = [1] * BASE_N
+BASE_MASK[5] = 0
+MIX_CONFIGS = [
+    dict(buckets=5, bucket_kind=1, lr=0.04),
+    dict(buckets=2, bucket_kind=3, lr=0.05),
+    dict(buckets=5, bucket_kind=1, lr=0.07),
+    dict(buckets=4, bucket_kind=2, lr=0.04),
+    dict(raw_expert=BASE_N + 10),
+    dict(raw_expert=BASE_N + 5),
+    dict(raw_expert=BASE_N + 12),
+    dict(raw_expert=BASE_N + 13),
+]
+MIX_NAMES = [
+    "online_mix_k1b5_lr04", "online_mix_k3b2_lr05",
+    "online_mix_k1b5_lr07", "online_mix_matchb4_lr04",
+    "online_match", "online_lowerbyte", "online_order1", "online_order2",
+]
+V7D_CHANNEL_NAMES = V7B_NAMES + LOCAL_NAMES + MIX_NAMES
+V7D_N_CHANNELS = len(V7D_CHANNEL_NAMES)
+# Channel 5 (fixed char alpha=4) was masked in the promoted v20 fusion head.
+V7D_CHANNEL_MASK = [1.0] * V7D_N_CHANNELS
+V7D_CHANNEL_MASK[5] = 0.0
+
+
+def compute_static10(rows: np.ndarray, mask_path: str = MASK,
+                     cal_lo: int = CAL_LO, cal_hi: int = CAL_HI,
+                     holdout: int = HOLDOUT) -> np.ndarray:
+    from binarylm.sscf_unified import CausalCorpusMemory, _get_corpus_memory_lib
+    q = np.ascontiguousarray(rows, dtype=np.uint8)
+    N, T = q.shape
+    cm_old = CausalCorpusMemory(
+        mask_path, orders=LEGACY_ORDERS, alphas=(1.0, 2.0), word_K=16,
+        word_betas=(), word_bigram_betas=(0.02,),
+        exclude_span=(cal_lo, cal_hi), holdout_bytes=holdout, cache_dir=None)
+    old_ctx, _ = cm_old.scan_ctx_matrix(
+        q, LEGACY_ORDERS, np.ascontiguousarray(np.array([[1.0] * 7, [2.0] * 7])),
+        use_cache=False)
+    old_wb, _ = cm_old.scan_word_bigram(q, use_cache=False)
+    cm_char = CausalCorpusMemory(
+        mask_path, orders=CHAR_ORDERS, alphas=tuple(), word_K=16, word_betas=(),
+        exclude_span=(cal_lo, cal_hi), holdout_bytes=holdout, cache_dir=None)
+    amat = np.ascontiguousarray(
+        np.array([CHAR_ALPHAS] * len(CHAR_ORDERS), dtype=np.float64).T)
+    new_ctx, _ = cm_char.scan_ctx_matrix(q, CHAR_ORDERS, amat, use_cache=False)
+    kind, lib = _get_corpus_memory_lib()
+    if kind != "c":
+        raise RuntimeError("compiled corpus scanner unavailable")
+    wbits = np.zeros((4, N, T, 8), dtype=np.float32)
+    wmeta = np.zeros((N, T), dtype=np.int32)
+    pars = np.array(WORD4_PARAMS, dtype=np.float64)
+    rc = lib.sscf_corpus_wordngram_scan(
+        mask_path.encode(), ctypes.c_longlong(cal_lo), ctypes.c_longlong(cal_hi),
+        ctypes.c_longlong(holdout), int(N), int(T),
+        ctypes.c_void_p(q.ctypes.data), 16, 4,
+        ctypes.c_void_p(pars.ctypes.data),
+        ctypes.c_void_p(wbits.ctypes.data), ctypes.c_void_p(wmeta.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"word ngram scan failed rc={rc}")
+    return np.ascontiguousarray(
+        np.concatenate([old_ctx, old_wb, new_ctx, wbits], axis=0), dtype=np.float32)
+
+
+def compute_adaptive10(rows: np.ndarray, raw_path: str = RAW,
+                       cal_lo: int = CAL_LO, cal_hi: int = CAL_HI,
+                       holdout: int = HOLDOUT) -> np.ndarray:
+    from binarylm.sscf_unified import CausalCorpusMemory
+    q = np.ascontiguousarray(rows, dtype=np.uint8)
+    parts = []
+    for orders, alphas in ADAPT_CONFIGS:
+        cm = CausalCorpusMemory(
+            raw_path, adaptive_orders=orders, adaptive_alphas=alphas,
+            exclude_span=(cal_lo, cal_hi), holdout_bytes=holdout, cache_dir=None)
+        b, _ = cm.scan_adaptive(q, use_cache=False)
+        parts.append(np.ascontiguousarray(b, dtype=np.float32))
+    return np.ascontiguousarray(np.concatenate(parts, axis=0), dtype=np.float32)
+
+
+def build_v7d_features(segments: np.ndarray, raw_path: str = RAW,
+                       mask_path: str = MASK, cal_lo: int = CAL_LO,
+                       cal_hi: int = CAL_HI,
+                       holdout_bytes: int = HOLDOUT) -> np.ndarray:
+    """Return causal [Nseg,T,40,8] float32 logits matching v7b/v7d caches.
+
+    Static corpus channels are scanned per provided segment (matching the
+    v7b cache builder), while adaptive/count-local/online-mixing channels are
+    streamed over the flattened byte sequence (matching the causal evaluator
+    stream).
+    """
+    arr = np.asarray(segments, dtype=np.uint8)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    if arr.ndim != 2:
+        raise ValueError("segments must be [N,T] or [T]")
+    nseg, T = arr.shape
+    flat = np.ascontiguousarray(arr.reshape(1, nseg * T))
+    static10 = compute_static10(arr, mask_path, cal_lo, cal_hi, holdout_bytes)
+    adaptive10 = compute_adaptive10(flat, raw_path, cal_lo, cal_hi, holdout_bytes)
+    static_flat = static10.transpose(1, 2, 0, 3).reshape(nseg * T, 10, 8)
+    adapt_flat = adaptive10[:, 0].transpose(1, 0, 2)  # [N*T,10,8]
+    v7b20 = np.ascontiguousarray(
+        np.concatenate([static_flat, adapt_flat], axis=1)[None], dtype=np.float32)
+    lm, _ = scan_corpus_local_mix(
+        mask_path, flat, alphas=LOCAL_ALPHAS, wlocals=LOCAL_WLOCALS,
+        exclude_span=(cal_lo, cal_hi), holdout_bytes=holdout_bytes)
+    lm12 = np.ascontiguousarray(lm.transpose(1, 2, 0, 3), dtype=np.float32)
+    base = np.ascontiguousarray(np.concatenate([v7b20, lm12], axis=2), dtype=np.float32)
+    om, _ = scan_online_mixer(flat, base, MIX_CONFIGS,
+                              base_mask=BASE_MASK, uniform_base_init=True)
+    om = np.ascontiguousarray(om.transpose(1, 2, 0, 3), dtype=np.float32)
+    feats = np.ascontiguousarray(np.concatenate([v7b20, lm12, om], axis=2),
+                                 dtype=np.float32)
+    return np.ascontiguousarray(feats.reshape(nseg, T, V7D_N_CHANNELS, 8),
+                                dtype=np.float32)
