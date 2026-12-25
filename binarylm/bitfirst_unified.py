@@ -86,9 +86,8 @@ def causal_bayesian_probability_mix(
     # same byte with index < b (already part of the conditional-bit protocol).
     zf = z.reshape(B, E, T * 8)
     yf = y.reshape(B, T * 8)
-    inv_ln2 = 1.0 / math.log(2.0)
     ll = (F.logsigmoid(zf) * yf[:, None, :]
-          + F.logsigmoid(-zf) * (1.0 - yf[:, None, :])) * inv_ln2
+          + F.logsigmoid(-zf) * (1.0 - yf[:, None, :]))
     N = T * 8
     C = int(chunk)
     Np = ((N + C - 1) // C) * C
@@ -1248,7 +1247,11 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                              device="cuda",
                              retr_logits: Optional[torch.Tensor] = None,
                              retr_mask: Optional[torch.Tensor] = None,
-                             return_breakdown: bool = False):
+                             return_breakdown: bool = False,
+                             online_bayes: bool = False,
+                             bayes_prior_full: float = 10.0,
+                             bayes_alpha: float = 0.25,
+                             bayes_gamma: float = 0.999):
     """Exact causal conditional-bit BPB on train_calib__0..3 (4 x 2048)."""
     was_training = model.training
     model.eval()
@@ -1275,12 +1278,27 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
             rm = (torch.ones((1, inp.shape[1]), device=device, dtype=torch.float32)
                   if retr_mask is None else retr_mask.to(device).reshape(1, -1))
         core_logits = None
-        if return_breakdown and hasattr(model, "forward_components"):
+        if (return_breakdown or online_bayes) and hasattr(model, "forward_components"):
             logits, aux = model.forward_components(
                 inp, tgt, retr_logits=rl, retr_mask=rm, return_aux=True)
             core_logits = aux.get("core_logits")
         else:
             logits = model.forward_bits(inp, tgt, retr_logits=rl, retr_mask=rm)
+        if online_bayes and core_logits is not None:
+            experts = [logits.float(), core_logits.float()]
+            if rl is not None:
+                rmask = getattr(model.fusion, "retrieval_mask", None)
+                for ch in range(int(rl.shape[2])):
+                    v = rl[:, :, ch, :].float() * rm.unsqueeze(-1)
+                    if rmask is not None:
+                        v = v * rmask[ch]
+                    experts.append(v)
+            E_tensor = torch.stack(experts, dim=1)  # [1,E,T,8]
+            prior = torch.zeros(E_tensor.shape[1], device=device, dtype=torch.float32)
+            prior[0] = math.log(max(float(bayes_prior_full), 1e-6))
+            logits = causal_bayesian_probability_mix(
+                E_tensor, tgt, prior_log_weights=prior,
+                alpha=float(bayes_alpha), gamma=float(bayes_gamma))
         logits = logits.float()
         y = tgt.float()
         bce = F.binary_cross_entropy_with_logits(

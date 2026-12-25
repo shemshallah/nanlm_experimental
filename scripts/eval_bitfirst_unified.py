@@ -55,6 +55,10 @@ def main():
     ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
     ap.add_argument("--retrieval-wb-beta", type=float, default=0.02)
     ap.add_argument("--no-retrieval", action="store_true")
+    ap.add_argument("--online-bayes", action="store_true")
+    ap.add_argument("--bayes-prior-full", type=float, default=10.0)
+    ap.add_argument("--bayes-alpha", type=float, default=0.25)
+    ap.add_argument("--bayes-gamma", type=float, default=0.999)
     ap.add_argument("--out", default="")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
@@ -88,12 +92,17 @@ def main():
                 np.savez_compressed(cache, bytes=calib, feats=feats)
         retr = torch.from_numpy(feats).to(device)
     bpb, segs = evaluate_train_calib_bpb(
-        model, calib, device=device, retr_logits=retr)
+        model, calib, device=device, retr_logits=retr,
+        online_bayes=bool(a.online_bayes),
+        bayes_prior_full=float(a.bayes_prior_full),
+        bayes_alpha=float(a.bayes_alpha),
+        bayes_gamma=float(a.bayes_gamma))
     out = {
         "checkpoint": a.checkpoint,
         "format": CHECKPOINT_FORMAT,
         "train_calib_bpb": bpb,
         "train_calib_segments": segs,
+        "online_bayes": bool(a.online_bayes),
         "params": param_count(model),
         "param_breakdown": param_breakdown(model),
         "meta": meta,
