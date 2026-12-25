@@ -801,6 +801,25 @@ class FreshByTeLM(nn.Module):
 # ---------------------------------------------------------------------------
 # Bit-core conditional residual fusion + orthogonality
 # ---------------------------------------------------------------------------
+class TemporalRetrievalBlock(nn.Module):
+    """Causal bit-time dilated conv + SwiGLU block over retrieval signals."""
+
+    def __init__(self, dim: int, kernel: int = 3,
+                 dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32)):
+        super().__init__()
+        self.norm_conv = nn.LayerNorm(dim)
+        self.conv = CausalDilatedDWConv(dim, kernel=kernel, dilations=dilations)
+        self.alpha_conv = nn.Parameter(torch.zeros(1))
+        self.norm_mlp = nn.LayerNorm(dim)
+        self.mlp = SwiGLUMLP(dim, dim * 2)
+        self.alpha_mlp = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.alpha_conv * self.conv(self.norm_conv(x))
+        x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
+        return x
+
+
 class SymbioticFusionHead(nn.Module):
     """Bit-core base + core-conditioned residual from fresh feeders/retrieval.
 
@@ -821,12 +840,20 @@ class SymbioticFusionHead(nn.Module):
                  retrieval_channel_mask: Optional[Tuple[float, ...]] = None,
                  fusion_hash_enabled: bool = True,
                  include_hash_memory: bool = True,
-                 wide_hid: int = 0):
+                 wide_hid: int = 0,
+                 temporal_dim: int = 0,
+                 temporal_layers: int = 2,
+                 temporal_dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32),
+                 temporal_kernel: int = 3):
         super().__init__()
         self.use_bayes_fusion = bool(use_bayes_fusion)
         self.fusion_hash_enabled = bool(fusion_hash_enabled)
         self.include_hash_memory = bool(include_hash_memory)
         self.wide_hid = int(wide_hid)
+        self.temporal_dim = int(temporal_dim)
+        self.temporal_layers = int(temporal_layers)
+        self.temporal_dilations = tuple(int(x) for x in temporal_dilations)
+        self.temporal_kernel = int(temporal_kernel)
         if retrieval_channel_mask is None:
             rmask = tuple([1.0] * int(n_retrieval_channels))
         else:
@@ -841,7 +868,11 @@ class SymbioticFusionHead(nn.Module):
             retrieval_channel_mask=list(rmask),
             fusion_hash_enabled=bool(fusion_hash_enabled),
             include_hash_memory=bool(include_hash_memory),
-            wide_hid=int(wide_hid))
+            wide_hid=int(wide_hid),
+            temporal_dim=int(temporal_dim),
+            temporal_layers=int(temporal_layers),
+            temporal_dilations=list(int(x) for x in temporal_dilations),
+            temporal_kernel=int(temporal_kernel))
         self.register_buffer("retrieval_mask",
                              torch.tensor(rmask, dtype=torch.float32),
                              persistent=False)
@@ -870,6 +901,44 @@ class SymbioticFusionHead(nn.Module):
             self.wide_net = None
             self.wide_out_w = None
             self.wide_alpha = None
+        if self.temporal_dim > 0:
+            dt = self.temporal_dim
+            temp_in_dim = self.n_retrieval_channels + 14
+            self.temp_in_proj = nn.Linear(temp_in_dim, dt)
+            self.temp_bit_emb = nn.Parameter(torch.zeros(8, dt))
+            self.temp_in_norm = nn.LayerNorm(dt)
+            self.temp_blocks = nn.ModuleList([
+                TemporalRetrievalBlock(dt, kernel=self.temporal_kernel,
+                                       dilations=self.temporal_dilations)
+                for _ in range(max(1, self.temporal_layers))
+            ])
+            self.temp_out_norm = nn.LayerNorm(dt)
+            self.temp_h_proj = nn.ModuleList([
+                nn.Linear(dt, h, bias=False) for _ in range(8)
+            ])
+            for lin in self.temp_h_proj:
+                nn.init.zeros_(lin.weight)
+            self.temp_out = nn.ModuleList([nn.Linear(dt, 1) for _ in range(8)])
+            for lin in self.temp_out:
+                nn.init.zeros_(lin.weight)
+                nn.init.zeros_(lin.bias)
+            self.temp_attn = nn.ModuleList([
+                nn.Linear(dt, 1 + self.n_retrieval_channels) for _ in range(8)
+            ])
+            for lin in self.temp_attn:
+                nn.init.normal_(lin.weight, std=0.02)
+                nn.init.zeros_(lin.bias)
+            self.temp_attn_scale = nn.Parameter(torch.zeros(8))
+        else:
+            self.temp_in_proj = None
+            self.temp_bit_emb = None
+            self.temp_in_norm = None
+            self.temp_blocks = None
+            self.temp_out_norm = None
+            self.temp_h_proj = None
+            self.temp_out = None
+            self.temp_attn = None
+            self.temp_attn_scale = None
         self.out_w = nn.Parameter(torch.randn(8, h) * (h ** -0.5))
         self.out_b = nn.Parameter(torch.zeros(8))
         self.core_scale = nn.Parameter(torch.ones(8))
@@ -899,6 +968,44 @@ class SymbioticFusionHead(nn.Module):
                 h_bt: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return (self.core_proj(h_core), self.nt_proj(h_nt), self.bt_proj(h_bt))
 
+    def _temporal_features(self, retr: torch.Tensor, core_logits: torch.Tensor,
+                           target_prefix: torch.Tensor,
+                           mask: torch.Tensor) -> torch.Tensor:
+        """Build strictly bit-causal temporal retrieval state [B,T,8,dt]."""
+        B, T, R, _ = retr.shape
+        dtype = retr.dtype
+        mask_f = mask.to(dtype)
+        zero_stats = torch.zeros((B, T, 4), device=retr.device, dtype=dtype)
+        feats = []
+        for b in range(8):
+            rb = retr[..., b] * mask_f.unsqueeze(-1)
+            cb = core_logits[..., b].to(dtype).unsqueeze(-1)
+            p = torch.zeros_like(target_prefix, dtype=dtype)
+            if b > 0:
+                p[..., :b] = target_prefix[..., :b].to(dtype)
+            if R > 0:
+                mean = rb.mean(dim=-1, keepdim=True)
+                var = (rb * rb).mean(dim=-1, keepdim=True) - mean * mean
+                std = var.clamp_min(0.0).sqrt()
+                mx = rb.amax(dim=-1, keepdim=True)
+                mn = rb.amin(dim=-1, keepdim=True)
+                stats = torch.cat([mean, std, mx, mn], dim=-1)
+            else:
+                stats = zero_stats
+            feats.append(torch.cat([
+                rb, cb, mask_f.unsqueeze(-1), p, stats
+            ], dim=-1))
+        # Flatten byte-major bit-time order: step (t,b) precedes (t,b+1).
+        f = torch.stack(feats, dim=2).reshape(B, T * 8, -1)
+        x = self.temp_in_proj(f)
+        bit_emb = (self.temp_bit_emb.to(x.dtype).view(1, 8, -1)
+                   .expand(B, T, 8, -1).reshape(B, T * 8, -1))
+        x = self.temp_in_norm(x + bit_emb)
+        for blk in self.temp_blocks:
+            x = blk(x)
+        x = self.temp_out_norm(x)
+        return x.reshape(B, T, 8, -1)
+
     def forward_projected(self, pc: torch.Tensor, pn: torch.Tensor,
                           pb: torch.Tensor, target_prefix: torch.Tensor,
                           core_logits: torch.Tensor,
@@ -921,6 +1028,8 @@ class SymbioticFusionHead(nn.Module):
         u = pc + pn + pb
         if hash_feat is not None and self.fusion_hash_enabled:
             u = u + self.alpha_hash * hash_feat.to(u.dtype)
+        temp_ctx = (self._temporal_features(retr, core_logits, target_prefix, mask)
+                    if self.temporal_dim > 0 else None)
         outs = []
         for b in range(8):
             p = torch.zeros_like(target_prefix)
@@ -932,8 +1041,14 @@ class SymbioticFusionHead(nn.Module):
             sc = torch.stack(scals, dim=-1)
             z = (u + self.prefix_proj(p) + self.bit_pos[b].view(1, 1, -1)
                  + self.scalar_proj(sc))
+            ctx_b = None
+            if temp_ctx is not None:
+                ctx_b = temp_ctx[:, :, b, :]
+                z = z + self.temp_h_proj[b](ctx_b).to(z.dtype)
             feat = self.net(z)
             delta = (feat * self.out_w[b].view(1, 1, -1)).sum(-1) + self.out_b[b]
+            if ctx_b is not None:
+                delta = delta + self.temp_out[b](ctx_b).to(delta.dtype).squeeze(-1)
             delta = 4.0 * torch.tanh(delta / 4.0)
             if self.wide_net is not None:
                 wf = self.wide_net(z)
@@ -945,6 +1060,19 @@ class SymbioticFusionHead(nn.Module):
                         * mask.unsqueeze(-1).to(u.dtype)).sum(-1)
             base_b = (core_logits[..., b] * self.core_scale[b]
                       + self.core_bias[b] + delta + retr_lin)
+            if ctx_b is not None and R > 0:
+                scores = self.temp_attn[b](ctx_b)
+                scores_retr = scores[..., 1:].masked_fill(
+                    (mask.unsqueeze(-1) <= 0.0).expand_as(scores[..., 1:]), -1e4)
+                scores = torch.cat([scores[..., :1], scores_retr], dim=-1)
+                w = torch.softmax(scores.float(), dim=-1).to(base_b.dtype)
+                experts = torch.cat([
+                    core_logits[..., b:b + 1].to(w.dtype),
+                    retr[..., :, b].to(w.dtype),
+                ], dim=-1)
+                mix = (w * experts).sum(-1)
+                base_b = base_b + self.temp_attn_scale[b].to(base_b.dtype) * (
+                    mix - core_logits[..., b].to(base_b.dtype))
             if self.use_bayes_fusion:
                 # Normalized probability-space Bayesian model averaging over
                 # the fused base, core and retrieval experts.  Retrieval
@@ -1025,7 +1153,11 @@ class BitFirstUnifiedLM(nn.Module):
                  retrieval_channel_mask: Optional[Tuple[float, ...]] = None,
                  fusion_hash_enabled: bool = True,
                  include_hash_memory: bool = True,
-                 fusion_wide_hid: int = 0):
+                 fusion_wide_hid: int = 0,
+                 fusion_temporal_dim: int = 0,
+                 fusion_temporal_layers: int = 2,
+                 fusion_temporal_dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32),
+                 fusion_temporal_kernel: int = 3):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -1037,6 +1169,10 @@ class BitFirstUnifiedLM(nn.Module):
             bytelm_config=bytelm_config,
             fusion_hid=int(fusion_hid),
             fusion_wide_hid=int(fusion_wide_hid),
+            fusion_temporal_dim=int(fusion_temporal_dim),
+            fusion_temporal_layers=int(fusion_temporal_layers),
+            fusion_temporal_dilations=tuple(int(x) for x in fusion_temporal_dilations),
+            fusion_temporal_kernel=int(fusion_temporal_kernel),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -1065,7 +1201,11 @@ class BitFirstUnifiedLM(nn.Module):
             retrieval_channel_mask=retrieval_channel_mask,
             fusion_hash_enabled=bool(fusion_hash_enabled),
             include_hash_memory=bool(include_hash_memory),
-            wide_hid=int(fusion_wide_hid))
+            wide_hid=int(fusion_wide_hid),
+            temporal_dim=int(fusion_temporal_dim),
+            temporal_layers=int(fusion_temporal_layers),
+            temporal_dilations=tuple(int(x) for x in fusion_temporal_dilations),
+            temporal_kernel=int(fusion_temporal_kernel))
 
     def forward_components(self, input_bits: torch.Tensor,
                            target_bits: torch.Tensor,
@@ -1191,7 +1331,11 @@ def load_unified_checkpoint(path, device="cpu",
                             retrieval_channel_mask_override=None,
                             fusion_hash_enabled_override: Optional[bool] = None,
                             include_hash_memory_override: Optional[bool] = None,
-                            fusion_wide_hid_override: Optional[int] = None):
+                            fusion_wide_hid_override: Optional[int] = None,
+                            fusion_temporal_dim_override: Optional[int] = None,
+                            fusion_temporal_layers_override: Optional[int] = None,
+                            fusion_temporal_dilations_override=None,
+                            fusion_temporal_kernel_override: Optional[int] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -1236,6 +1380,15 @@ def load_unified_checkpoint(path, device="cpu",
         cfg["include_hash_memory"] = bool(include_hash_memory_override)
     if fusion_wide_hid_override is not None:
         cfg["fusion_wide_hid"] = int(fusion_wide_hid_override)
+    if fusion_temporal_dim_override is not None:
+        cfg["fusion_temporal_dim"] = int(fusion_temporal_dim_override)
+    if fusion_temporal_layers_override is not None:
+        cfg["fusion_temporal_layers"] = int(fusion_temporal_layers_override)
+    if fusion_temporal_dilations_override is not None:
+        cfg["fusion_temporal_dilations"] = [
+            int(x) for x in fusion_temporal_dilations_override]
+    if fusion_temporal_kernel_override is not None:
+        cfg["fusion_temporal_kernel"] = int(fusion_temporal_kernel_override)
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -1252,6 +1405,11 @@ def load_unified_checkpoint(path, device="cpu",
         fusion_hash_enabled=bool(cfg.get("fusion_hash_enabled", True)),
         include_hash_memory=bool(cfg.get("include_hash_memory", True)),
         fusion_wide_hid=int(cfg.get("fusion_wide_hid", 0)),
+        fusion_temporal_dim=int(cfg.get("fusion_temporal_dim", 0)),
+        fusion_temporal_layers=int(cfg.get("fusion_temporal_layers", 2)),
+        fusion_temporal_dilations=tuple(
+            cfg.get("fusion_temporal_dilations", (1, 2, 4, 8, 16, 32))),
+        fusion_temporal_kernel=int(cfg.get("fusion_temporal_kernel", 3)),
     )
     weights = dict(payload["weights"])
     target_shapes = {k: tuple(v.shape) for k, v in model.named_parameters()}
@@ -1289,6 +1447,7 @@ def load_unified_checkpoint(path, device="cpu",
                          and not k.endswith(allowed_suffixes)
                          and not any(s in k for s in allowed_infixes)
                          and not k.startswith("fusion.wide_")
+                         and not k.startswith("fusion.temp_")
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)

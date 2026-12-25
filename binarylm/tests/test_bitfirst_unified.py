@@ -309,3 +309,37 @@ def test_online_context_mixing_frontend_is_causal(tmp_path):
     out2 = online_residual_mix(bl, core, retr, y2, retr_mask=mask,
                                lr=0.02, buckets=5, initial_prev_byte=65)
     assert np.array_equal(out[:, :6], out2[:, :6])
+
+
+def test_temporal_fusion_zero_init_and_causal():
+    torch.manual_seed(7)
+    base = BitFirstUnifiedLM(**TINY_CFG).eval()
+    torch.manual_seed(7)
+    cfg_t = dict(TINY_CFG)
+    cfg_t.update(fusion_temporal_dim=16, fusion_temporal_layers=2,
+                 fusion_temporal_dilations=(1, 2, 4))
+    temp = BitFirstUnifiedLM(**cfg_t).eval()
+    temp.load_state_dict(base.state_dict(), strict=False)
+    B, T = 2, 16
+    inp = torch.randn(B, T, 8)
+    tgt = (torch.rand(B, T, 8) > 0.5).float()
+    retr = torch.randn(B, T, TINY_CFG["n_retrieval_channels"], 8)
+    mask = torch.ones(B, T)
+    with torch.no_grad():
+        ob = base.forward_bits(inp, tgt, retr_logits=retr, retr_mask=mask)
+        ot = temp.forward_bits(inp, tgt, retr_logits=retr, retr_mask=mask)
+    assert float((ob - ot).abs().max()) < 1e-5
+    # Future target bits/retrieval logits cannot affect earlier byte outputs.
+    tgt2 = tgt.clone()
+    tgt2[:, 8:] = 1.0 - tgt2[:, 8:]
+    retr2 = retr.clone()
+    retr2[:, 8:] = retr2[:, 8:] + 1.0
+    with torch.no_grad():
+        ot2 = temp.forward_bits(inp, tgt2, retr_logits=retr2, retr_mask=mask)
+    assert float((ot[:, :8] - ot2[:, :8]).abs().max()) == 0.0
+    # Output at bit b is independent of target bit b and later bits.
+    tgt3 = tgt.clone()
+    tgt3[:, :, 3] = 1.0 - tgt3[:, :, 3]
+    with torch.no_grad():
+        ot3 = temp.forward_bits(inp, tgt3, retr_logits=retr, retr_mask=mask)
+    assert float((ot[..., 3] - ot3[..., 3]).abs().max()) == 0.0

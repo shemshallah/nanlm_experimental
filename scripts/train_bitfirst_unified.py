@@ -91,6 +91,11 @@ def build_model_cfg(a) -> dict:
         core_config=core_cfg, notokenlm_config=nt_cfg,
         bytelm_config=bt_cfg, fusion_hid=int(a.fusion_hid),
         fusion_wide_hid=int(a.fusion_wide_hid),
+        fusion_temporal_dim=int(a.fusion_temporal_dim),
+        fusion_temporal_layers=int(a.fusion_temporal_layers),
+        fusion_temporal_dilations=tuple(
+            int(x) for x in str(a.fusion_temporal_dilations).split(",") if x.strip()),
+        fusion_temporal_kernel=int(a.fusion_temporal_kernel),
         n_retrieval_channels=int(a.retrieval_channels),
         fusion_hash_buckets=int(a.fusion_hash_buckets),
         fusion_hash_dim=int(a.fusion_hash_dim),
@@ -372,6 +377,11 @@ def main():
     ap.add_argument("--fusion-hid", type=int, default=128)
     ap.add_argument("--fusion-wide-hid", type=int, default=0,
                     help="optional wider residual fusion MLP hidden width (zero-impact init)")
+    ap.add_argument("--fusion-temporal-dim", type=int, default=0,
+                    help="optional bit-time causal retrieval temporal encoder dim (zero-impact init)")
+    ap.add_argument("--fusion-temporal-layers", type=int, default=2)
+    ap.add_argument("--fusion-temporal-dilations", default="1,2,4,8,16,32")
+    ap.add_argument("--fusion-temporal-kernel", type=int, default=3)
     ap.add_argument("--fusion-hash-buckets", type=int, default=9100000)
     ap.add_argument("--fusion-hash-dim", type=int, default=8)
     ap.add_argument("--fusion-hash-offsets", default="0,1,2,3,4,5,7,9,11,13,15")
@@ -442,7 +452,16 @@ def main():
             retrieval_channel_mask_override=mask_vals,
             fusion_hash_enabled_override=hash_override,
             fusion_wide_hid_override=(int(a.fusion_wide_hid)
-                                      if int(a.fusion_wide_hid) > 0 else None))
+                                      if int(a.fusion_wide_hid) > 0 else None),
+            fusion_temporal_dim_override=(int(a.fusion_temporal_dim)
+                                          if int(a.fusion_temporal_dim) > 0 else None),
+            fusion_temporal_layers_override=(int(a.fusion_temporal_layers)
+                                             if int(a.fusion_temporal_dim) > 0 else None),
+            fusion_temporal_dilations_override=(
+                [int(x) for x in str(a.fusion_temporal_dilations).split(",") if x.strip()]
+                if int(a.fusion_temporal_dim) > 0 else None),
+            fusion_temporal_kernel_override=(int(a.fusion_temporal_kernel)
+                                             if int(a.fusion_temporal_dim) > 0 else None))
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({
