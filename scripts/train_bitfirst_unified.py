@@ -266,6 +266,8 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--ortho-weight", type=float, default=0.2)
+    ap.add_argument("--aux-core-weight", type=float, default=0.5,
+                    help="weight of auxiliary bit-core BPB loss keeping the primary bit path strong")
     ap.add_argument("--stage1-max-steps", type=int, default=100)
     ap.add_argument("--stage1-lr", type=float, default=1e-3)
     ap.add_argument("--stage1-bit-acc", type=float, default=0.95)
@@ -467,7 +469,10 @@ def main():
                                     enabled=use_bf16):
                 logits, aux = train_model.forward_components(inp, tgt, return_aux=True)
             bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
-            loss = bce + float(a.ortho_weight) * aux["ortho_loss"]
+            core_bce = F.binary_cross_entropy_with_logits(
+                aux["core_logits"].float(), tgt)
+            loss = (bce + float(a.aux_core_weight) * core_bce
+                    + float(a.ortho_weight) * aux["ortho_loss"])
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
             opt.step()
@@ -543,7 +548,10 @@ def main():
                 inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
                 return_aux=True)
         bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
-        loss = bce + float(a.ortho_weight) * aux["ortho_loss"]
+        core_bce = F.binary_cross_entropy_with_logits(
+            aux["core_logits"].float(), tgt)
+        loss = (bce + float(a.aux_core_weight) * core_bce
+                + float(a.ortho_weight) * aux["ortho_loss"])
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
         opt.step()
@@ -552,13 +560,16 @@ def main():
         do_eval = ((s2_step + 1) % int(a.eval_every) == 0)
         if do_eval:
             calib_logits = calib_retr if (calib_retr is not None) else None
-            ev_bpb, ev_seg = evaluate_train_calib_bpb(
-                model, calib, device=device, retr_logits=calib_logits)
+            evd = evaluate_train_calib_bpb(
+                model, calib, device=device, retr_logits=calib_logits,
+                return_breakdown=True)
+            ev_bpb = evd["bpb"]
+            ev_seg = evd["segments"]
             elapsed2 = time.monotonic() - t_stage2
             print("EVAL", json.dumps({
                 "stage2_step": s2_step + 1, "global_step": global_step,
-                "train_calib_bpb": ev_bpb, "segments": ev_seg,
-                "elapsed_sec": round(elapsed2, 2),
+                "train_calib_bpb": ev_bpb, "core_bpb": evd.get("core_bpb"),
+                "segments": ev_seg, "elapsed_sec": round(elapsed2, 2),
             }), flush=True)
             if ev_bpb < best_bpb:
                 best_bpb = ev_bpb
@@ -587,6 +598,7 @@ def main():
             print("S2", json.dumps({
                 "stage2_step": s2_step + 1, "global_step": global_step,
                 "loss_bpb": round(float(bce.item()) / LN2 * 8.0, 5),
+                "core_loss_bpb": round(float(core_bce.item()) / LN2 * 8.0, 5),
                 "ortho_loss": round(float(aux["ortho_loss"].item()), 5),
                 "lr": lr, "grad_norm": round(float(gn), 4),
                 "elapsed_sec": round(elapsed2, 2),
@@ -596,9 +608,11 @@ def main():
             }), flush=True)
 
     if best_step < 0:
-        ev_bpb, ev_seg = evaluate_train_calib_bpb(
+        evd = evaluate_train_calib_bpb(
             model, calib, device=device,
-            retr_logits=calib_retr if calib_retr is not None else None)
+            retr_logits=calib_retr if calib_retr is not None else None,
+            return_breakdown=True)
+        ev_bpb, ev_seg = evd["bpb"], evd["segments"]
         best_bpb, best_segments, best_step = ev_bpb, ev_seg, global_step
         best_stage2_step = int(a.steps)
         meta = dict(meta_common)

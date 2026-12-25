@@ -297,7 +297,9 @@ class BitFirstCore(nn.Module):
         x = x0
         for blk in self.blocks:
             x = blk(x)
-        x = x + self.alpha_hash * self.hash_proj(self.hash_mem(input_bits))
+        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.1,
+                       training=self.training)
+        x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
 
     def forward_hidden_bits(self, input_bits: torch.Tensor,
@@ -447,7 +449,9 @@ class FreshNoTokenLM(nn.Module):
             x = blk(x)
         for scale in self.patch_scales:
             x = scale(x)
-        x = x + self.alpha_hash * self.hash_proj(self.hash_mem(input_bits))
+        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.1,
+                       training=self.training)
+        x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
 
 
@@ -516,7 +520,9 @@ class FreshByTeLM(nn.Module):
         for blk in self.local_blocks:
             x = blk(x)
         x = self.patch_scale(x)
-        x = x + self.alpha_hash * self.hash_proj(self.hash_mem(input_bits))
+        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.1,
+                       training=self.training)
+        x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
 
 
@@ -696,7 +702,9 @@ class BitFirstUnifiedLM(nn.Module):
         h_nt = self.notokenlm.encode_bits(input_bits)
         h_bt = self.bytelm.encode_bits(input_bits)
         pc, pn, pb = self.fusion.project(h_core, h_nt, h_bt)
-        hash_feat = self.fusion.hash_proj(self.fusion.hash_mem(input_bits))
+        hash_feat = F.dropout(
+            self.fusion.hash_proj(self.fusion.hash_mem(input_bits)), p=0.1,
+            training=self.training)
         final_logits = self.fusion.forward_projected(
             pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
             hash_feat=hash_feat)
@@ -820,7 +828,8 @@ def load_unified_checkpoint(path, device="cpu"):
 def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                              device="cuda",
                              retr_logits: Optional[torch.Tensor] = None,
-                             retr_mask: Optional[torch.Tensor] = None):
+                             retr_mask: Optional[torch.Tensor] = None,
+                             return_breakdown: bool = False):
     """Exact causal conditional-bit BPB on train_calib__0..3 (4 x 2048)."""
     was_training = model.training
     model.eval()
@@ -846,7 +855,14 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
             rl = r_arr.unsqueeze(0).contiguous()
             rm = (torch.ones((1, inp.shape[1]), device=device, dtype=torch.float32)
                   if retr_mask is None else retr_mask.to(device).reshape(1, -1))
-        logits = model.forward_bits(inp, tgt, retr_logits=rl, retr_mask=rm).float()
+        core_logits = None
+        if return_breakdown and hasattr(model, "forward_components"):
+            logits, aux = model.forward_components(
+                inp, tgt, retr_logits=rl, retr_mask=rm, return_aux=True)
+            core_logits = aux.get("core_logits")
+        else:
+            logits = model.forward_bits(inp, tgt, retr_logits=rl, retr_mask=rm)
+        logits = logits.float()
         y = tgt.float()
         bce = F.binary_cross_entropy_with_logits(
             logits, y, reduction="none").sum(dim=-1)[0]
@@ -854,6 +870,14 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
         losses = torch.cat([first, bce], dim=0).reshape(4, seg_bytes)
         mean_bpb = float(losses.mean().item())
         segments = [float(x) for x in losses.mean(dim=1).tolist()]
+        if return_breakdown:
+            out = {"bpb": mean_bpb, "segments": segments}
+            if core_logits is not None:
+                cb = F.binary_cross_entropy_with_logits(
+                    core_logits.float(), y, reduction="none").sum(dim=-1)[0]
+                cl = torch.cat([first, cb], dim=0).reshape(4, seg_bytes)
+                out["core_bpb"] = float(cl.mean().item())
+            return out
         return mean_bpb, segments
     finally:
         model.train(was_training)
