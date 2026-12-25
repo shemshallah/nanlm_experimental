@@ -267,7 +267,8 @@ class BitFirstCore(nn.Module):
                  mlp_hidden: int = 2048, conv_kernel: int = 5,
                  head_hid: int = 256, chunk: int = 256,
                  hash_buckets: int = 8000000, hash_dim: int = 8,
-                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 4, 6, 8, 10, 12, 14, 15)):
+                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 4, 6, 8, 10, 12, 14, 15),
+                 hash_views: int = 4):
         super().__init__()
         self.config = dict(
             d_model=int(d_model), n_layers=int(n_layers),
@@ -276,6 +277,7 @@ class BitFirstCore(nn.Module):
             head_hid=int(head_hid), chunk=int(chunk),
             hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
             hash_offsets=tuple(int(x) for x in hash_offsets),
+            hash_views=int(hash_views),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -287,8 +289,9 @@ class BitFirstCore(nn.Module):
             for _ in range(int(n_layers))
         ])
         self.hash_mem = HashedContextMemory(
-            int(hash_buckets), int(hash_dim), offsets=hash_offsets)
-        self.hash_proj = nn.Linear(int(hash_dim), d, bias=False)
+            int(hash_buckets), int(hash_dim), offsets=hash_offsets,
+            n_views=int(hash_views))
+        self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), d, bias=False)
         self.alpha_hash = nn.Parameter(torch.zeros(1))
         self.norm_out = nn.LayerNorm(d)
         self.bit_head = ConditionalBitHead(d, hid=head_hid)
@@ -325,11 +328,13 @@ class HashedContextMemory(nn.Module):
     """
 
     def __init__(self, num_buckets: int, dim: int,
-                 offsets: Tuple[int, ...] = (0, 1, 2, 3, 7, 11, 15)):
+                 offsets: Tuple[int, ...] = (0, 1, 2, 3, 7, 11, 15),
+                 n_views: int = 4):
         super().__init__()
         self.num_buckets = int(num_buckets)
         self.dim = int(dim)
         self.offsets = tuple(int(x) for x in offsets)
+        self.n_views = max(1, int(n_views))
         self.table = nn.Embedding(self.num_buckets, self.dim, sparse=True)
         nn.init.normal_(self.table.weight, std=0.02)
         self.norm = nn.LayerNorm(self.dim)
@@ -339,20 +344,35 @@ class HashedContextMemory(nn.Module):
             persistent=False,
         )
 
-    def keys(self, input_bits: torch.Tensor) -> torch.Tensor:
-        b = (input_bits.float() * self.bit_weights.to(input_bits.device)).sum(-1).long()
+    def _keys_one(self, b: torch.Tensor, view: int) -> torch.Tensor:
         B, T = b.shape
         h = torch.zeros((B, T), dtype=torch.long, device=b.device)
-        for j, k in enumerate(self.offsets):
+        offs = list(self.offsets)
+        if view > 0 and len(offs) > 1:
+            r = view % len(offs)
+            offs = offs[r:] + offs[:r]
+        prime = 1000003 + view * 7919
+        for j, k in enumerate(offs):
             if k == 0:
                 sh = b
             else:
                 sh = F.pad(b[:, :T - k], (k, 0), value=0)
-            h = (h * 1000003 + sh * (251 + 2 * j) + (9176 + 37 * j)) % self.num_buckets
+            h = (h * prime + sh * (251 + 2 * j + 13 * view)
+                 + (9176 + 37 * j + 53 * view)) % self.num_buckets
         return h
 
+    def keys(self, input_bits: torch.Tensor) -> torch.Tensor:
+        b = (input_bits.float() * self.bit_weights.to(input_bits.device)).sum(-1).long()
+        return self._keys_one(b, 0)
+
+    def keys_views(self, input_bits: torch.Tensor) -> torch.Tensor:
+        b = (input_bits.float() * self.bit_weights.to(input_bits.device)).sum(-1).long()
+        return torch.stack([self._keys_one(b, v) for v in range(self.n_views)], dim=0)
+
     def forward(self, input_bits: torch.Tensor) -> torch.Tensor:
-        return self.norm(self.table(self.keys(input_bits)))
+        kv = self.keys_views(input_bits)  # [V,B,T]
+        feats = [self.norm(self.table(kv[v])) for v in range(self.n_views)]
+        return torch.cat(feats, dim=-1)
 
 
 class TokenlessLocalBlock(nn.Module):
@@ -413,7 +433,8 @@ class FreshNoTokenLM(nn.Module):
                  mlp_hidden: int = 512, conv_kernel: int = 5,
                  patch_sizes: Tuple[int, ...] = (4, 16), chunk: int = 256,
                  hash_buckets: int = 8000000, hash_dim: int = 8,
-                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 7, 11, 15)):
+                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 7, 11, 15),
+                 hash_views: int = 4):
         super().__init__()
         self.config = dict(
             architecture="fresh_notokenlm_tokenless_hierarchy_v3",
@@ -423,6 +444,7 @@ class FreshNoTokenLM(nn.Module):
             patch_sizes=tuple(int(p) for p in patch_sizes), chunk=int(chunk),
             hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
             hash_offsets=tuple(int(x) for x in hash_offsets),
+            hash_views=int(hash_views),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -438,8 +460,9 @@ class FreshNoTokenLM(nn.Module):
             for p in tuple(patch_sizes)
         ])
         self.hash_mem = HashedContextMemory(
-            int(hash_buckets), int(hash_dim), offsets=hash_offsets)
-        self.hash_proj = nn.Linear(int(hash_dim), d, bias=False)
+            int(hash_buckets), int(hash_dim), offsets=hash_offsets,
+            n_views=int(hash_views))
+        self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), d, bias=False)
         self.alpha_hash = nn.Parameter(torch.zeros(1))
         self.norm_out = nn.LayerNorm(d)
 
@@ -486,7 +509,8 @@ class FreshByTeLM(nn.Module):
                  dilations: Tuple[int, ...] = (1, 2, 4, 8),
                  patch_size: int = 8, chunk: int = 256,
                  hash_buckets: int = 7800000, hash_dim: int = 8,
-                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8)):
+                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8),
+                 hash_views: int = 4):
         super().__init__()
         self.config = dict(
             architecture="fresh_bytelm_dilated_patch_v2",
@@ -497,6 +521,7 @@ class FreshByTeLM(nn.Module):
             patch_size=int(patch_size), chunk=int(chunk),
             hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
             hash_offsets=tuple(int(x) for x in hash_offsets),
+            hash_views=int(hash_views),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -510,8 +535,9 @@ class FreshByTeLM(nn.Module):
         self.patch_scale = TokenlessPatchScale(d, patch_size, n_heads=n_heads,
                                                head_dim=head_dim, chunk=chunk)
         self.hash_mem = HashedContextMemory(
-            int(hash_buckets), int(hash_dim), offsets=hash_offsets)
-        self.hash_proj = nn.Linear(int(hash_dim), d, bias=False)
+            int(hash_buckets), int(hash_dim), offsets=hash_offsets,
+            n_views=int(hash_views))
+        self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), d, bias=False)
         self.alpha_hash = nn.Parameter(torch.zeros(1))
         self.norm_out = nn.LayerNorm(d)
 
@@ -545,12 +571,14 @@ class SymbioticFusionHead(nn.Module):
     def __init__(self, core_dim: int, nt_dim: int, bt_dim: int,
                  hid: int = 128, n_retrieval_channels: int = 3,
                  hash_buckets: int = 9100000, hash_dim: int = 8,
-                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15)):
+                 hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15),
+                 hash_views: int = 4):
         super().__init__()
         self.config = dict(
             hid=int(hid), n_retrieval_channels=int(n_retrieval_channels),
             hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
-            hash_offsets=tuple(int(x) for x in hash_offsets))
+            hash_offsets=tuple(int(x) for x in hash_offsets),
+            hash_views=int(hash_views))
         h = int(hid)
         self.n_retrieval_channels = int(n_retrieval_channels)
         self.core_proj = nn.Linear(int(core_dim), h, bias=False)
@@ -571,8 +599,9 @@ class SymbioticFusionHead(nn.Module):
         nn.init.normal_(self.bit_pos, std=0.02)
         # Large sparse fusion-side context memory (bit-core-conditioned).
         self.hash_mem = HashedContextMemory(
-            int(hash_buckets), int(hash_dim), offsets=hash_offsets)
-        self.hash_proj = nn.Linear(int(hash_dim), h, bias=False)
+            int(hash_buckets), int(hash_dim), offsets=hash_offsets,
+            n_views=int(hash_views))
+        self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), h, bias=False)
         self.alpha_hash = nn.Parameter(torch.zeros(1))
 
     def project(self, h_core: torch.Tensor, h_nt: torch.Tensor,
@@ -671,7 +700,8 @@ class BitFirstUnifiedLM(nn.Module):
                  n_retrieval_channels: int = 3,
                  fusion_hash_buckets: int = 9100000,
                  fusion_hash_dim: int = 8,
-                 fusion_hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15)):
+                 fusion_hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15),
+                 fusion_hash_views: int = 4):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -686,6 +716,7 @@ class BitFirstUnifiedLM(nn.Module):
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
             fusion_hash_offsets=tuple(int(x) for x in fusion_hash_offsets),
+            fusion_hash_views=int(fusion_hash_views),
         )
         self.bit_core = BitFirstCore(**core_config)
         self.notokenlm = FreshNoTokenLM(**notokenlm_config)
@@ -698,7 +729,8 @@ class BitFirstUnifiedLM(nn.Module):
             n_retrieval_channels=int(n_retrieval_channels),
             hash_buckets=int(fusion_hash_buckets),
             hash_dim=int(fusion_hash_dim),
-            hash_offsets=fusion_hash_offsets)
+            hash_offsets=fusion_hash_offsets,
+            hash_views=int(fusion_hash_views))
 
     def forward_components(self, input_bits: torch.Tensor,
                            target_bits: torch.Tensor,
@@ -820,6 +852,12 @@ def load_unified_checkpoint(path, device="cpu"):
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
     cfg = dict(payload["config"])
+    for ck in ("core_config", "notokenlm_config", "bytelm_config"):
+        sub = dict(cfg.get(ck) or {})
+        sub["hash_views"] = int(sub.get("hash_views", 4))
+        cfg[ck] = sub
+    fusion_hash_views = int(cfg.get("fusion_hash_views", 4))
+    cfg["fusion_hash_views"] = fusion_hash_views
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -829,8 +867,19 @@ def load_unified_checkpoint(path, device="cpu"):
         fusion_hash_buckets=int(cfg.get("fusion_hash_buckets", 9100000)),
         fusion_hash_dim=int(cfg.get("fusion_hash_dim", 8)),
         fusion_hash_offsets=tuple(cfg.get("fusion_hash_offsets", (0,1,2,3,4,5,7,9,11,13,15))),
+        fusion_hash_views=fusion_hash_views,
     )
-    missing, unexpected = model.load_state_dict(payload["weights"], strict=False)
+    weights = dict(payload["weights"])
+    target_shapes = {k: tuple(v.shape) for k, v in model.named_parameters()}
+    for k in list(weights.keys()):
+        if k.endswith("hash_proj.weight") and k in target_shapes:
+            w = weights[k]
+            tgt = target_shapes[k]
+            if tuple(w.shape) != tgt and w.ndim == 2 and w.shape[0] == tgt[0] and w.shape[1] < tgt[1]:
+                nw = torch.zeros(tgt, dtype=torch.float32)
+                nw[:, :w.shape[1]] = w.float()
+                weights[k] = nw
+    missing, unexpected = model.load_state_dict(weights, strict=False)
     allowed_missing = {"fusion.retr_linear"}
     if unexpected or any(k not in allowed_missing for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
