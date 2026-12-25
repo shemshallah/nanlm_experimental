@@ -136,6 +136,85 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 - Local tests pass: byte->bits; fresh components/sparse memories; orthogonal
   init/gradients; strict causal bits/prefix; retrieval masks; single-checkpoint
   schema; deterministic eval; expanded retrieval migration/padding; persistent
-  channel mask; causal online Bayes mixer.
-- No canonical, no external/vendored weights or architecture, no transformer,
-  no `transformers` dependency in the active unified path.
+  channel mask; causal online Bayes mixer; causal online context mixing front
+  end (bit mixer, count-level corpus/local mixer, top-level online residual).
+
+## Online context-mixing front end + v7d features (v21-v24)
+
+A new causal online context-mixing stack was built and integrated (A6000 only;
+train-calib selection only; panels never opened):
+
+- **`binarylm/online_mixer.py`**: PAQ-style bit-level AdaGrad logistic mixer
+  over base logits plus local experts: 6 gapped/sparse byte contexts including
+  lowercase, contiguous order-1/order-2 byte contexts, 4 bit-context count
+  experts (orders 0..3), a longest-match continuation expert over up to 8
+  recent candidates, and bias.  Mixer weights are selected by bit position and
+  causal buckets (previous-byte class/parity/hash, match length/flag, prefix)
+  with optional uniform-over-base initialization (kills the zero-logit cold
+  start).  Standalone calibration raw BPB improved from old **1.47276** to
+  **1.46444** (uniform base init, lr 0.09) and **1.44960** when 12 count-level
+  corpus+local channels are supplied as base experts (class buckets, lr 0.04).
+- **`binarylm/corpus_local_mixer.py`**: count-level context mixer combining
+  exact train-corpus next-byte counts (masked pool corpus; calib span + 2MB
+  holdout excluded) with strictly causal in-stream local counts at orders
+  1..32 using Witten-Bell-style interpolation (4 local weights x 3 dynamic
+  alpha scales).  Optimized sparse/dense C++ scanner expands the order
+  recurrence into sparse contributions; strict calibration equivalence max
+  abs diff 4.8e-7 vs the original implementation.  Raw best single channel
+  1.54128.
+- **`binarylm/online_residual.py`**: top-level strictly prequential AdaGrad
+  logistic residual mixer over fused logit, bit-core logit and selected
+  retrieval/local expert logits, indexed by bit position x previous-byte class
+  (5 classes); initialized to identity on the fused logit, reset per stream,
+  no persisted parameters.  On v21 logits it improved 1.34394 -> 1.33662.
+- **v7d feature schema (40 channels)** on top of v7b's 20: +12 count-local
+  corpus/stream channels + 8 online-mixer channels (4 bucketed mixer modes +
+  raw match/lowercase/order1/order2 experts).  Hard-pool v7d = same train-only
+  hard25 selection (3,072 rows, 3.15MB); calibration cache
+  `retr_calib_v7d.npz` uses one flat 8192-byte causal stream for adaptive /
+  count-local / online-mixer channels and per-segment static scans (matching
+  v7b cache semantics).  `binarylm/v7d_features.py` rebuilds all 40 channels
+  deterministically and was verified **bit-identical (max abs diff 0.0)** to
+  the cached calibration tensors, making the promoted checkpoint
+  self-contained/reproducible without cached features.
+
+### Progression (train-calib true BPB, bits/byte)
+
+- v20 promoted wide joint baseline: **1.347408** (302,862,265 params).
+- v21 v7c online-mixer fusion-only (R25): **1.343944** (600 steps).
+- v22 v7c joint fine-tune (R25): **1.343197** (300 steps).
+- v23 v7d fusion-only (R40): **1.341786** (800 steps; params 302,865,145).
+- v24 v7d joint fine-tune (R40): **1.341099** training eval (reloaded base
+  **1.341111**); with promoted causal top-level online residual mixer
+  (masked to v7b20 + raw local experts 36..39, lr 0.015, 5 class buckets):
+  **1.3339989185**; segments `[1.287975, 1.376170, 1.376184, 1.295667]`.
+  The residual improves the reloaded base by **0.007112 bits/byte** and
+  lowers the promoted v20 score by **0.013409 bits/byte**.  Excluding localmix
+  (20..31) and neural mixer-mode (32..35) channels from the top-level residual
+  was selected on train-calib because the base fusion already consumes them;
+  the residual's channel mask/lr/buckets are stored in checkpoint meta under
+  `eval_postprocess` and applied automatically by
+  `scripts/eval_bitfirst_unified.py`.
+
+## Promoted checkpoint (v24 + online residual)
+
+- Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
+- Version: `v24-joint-v7d-online-residual-1333999`; params **302,865,145**;
+  file size **1,211,559,963 bytes**.
+- SHA-256: `86a0d3703db376a4c825d062d264a29a2697b910d764c65fd2dfed32b54e549f`
+- Base fused BPB (no residual): 1.341111 reloaded / 1.341099 training eval.
+- Promoted BPB (with causal online residual): **1.3339989185** (`[1.2879746,
+  1.3761704, 1.3761837, 1.2956667]`), report
+  `final_eval_v24_true.json`; base report `final_eval_v24_base.json`.
+- Backups preserved:
+  - v20 1.347408: `sscf_bitfirst_unified_v20_1347408.pt`, SHA-256
+    `453f77520f2896950d19d558c250de8bb11d3169b1c908e4cc04eef3c3d53aa6`.
+  - v24 promoted copy: `sscf_bitfirst_unified_v24_1333999.pt`, same SHA-256.
+  - Earlier v14/v8/early backups preserved as listed above.
+- `eval_postprocess` checkpoint meta stores `online_residual=True`,
+  `lr=0.015`, `buckets=5`, and the 40-channel residual mask; auto-selected v7d
+  calibration cache is `/home/ubuntu/work/retr_calib_v7d.npz`; if the cache is
+  absent the evaluator rebuilds exact v7d features via
+  `binarylm.v7d_features.build_v7d_features`.  End-to-end evaluation with a
+  fresh cache path (forcing full feature rebuild, no cached tensors) reproduced
+  **1.3339989185** exactly (`final_eval_v24_nocache.json`).
