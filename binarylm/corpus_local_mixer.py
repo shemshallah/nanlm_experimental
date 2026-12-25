@@ -120,6 +120,9 @@ extern "C" int sscf_corpus_local_mix_scan(
             for (auto& kv : mp) { u32 x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
             od.dists.resize(nk);
             od.dtot.assign(nk, 0);
+            const bool use_dense = (nk <= 65536);
+            vector<u32> dense;
+            if (use_dense) dense.assign((size_t)nk * 256, 0);
             if (limit > L) {
                 u64 h = 0; for (int i = 0; i < L; i++) h = h * 257ULL + corpus[i];
                 for (long long pos = L; pos < limit; pos++) {
@@ -130,8 +133,13 @@ extern "C" int sscf_corpus_local_mix_scan(
                             auto it = mp.find(h);
                             if (it != mp.end()) {
                                 int id = it->second;
-                                od.dists[id].add(corpus[(size_t)pos]);
-                                if (od.dtot[id] < 0xffffffffu) od.dtot[id]++;
+                                if (use_dense) {
+                                    u32& cell = dense[(size_t)id * 256 + corpus[(size_t)pos]];
+                                    if (cell < 0xffffffffu) cell++;
+                                } else {
+                                    od.dists[id].add(corpus[(size_t)pos]);
+                                    if (od.dtot[id] < 0xffffffffu) od.dtot[id]++;
+                                }
                             }
                         }
                     }
@@ -140,12 +148,26 @@ extern "C" int sscf_corpus_local_mix_scan(
                 }
             }
             od.ddist.assign(nk, 0);
-            for (int id = 0; id < nk; id++) {
-                auto& v = od.dists[id].v;
-                if (v.empty()) continue;
-                sort(v.begin(), v.end(),
-                     [](const pair<u8, u32>& a, const pair<u8, u32>& b) { return a.first < b.first; });
-                od.ddist[id] = (int)v.size();
+            if (use_dense) {
+                for (int id = 0; id < nk; id++) {
+                    u32 tot = 0;
+                    auto& v = od.dists[id].v;
+                    const u32* rowc = &dense[(size_t)id * 256];
+                    for (int c = 0; c < 256; c++) {
+                        u32 cnt = rowc[c];
+                        if (cnt) { v.push_back({(u8)c, cnt}); tot += cnt; }
+                    }
+                    od.dtot[id] = tot;
+                    od.ddist[id] = (int)v.size();
+                }
+            } else {
+                for (int id = 0; id < nk; id++) {
+                    auto& v = od.dists[id].v;
+                    if (v.empty()) continue;
+                    sort(v.begin(), v.end(),
+                         [](const pair<u8, u32>& a, const pair<u8, u32>& b) { return a.first < b.first; });
+                    od.ddist[id] = (int)v.size();
+                }
             }
         }
         OD[oi] = std::move(od);
