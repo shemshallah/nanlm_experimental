@@ -867,14 +867,19 @@ class DenseLongContextBranch(nn.Module):
                  n_heads: int = 8, head_dim: int = 64,
                  mlp_hidden: int = 1792, conv_kernel: int = 5,
                  chunk: int = 256, out_dim: int = 1024,
-                 use_frontier: bool = True, gate_init: float = 0.1):
+                 use_frontier: bool = True, gate_init: float = 0.1,
+                 mode: str = "hidden", head_hid: int = 256):
         super().__init__()
+        if mode not in ("hidden", "logits"):
+            raise ValueError(f"unknown dense long-branch mode: {mode}")
+        self.mode = str(mode)
         self.config = dict(
             dim=int(dim), n_layers=int(n_layers), n_heads=int(n_heads),
             head_dim=int(head_dim), mlp_hidden=int(mlp_hidden),
             conv_kernel=int(conv_kernel), chunk=int(chunk),
             out_dim=int(out_dim), use_frontier=False,
-            gate_init=float(gate_init))
+            gate_init=float(gate_init), mode=self.mode,
+            head_hid=int(head_hid))
         self.bit_encoder = nn.Sequential(
             nn.Linear(8, int(dim)), nn.GELU(),
             nn.Linear(int(dim), int(dim)), nn.LayerNorm(int(dim)),
@@ -887,17 +892,45 @@ class DenseLongContextBranch(nn.Module):
             for _ in range(int(n_layers))
         ])
         self.norm_out = nn.LayerNorm(int(dim))
-        self.out_proj = nn.Linear(int(dim), int(out_dim), bias=False)
-        nn.init.zeros_(self.out_proj.weight)
-        self.out_alpha = nn.Parameter(torch.ones(1))
+        if self.mode == "logits":
+            self.out_proj = None
+            self.bit_head = ConditionalBitHead(int(dim), hid=int(head_hid))
+            with torch.no_grad():
+                self.bit_head.out_w.zero_()
+                self.bit_head.out_b.zero_()
+            self.res_gate = nn.Parameter(torch.zeros(1))
+            self.out_alpha = nn.Parameter(torch.ones(1))
+        else:
+            self.out_proj = nn.Linear(int(dim), int(out_dim), bias=False)
+            nn.init.zeros_(self.out_proj.weight)
+            self.bit_head = None
+            self.res_gate = None
+            self.out_alpha = nn.Parameter(torch.ones(1))
 
-    def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
+    def encode_hidden(self, input_bits: torch.Tensor) -> torch.Tensor:
         x = self.bit_encoder(input_bits.float())
         for blk in self.blocks:
             x = blk(x)
-        return self.out_alpha * self.out_proj(self.norm_out(x))
+        return self.norm_out(x)
 
-    def forward(self, input_bits: torch.Tensor) -> torch.Tensor:
+    def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
+        if self.mode != "hidden":
+            raise RuntimeError("encode_bits hidden mode called on logit branch")
+        return self.out_alpha * self.out_proj(self.encode_hidden(input_bits))
+
+    def forward_logits(self, input_bits: torch.Tensor,
+                       target_bits: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if self.mode != "logits":
+            raise RuntimeError("forward_logits called on hidden branch")
+        if target_bits is None:
+            raise ValueError("logit branch requires target_bits for prefix conditioning")
+        return self.out_alpha * self.bit_head(
+            self.encode_hidden(input_bits), target_bits)
+
+    def forward(self, input_bits: torch.Tensor,
+                target_bits: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if self.mode == "logits":
+            return self.res_gate * self.forward_logits(input_bits, target_bits)
         return self.encode_bits(input_bits)
 
 
@@ -1621,7 +1654,9 @@ class BitFirstUnifiedLM(nn.Module):
                  long_branch_conv_kernel: int = 5,
                  long_branch_chunk: int = 256,
                  long_branch_use_frontier: bool = True,
-                 long_branch_gate_init: float = 0.1):
+                 long_branch_gate_init: float = 0.1,
+                 long_branch_mode: str = "hidden",
+                 long_branch_head_hid: int = 256):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -1663,6 +1698,8 @@ class BitFirstUnifiedLM(nn.Module):
             long_branch_chunk=int(long_branch_chunk),
             long_branch_use_frontier=bool(long_branch_use_frontier),
             long_branch_gate_init=float(long_branch_gate_init),
+            long_branch_mode=str(long_branch_mode),
+            long_branch_head_hid=int(long_branch_head_hid),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -1684,9 +1721,12 @@ class BitFirstUnifiedLM(nn.Module):
                 mlp_hidden=int(long_branch_mlp_hidden),
                 conv_kernel=int(long_branch_conv_kernel),
                 chunk=int(long_branch_chunk),
-                out_dim=int(self.bit_core.config["d_model"]),
+                out_dim=(8 if str(long_branch_mode) == "logits"
+                         else int(self.bit_core.config["d_model"])),
                 use_frontier=bool(long_branch_use_frontier),
-                gate_init=float(long_branch_gate_init))
+                gate_init=float(long_branch_gate_init),
+                mode=str(long_branch_mode),
+                head_hid=int(long_branch_head_hid))
         else:
             self.long_branch = None
         self.fusion = SymbioticFusionHead(
@@ -1725,18 +1765,10 @@ class BitFirstUnifiedLM(nn.Module):
             temporal_ultra_windows=tuple(
                 int(x) for x in fusion_temporal_ultra_windows))
 
-    def forward_components(self, input_bits: torch.Tensor,
-                           target_bits: torch.Tensor,
-                           retr_logits: Optional[torch.Tensor] = None,
-                           retr_mask: Optional[torch.Tensor] = None,
-                           return_aux: bool = False):
-        h_core, core_logits = self.bit_core.forward_hidden_bits(input_bits, target_bits)
-        if self.long_branch is not None:
-            h_res = self.long_branch.encode_bits(input_bits)
-            if self.training:
-                h_res = F.dropout(h_res, p=0.1)
-            h_core = h_core + h_res
-            core_logits = self.bit_core.bit_head(h_core, target_bits)
+    def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
+                        input_bits: torch.Tensor, target_bits: torch.Tensor,
+                        retr_logits: Optional[torch.Tensor],
+                        retr_mask: Optional[torch.Tensor]):
         h_nt = self.notokenlm.encode_bits(input_bits)
         h_bt = self.bytelm.encode_bits(input_bits)
         pc, pn, pb = self.fusion.project(h_core, h_nt, h_bt)
@@ -1751,12 +1783,49 @@ class BitFirstUnifiedLM(nn.Module):
         final_logits = self.fusion.forward_projected(
             pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
             hash_feat=hash_feat, input_bits=input_bits)
-        if return_aux:
-            return final_logits, {
-                "core_logits": core_logits,
-                "ortho_loss": self.fusion.orthogonal_loss(pc, pn, pb),
-            }
-        return final_logits
+        return final_logits, {
+            "core_logits": core_logits,
+            "ortho_loss": self.fusion.orthogonal_loss(pc, pn, pb),
+        }
+
+    def forward_base_components(self, input_bits: torch.Tensor,
+                                target_bits: torch.Tensor,
+                                retr_logits: Optional[torch.Tensor] = None,
+                                retr_mask: Optional[torch.Tensor] = None,
+                                return_aux: bool = False):
+        """Base unified path without the dense long-context branch."""
+        h_core, core_logits = self.bit_core.forward_hidden_bits(
+            input_bits, target_bits)
+        final_logits, aux = self._fuse_from_core(
+            h_core, core_logits, input_bits, target_bits, retr_logits, retr_mask)
+        return (final_logits, aux) if return_aux else final_logits
+
+    def forward_components(self, input_bits: torch.Tensor,
+                           target_bits: torch.Tensor,
+                           retr_logits: Optional[torch.Tensor] = None,
+                           retr_mask: Optional[torch.Tensor] = None,
+                           return_aux: bool = False):
+        branch_mode = (self.long_branch.mode
+                       if self.long_branch is not None else None)
+        if branch_mode == "hidden":
+            h_core, core_logits = self.bit_core.forward_hidden_bits(
+                input_bits, target_bits)
+            h_res = self.long_branch.encode_bits(input_bits)
+            if self.training:
+                h_res = F.dropout(h_res, p=0.1)
+            h_core = h_core + h_res
+            core_logits = self.bit_core.bit_head(h_core, target_bits)
+            final_logits, aux = self._fuse_from_core(
+                h_core, core_logits, input_bits, target_bits,
+                retr_logits, retr_mask)
+        else:
+            final_logits, aux = self.forward_base_components(
+                input_bits, target_bits, retr_logits=retr_logits,
+                retr_mask=retr_mask, return_aux=True)
+            if branch_mode == "logits":
+                final_logits = final_logits + self.long_branch(
+                    input_bits, target_bits)
+        return (final_logits, aux) if return_aux else final_logits
 
     def forward_bits(self, input_bits: torch.Tensor, target_bits: torch.Tensor,
                      retr_logits: Optional[torch.Tensor] = None,
@@ -1780,8 +1849,12 @@ class BitFirstUnifiedLM(nn.Module):
         out_bits = []
         for _ in range(int(max_new_bytes)):
             hc = self.bit_core.encode_bits(bits)[:, -1:, :]
+            branch_h = None
             if self.long_branch is not None:
-                hc = hc + self.long_branch.encode_bits(bits)[:, -1:, :]
+                if self.long_branch.mode == "hidden":
+                    hc = hc + self.long_branch.encode_bits(bits)[:, -1:, :]
+                else:
+                    branch_h = self.long_branch.encode_hidden(bits)[:, -1:, :]
             hn = self.notokenlm.encode_bits(bits)[:, -1:, :]
             hb = self.bytelm.encode_bits(bits)[:, -1:, :]
             pc, pn, pb = self.fusion.project(hc, hn, hb)
@@ -1795,6 +1868,10 @@ class BitFirstUnifiedLM(nn.Module):
                 fl = self.fusion.forward_projected(
                     pc, pn, pb, prefix, cl, hash_feat=hash_feat,
                     input_bits=bits[:, -1:, :])
+                if branch_h is not None:
+                    bl = self.long_branch.bit_head.logits_step(branch_h, prefix)
+                    fl = fl + (self.long_branch.out_alpha
+                               * self.long_branch.res_gate * bl)
                 logit = fl[..., b].reshape(bits.shape[0])
                 if greedy:
                     bit = (logit > 0).float()
@@ -1888,7 +1965,9 @@ def load_unified_checkpoint(path, device="cpu",
                             long_branch_conv_kernel_override: Optional[int] = None,
                             long_branch_chunk_override: Optional[int] = None,
                             long_branch_use_frontier_override: Optional[bool] = None,
-                            long_branch_gate_init_override: Optional[float] = None):
+                            long_branch_gate_init_override: Optional[float] = None,
+                            long_branch_mode_override: Optional[str] = None,
+                            long_branch_head_hid_override: Optional[int] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -2001,6 +2080,10 @@ def load_unified_checkpoint(path, device="cpu",
         cfg["long_branch_use_frontier"] = bool(long_branch_use_frontier_override)
     if long_branch_gate_init_override is not None:
         cfg["long_branch_gate_init"] = float(long_branch_gate_init_override)
+    if long_branch_mode_override is not None:
+        cfg["long_branch_mode"] = str(long_branch_mode_override)
+    if long_branch_head_hid_override is not None:
+        cfg["long_branch_head_hid"] = int(long_branch_head_hid_override)
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -2055,6 +2138,8 @@ def load_unified_checkpoint(path, device="cpu",
         long_branch_chunk=int(cfg.get("long_branch_chunk", 256)),
         long_branch_use_frontier=bool(cfg.get("long_branch_use_frontier", True)),
         long_branch_gate_init=float(cfg.get("long_branch_gate_init", 0.1)),
+        long_branch_mode=str(cfg.get("long_branch_mode", "hidden")),
+        long_branch_head_hid=int(cfg.get("long_branch_head_hid", 256)),
     )
     weights = dict(payload["weights"])
     if model.fusion.hash_mem is None:
@@ -2211,6 +2296,32 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                 out["core_bpb"] = float(cl.mean().item())
             return out
         return mean_bpb, segments
+    finally:
+        model.train(was_training)
+
+
+@torch.no_grad()
+def evaluate_branch_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
+                                    device="cuda") -> Tuple[float, list]:
+    """Standalone train-calib BPB of the dense long-context logit branch."""
+    if model.long_branch is None or model.long_branch.mode != "logits":
+        raise ValueError("model has no logit-mode dense long branch")
+    was_training = model.training
+    model.eval()
+    try:
+        arr = np.asarray(calib_bytes, dtype=np.uint8).reshape(-1)
+        seg_bytes = int(arr.size // 4)
+        stream = torch.from_numpy(arr.astype(np.int64))[None].to(device)
+        bits = bytes_to_bits_torch(stream)
+        inp = bits[:, :-1]
+        tgt = bits[:, 1:]
+        logits = model.long_branch.forward_logits(inp, tgt).float()
+        bce = F.binary_cross_entropy_with_logits(
+            logits, tgt.float(), reduction="none").sum(-1)[0] / math.log(2.0)
+        first = torch.full((1,), 8.0, device=logits.device)
+        losses = torch.cat([first, bce], dim=0).reshape(4, seg_bytes)
+        return (float(losses.mean().item()),
+                [float(x) for x in losses.mean(dim=1).tolist()])
     finally:
         model.train(was_training)
 

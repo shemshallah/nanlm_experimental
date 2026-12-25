@@ -20,6 +20,7 @@ transformers, no transformer.  One self-contained checkpoint format
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -37,6 +38,7 @@ from binarylm.bitfirst_unified import (
     CHECKPOINT_FORMAT,
     BitFirstUnifiedLM,
     bytes_to_bits_torch,
+    evaluate_branch_train_calib_bpb,
     evaluate_train_calib_bpb,
     load_unified_checkpoint,
     new_bitfirst_model_from_noise,
@@ -128,6 +130,8 @@ def build_model_cfg(a) -> dict:
         long_branch_chunk=int(a.long_branch_chunk),
         long_branch_use_frontier=not bool(a.long_branch_no_frontier),
         long_branch_gate_init=float(a.long_branch_gate_init),
+        long_branch_mode=str(a.long_branch_mode or "hidden"),
+        long_branch_head_hid=int(a.long_branch_head_hid),
         n_retrieval_channels=int(a.retrieval_channels),
         fusion_hash_buckets=int(a.fusion_hash_buckets),
         fusion_hash_dim=int(a.fusion_hash_dim),
@@ -448,6 +452,9 @@ def main():
     ap.add_argument("--long-branch-chunk", type=int, default=256)
     ap.add_argument("--long-branch-no-frontier", action="store_true")
     ap.add_argument("--long-branch-gate-init", type=float, default=0.1)
+    ap.add_argument("--long-branch-mode", choices=("hidden", "logits"), default=None,
+                    help="dense branch output mode: hidden residual or conditional-bit logit residual")
+    ap.add_argument("--long-branch-head-hid", type=int, default=256)
     ap.add_argument("--fusion-hash-buckets", type=int, default=9100000)
     ap.add_argument("--fusion-hash-dim", type=int, default=8)
     ap.add_argument("--fusion-hash-offsets", default="0,1,2,3,4,5,7,9,11,13,15")
@@ -479,6 +486,18 @@ def main():
                     help="freeze the base and train only the new dense long_branch encoder")
     ap.add_argument("--train-long-branch-core-only", action="store_true",
                     help="fast path: train long_branch against bit-core loss only (skip fusion/feeders forward)")
+    ap.add_argument("--train-long-branch-lm-only", action="store_true",
+                    help="fast path: train logit-mode long_branch as standalone byte LM on full corpus")
+    ap.add_argument("--train-long-branch-residual", action="store_true",
+                    help="fast path: train logit-mode long_branch as residual on frozen base logits")
+    ap.add_argument("--cache-residual-base-logits", action="store_true",
+                    help="precompute frozen base logits for retrieval pool before residual training")
+    ap.add_argument("--residual-raw-every", type=int, default=0,
+                    help="every K residual steps insert one raw full-corpus branch-LM step (0=off)")
+    ap.add_argument("--residual-raw-weight", type=float, default=1.0,
+                    help="loss scale for raw-corpus auxiliary branch-LM steps")
+    ap.add_argument("--save-final", action="store_true",
+                    help="unconditionally save final weights at end of stage2 (for staged runs)")
     ap.add_argument("--fusion-adam-only", action="store_true",
                     help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--adam-only", action="store_true",
@@ -613,6 +632,13 @@ def main():
                 if int(a.long_branch_dim) > 0 else None),
             long_branch_gate_init_override=(
                 float(a.long_branch_gate_init)
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_mode_override=(
+                str(a.long_branch_mode)
+                if (int(a.long_branch_dim) > 0
+                    and a.long_branch_mode is not None) else None),
+            long_branch_head_hid_override=(
+                int(a.long_branch_head_hid)
                 if int(a.long_branch_dim) > 0 else None))
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
@@ -646,12 +672,19 @@ def main():
             "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
             "names": [n for n, p in model.named_parameters() if p.requires_grad]}),
             flush=True)
-    if a.train_long_branch_only:
+    if (a.train_long_branch_only or a.train_long_branch_lm_only
+            or a.train_long_branch_residual):
         for name, p in model.named_parameters():
             p.requires_grad_(name.startswith("long_branch."))
         print("TRAIN_LONG_BRANCH_ONLY", json.dumps({
-            "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}),
-            flush=True)
+            "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
+            "lm_only": bool(a.train_long_branch_lm_only),
+            "residual": bool(a.train_long_branch_residual)}), flush=True)
+        if model.long_branch is None:
+            raise RuntimeError("long-branch training requested without a long_branch")
+        if ((a.train_long_branch_lm_only or a.train_long_branch_residual)
+                and model.long_branch.mode != "logits"):
+            raise RuntimeError("lm/residual fast paths require --long-branch-mode logits")
     n_params = param_count(model)
     breakdown = param_breakdown(model)
     print("MODEL", json.dumps({"config": model.config, "params": n_params,
@@ -712,7 +745,10 @@ def main():
             "frac": float(a.retrieval_pool_frac)}), flush=True)
     R = int(pool_feats_cpu.shape[-2]) if pool_feats_cpu is not None else int(a.retrieval_channels)
     calib_retr = (load_calib_retrieval(a, calib, R)
-                  if (a.retrieval_pool_frac > 0 or a.train_long_branch_core_only) else None)
+                  if (a.retrieval_pool_frac > 0
+                      or a.train_long_branch_core_only
+                      or a.train_long_branch_lm_only
+                      or a.train_long_branch_residual) else None)
     if calib_retr is not None:
         print("CALIB_RETRIEVAL", tuple(calib_retr.shape), flush=True)
 
@@ -893,6 +929,48 @@ def main():
     else:
         print("RESUME_CORPUS_BITS", json.dumps({"path": a.resume, "step": global_step,
                                                 "best_train_calib_bpb": best_bpb}), flush=True)
+    cached_base_logits = None
+    if a.train_long_branch_residual and a.cache_residual_base_logits:
+        if pool_bytes is None or pool_feats_cpu is None:
+            raise RuntimeError("--cache-residual-base-logits requires retrieval pool")
+        n_pool_rows = int(pool_bytes.shape[0])
+        print("CACHE_BASE_LOGITS_START", json.dumps({
+            "rows": n_pool_rows, "batch": int(a.batch)}), flush=True)
+        t_cache = time.monotonic()
+        cached_base_logits = torch.empty(
+            (n_pool_rows, int(a.seq), 8), dtype=torch.float32, device=device)
+        model.eval()
+        cache_bs = int(a.batch)
+        with torch.no_grad():
+            for lo in range(0, n_pool_rows, cache_bs):
+                hi = min(n_pool_rows, lo + cache_bs)
+                nb = hi - lo
+                raw_c = torch.from_numpy(
+                    np.ascontiguousarray(pool_bytes[lo:hi])).to(device)
+                b_c = bytes_to_bits_torch(raw_c)
+                inp_c = b_c[:, :-1].contiguous()
+                tgt_c = b_c[:, 1:].contiguous()
+                retr_c = torch.from_numpy(
+                    np.ascontiguousarray(
+                        pool_feats_cpu[lo:hi, 1:int(a.seq) + 1])).to(device)
+                mask_c = torch.ones((nb, int(a.seq)), device=device,
+                                    dtype=torch.float32)
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                        enabled=use_bf16):
+                    base_c = model.forward_base_components(
+                        inp_c, tgt_c, retr_logits=retr_c, retr_mask=mask_c)
+                cached_base_logits[lo:hi] = base_c.float()
+                if (lo // max(1, cache_bs)) % 20 == 0:
+                    print("CACHE_BASE_LOGITS", json.dumps({
+                        "done": hi, "total": n_pool_rows,
+                        "sec": round(time.monotonic() - t_cache, 1)}), flush=True)
+        print("CACHE_BASE_LOGITS_DONE", json.dumps({
+            "rows": n_pool_rows, "mb": round(
+                cached_base_logits.numel() * 4 / 1e6, 1),
+            "sec": round(time.monotonic() - t_cache, 2)}), flush=True)
+        pool_feats_cpu = None
+        gc.collect()
+        torch.cuda.empty_cache()
     print("STAGE2_CORPUS_BITS_START", flush=True)
 
     # Stage 2: normal corpus bits with cached causal retrieval channels
@@ -903,52 +981,129 @@ def main():
                            float(a.min_lr), int(a.warmup),
                            wsd=bool(a.wsd_schedule),
                            stable_frac=float(a.stable_frac))
-        rows = corpus.sample_rows(a.batch)
-        retr_batch = None
-        retr_mask = None
-        if pool_feats_cpu is not None and a.retrieval_pool_frac > 0:
-            n_pool = max(1, int(round(a.batch * float(a.retrieval_pool_frac))))
-            n_pool = min(n_pool, a.batch)
-            idx = rng_pool.integers(0, pool_bytes.shape[0], size=n_pool)
-            rows[:n_pool] = pool_bytes[idx]
-            retr_batch = torch.zeros((a.batch, a.seq, R, 8), device=device,
-                                     dtype=torch.float32)
-            retr_feats = torch.from_numpy(
-                np.ascontiguousarray(pool_feats_cpu[idx, 1:a.seq + 1])).to(device)
-            retr_batch[:n_pool] = retr_feats
-            retr_mask = torch.zeros((a.batch, a.seq), device=device, dtype=torch.float32)
-            retr_mask[:n_pool] = 1.0
-        raw_batch = torch.from_numpy(rows).to(device)
-        bits = bytes_to_bits_torch(raw_batch)
-        inp = bits[:, :-1].contiguous()
-        tgt = bits[:, 1:].contiguous()
         opt.zero_grad(set_to_none=True)
-        if a.train_long_branch_core_only:
+        do_branch_lm = bool(a.train_long_branch_lm_only)
+        do_branch_res = bool(a.train_long_branch_residual)
+        do_raw_aux = (do_branch_res and int(a.residual_raw_every) > 0
+                      and (s2_step + 1) % int(a.residual_raw_every) == 0)
+        kind = "normal"
+        if do_branch_lm or do_raw_aux:
+            rows = corpus.sample_rows(a.batch)
+            raw_batch = torch.from_numpy(rows).to(device)
+            bits = bytes_to_bits_torch(raw_batch)
+            inp = bits[:, :-1].contiguous()
+            tgt = bits[:, 1:].contiguous()
             with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
                                     enabled=use_bf16):
-                h_core, core_logits = model.bit_core.forward_hidden_bits(inp, tgt)
-                if model.long_branch is not None:
-                    h_res = model.long_branch.encode_bits(inp)
-                    if model.training:
-                        h_res = F.dropout(h_res, p=0.1)
-                    h_core = h_core + h_res
-                    core_logits = model.bit_core.bit_head(h_core, tgt)
-                loss = F.binary_cross_entropy_with_logits(core_logits.float(), tgt)
+                branch_logits = model.long_branch.forward_logits(inp, tgt)
+                loss = F.binary_cross_entropy_with_logits(
+                    branch_logits.float(), tgt)
+                if do_raw_aux:
+                    loss = loss * float(a.residual_raw_weight)
             bce = loss
             core_bce = loss
             ortho_val = 0.0
+            kind = "raw_aux" if do_raw_aux else "branch_lm"
+        elif do_branch_res:
+            if cached_base_logits is not None:
+                idx = rng_pool.integers(0, pool_bytes.shape[0], size=a.batch)
+                rows = np.ascontiguousarray(pool_bytes[idx])
+                raw_batch = torch.from_numpy(rows).to(device)
+                bits = bytes_to_bits_torch(raw_batch)
+                inp = bits[:, :-1].contiguous()
+                tgt = bits[:, 1:].contiguous()
+                idx_t = torch.from_numpy(idx).to(device)
+                base_logits = cached_base_logits[idx_t]
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                        enabled=use_bf16):
+                    branch_logits = model.long_branch(inp, tgt)
+                    logits = base_logits + branch_logits.float()
+                    loss = F.binary_cross_entropy_with_logits(
+                        logits.float(), tgt)
+                bce = loss
+                core_bce = loss
+                ortho_val = 0.0
+                kind = "residual_cached"
+            else:
+                if pool_bytes is None or pool_feats_cpu is None:
+                    raise RuntimeError("residual training requires retrieval pool")
+                idx = rng_pool.integers(0, pool_bytes.shape[0], size=a.batch)
+                rows = np.ascontiguousarray(pool_bytes[idx])
+                raw_batch = torch.from_numpy(rows).to(device)
+                bits = bytes_to_bits_torch(raw_batch)
+                inp = bits[:, :-1].contiguous()
+                tgt = bits[:, 1:].contiguous()
+                retr_batch = torch.from_numpy(np.ascontiguousarray(
+                    pool_feats_cpu[idx, 1:a.seq + 1])).to(device)
+                retr_mask = torch.ones(
+                    (a.batch, a.seq), device=device, dtype=torch.float32)
+                was_training = model.training
+                model.eval()
+                with torch.no_grad(), torch.amp.autocast(
+                        device_type="cuda", dtype=torch.bfloat16,
+                        enabled=use_bf16):
+                    base_logits = model.forward_base_components(
+                        inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask)
+                model.train(was_training)
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                        enabled=use_bf16):
+                    branch_logits = model.long_branch(inp, tgt)
+                    logits = base_logits.float() + branch_logits.float()
+                    loss = F.binary_cross_entropy_with_logits(
+                        logits.float(), tgt)
+                bce = loss
+                core_bce = loss
+                ortho_val = 0.0
+                kind = "residual_online"
+        elif do_branch_lm:
+            raise RuntimeError("unreachable")
         else:
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                    enabled=use_bf16):
-                logits, aux = train_model.forward_components(
-                    inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
-                    return_aux=True)
-            bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
-            core_bce = F.binary_cross_entropy_with_logits(
-                aux["core_logits"].float(), tgt)
-            loss = (bce + float(a.aux_core_weight) * core_bce
-                    + float(a.ortho_weight) * aux["ortho_loss"])
-            ortho_val = float(aux["ortho_loss"].item())
+            rows = corpus.sample_rows(a.batch)
+            retr_batch = None
+            retr_mask = None
+            if pool_feats_cpu is not None and a.retrieval_pool_frac > 0:
+                n_pool = max(1, int(round(a.batch * float(a.retrieval_pool_frac))))
+                n_pool = min(n_pool, a.batch)
+                idx = rng_pool.integers(0, pool_bytes.shape[0], size=n_pool)
+                rows[:n_pool] = pool_bytes[idx]
+                retr_batch = torch.zeros((a.batch, a.seq, R, 8), device=device,
+                                         dtype=torch.float32)
+                retr_feats = torch.from_numpy(
+                    np.ascontiguousarray(pool_feats_cpu[idx, 1:a.seq + 1])).to(device)
+                retr_batch[:n_pool] = retr_feats
+                retr_mask = torch.zeros((a.batch, a.seq), device=device, dtype=torch.float32)
+                retr_mask[:n_pool] = 1.0
+            raw_batch = torch.from_numpy(rows).to(device)
+            bits = bytes_to_bits_torch(raw_batch)
+            inp = bits[:, :-1].contiguous()
+            tgt = bits[:, 1:].contiguous()
+            if a.train_long_branch_core_only:
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                        enabled=use_bf16):
+                    h_core, core_logits = model.bit_core.forward_hidden_bits(inp, tgt)
+                    if model.long_branch is not None:
+                        h_res = model.long_branch.encode_bits(inp)
+                        if model.training:
+                            h_res = F.dropout(h_res, p=0.1)
+                        h_core = h_core + h_res
+                        core_logits = model.bit_core.bit_head(h_core, tgt)
+                    loss = F.binary_cross_entropy_with_logits(core_logits.float(), tgt)
+                bce = loss
+                core_bce = loss
+                ortho_val = 0.0
+                kind = "core_only"
+            else:
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                        enabled=use_bf16):
+                    logits, aux = train_model.forward_components(
+                        inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
+                        return_aux=True)
+                bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+                core_bce = F.binary_cross_entropy_with_logits(
+                    aux["core_logits"].float(), tgt)
+                loss = (bce + float(a.aux_core_weight) * core_bce
+                        + float(a.ortho_weight) * aux["ortho_loss"])
+                ortho_val = float(aux["ortho_loss"].item())
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
         opt.step()
@@ -962,12 +1117,24 @@ def main():
                 return_breakdown=True)
             ev_bpb = evd["bpb"]
             ev_seg = evd["segments"]
+            branch_bpb = None
+            branch_seg = None
+            if (model.long_branch is not None
+                    and model.long_branch.mode == "logits"):
+                branch_bpb, branch_seg = evaluate_branch_train_calib_bpb(
+                    model, calib, device=device)
             elapsed2 = time.monotonic() - t_stage2
-            print("EVAL", json.dumps({
+            eval_rec = {
                 "stage2_step": s2_step + 1, "global_step": global_step,
                 "train_calib_bpb": ev_bpb, "core_bpb": evd.get("core_bpb"),
                 "segments": ev_seg, "elapsed_sec": round(elapsed2, 2),
-            }), flush=True)
+            }
+            if branch_bpb is not None:
+                eval_rec["branch_bpb"] = branch_bpb
+                eval_rec["branch_segments"] = branch_seg
+            if model.long_branch is not None and model.long_branch.mode == "logits":
+                eval_rec["res_gate"] = float(model.long_branch.res_gate.item())
+            print("EVAL", json.dumps(eval_rec), flush=True)
             if ev_bpb < best_bpb:
                 best_bpb = ev_bpb
                 best_segments = ev_seg
@@ -984,6 +1151,9 @@ def main():
                     "elapsed_sec": round(time.monotonic() - started, 2),
                     "training_args": vars(a),
                 })
+                if branch_bpb is not None:
+                    meta["branch_train_calib_bpb"] = float(branch_bpb)
+                    meta["branch_train_calib_segments"] = branch_seg
                 save_unified_checkpoint(out_path, model, meta)
                 print("SAVED_BEST", json.dumps({
                     "path": str(out_path), "train_calib_bpb": best_bpb,
@@ -1006,6 +1176,9 @@ def main():
                     "elapsed_sec": round(time.monotonic() - started, 2),
                     "training_args": vars(a),
                 })
+                if branch_bpb is not None:
+                    meta_rb["branch_train_calib_bpb"] = float(branch_bpb)
+                    meta_rb["branch_train_calib_segments"] = branch_seg
                 save_unified_checkpoint(rb_path, model, meta_rb)
                 print("SAVED_RUN_BEST", json.dumps({
                     "path": str(rb_path), "train_calib_bpb": ev_bpb,
@@ -1014,8 +1187,9 @@ def main():
 
         if (s2_step + 1) % int(a.log_every) == 0 or do_eval:
             elapsed2 = time.monotonic() - t_stage2
-            print("S2", json.dumps({
+            log_rec = {
                 "stage2_step": s2_step + 1, "global_step": global_step,
+                "kind": kind,
                 "loss_bpb": round(float(bce.item()) / LN2 * 8.0, 5),
                 "core_loss_bpb": round(float(core_bce.item()) / LN2 * 8.0, 5),
                 "ortho_loss": round(ortho_val, 5),
@@ -1024,7 +1198,29 @@ def main():
                 "bytes_seen": int((s2_step + 1) * a.batch * a.seq),
                 "bytes_per_sec": int((s2_step + 1) * a.batch * a.seq / max(elapsed2, 1e-9)),
                 "best_train_calib_bpb": best_bpb if best_step >= 0 else None,
-            }), flush=True)
+            }
+            if model.long_branch is not None and model.long_branch.mode == "logits":
+                log_rec["res_gate"] = float(model.long_branch.res_gate.item())
+            print("S2", json.dumps(log_rec), flush=True)
+
+    if a.save_final:
+        meta_final = dict(meta_common)
+        meta_final.update({
+            "step": int(global_step),
+            "stage2_step": int(a.steps),
+            "stage1": stage1_hist,
+            "train_calib_bpb": float(best_bpb) if best_bpb < float("inf") else None,
+            "train_calib_segments": ([float(x) for x in best_segments]
+                                     if best_segments is not None else None),
+            "best_step": int(best_step),
+            "elapsed_sec": round(time.monotonic() - started, 2),
+            "training_args": vars(a),
+            "saved_final_unconditional": True,
+        })
+        save_unified_checkpoint(out_path, model, meta_final)
+        print("SAVED_FINAL", json.dumps({
+            "path": str(out_path), "step": int(global_step),
+            "train_calib_bpb": meta_final["train_calib_bpb"]}), flush=True)
 
     # Stage 3 (optional): joint adaptation on clean train-only neighbor-article pool
     if a.adapt_steps > 0 and a.adapt_pool and Path(a.adapt_pool).exists():
