@@ -29,6 +29,7 @@ _CXX = r'''
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <omp.h>
 using namespace std;
@@ -54,7 +55,7 @@ static inline bool has_byte(const SmallCounts& sc, u8 b) {
 struct OrderData {
     int L = 0, nk = 0;
     vector<int> qid;
-    vector<SmallCounts> dists; // machine ids only for shared sparse distributions
+    vector<SmallCounts> dists; // sparse corpus next-byte distributions by id
     vector<u32> dtot;
     vector<int> ddist;
 };
@@ -89,6 +90,8 @@ extern "C" int sscf_corpus_local_mix_scan(
     const long long NB = (long long)N * T;
     vector<u8> calib(queries, queries + (size_t)NB);
     vector<OrderData> OD(n_orders);
+    const bool prof = getenv("CLMIX_PROFILE") != nullptr;
+    double t_start = prof ? omp_get_wtime() : 0.0;
 
     #pragma omp parallel for schedule(dynamic)
     for (int oi = 0; oi < n_orders; oi++) {
@@ -172,6 +175,8 @@ extern "C" int sscf_corpus_local_mix_scan(
         }
         OD[oi] = std::move(od);
     }
+    double t_orders = prof ? omp_get_wtime() : 0.0;
+    if (prof) fprintf(stderr, "[clmix] corpus_orders_sec %.3f\\n", t_orders - t_start);
 
     #pragma omp parallel for schedule(dynamic, 1)
     for (int row = 0; row < N; row++) {
@@ -281,6 +286,7 @@ extern "C" int sscf_corpus_local_mix_scan(
             }
         }
     }
+    if (prof) fprintf(stderr, "[clmix] row_phase_sec %.3f\\n", omp_get_wtime() - t_orders);
     return 0;
 }
 '''
