@@ -502,10 +502,12 @@ class HashedContextMemory(nn.Module):
             offs = offs[r:] + offs[:r]
         prime = 1000003 + view * 7919
         for j, k in enumerate(offs):
-            if k == 0:
+            if k <= 0:
                 sh = b
-            else:
+            elif k < T:
                 sh = F.pad(b[:, :T - k], (k, 0), value=0)
+            else:
+                sh = torch.zeros_like(b)
             h = (h * prime + sh * (251 + 2 * j + 13 * view)
                  + (9176 + 37 * j + 53 * view)) % self.num_buckets
         return h
