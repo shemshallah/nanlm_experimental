@@ -80,6 +80,10 @@ def build_model_cfg(a) -> dict:
         hash_buckets=int(a.bt_hash_buckets), hash_dim=int(a.bt_hash_dim),
         hash_offsets=tuple(int(x) for x in str(a.bt_hash_offsets).split(",") if x.strip()),
     )
+    mask_vals = [float(x) for x in str(a.retrieval_channel_mask).split(",") if x.strip()]
+    mask = tuple(mask_vals) if mask_vals else None
+    if mask is not None and len(mask) != int(a.retrieval_channels):
+        raise ValueError("--retrieval-channel-mask must match --retrieval-channels")
     return dict(
         core_config=core_cfg, notokenlm_config=nt_cfg,
         bytelm_config=bt_cfg, fusion_hid=int(a.fusion_hid),
@@ -87,6 +91,8 @@ def build_model_cfg(a) -> dict:
         fusion_hash_buckets=int(a.fusion_hash_buckets),
         fusion_hash_dim=int(a.fusion_hash_dim),
         fusion_hash_offsets=tuple(int(x) for x in str(a.fusion_hash_offsets).split(",") if x.strip()),
+        retrieval_channel_mask=mask,
+        fusion_hash_enabled=not bool(a.disable_fusion_hash),
     )
 
 
@@ -370,6 +376,10 @@ def main():
                     help="on resume, expand legacy fusion retrieval channels (padded zero-init)")
     ap.add_argument("--retrieval-channel-names", default="",
                     help="comma-separated channel labels stored in metadata")
+    ap.add_argument("--retrieval-channel-mask", default="",
+                    help="comma-separated 0/1 gates applied inside the model to retrieval channels")
+    ap.add_argument("--disable-fusion-hash", action="store_true",
+                    help="bypass the fusion sparse hash memory branch")
     ap.add_argument("--train-fusion-only", action="store_true",
                     help="freeze core/feeders and train only fusion head (pilot mode)")
     ap.add_argument("--fusion-adam-only", action="store_true",
@@ -404,10 +414,15 @@ def main():
         expand_R = int(a.expand_retrieval_channels) if a.expand_retrieval_channels > 0 else None
         frontier_override = True if a.enable_frontier_modules else None
         bayes_override = True if a.enable_bayes_fusion else None
+        mask_vals = ([float(x) for x in str(a.retrieval_channel_mask).split(",") if x.strip()]
+                     if str(a.retrieval_channel_mask).strip() else None)
+        hash_override = False if a.disable_fusion_hash else None
         model, existing_meta = load_unified_checkpoint(
             a.resume, device=device, retrieval_channels_override=expand_R,
             enable_frontier=frontier_override,
-            enable_bayes_fusion=bayes_override)
+            enable_bayes_fusion=bayes_override,
+            retrieval_channel_mask_override=mask_vals,
+            fusion_hash_enabled_override=hash_override)
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({
