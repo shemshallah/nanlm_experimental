@@ -8,11 +8,12 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.319504 bits/byte**
-(`[1.268940, 1.363988, 1.361022, 1.284066]`), improved from 1.347408 (v20),
-1.321912 (v29), 1.366644 (v14), 1.421032 (v8) and 1.450559 (early).
+**Promoted true train-calib result: 1.318030 bits/byte**
+(`[1.267432, 1.362706, 1.359273, 1.282709]`), improved from 1.347408 (v20),
+1.321912 (v29), 1.319504 (v32), 1.366644 (v14), 1.421032 (v8) and 1.450559
+(early).
 
-This is still an honest blocker for sub-1.0: gap **+0.319504 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.318030 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -191,7 +192,7 @@ runtime files; A6000 only; train-calib selection only; panels never opened):
   `eval_postprocess` and applied automatically by
   `scripts/eval_bitfirst_unified.py`.
 
-## Temporal retrieval fusion architecture refinement (v25-v32)
+## Temporal retrieval fusion architecture refinement (v25-v34)
 
 The fusion head was upgraded again entirely inside
 `binarylm/bitfirst_unified.py` with a **causal bit-time temporal retrieval
@@ -266,6 +267,24 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   **1.322311** training / **1.322314** reloaded, with causal residual
   **1.3195041418**; segments `[1.268940, 1.363988, 1.361022, 1.284066]`.
   Gain over promoted v29: base **0.002671**, residual **0.002407**.
+- **Ultra long-context neural memory branch (zero-impact)**: added a third
+  parallel causal bit-time branch inside `SymbioticFusionHead`
+  (`temp_ultra_*`): dim **256**, 2 `TemporalRetrievalBlock`s with geometric
+  long dilations `[1,4,16,64,256,1024,2048,4096]` bits, **causal window
+  memory averages** at `[64,256,1024,4096]` bits via cumsum, extra per-channel
+  probability features, and zero-initialized input/hidden side projections,
+  fusion/attention readouts (3,574,876 new active params; total 237,406,820).
+  Initialization parity exact; bit/future causality verified.
+- **Full clean-pool v7d memory built**: batched builder
+  `scripts/build_v7d_full_clean.py` produced all **12 shards x 1,024 = 12,288
+  rows** with 40 channels (16GB).  Uniform full-pool training from v32 (v33)
+  degraded train-calib at step 100/200 (1.3283/1.3273 vs 1.3223), confirming
+  easy-row dilution; rejected.  Hard50 preserves the hard distribution.
+- **v34 ultra branch on hard50** from v32 (fusion-only, 500 steps, lr 3e-5):
+  base **1.320234** training / **1.320242** reloaded; with causal residual
+  **1.3180298805**; segments `[1.267432, 1.362706, 1.359273, 1.282709]`.
+  Gain over v32: base **0.002077**, residual **0.001474**.  Lower-lr
+  continuation v35 (step 100: 1.320251) did not beat v34 and was stopped.
 
 ## Why the old external ~0.94/0.91 result is not comparable
 
@@ -285,7 +304,7 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v32) is 233.8M all-fresh params
+The current fresh unified architecture (v34) is 237.4M all-fresh params
 (~43M active dense + sparse context tables) trained from noise with no
 external weights and no canonical branch; hard50 v7d memory pool expanded to
 6,144 train-only rows. Its main missing pieces are:
@@ -300,17 +319,17 @@ the full 516MB train-only corpus, stronger concrete long-context memory, and
 more active capacity within the parameter budget — not reinstating the old
 external weights.
 
-## Promoted checkpoint (v32 hard50 wide temporal pruned + online residual)
+## Promoted checkpoint (v34 hard50 ultra long-context + online residual)
 
 - Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Version: `v32-hard50-wide-temporal-pruned-1319504`; params **233,831,944**;
-  file size **935,512,530 bytes**.
-- SHA-256: `7140d532abcf00183ce9160e23a17eec502df8725d2c4d9984def0a0ed193cb0`
-- Base fused BPB (no residual): **1.322314** reloaded / **1.322311** training
-  eval; segments `[1.270576, 1.366912, 1.362812, 1.288956]`.
-- Promoted BPB (with causal online residual): **1.3195041418** (`[1.2689401,
-  1.3639882, 1.3610218, 1.2840662]`), report `final_eval_v32_true.json`; base
-  report `final_eval_v32_base.json`.
+- Version: `v34-hard50-ultra-1318030`; params **237,406,820**;
+  file size **949,850,676 bytes**.
+- SHA-256: `8cb4e534847c84daa3df453bde64e8ddaddc2928fe037a5125f1dea4fa02e116`
+- Base fused BPB (no residual): **1.320242** reloaded / **1.320234** training
+  eval; segments `[1.268539, 1.364918, 1.360481, 1.287030]`.
+- Promoted BPB (with causal online residual): **1.3180298805** (`[1.2674320,
+  1.3627058, 1.3592730, 1.2827085]`), report `final_eval_v34_true.json`; base
+  report `eval_v34_base.json`.
 - Backups: **pruned per instruction** — only the single current best
   checkpoint `sscf_bitfirst_unified.pt` is kept; all older checkpoint copies
   and old snapshots were removed.

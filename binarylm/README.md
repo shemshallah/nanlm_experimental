@@ -12,9 +12,10 @@
 > core only through a core-conditioned orthogonal residual with distributed
 > sparse context memory, expanded 40-channel causal retrieval/count-local
 > online context mixing, and causal bit-time temporal retrieval fusion;
-> everything is one `sscf-bitfirst-unified-v5` 233.8M-parameter weight set
-> (dead fusion hash memory pruned). Current promoted true train-calib result:
-> **1.319504 bits/byte** (honest gap +0.319504 to sub-1.0; the old ~0.94/0.91
+> everything is one `sscf-bitfirst-unified-v5` 237.4M-parameter weight set
+> (dead fusion hash memory pruned; ultra long-context temporal memory branch
+> active). Current promoted true train-calib result:
+> **1.318030 bits/byte** (honest gap +0.318030 to sub-1.0; the old ~0.94/0.91
 > external-hybrid panel numbers relied on prohibited/lost ~520M pretrained
 > external weights, canonical residue, and cached panel warm features).
 > See `SSCF_EXTERNAL_BYTE.md` for full evidence and A6000-only scaling notes.
