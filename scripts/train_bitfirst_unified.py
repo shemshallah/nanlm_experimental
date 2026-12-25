@@ -277,10 +277,6 @@ def main():
     ap.add_argument("--ortho-weight", type=float, default=0.2)
     ap.add_argument("--aux-core-weight", type=float, default=1.0,
                     help="weight of auxiliary bit-core BPB loss keeping the primary bit path strong")
-    ap.add_argument("--aux-nt-weight", type=float, default=0.5,
-                    help="auxiliary direct BPB weight for fresh NoTokenLM bit head")
-    ap.add_argument("--aux-bt-weight", type=float, default=0.5,
-                    help="auxiliary direct BPB weight for fresh ByTeLM bit head")
     ap.add_argument("--stage1-max-steps", type=int, default=100)
     ap.add_argument("--stage1-lr", type=float, default=1e-3)
     ap.add_argument("--stage1-bit-acc", type=float, default=0.95)
@@ -508,13 +504,7 @@ def main():
             bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
             core_bce = F.binary_cross_entropy_with_logits(
                 aux["core_logits"].float(), tgt)
-            nt_bce = F.binary_cross_entropy_with_logits(
-                aux["nt_logits"].float(), tgt)
-            bt_bce = F.binary_cross_entropy_with_logits(
-                aux["bt_logits"].float(), tgt)
             loss = (bce + float(a.aux_core_weight) * core_bce
-                    + float(a.aux_nt_weight) * nt_bce
-                    + float(a.aux_bt_weight) * bt_bce
                     + float(a.ortho_weight) * aux["ortho_loss"])
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
@@ -593,13 +583,7 @@ def main():
         bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
         core_bce = F.binary_cross_entropy_with_logits(
             aux["core_logits"].float(), tgt)
-        nt_bce = F.binary_cross_entropy_with_logits(
-            aux["nt_logits"].float(), tgt)
-        bt_bce = F.binary_cross_entropy_with_logits(
-            aux["bt_logits"].float(), tgt)
         loss = (bce + float(a.aux_core_weight) * core_bce
-                + float(a.aux_nt_weight) * nt_bce
-                + float(a.aux_bt_weight) * bt_bce
                 + float(a.ortho_weight) * aux["ortho_loss"])
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
@@ -618,7 +602,6 @@ def main():
             print("EVAL", json.dumps({
                 "stage2_step": s2_step + 1, "global_step": global_step,
                 "train_calib_bpb": ev_bpb, "core_bpb": evd.get("core_bpb"),
-                "nt_bpb": evd.get("nt_bpb"), "bt_bpb": evd.get("bt_bpb"),
                 "segments": ev_seg, "elapsed_sec": round(elapsed2, 2),
             }), flush=True)
             if ev_bpb < best_bpb:
@@ -692,13 +675,7 @@ def main():
                 bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
                 core_bce = F.binary_cross_entropy_with_logits(
                     aux["core_logits"].float(), tgt)
-                nt_bce = F.binary_cross_entropy_with_logits(
-                    aux["nt_logits"].float(), tgt)
-                bt_bce = F.binary_cross_entropy_with_logits(
-                    aux["bt_logits"].float(), tgt)
                 loss = (bce + float(a.aux_core_weight) * core_bce
-                        + float(a.aux_nt_weight) * nt_bce
-                        + float(a.aux_bt_weight) * bt_bce
                         + float(a.ortho_weight) * aux["ortho_loss"])
                 loss.backward()
                 gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))

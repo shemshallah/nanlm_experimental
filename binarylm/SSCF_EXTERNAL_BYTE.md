@@ -1,109 +1,107 @@
-# SSCF single-weight bit-first unified architecture (canonical removed)
+# SSCF single-weight bit-first unified symbiotic architecture (canonical removed, 300M distributed scale)
 
-Status: **canonical removed from the active unified architecture**; a new
-single-weight bit-first model was trained from noise through a mirroring warmup
-and then on normal WikiText-103 bits.  The active unified system contains **no
-canonical branch, no NoTokenLM/bytelm backbone sitting above the bit path, no
-external pretrained weights and no transformer**.  There is one unified
-architecture, one trainer, one evaluator and one checkpoint schema with **one
-set of symbiotically trained weights**.
+Status: canonical removed; single-weight bit-first unified architecture at
+**299,830,170 parameters (~300M)** combining fresh transformer-free NoTokenLM
+and ByTeLM feeders, bit-core-conditioned orthogonal residual fusion, distributed
+sparse causal hashed-context memories, and a scaled 3-channel causal
+char-context + word-bigram retrieval memory.  Trained from noise through
+mirroring and then WikiText-103 bits.
 
-The previous canonical-containing external hybrid architecture and its
-checkpoints (including the former `0.997596` train-calib result) are historical
-and are not part of the new unified checkpoint.  Those remote artifacts were
-lost with the failed Thunder snapshot described in the session history; note
-that the earlier historical result is not directly comparable to this fresh
-from-scratch, canonical-free model.
+**Important correction:** an earlier version of `evaluate_train_calib_bpb`
+reported conditional-bit cross entropy in **nats/byte** without dividing by
+`ln(2)`.  It is now fixed to report true **bits/byte**.  The real best
+train-calib score of the promoted checkpoint is **1.450559 bits/byte**, not
+sub-1.0.  This is an honest blocker: the fresh from-noise, no-external-weights
+constraint has not yet reached the sub-1.0 target.
 
-## Current architecture
+## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Implementation: `binarylm/bitfirst_unified.py` (`BitFirstUnifiedLM`,
-`sscf-bitfirst-unified-v1` checkpoint format).  Training:
-`scripts/train_bitfirst_unified.py`.  Reload evaluation:
-`scripts/eval_bitfirst_unified.py`.
+Total **299,830,170** parameters distributed across the whole system:
 
-- **Unified corpus -> bits ingestion path**: raw corpus bytes enter through one
-  explicit pathway, `bytes_to_bits_torch` / `bytes_to_bits_np` (uint8 bytes ->
-  MSB-first 8-bit stream).  The model intake is `[B,T,8]` bits only; there is no
-  tokenizer and no byte-embedding table.  The same path is used in the noise
-  mirroring stage, normal corpus stage and evaluation.
-- **Bit encoder + direct bits skip**: 8 bit inputs -> `d_model` MLP
-  (`Linear(8,d) -> GELU -> Linear(d,d) -> LayerNorm`) with a direct
-  byte-bits skip into the output norm, so the observed current byte remains
-  visible to the bit head while the deep context blocks learn.
-- **Causal field core (no transformer / no softmax attention)**: `n_layers`
-  `BitFieldBlock`s, each combining:
-  1. gated causal depthwise convolution over bytes (`kernel=5`, left-padded only);
-  2. multi-head gated linear attention with data-dependent per-head decay,
-     chunkwise parallel causal scan (`chunk=256`, 8 heads x 64), no softmax
-     attention;
-  3. SwiGLU MLP;
-  4. ReZero-style zero-initialized residual gates.
-- **Bit-first conditional output head**: `ConditionalBitHead` predicts byte bit
-  `b` from contextual hidden state `h_t` (computed only from observed bytes up
-  to and including position `t`) plus the already-known target prefix bits
-  `< b`, with a per-bit readout.  Output bit `b` depends only on prefix bits
-  `<= b`; future bytes/bits are never visible (verified by unit tests).
-- **Single symbiotic weight set**: all components (bits encoder, causal field
-  core, conditional bit head) are one PyTorch module and one `state_dict`
-  trained jointly under one final conditional-bit BPB loss.  The trained
-  configuration has **45,519,412 parameters** (`d_model=1024`, `n_layers=4`,
-  `n_heads=8`, `head_dim=64`, `mlp_hidden=2048`, `conv_kernel=5`, `head_hid=256`,
-  `chunk=256`).
-- **Checkpoint schema**: single self-contained file, format
-  `sscf-bitfirst-unified-v1`, keys `format`, `config`, `weights` (one unified
-  state dict) and `meta`.  It contains no `base_state_dict`, `wiki_shared`,
-  `wiki_delta_wiki`, canonical slot/temperature/fusion terms,
-  `external_state_dicts`, NoTokenLM/bytelm weights, or transformer fields.
+| Component | Params | Active dense stem | Sparse causal memory |
+|---|---:|---:|---:|
+| `BitFirstCore` | 98,497,082 | 34,488,873 | 8,000,000 x 8 = 64.0M |
+| `FreshNoTokenLM` | 64,813,593 | 811,528 | 8,000,000 x 8 = 64.0M |
+| `FreshByTeLM` | 63,501,590 | 1,099,525 | 7,800,000 x 8 = 62.4M |
+| `SymbioticFusionHead` | 73,017,881 | 216,840 (+24 retrieval weights) | 9,100,000 x 8 = 72.8M |
 
-## Training pipeline (one train-only path)
+- **Unified corpus -> bits ingestion**: raw bytes enter only through
+  `bytes_to_bits_torch` / `bytes_to_bits_np` (uint8 -> MSB-first 8-bit stream);
+  all components consume `[B,T,8]` bits; no tokenizer/byte embedding table.
+- **BitFirstCore** (`d_model=1024`, 3 `BitFieldBlock`s, `n_heads=8`,
+  `head_dim=64`, `mlp_hidden=2048`, `conv_kernel=5`, chunk 256): bit encoder +
+  direct bits skip; gated causal depthwise conv + multi-head gated linear
+  attention (chunkwise causal scan, no softmax attention/transformer) + SwiGLU
+  MLP + ReZero gates; sparse causal hashed-context memory integrated into the
+  core; `ConditionalBitHead` emits base conditional bit logits from causal
+  hidden state and target prefix bits `< b` only.
+- **FreshNoTokenLM** (`d_model=256`, local tokenless block, causal patch scales
+  `(4,16)`, patch linear memories, `chunk=256`): fresh tokenless hierarchy, no
+  upstream code/weights, no transformers; plus sparse causal hashed-context
+  memory (`offsets (0,1,2,3,7,11,15)`).
+- **FreshByTeLM** (`d_model=256`, byte-level multi-dilation block
+  `(1,2,4,8)` + causal patch scale 8): fresh byte-level feeder plus sparse
+  causal byte-suffix memory (`offsets 0..8`).
+- **SymbioticFusionHead**: orthogonal-initialized projections + orthogonality
+  decorrelation regularizer (`ortho_weight=0.2`); bit-core base logits plus
+  residual from core/NoTokenLM/ByTeLM features, masked target prefix bits `< b`,
+  bit position, core bit logit, retrieval channel bit logits, per-bit direct
+  retrieval mixing weights (`retr_linear`, zero-init), and its own sparse causal
+  fusion-context memory.  Core remains the base output; no feeder overrides the
+  bit system.  Sparse memories use `sparse=True` embeddings + `SparseAdam`
+  (`sparse_lr_mult=0.3`); dense params use AdamW.
+- **Frontier causal retrieval memory** (nonparametric, frozen, full 540MB
+  train-only WikiText corpus index excluding calibration span
+  `[17,500,000,17,508,192)` and 2,000,000-byte tail holdout; strictly causal
+  bit logits):
+  - char-context memory orders `(2,4,6,8,10,12,16)` alpha 1.0 and alpha 2.0
+  - word-bigram memory `word_K=16`, beta 0.02
+  - clean retrieval training pool: **16.8MB** (`16,384` train-only rows x 1025
+    bytes, 16 shards, ~1.6GB features), with all pool query spans zeroed from
+    the retrieval corpus to remove self-leakage (previous 1MB pool did not
+    exclude query spans and miscalibrated fusion).  25% of training rows use
+    retrieval features (mask=1), others mask=0; calibration features cached.
+- **One weight set**: one `BitFirstUnifiedLM`, one `state_dict`
+  (`bit_core.*`, `notokenlm.*`, `bytelm.*`, `fusion.*`), one optimizer facade
+  (AdamW dense + SparseAdam sparse), one primary conditional-bit BPB loss +
+  core auxiliary BPB + orthogonality regularizer, one checkpoint.
 
-`scripts/train_bitfirst_unified.py` runs one train-only, all-layer joint
-pipeline with a single BCE-with-logits conditional-bit BPB objective:
+## Training pipeline (`scripts/train_bitfirst_unified.py`)
 
-1. **Stage 1 — from-noise mirroring**: initialize all weights from random
-   noise.  Stream random uniform source bytes through the unified byte->bits
-   path under the mirror law `x_{t+1} = bit_reverse(x_t)`.  All layers train
-   jointly until the model begins mirroring the incoming bit stream (threshold:
-   bit accuracy >= 0.95 and exact-byte mirror accuracy >= 0.60).  In the
-   promoted run this took **8 steps**: bit accuracy **0.9802**, exact-byte
-   mirror accuracy **0.8433**; all layers shared the same optimizer and loss.
-2. **Stage 2 — normal corpus bits**: switch to WikiText-103 train bytes, again
-   converted through the unified byte->bits path.  Training samples exclude the
-   calibration span `[17,500,000, 17,508,192)` and the fixed 2,000,000-byte
-   train tail holdout; no calibration or panel bytes are trained on.  Optimizer:
-   AdamW (`lr=4e-4` cosine to `4e-5`, 100-step warmup, weight decay `0.01`),
-   gradient clip `1.0`, batch 16 x 1024 bytes, bf16 autocast, `torch.compile`;
-   throughput ~88k bytes/s on one RTX A6000.  All layers continue to be trained
-   jointly under the one loss; no head-only or branch-only training is used.
-3. **Selection/evaluation protocol**: selection uses only the four canonical
-   `train_calib__0..3` 2048-byte segments (contiguous stream of 8192 bytes,
-   byte 0 scored with the uniform 8-bit prior, subsequent bytes scored
-   conditional-bit-by-bit causally).  Official panels remain closed.  The best
-   train-calib checkpoint is written atomically to one file.
+1. Stage 1 from-noise mirroring: random bytes under `x_{t+1}=bit_reverse(x_t)`;
+   all components jointly trained; achieved step 6, bit acc 0.964, exact 0.743.
+2. Stage 2 corpus bits: WikiText-103 train bytes, calibration/holdout excluded,
+   batch 16 x 1024, bf16, `torch.compile`, joint training with clean retrieval
+   pool; ~55-67k bytes/s on A6000.  Also added optional train-only
+   neighbor-article adaptation (tested; but overfit/worsened and was not kept).
+3. Protocol: selection/eval only train-calib `train_calib__0..3` (contiguous
+   4x2048, byte0 uniform prior, strict causal conditional bits), true bits/byte.
 
-## Promoted new checkpoint and result
+## Promoted new checkpoint and true result
 
 - Checkpoint: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-  (one self-contained weight set; SHA-256 and size recorded after final
-  validation).
-- Parameters: **45,519,412**.
-- Train-calib (`train_calib__0..3`) conditional-bit BPB: **TBD_FINAL_BPB**
-  (`TBD_FINAL_SEGMENTS`).
-- Reload validation via `scripts/eval_bitfirst_unified.py`: **TBD_RELOAD_BPB**.
-- Stage 1 mirroring: 8 steps, bit accuracy 0.9802, exact-byte mirror accuracy
-  0.8433; Stage 2: 20,000 corpus-bit optimizer steps (~327.7 MB bytes seen).
-- Honest gap: this is a fresh, canonical-free model trained from noise; its
-  train-calib BPB is above the earlier `0.9` target and above the historical
-  `0.997596` pretrained-hybrid result, which relied on external pretrained
-  repositories/weights and the canonical branch that this architecture
-  removes.
+  (one self-contained ~1.2GB weight set; SHA-256 to be recorded).
+- Parameters: **299,830,170**.
+- **True train-calib conditional-bit BPB: 1.450559 bits/byte**
+  (`[1.419351, 1.438987, 1.509860, 1.434035]`).
+- Reload validation via `scripts/eval_bitfirst_unified.py` (with fixed true
+  units): `1.4505585 bits/byte`; report
+  `/home/ubuntu/work/final_eval_true.json`.
+- Core-only true BPB on the same checkpoint: ~1.656 bits/byte (nats value
+  1.1477 / ln2); fusion + clean retrieval improves to 1.4506.
+- Honest gap: **+0.4506 bits/byte above the requested sub-1.0 target**.  The
+  earlier 0.997596 pre-snapshot result depended on canonical plus 520M
+  pretrained external NoTokenLM/bytelm weights, which were lost with the failed
+  snapshot and are excluded by the fresh-implementation/no-external-weights
+  requirement.  Reaching sub-1.0 from noise needs either substantially more
+  active frontier modeling/compute (long multi-epoch training on faster GPU) or
+  relaxing the no-external/pretrained constraint.
 
 ## Verification summary
 
-- `binarylm/tests/test_bitfirst_unified.py`: byte->bits shape/values,
-  strict causality (future input bytes cannot change earlier logits; target
-  prefix bit `k` only affects output bits `> k`), single-checkpoint schema
-  guard (no canonical/external weights/config), deterministic calib eval.
-- No transformer, no canonical loader, no NoTokenLM/bytelm imports in the
-  active unified implementation/trainer/evaluator.
+- `binarylm/tests/test_bitfirst_unified.py`: byte->bits path; fresh components
+  and sparse memories; orthogonal init; strict causality; retrieval mask=0;
+  finite orthogonality loss and non-zero gradients into all components/tables;
+  one-checkpoint schema guard; deterministic eval.
+- No canonical, no vendored/external NoTokenLM/ByTeLM code or weights, no
+  `transformers` dependency, no transformer in active unified path.
