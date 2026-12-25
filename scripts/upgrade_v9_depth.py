@@ -33,8 +33,11 @@ def main():
     ap.add_argument("--src", default="/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt")
     ap.add_argument("--out", default="/home/ubuntu/data/ckpt/bitfirst_unified/sscf_v9_depth_init.pt")
     ap.add_argument("--extra-blocks", type=int, default=5)
+    ap.add_argument("--new-block-decay-biases", default="",
+                    help="optional comma-separated GLA decay bias values for new blocks (e.g. -6.5,-7.5)")
     ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v6.npz")
     a = ap.parse_args()
+    decay_biases = [float(x) for x in str(a.new_block_decay_biases).split(",") if x.strip()]
 
     payload = torch.load(a.src, map_location="cpu", weights_only=False)
     assert payload.get("format") == "sscf-bitfirst-unified-v5"
@@ -79,6 +82,9 @@ def main():
                     new_sd[k].zero_()
                 if suffix in ("ortho_mix.alpha", "moe.alpha"):
                     new_sd[k].zero_()
+                if suffix == "mem.decay_proj.bias" and decay_biases:
+                    val = float(decay_biases[(bi - old_layers) % len(decay_biases)])
+                    new_sd[k].fill_(val)
             else:
                 new_sd[k] = src[sk].clone()
         elif k in src and tuple(src[k].shape) == tuple(t.shape):
@@ -101,6 +107,7 @@ def main():
         "source": a.src, "old_layers": old_layers, "new_layers": new_layers,
         "extra_blocks_identity_init": True,
         "fusion_hash_memory_omitted": True,
+        "new_block_decay_biases": decay_biases,
     }
     meta["params"] = param_count(model)
     meta["param_breakdown"] = param_breakdown(model)

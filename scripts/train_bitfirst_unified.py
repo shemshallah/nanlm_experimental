@@ -329,6 +329,8 @@ def main():
     ap.add_argument("--save-run-best", action="store_true",
                     help="also save best eval of this run even if it does not beat resume baseline")
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--compile-mode", default="default",
+                    help="torch.compile mode (default, reduce-overhead, max-autotune)")
     ap.add_argument("--no-bf16", action="store_true")
     # Bit core
     ap.add_argument("--d-model", type=int, default=1024)
@@ -503,7 +505,7 @@ def main():
     base_lr = float(a.stage1_lr)
     train_model = model
     if not a.no_compile:
-        train_model = torch.compile(model, mode="default")
+        train_model = torch.compile(model, mode=str(a.compile_mode))
 
     raw = np.memmap(a.wiki_train, mode="r", dtype=np.uint8)
     calib = np.stack([
