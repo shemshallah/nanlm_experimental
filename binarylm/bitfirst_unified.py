@@ -844,7 +844,9 @@ class SymbioticFusionHead(nn.Module):
                  temporal_dim: int = 0,
                  temporal_layers: int = 2,
                  temporal_dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32),
-                 temporal_kernel: int = 3):
+                 temporal_kernel: int = 3,
+                 temporal_long_dilations: Tuple[int, ...] = (),
+                 temporal_long_layers: int = 0):
         super().__init__()
         self.use_bayes_fusion = bool(use_bayes_fusion)
         self.fusion_hash_enabled = bool(fusion_hash_enabled)
@@ -854,6 +856,8 @@ class SymbioticFusionHead(nn.Module):
         self.temporal_layers = int(temporal_layers)
         self.temporal_dilations = tuple(int(x) for x in temporal_dilations)
         self.temporal_kernel = int(temporal_kernel)
+        self.temporal_long_dilations = tuple(int(x) for x in temporal_long_dilations)
+        self.temporal_long_layers = int(temporal_long_layers)
         if retrieval_channel_mask is None:
             rmask = tuple([1.0] * int(n_retrieval_channels))
         else:
@@ -872,7 +876,9 @@ class SymbioticFusionHead(nn.Module):
             temporal_dim=int(temporal_dim),
             temporal_layers=int(temporal_layers),
             temporal_dilations=list(int(x) for x in temporal_dilations),
-            temporal_kernel=int(temporal_kernel))
+            temporal_kernel=int(temporal_kernel),
+            temporal_long_dilations=list(int(x) for x in temporal_long_dilations),
+            temporal_long_layers=int(temporal_long_layers))
         self.register_buffer("retrieval_mask",
                              torch.tensor(rmask, dtype=torch.float32),
                              persistent=False)
@@ -912,6 +918,14 @@ class SymbioticFusionHead(nn.Module):
                                        dilations=self.temporal_dilations)
                 for _ in range(max(1, self.temporal_layers))
             ])
+            if self.temporal_long_dilations and self.temporal_long_layers > 0:
+                self.temp_long_blocks = nn.ModuleList([
+                    TemporalRetrievalBlock(dt, kernel=self.temporal_kernel,
+                                           dilations=self.temporal_long_dilations)
+                    for _ in range(self.temporal_long_layers)
+                ])
+            else:
+                self.temp_long_blocks = None
             self.temp_out_norm = nn.LayerNorm(dt)
             self.temp_h_proj = nn.ModuleList([
                 nn.Linear(dt, h, bias=False) for _ in range(8)
@@ -934,6 +948,7 @@ class SymbioticFusionHead(nn.Module):
             self.temp_bit_emb = None
             self.temp_in_norm = None
             self.temp_blocks = None
+            self.temp_long_blocks = None
             self.temp_out_norm = None
             self.temp_h_proj = None
             self.temp_out = None
@@ -1003,6 +1018,9 @@ class SymbioticFusionHead(nn.Module):
         x = self.temp_in_norm(x + bit_emb)
         for blk in self.temp_blocks:
             x = blk(x)
+        if self.temp_long_blocks is not None:
+            for blk in self.temp_long_blocks:
+                x = blk(x)
         x = self.temp_out_norm(x)
         return x.reshape(B, T, 8, -1)
 
@@ -1157,7 +1175,9 @@ class BitFirstUnifiedLM(nn.Module):
                  fusion_temporal_dim: int = 0,
                  fusion_temporal_layers: int = 2,
                  fusion_temporal_dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32),
-                 fusion_temporal_kernel: int = 3):
+                 fusion_temporal_kernel: int = 3,
+                 fusion_temporal_long_dilations: Tuple[int, ...] = (),
+                 fusion_temporal_long_layers: int = 0):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -1173,6 +1193,8 @@ class BitFirstUnifiedLM(nn.Module):
             fusion_temporal_layers=int(fusion_temporal_layers),
             fusion_temporal_dilations=tuple(int(x) for x in fusion_temporal_dilations),
             fusion_temporal_kernel=int(fusion_temporal_kernel),
+            fusion_temporal_long_dilations=tuple(int(x) for x in fusion_temporal_long_dilations),
+            fusion_temporal_long_layers=int(fusion_temporal_long_layers),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -1205,7 +1227,9 @@ class BitFirstUnifiedLM(nn.Module):
             temporal_dim=int(fusion_temporal_dim),
             temporal_layers=int(fusion_temporal_layers),
             temporal_dilations=tuple(int(x) for x in fusion_temporal_dilations),
-            temporal_kernel=int(fusion_temporal_kernel))
+            temporal_kernel=int(fusion_temporal_kernel),
+            temporal_long_dilations=tuple(int(x) for x in fusion_temporal_long_dilations),
+            temporal_long_layers=int(fusion_temporal_long_layers))
 
     def forward_components(self, input_bits: torch.Tensor,
                            target_bits: torch.Tensor,
@@ -1335,7 +1359,9 @@ def load_unified_checkpoint(path, device="cpu",
                             fusion_temporal_dim_override: Optional[int] = None,
                             fusion_temporal_layers_override: Optional[int] = None,
                             fusion_temporal_dilations_override=None,
-                            fusion_temporal_kernel_override: Optional[int] = None):
+                            fusion_temporal_kernel_override: Optional[int] = None,
+                            fusion_temporal_long_dilations_override=None,
+                            fusion_temporal_long_layers_override: Optional[int] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -1389,6 +1415,11 @@ def load_unified_checkpoint(path, device="cpu",
             int(x) for x in fusion_temporal_dilations_override]
     if fusion_temporal_kernel_override is not None:
         cfg["fusion_temporal_kernel"] = int(fusion_temporal_kernel_override)
+    if fusion_temporal_long_dilations_override is not None:
+        cfg["fusion_temporal_long_dilations"] = [
+            int(x) for x in fusion_temporal_long_dilations_override]
+    if fusion_temporal_long_layers_override is not None:
+        cfg["fusion_temporal_long_layers"] = int(fusion_temporal_long_layers_override)
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -1410,6 +1441,10 @@ def load_unified_checkpoint(path, device="cpu",
         fusion_temporal_dilations=tuple(
             cfg.get("fusion_temporal_dilations", (1, 2, 4, 8, 16, 32))),
         fusion_temporal_kernel=int(cfg.get("fusion_temporal_kernel", 3)),
+        fusion_temporal_long_dilations=tuple(
+            cfg.get("fusion_temporal_long_dilations", ())),
+        fusion_temporal_long_layers=int(
+            cfg.get("fusion_temporal_long_layers", 0)),
     )
     weights = dict(payload["weights"])
     target_shapes = {k: tuple(v.shape) for k, v in model.named_parameters()}

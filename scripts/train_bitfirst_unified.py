@@ -96,6 +96,9 @@ def build_model_cfg(a) -> dict:
         fusion_temporal_dilations=tuple(
             int(x) for x in str(a.fusion_temporal_dilations).split(",") if x.strip()),
         fusion_temporal_kernel=int(a.fusion_temporal_kernel),
+        fusion_temporal_long_dilations=tuple(
+            int(x) for x in str(a.fusion_temporal_long_dilations).split(",") if x.strip()),
+        fusion_temporal_long_layers=int(a.fusion_temporal_long_layers),
         n_retrieval_channels=int(a.retrieval_channels),
         fusion_hash_buckets=int(a.fusion_hash_buckets),
         fusion_hash_dim=int(a.fusion_hash_dim),
@@ -382,6 +385,8 @@ def main():
     ap.add_argument("--fusion-temporal-layers", type=int, default=2)
     ap.add_argument("--fusion-temporal-dilations", default="1,2,4,8,16,32")
     ap.add_argument("--fusion-temporal-kernel", type=int, default=3)
+    ap.add_argument("--fusion-temporal-long-dilations", default="")
+    ap.add_argument("--fusion-temporal-long-layers", type=int, default=0)
     ap.add_argument("--fusion-hash-buckets", type=int, default=9100000)
     ap.add_argument("--fusion-hash-dim", type=int, default=8)
     ap.add_argument("--fusion-hash-offsets", default="0,1,2,3,4,5,7,9,11,13,15")
@@ -461,7 +466,13 @@ def main():
                 [int(x) for x in str(a.fusion_temporal_dilations).split(",") if x.strip()]
                 if int(a.fusion_temporal_dim) > 0 else None),
             fusion_temporal_kernel_override=(int(a.fusion_temporal_kernel)
-                                             if int(a.fusion_temporal_dim) > 0 else None))
+                                             if int(a.fusion_temporal_dim) > 0 else None),
+            fusion_temporal_long_dilations_override=(
+                [int(x) for x in str(a.fusion_temporal_long_dilations).split(",") if x.strip()]
+                if int(a.fusion_temporal_dim) > 0 else None),
+            fusion_temporal_long_layers_override=(
+                int(a.fusion_temporal_long_layers)
+                if int(a.fusion_temporal_dim) > 0 else None))
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({
