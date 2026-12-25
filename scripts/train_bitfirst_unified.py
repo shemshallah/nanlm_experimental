@@ -44,6 +44,7 @@ from binarylm.bitfirst_unified import (
     param_count,
     save_unified_checkpoint,
 )
+from binarylm.muon import Muon
 
 LN2 = math.log(2.0)
 _REV_TABLE = np.array(
@@ -177,11 +178,20 @@ class UnifiedOptimizer:
     """One optimizer facade: AdamW for dense params + SparseAdam for hash tables."""
 
     def __init__(self, dense_groups, sparse_params, lr, betas=(0.9, 0.95),
-                 eps=1e-8, sparse_lr_mult: float = 1.0):
+                 eps=1e-8, sparse_lr_mult: float = 1.0,
+                 muon_params=None, muon_lr_mult: float = 1.0,
+                 muon_momentum: float = 0.95, muon_ns_steps: int = 5,
+                 weight_decay: float = 0.01):
         self.dense = torch.optim.AdamW(dense_groups, lr=lr, betas=betas, eps=eps)
         self.sparse = (torch.optim.SparseAdam(sparse_params, lr=lr,
                                               betas=betas, eps=eps)
                        if sparse_params else None)
+        self.muon = (Muon(muon_params, lr=lr * float(muon_lr_mult),
+                          momentum=float(muon_momentum),
+                          nesterov=True, ns_steps=int(muon_ns_steps),
+                          weight_decay=float(weight_decay),
+                          lr_mult=float(muon_lr_mult))
+                     if muon_params else None)
         for g in self.dense.param_groups:
             g["lr_mult"] = 1.0
         if self.sparse is not None:
@@ -190,20 +200,27 @@ class UnifiedOptimizer:
 
     @property
     def param_groups(self):
-        groups = list(self.dense.param_groups)
+        groups = []
+        if self.muon is not None:
+            groups += list(self.muon.param_groups)
+        groups += list(self.dense.param_groups)
         if self.sparse is not None:
-            groups = groups + list(self.sparse.param_groups)
+            groups += list(self.sparse.param_groups)
         return groups
 
     def zero_grad(self, set_to_none: bool = True):
         self.dense.zero_grad(set_to_none=set_to_none)
         if self.sparse is not None:
             self.sparse.zero_grad(set_to_none=set_to_none)
+        if self.muon is not None:
+            self.muon.zero_grad(set_to_none=set_to_none)
 
     def step(self):
         self.dense.step()
         if self.sparse is not None:
             self.sparse.step()
+        if self.muon is not None:
+            self.muon.step()
 
 
 def load_retrieval_pool(a):
@@ -273,6 +290,10 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--sparse-lr-mult", type=float, default=0.3,
                     help="SparseAdam learning-rate multiplier relative to dense AdamW")
+    ap.add_argument("--muon-lr", type=float, default=0.002,
+                    help="Muon peak learning rate (hidden 2D matrices); orthogonalized updates")
+    ap.add_argument("--muon-momentum", type=float, default=0.95)
+    ap.add_argument("--muon-ns-steps", type=int, default=5)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--ortho-weight", type=float, default=0.2)
     ap.add_argument("--aux-core-weight", type=float, default=1.0,
@@ -371,18 +392,28 @@ def main():
                                "checkpoint_format": CHECKPOINT_FORMAT,
                                "resume": str(a.resume or "")}), flush=True)
 
-    decay, no_decay, sparse_params, clip_params = [], [], [], []
+    decay, no_decay, sparse_params, clip_params, muon_params = [], [], [], [], []
     for name, p in model.named_parameters():
         if "hash_mem.table.weight" in name:
             sparse_params.append(p)
+            continue
+        clip_params.append(p)
+        if (p.ndim == 2 and min(p.shape) >= 16 and max(p.shape) >= 64
+                and not any(tok in name for tok in ("bit_head", "head.", "out_w"))
+                and not name.endswith("bit_encoder.0.weight")):
+            muon_params.append(p)
         else:
             (decay if p.ndim >= 2 else no_decay).append(p)
-            clip_params.append(p)
+    muon_ratio = float(a.muon_lr) / max(float(a.lr), 1e-12)
     opt = UnifiedOptimizer(
         [{"params": decay, "weight_decay": float(a.weight_decay)},
          {"params": no_decay, "weight_decay": 0.0}],
         sparse_params, lr=float(a.stage1_lr), betas=(0.9, 0.95), eps=1e-8,
         sparse_lr_mult=float(a.sparse_lr_mult),
+        muon_params=muon_params, muon_lr_mult=muon_ratio,
+        muon_momentum=float(a.muon_momentum),
+        muon_ns_steps=int(a.muon_ns_steps),
+        weight_decay=float(a.weight_decay),
     )
     base_lr = float(a.stage1_lr)
     train_model = model
@@ -464,6 +495,11 @@ def main():
         "retrieval_pool_mb": round(float(pool_bytes.nbytes) / 1e6, 2) if pool_bytes is not None else 0.0,
         "orthogonality": {"orthogonal_projection_init": True,
                            "ortho_weight": float(a.ortho_weight)},
+        "muon": {"enabled": True, "lr": float(a.muon_lr),
+                 "momentum": float(a.muon_momentum),
+                 "ns_steps": int(a.muon_ns_steps),
+                 "n_params_2d_hidden": int(sum(p.numel() for p in muon_params))},
+        "optimizer": "Muon (dense 2D hidden matrices) + AdamW + SparseAdam",
         "corpus_ingestion": "raw bytes -> MSB-first 8-bit stream via bytes_to_bits_torch",
         "loss": "one unified conditional-bit BPB objective + orthogonality decorrelation regularizer; all components jointly trained",
         "train_calib_eval": "contiguous 4x2048 train-calib bytes; byte0 uniform 8-bit prior; bit-first causal",
