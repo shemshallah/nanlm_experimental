@@ -1220,14 +1220,15 @@ def load_unified_checkpoint(path, device="cpu",
     # Existing retrieval channels stay in indices 0..R_old-1; newly added
     # channels are zero-initialized so an expanded model exactly reproduces
     # the old checkpoint when extra channel logits are zero.
-    for k in ("fusion.retr_linear", "fusion.scalar_proj.weight"):
+    for k in ("fusion.retr_linear", "fusion.scalar_proj.weight", "fusion.bayes_weights"):
         if k in weights and k in target_shapes:
             w = weights[k]
             tgt = target_shapes[k]
             if (tuple(w.shape) != tgt and w.ndim == 2
                     and tuple(w.shape[:-1]) == tuple(tgt[:-1])
                     and w.shape[-1] < tgt[-1]):
-                nw = torch.zeros(tgt, dtype=torch.float32)
+                fill = -20.0 if k == "fusion.bayes_weights" else 0.0
+                nw = torch.full(tgt, fill, dtype=torch.float32)
                 nw[..., :w.shape[-1]] = w.float()
                 weights[k] = nw
     missing, unexpected = model.load_state_dict(weights, strict=False)

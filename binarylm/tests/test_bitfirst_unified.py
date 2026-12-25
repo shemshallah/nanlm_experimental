@@ -203,3 +203,50 @@ def test_calib_eval_deterministic_and_bit_first():
     bpb5, segs5 = evaluate_train_calib_bpb(m, calib, device="cpu", retr_logits=retr,
                                            retr_mask=mask0)
     assert abs(bpb5 - bpb1) < 1e-6 and segs5 == segs1
+
+
+def test_expanded_retrieval_migration_mask_and_causal_bayes(tmp_path):
+    from binarylm.bitfirst_unified import causal_bayesian_probability_mix
+    torch.manual_seed(5)
+    m = _tiny_model().eval()
+    p = tmp_path / "legacy.pt"
+    save_unified_checkpoint(p, m, {"single_weight_set": True})
+    # Expanding 3->5 channels pads fusion weights with zeros; zero extra
+    # channel logits reproduce the legacy model exactly.
+    m5, _ = load_unified_checkpoint(
+        p, device="cpu", retrieval_channels_override=5)
+    m5.eval()
+    seg = torch.randint(0, 256, (1, 12))
+    bits = bytes_to_bits_torch(seg)
+    inp, tgt = bits[:, :-1], bits[:, 1:]
+    r3 = torch.randn(1, inp.shape[1], 3, 8)
+    with torch.no_grad():
+        a = m.forward_bits(inp, tgt, retr_logits=r3,
+                           retr_mask=torch.ones(1, inp.shape[1]))
+        ext = torch.zeros(1, inp.shape[1], 2, 8)
+        r5 = torch.cat([r3, ext], dim=2)
+        b = m5.forward_bits(inp, tgt, retr_logits=r5,
+                            retr_mask=torch.ones(1, inp.shape[1]))
+    assert float((a - b).abs().max()) < 1e-5
+    # Masked channel logits are ignored by the persistent in-model mask.
+    with torch.no_grad():
+        m5.fusion.retrieval_mask.copy_(torch.tensor([1.0, 0.0, 1.0, 1.0, 1.0]))
+        d = m5.forward_bits(inp, tgt, retr_logits=r5,
+                            retr_mask=torch.ones(1, inp.shape[1]))
+    r5b = r5.clone()
+    r5b[:, :, 1, :] = 50.0
+    r5b[:, :, 3:, :] = -50.0
+    with torch.no_grad():
+        c = m5.forward_bits(inp, tgt, retr_logits=r5b,
+                            retr_mask=torch.ones(1, inp.shape[1]))
+    assert float((d - c).abs().max()) == 0.0
+    # Online Bayesian probability mixture is strictly causal.
+    z = torch.randn(2, 4, 6, 8)
+    y = torch.zeros(2, 6, 8)
+    pr = torch.tensor([3.0, 0.0, 0.0, 0.0])
+    o = causal_bayesian_probability_mix(z, y, pr, 0.25, 0.999, chunk=4)
+    y2 = y.clone()
+    y2[:, 4:, :] = 1.0
+    o2 = causal_bayesian_probability_mix(z, y2, pr, 0.25, 0.999, chunk=4)
+    assert float((o[:, :4] - o2[:, :4]).abs().max()) == 0.0
+    assert torch.isfinite(o).all()
