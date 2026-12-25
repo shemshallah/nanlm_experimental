@@ -257,9 +257,19 @@ def load_retrieval_pool(a):
 
 def set_corpus_lr(opt: torch.optim.Optimizer, step_in_stage: int,
                   total_steps: int, peak_lr: float, min_lr: float,
-                  warmup: int) -> float:
+                  warmup: int, wsd: bool = False,
+                  stable_frac: float = 0.6) -> float:
     if warmup > 0 and step_in_stage < warmup:
         lr = peak_lr * float(step_in_stage + 1) / float(warmup)
+    elif wsd:
+        stable_end = warmup + max(1, int(round(max(0, total_steps - warmup)
+                                                    * float(stable_frac))))
+        if step_in_stage < stable_end:
+            lr = peak_lr
+        else:
+            denom = max(1, total_steps - stable_end)
+            prog = min(1.0, max(0.0, float(step_in_stage - stable_end) / float(denom)))
+            lr = peak_lr - (peak_lr - min_lr) * prog
     else:
         denom = max(1, total_steps - warmup)
         prog = min(1.0, max(0.0, float(step_in_stage - warmup) / float(denom)))
@@ -356,6 +366,15 @@ def main():
     ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
     ap.add_argument("--retrieval-wb-beta", type=float, default=0.02)
     ap.add_argument("--retrieval-channels", type=int, default=3)
+    ap.add_argument("--expand-retrieval-channels", type=int, default=0,
+                    help="on resume, expand legacy fusion retrieval channels (padded zero-init)")
+    ap.add_argument("--retrieval-channel-names", default="",
+                    help="comma-separated channel labels stored in metadata")
+    ap.add_argument("--train-fusion-only", action="store_true",
+                    help="freeze core/feeders and train only fusion head (pilot mode)")
+    ap.add_argument("--wsd-schedule", action="store_true",
+                    help="use warmup-stable-decay LR schedule instead of cosine")
+    ap.add_argument("--stable-frac", type=float, default=0.6)
     # Optional Stage-3 train-only neighbor-article adaptation
     ap.add_argument("--adapt-pool", default="")
     ap.add_argument("--adapt-steps", type=int, default=0)
@@ -374,8 +393,16 @@ def main():
     cfg = build_model_cfg(a)
     existing_meta = {}
     if a.resume:
-        model, existing_meta = load_unified_checkpoint(a.resume, device=device)
+        expand_R = int(a.expand_retrieval_channels) if a.expand_retrieval_channels > 0 else None
+        model, existing_meta = load_unified_checkpoint(
+            a.resume, device=device, retrieval_channels_override=expand_R)
         model = model.to(device)
+        if a.expand_retrieval_channels > 0:
+            print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({
+                "from": int(existing_meta.get("n_retrieval_channels", 3))
+                        if "n_retrieval_channels" in existing_meta
+                        else int(model.fusion.n_retrieval_channels),
+                "to": int(model.fusion.n_retrieval_channels)}), flush=True)
         if a.reset_retrieval_fusion:
             Rm = int(model.fusion.n_retrieval_channels)
             with torch.no_grad():
@@ -385,6 +412,12 @@ def main():
             print("RESET_RETRIEVAL_FUSION", flush=True)
     else:
         model = new_bitfirst_model_from_noise(cfg).to(device)
+    if a.train_fusion_only:
+        for name, p in model.named_parameters():
+            p.requires_grad_(name.startswith("fusion."))
+        print("TRAIN_FUSION_ONLY", json.dumps({
+            "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}),
+            flush=True)
     n_params = param_count(model)
     breakdown = param_breakdown(model)
     print("MODEL", json.dumps({"config": model.config, "params": n_params,
@@ -394,6 +427,8 @@ def main():
 
     decay, no_decay, sparse_params, clip_params, muon_params = [], [], [], [], []
     for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
         if "hash_mem.table.weight" in name:
             sparse_params.append(p)
             continue
@@ -445,6 +480,18 @@ def main():
         print("CALIB_RETRIEVAL", tuple(calib_retr.shape), flush=True)
 
     out_path = Path(a.out)
+    # Resumed runs compare against the *actual* reloaded checkpoint score in
+    # true bits/byte.  Legacy checkpoint metadata stored nats/byte and is
+    # therefore not a safe promotion threshold.
+    resume_baseline = None
+    if a.resume:
+        ev0 = evaluate_train_calib_bpb(
+            model, calib, device=device, retr_logits=calib_retr,
+            return_breakdown=True)
+        resume_baseline = dict(ev0)
+        print("RESUME_BASELINE", json.dumps({
+            "train_calib_bpb": ev0["bpb"], "core_bpb": ev0.get("core_bpb"),
+            "segments": ev0["segments"]}), flush=True)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     global_step = int(existing_meta.get("step", 0)) if a.resume else 0
@@ -468,6 +515,21 @@ def main():
                 best_segments = [float(x) / LN2 for x in best_segments]
         best_step = int(existing_meta.get("best_step", existing_meta.get("step", -1)))
         best_stage2_step = int(existing_meta.get("stage2_step", -1))
+    if resume_baseline is not None:
+        # Authoritative threshold: only save a checkpoint that strictly beats
+        # the reloaded starting weights in true bits/byte.
+        best_bpb = float(resume_baseline["bpb"])
+        best_segments = [float(x) for x in resume_baseline["segments"]]
+        if best_step < 0:
+            best_step = global_step
+    retr_channel_names = [x.strip() for x in str(a.retrieval_channel_names).split(",") if x.strip()]
+    if not retr_channel_names:
+        retr_channel_names = ([f"char_context_alpha{x}" for x in _ctx_alphas(a)]
+                              + [f"word_bigram_beta{a.retrieval_wb_beta}"])
+    if len(retr_channel_names) < R:
+        retr_channel_names += [f"retrieval_channel_{i}" for i in
+                               range(len(retr_channel_names), R)]
+    retr_channel_names = retr_channel_names[:R]
     meta_common = {
         "single_weight_set": True,
         "symbiotic_joint_weights": True,
@@ -512,12 +574,16 @@ def main():
         "cal_span": [int(a.cal_lo), int(a.cal_hi)],
         "holdout_bytes": int(a.holdout_bytes),
         "retrieval_config": {
-            "channels": [f"char_context_alpha{x}" for x in _ctx_alphas(a)]
-                        + [f"word_bigram_beta{a.retrieval_wb_beta}"],
+            "channels": retr_channel_names,
+            "n_channels": int(R),
             "orders": a.retrieval_orders,
+            "ctx_alphas": _ctx_alphas(a),
+            "word_bigram_beta": float(a.retrieval_wb_beta),
             "pool_fraction": float(a.retrieval_pool_frac),
             "pool_rows": int(pool_bytes.shape[0]) if pool_bytes is not None else 0,
             "pool_mb": round(float(pool_bytes.nbytes) / 1e6, 2) if pool_bytes is not None else 0.0,
+            "pool_path": str(a.retrieval_pool),
+            "calib_cache": str(a.retrieval_calib_cache),
         },
     }
 
@@ -590,7 +656,9 @@ def main():
     rng_pool = np.random.default_rng(int(a.seed) + 303)
     for s2_step in range(int(a.steps)):
         lr = set_corpus_lr(opt, s2_step, int(a.steps), float(a.lr),
-                           float(a.min_lr), int(a.warmup))
+                           float(a.min_lr), int(a.warmup),
+                           wsd=bool(a.wsd_schedule),
+                           stable_frac=float(a.stable_frac))
         rows = corpus.sample_rows(a.batch)
         retr_batch = None
         retr_mask = None

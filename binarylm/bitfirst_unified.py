@@ -1006,7 +1006,8 @@ def save_unified_checkpoint(path, model: nn.Module, meta: dict) -> None:
     os.replace(tmp, path)
 
 
-def load_unified_checkpoint(path, device="cpu"):
+def load_unified_checkpoint(path, device="cpu",
+                            retrieval_channels_override: Optional[int] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -1017,6 +1018,11 @@ def load_unified_checkpoint(path, device="cpu"):
         cfg[ck] = sub
     fusion_hash_views = int(cfg.get("fusion_hash_views", 4))
     cfg["fusion_hash_views"] = fusion_hash_views
+    if retrieval_channels_override is not None:
+        override = int(retrieval_channels_override)
+        if override < int(cfg.get("n_retrieval_channels", 3)):
+            raise ValueError("retrieval_channels_override cannot shrink channel count")
+        cfg["n_retrieval_channels"] = override
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -1037,6 +1043,19 @@ def load_unified_checkpoint(path, device="cpu"):
             if tuple(w.shape) != tgt and w.ndim == 2 and w.shape[0] == tgt[0] and w.shape[1] < tgt[1]:
                 nw = torch.zeros(tgt, dtype=torch.float32)
                 nw[:, :w.shape[1]] = w.float()
+                weights[k] = nw
+    # Existing retrieval channels stay in indices 0..R_old-1; newly added
+    # channels are zero-initialized so an expanded model exactly reproduces
+    # the old checkpoint when extra channel logits are zero.
+    for k in ("fusion.retr_linear", "fusion.scalar_proj.weight"):
+        if k in weights and k in target_shapes:
+            w = weights[k]
+            tgt = target_shapes[k]
+            if (tuple(w.shape) != tgt and w.ndim == 2
+                    and tuple(w.shape[:-1]) == tuple(tgt[:-1])
+                    and w.shape[-1] < tgt[-1]):
+                nw = torch.zeros(tgt, dtype=torch.float32)
+                nw[..., :w.shape[-1]] = w.float()
                 weights[k] = nw
     missing, unexpected = model.load_state_dict(weights, strict=False)
     allowed_missing = {"fusion.retr_linear", "fusion.core_scale", "fusion.core_bias"}
