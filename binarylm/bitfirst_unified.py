@@ -828,17 +828,44 @@ class FreshByTeLM(nn.Module):
 # ---------------------------------------------------------------------------
 # Dense long-context neural branch (fresh, zero-impact integration)
 # ---------------------------------------------------------------------------
+class DenseLongBlock(nn.Module):
+    """Speed-optimized dense causal block: conv + GLA + SwiGLU, no frontier."""
+
+    def __init__(self, dim: int, n_heads: int = 8, head_dim: int = 64,
+                 mlp_hidden: int = 1792, conv_kernel: int = 5,
+                 chunk: int = 256, gate_init: float = 0.1):
+        super().__init__()
+        self.norm_conv = nn.LayerNorm(dim)
+        self.conv = CausalDWConv(dim, kernel=conv_kernel)
+        self.alpha_conv = nn.Parameter(torch.full((1,), float(gate_init)))
+        self.norm_mem = nn.LayerNorm(dim)
+        self.mem = GatedLinearAttention(dim, n_heads=n_heads,
+                                        head_dim=head_dim, chunk=chunk)
+        self.alpha_mem = nn.Parameter(torch.full((1,), float(gate_init)))
+        self.norm_mlp = nn.LayerNorm(dim)
+        self.mlp = SwiGLUMLP(dim, mlp_hidden)
+        self.alpha_mlp = nn.Parameter(torch.full((1,), float(gate_init)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.alpha_conv * self.conv(self.norm_conv(x))
+        x = x + self.alpha_mem * self.mem(self.norm_mem(x))
+        x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
+        return x
+
+
 class DenseLongContextBranch(nn.Module):
-    """Fresh dense long-context byte encoder (GLA + delta memory + conv + MLP).
+    """Fresh dense long-context byte encoder (GLA + conv + SwiGLU stack).
 
     Reads the observed byte stream as bits and produces a zero-initialized
     residual in the bit-core hidden space.  Keeping the output projection
     zero-initialized makes the branch exactly zero-impact until trained.
+    The block stack omits inactive delta/MoE/orthogonal frontier branches so
+    every parameter is active and forward/backward stay fast.
     """
 
     def __init__(self, dim: int = 768, n_layers: int = 8,
                  n_heads: int = 8, head_dim: int = 64,
-                 mlp_hidden: int = 1536, conv_kernel: int = 5,
+                 mlp_hidden: int = 1792, conv_kernel: int = 5,
                  chunk: int = 256, out_dim: int = 1024,
                  use_frontier: bool = True, gate_init: float = 0.1):
         super().__init__()
@@ -846,27 +873,19 @@ class DenseLongContextBranch(nn.Module):
             dim=int(dim), n_layers=int(n_layers), n_heads=int(n_heads),
             head_dim=int(head_dim), mlp_hidden=int(mlp_hidden),
             conv_kernel=int(conv_kernel), chunk=int(chunk),
-            out_dim=int(out_dim), use_frontier=bool(use_frontier),
+            out_dim=int(out_dim), use_frontier=False,
             gate_init=float(gate_init))
         self.bit_encoder = nn.Sequential(
             nn.Linear(8, int(dim)), nn.GELU(),
             nn.Linear(int(dim), int(dim)), nn.LayerNorm(int(dim)),
         )
         self.blocks = nn.ModuleList([
-            BitFieldBlock(int(dim), int(n_heads), int(head_dim),
-                          int(mlp_hidden), conv_kernel=int(conv_kernel),
-                          chunk=int(chunk), use_frontier=bool(use_frontier))
+            DenseLongBlock(int(dim), n_heads=int(n_heads),
+                           head_dim=int(head_dim), mlp_hidden=int(mlp_hidden),
+                           conv_kernel=int(conv_kernel), chunk=int(chunk),
+                           gate_init=float(gate_init))
             for _ in range(int(n_layers))
         ])
-        with torch.no_grad():
-            for blk in self.blocks:
-                for gn in ("alpha_conv", "alpha_mem", "alpha_delta", "alpha_mlp"):
-                    if hasattr(blk, gn):
-                        getattr(blk, gn).fill_(float(gate_init))
-                if hasattr(blk, "ortho_mix"):
-                    blk.ortho_mix.alpha.fill_(float(gate_init))
-                if hasattr(blk, "moe"):
-                    blk.moe.alpha.fill_(float(gate_init))
         self.norm_out = nn.LayerNorm(int(dim))
         self.out_proj = nn.Linear(int(dim), int(out_dim), bias=False)
         nn.init.zeros_(self.out_proj.weight)

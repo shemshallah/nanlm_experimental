@@ -477,6 +477,8 @@ def main():
                     help="freeze the base and train only the new long_mem branch")
     ap.add_argument("--train-long-branch-only", action="store_true",
                     help="freeze the base and train only the new dense long_branch encoder")
+    ap.add_argument("--train-long-branch-core-only", action="store_true",
+                    help="fast path: train long_branch against bit-core loss only (skip fusion/feeders forward)")
     ap.add_argument("--fusion-adam-only", action="store_true",
                     help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--adam-only", action="store_true",
@@ -709,7 +711,8 @@ def main():
             "channels": int(pool_feats_cpu.shape[-2]),
             "frac": float(a.retrieval_pool_frac)}), flush=True)
     R = int(pool_feats_cpu.shape[-2]) if pool_feats_cpu is not None else int(a.retrieval_channels)
-    calib_retr = load_calib_retrieval(a, calib, R) if a.retrieval_pool_frac > 0 else None
+    calib_retr = (load_calib_retrieval(a, calib, R)
+                  if (a.retrieval_pool_frac > 0 or a.train_long_branch_core_only) else None)
     if calib_retr is not None:
         print("CALIB_RETRIEVAL", tuple(calib_retr.shape), flush=True)
 
@@ -920,16 +923,32 @@ def main():
         inp = bits[:, :-1].contiguous()
         tgt = bits[:, 1:].contiguous()
         opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                enabled=use_bf16):
-            logits, aux = train_model.forward_components(
-                inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
-                return_aux=True)
-        bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
-        core_bce = F.binary_cross_entropy_with_logits(
-            aux["core_logits"].float(), tgt)
-        loss = (bce + float(a.aux_core_weight) * core_bce
-                + float(a.ortho_weight) * aux["ortho_loss"])
+        if a.train_long_branch_core_only:
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                    enabled=use_bf16):
+                h_core, core_logits = model.bit_core.forward_hidden_bits(inp, tgt)
+                if model.long_branch is not None:
+                    h_res = model.long_branch.encode_bits(inp)
+                    if model.training:
+                        h_res = F.dropout(h_res, p=0.1)
+                    h_core = h_core + h_res
+                    core_logits = model.bit_core.bit_head(h_core, tgt)
+                loss = F.binary_cross_entropy_with_logits(core_logits.float(), tgt)
+            bce = loss
+            core_bce = loss
+            ortho_val = 0.0
+        else:
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                    enabled=use_bf16):
+                logits, aux = train_model.forward_components(
+                    inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
+                    return_aux=True)
+            bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+            core_bce = F.binary_cross_entropy_with_logits(
+                aux["core_logits"].float(), tgt)
+            loss = (bce + float(a.aux_core_weight) * core_bce
+                    + float(a.ortho_weight) * aux["ortho_loss"])
+            ortho_val = float(aux["ortho_loss"].item())
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
         opt.step()
@@ -999,7 +1018,7 @@ def main():
                 "stage2_step": s2_step + 1, "global_step": global_step,
                 "loss_bpb": round(float(bce.item()) / LN2 * 8.0, 5),
                 "core_loss_bpb": round(float(core_bce.item()) / LN2 * 8.0, 5),
-                "ortho_loss": round(float(aux["ortho_loss"].item()), 5),
+                "ortho_loss": round(ortho_val, 5),
                 "lr": lr, "grad_norm": round(float(gn), 4),
                 "elapsed_sec": round(elapsed2, 2),
                 "bytes_seen": int((s2_step + 1) * a.batch * a.seq),
