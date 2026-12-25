@@ -194,6 +194,21 @@ class SwiGLUMLP(nn.Module):
         return self.w2(F.silu(a) * b)
 
 
+class OrthoHouseholderMix(nn.Module):
+    """Minimal-parameter orthogonal channel reflection with ReZero gate."""
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.v = nn.Parameter(torch.randn(int(dim)) * 0.02)
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        v = F.normalize(self.v, dim=0, eps=1e-6)
+        proj = (x * v).sum(dim=-1, keepdim=True) * v
+        reflected = x - 2.0 * proj
+        return x + self.alpha * (reflected - x)
+
+
 class BitFieldBlock(nn.Module):
     """Causal local conv + gated linear-attention memory + SwiGLU MLP."""
 
@@ -210,11 +225,13 @@ class BitFieldBlock(nn.Module):
         self.alpha_conv = nn.Parameter(torch.zeros(1))
         self.alpha_mem = nn.Parameter(torch.zeros(1))
         self.alpha_mlp = nn.Parameter(torch.zeros(1))
+        self.ortho_mix = OrthoHouseholderMix(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mem * self.mem(self.norm_mem(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
+        x = self.ortho_mix(x)
         return x
 
 
@@ -387,11 +404,12 @@ class TokenlessLocalBlock(nn.Module):
         self.mlp = SwiGLUMLP(dim, mlp_hidden)
         self.alpha_conv = nn.Parameter(torch.zeros(1))
         self.alpha_mlp = nn.Parameter(torch.zeros(1))
+        self.ortho_mix = OrthoHouseholderMix(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
-        return x
+        return self.ortho_mix(x)
 
 
 class TokenlessPatchScale(nn.Module):
@@ -496,11 +514,12 @@ class ByTeLocalBlock(nn.Module):
         self.mlp = SwiGLUMLP(dim, mlp_hidden)
         self.alpha_conv = nn.Parameter(torch.zeros(1))
         self.alpha_mlp = nn.Parameter(torch.zeros(1))
+        self.ortho_mix = OrthoHouseholderMix(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
-        return x
+        return self.ortho_mix(x)
 
 
 class FreshByTeLM(nn.Module):
@@ -597,6 +616,8 @@ class SymbioticFusionHead(nn.Module):
         )
         self.out_w = nn.Parameter(torch.randn(8, h) * (h ** -0.5))
         self.out_b = nn.Parameter(torch.zeros(8))
+        self.core_scale = nn.Parameter(torch.ones(8))
+        self.core_bias = nn.Parameter(torch.zeros(8))
         # Direct per-bit retrieval blending weights (zero-init; trained cleanly).
         self.retr_linear = nn.Parameter(torch.zeros(8, self.n_retrieval_channels))
         nn.init.normal_(self.bit_pos, std=0.02)
@@ -649,7 +670,8 @@ class SymbioticFusionHead(nn.Module):
             retr_lin = (self.retr_linear[b].view(1, 1, -1)
                         * retr[..., :, b].to(u.dtype)
                         * mask.unsqueeze(-1).to(u.dtype)).sum(-1)
-            outs.append(core_logits[..., b] + delta + retr_lin)
+            outs.append(core_logits[..., b] * self.core_scale[b]
+                        + self.core_bias[b] + delta + retr_lin)
         return torch.stack(outs, dim=-1)
 
     @staticmethod
@@ -883,8 +905,10 @@ def load_unified_checkpoint(path, device="cpu"):
                 nw[:, :w.shape[1]] = w.float()
                 weights[k] = nw
     missing, unexpected = model.load_state_dict(weights, strict=False)
-    allowed_missing = {"fusion.retr_linear"}
-    if unexpected or any(k not in allowed_missing for k in missing):
+    allowed_missing = {"fusion.retr_linear", "fusion.core_scale", "fusion.core_bias"}
+    allowed_suffixes = (".ortho_mix.v", ".ortho_mix.alpha")
+    if unexpected or any(k not in allowed_missing and not k.endswith(allowed_suffixes)
+                         for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)
     return model, dict(payload.get("meta") or {})
