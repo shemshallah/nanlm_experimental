@@ -50,7 +50,7 @@ def main():
     ap.add_argument("--cal-hi", type=int, default=17_508_192)
     ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
     ap.add_argument("--segment-bytes", type=int, default=2048)
-    ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v4.npz")
+    ap.add_argument("--retrieval-calib-cache", default="")
     ap.add_argument("--mask-corpus", default="/home/ubuntu/data/v3data/wiki.train.maskedpool.raw")
     ap.add_argument("--retrieval-orders", default="2,4,6,8,10,12,16")
     ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
@@ -96,8 +96,17 @@ def main():
     retr = None
     R = int(getattr(model.fusion, "n_retrieval_channels", 0))
     if not a.no_retrieval and R > 0:
-        cache = Path(a.retrieval_calib_cache) if a.retrieval_calib_cache else None
+        if str(a.retrieval_calib_cache).strip():
+            cache = Path(a.retrieval_calib_cache)
+        elif R == 40:
+            cache = Path("/home/ubuntu/work/retr_calib_v7d.npz")
+        elif R == 25:
+            cache = Path("/home/ubuntu/work/retr_calib_v7c.npz")
+        else:
+            cache = Path("/home/ubuntu/work/retr_calib_v4.npz")
         feats = None
+        cache_bytes_match = False
+        cache_shape_match = False
         if cache is not None and cache.exists():
             z = np.load(cache)
             cand = np.asarray(z["feats"], dtype=np.float32)
@@ -106,8 +115,10 @@ def main():
                 zb = np.asarray(z["bytes"], dtype=np.uint8)
                 if zb.shape != calib.shape or not np.array_equal(zb, calib):
                     same_bytes = False
-            if (same_bytes and cand.shape[:2] == calib.shape
-                    and cand.shape[2] == R):
+            cache_bytes_match = same_bytes
+            cache_shape_match = (cand.shape[:2] == calib.shape
+                                 and cand.shape[2] == R)
+            if same_bytes and cache_shape_match:
                 feats = cand
         if feats is None:
             if R == 40:
@@ -122,7 +133,10 @@ def main():
                 feats = compute_retrieval_feats(
                     a.wiki_train, calib, a.cal_offset, a.cal_hi, a.holdout_bytes,
                     orders, ctx_alphas, a.retrieval_wb_beta)
-            if cache is not None:
+            can_write_cache = (cache is not None
+                               and (not cache.exists()
+                                    or (cache_bytes_match and cache_shape_match)))
+            if can_write_cache:
                 cache.parent.mkdir(parents=True, exist_ok=True)
                 np.savez_compressed(cache, bytes=calib, feats=feats)
         retr = torch.from_numpy(feats).to(device)
