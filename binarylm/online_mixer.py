@@ -124,6 +124,7 @@ extern "C" int sscf_online_mixer_scan(
         vector<vector<double>> W(n_modes), G2(n_modes);
         vector<int> WB(n_modes);
         for (int mi = 0; mi < n_modes; mi++) {
+            if (mode_bucket_kind[mi] >= 100) { WB[mi] = 0; continue; }
             int B = max(1, min(8, mode_buckets[mi]));
             WB[mi] = B;
             size_t sz = (size_t)8 * B * n_experts;
@@ -248,8 +249,14 @@ extern "C" int sscf_online_mixer_scan(
                 x[e++] = 1.0f;
                 // prediction and causal update for every mode
                 for (int mi = 0; mi < n_modes; mi++) {
-                    int B = WB[mi];
                     int kind = mode_bucket_kind[mi];
+                    if (kind >= 100) {
+                        int ee = kind - 100;
+                        if (ee < 0) ee = 0; if (ee >= n_experts) ee = n_experts - 1;
+                        out_bits[(((size_t)mi * N + row) * T + t) * 8 + b] = x[ee];
+                        continue;
+                    }
+                    int B = WB[mi];
                     int bk = 0;
                     if (kind == 1) {
                         int cls = (t > 0) ? byte_class(s[t - 1]) : 0;
@@ -350,8 +357,17 @@ def scan_online_mixer(segments: np.ndarray, base_logits: np.ndarray,
             raise ValueError("base_mask length mismatch")
     n_modes = len(mode_configs)
     buckets = np.ascontiguousarray(np.array([int(c.get("buckets", 1)) for c in mode_configs], dtype=np.int32))
-    kinds = np.ascontiguousarray(np.array([int(c.get("bucket_kind", 0)) for c in mode_configs], dtype=np.int32))
-    lrs = np.ascontiguousarray(np.array([float(c.get("lr", 0.08)) for c in mode_configs], dtype=np.float64))
+    kinds_list = []
+    lrs_list = []
+    for c in mode_configs:
+        if "raw_expert" in c:
+            kinds_list.append(100 + int(c["raw_expert"]))
+            lrs_list.append(0.0)
+        else:
+            kinds_list.append(int(c.get("bucket_kind", 0)))
+            lrs_list.append(float(c.get("lr", 0.08)))
+    kinds = np.ascontiguousarray(np.array(kinds_list, dtype=np.int32))
+    lrs = np.ascontiguousarray(np.array(lrs_list, dtype=np.float64))
     init = None
     n_experts = n_base + 6 + 4 + 1 + 1
     if init_weights is not None:
