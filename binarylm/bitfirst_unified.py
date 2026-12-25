@@ -895,9 +895,8 @@ class DenseLongContextBranch(nn.Module):
         if self.mode == "logits":
             self.out_proj = None
             self.bit_head = ConditionalBitHead(int(dim), hid=int(head_hid))
-            with torch.no_grad():
-                self.bit_head.out_w.zero_()
-                self.bit_head.out_b.zero_()
+            # Gate is zero at init so the residual is exactly zero-impact;
+            # the nonzero fresh head ensures d(loss)/d(gate) is never dead.
             self.res_gate = nn.Parameter(torch.zeros(1))
             self.out_alpha = nn.Parameter(torch.ones(1))
         else:
