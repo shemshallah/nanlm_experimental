@@ -852,6 +852,8 @@ class SymbioticFusionHead(nn.Module):
         self.out_b = nn.Parameter(torch.zeros(8))
         self.core_scale = nn.Parameter(torch.ones(8))
         self.core_bias = nn.Parameter(torch.zeros(8))
+        self.final_scale = nn.Parameter(torch.ones(8))
+        self.final_bias = nn.Parameter(torch.zeros(8))
         # Direct per-bit retrieval blending weights (zero-init; trained cleanly).
         self.retr_linear = nn.Parameter(torch.zeros(8, self.n_retrieval_channels))
         # Bayesian probability-space mixture head (experts: fused base, core,
@@ -931,7 +933,9 @@ class SymbioticFusionHead(nn.Module):
                 logit_bayes = torch.log(pm / (1.0 - pm))
                 base_b = base_b + self.bayes_alpha[b].float() * (logit_bayes - base_b)
             outs.append(base_b)
-        return torch.stack(outs, dim=-1)
+        stacked = torch.stack(outs, dim=-1)
+        return (stacked * self.final_scale.view(1, 1, 8).to(stacked.dtype)
+                + self.final_bias.view(1, 1, 8).to(stacked.dtype))
 
     @staticmethod
     def _decorrelation_penalty(feats, max_tokens: int = 2048) -> torch.Tensor:
@@ -1228,7 +1232,8 @@ def load_unified_checkpoint(path, device="cpu",
                 weights[k] = nw
     missing, unexpected = model.load_state_dict(weights, strict=False)
     allowed_missing = {"fusion.retr_linear", "fusion.core_scale", "fusion.core_bias",
-                       "fusion.bayes_weights", "fusion.bayes_alpha"}
+                       "fusion.bayes_weights", "fusion.bayes_alpha",
+                       "fusion.final_scale", "fusion.final_bias"}
     allowed_suffixes = (".ortho_mix.v", ".ortho_mix.alpha",
                         ".moe.down", ".moe.up", ".moe.router.weight", ".moe.alpha",
                         ".alpha_delta")
