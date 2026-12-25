@@ -335,6 +335,11 @@ def main():
     ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
     ap.add_argument("--retrieval-wb-beta", type=float, default=0.02)
     ap.add_argument("--retrieval-channels", type=int, default=3)
+    # Optional Stage-3 train-only neighbor-article adaptation
+    ap.add_argument("--adapt-pool", default="")
+    ap.add_argument("--adapt-steps", type=int, default=0)
+    ap.add_argument("--adapt-lr", type=float, default=3e-5)
+    ap.add_argument("--adapt-eval-every", type=int, default=25)
     a = ap.parse_args()
 
     torch.manual_seed(int(a.seed))
@@ -623,6 +628,85 @@ def main():
                 "bytes_per_sec": int((s2_step + 1) * a.batch * a.seq / max(elapsed2, 1e-9)),
                 "best_train_calib_bpb": best_bpb if best_step >= 0 else None,
             }), flush=True)
+
+    # Stage 3 (optional): joint adaptation on clean train-only neighbor-article pool
+    if a.adapt_steps > 0 and a.adapt_pool and Path(a.adapt_pool).exists():
+        za = np.load(a.adapt_pool)
+        adapt_bytes = np.asarray(za["bytes"], dtype=np.uint8)
+        adapt_feats = np.asarray(za["feats"], dtype=np.float32)
+        if (adapt_bytes.ndim == 2 and adapt_bytes.shape[1] == a.seq + 1
+                and adapt_feats.ndim == 4 and adapt_feats.shape[1] == a.seq + 1
+                and adapt_feats.shape[2] == R):
+            print("STAGE3_ADAPT_START", json.dumps({
+                "rows": int(adapt_bytes.shape[0]), "steps": int(a.adapt_steps),
+                "lr": float(a.adapt_lr)}), flush=True)
+            adapt_rng = np.random.default_rng(int(a.seed) + 505)
+            t_adapt = time.monotonic()
+            for s3 in range(int(a.adapt_steps)):
+                prog = float(s3) / max(1, int(a.adapt_steps) - 1)
+                lr = float(a.adapt_lr) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+                for g in opt.param_groups:
+                    g["lr"] = lr * float(g.get("lr_mult", 1.0))
+                idx = adapt_rng.integers(0, adapt_bytes.shape[0], size=a.batch)
+                rows = adapt_bytes[idx].copy()
+                retr_batch = torch.from_numpy(
+                    np.ascontiguousarray(adapt_feats[idx, 1:a.seq + 1])).to(device)
+                retr_mask = torch.ones((a.batch, a.seq), device=device, dtype=torch.float32)
+                bits = bytes_to_bits_torch(torch.from_numpy(rows).to(device))
+                inp = bits[:, :-1].contiguous()
+                tgt = bits[:, 1:].contiguous()
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                        enabled=use_bf16):
+                    logits, aux = train_model.forward_components(
+                        inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
+                        return_aux=True)
+                bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+                core_bce = F.binary_cross_entropy_with_logits(
+                    aux["core_logits"].float(), tgt)
+                loss = (bce + float(a.aux_core_weight) * core_bce
+                        + float(a.ortho_weight) * aux["ortho_loss"])
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
+                opt.step()
+                global_step += 1
+                do_eval = ((s3 + 1) % int(a.adapt_eval_every) == 0
+                           or s3 == int(a.adapt_steps) - 1)
+                if do_eval:
+                    evd = evaluate_train_calib_bpb(
+                        model, calib, device=device,
+                        retr_logits=calib_retr if calib_retr is not None else None,
+                        return_breakdown=True)
+                    ev_bpb, ev_seg = evd["bpb"], evd["segments"]
+                    print("ADAPT", json.dumps({
+                        "adapt_step": s3 + 1, "global_step": global_step,
+                        "loss_bpb": round(float(bce.item()) / LN2 * 8.0, 5),
+                        "train_calib_bpb": ev_bpb,
+                        "core_bpb": evd.get("core_bpb"),
+                        "segments": ev_seg, "lr": lr,
+                        "elapsed_sec": round(time.monotonic() - t_adapt, 2),
+                    }), flush=True)
+                    if ev_bpb < best_bpb:
+                        best_bpb = ev_bpb
+                        best_segments = ev_seg
+                        best_step = global_step
+                        meta = dict(meta_common)
+                        meta.update({
+                            "step": int(global_step),
+                            "stage2_step": int(s2_step + 1) if 's2_step' in locals() else 0,
+                            "stage1": stage1_hist,
+                            "train_calib_bpb": float(best_bpb),
+                            "train_calib_segments": [float(x) for x in best_segments],
+                            "best_step": int(best_step),
+                            "adapted_neighbor_steps": int(s3 + 1),
+                            "elapsed_sec": round(time.monotonic() - started, 2),
+                            "training_args": vars(a),
+                        })
+                        save_unified_checkpoint(out_path, model, meta)
+                        print("SAVED_BEST", json.dumps({
+                            "path": str(out_path), "train_calib_bpb": best_bpb,
+                            "segments": best_segments, "step": best_step,
+                        }), flush=True)
 
     if best_step < 0:
         evd = evaluate_train_calib_bpb(
