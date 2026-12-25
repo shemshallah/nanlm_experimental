@@ -7,14 +7,13 @@ bits < b (through the base logits / match prefix), and online counts updated
 strictly after each observed bit/byte.
 
 Local experts added online per stream:
-  - 13 byte-context count models: 6 gapped/sparse (including a lowercase
-    context) plus 7 contiguous orders 1,2,3,4,5,6,8
-  - 5 bit-level context count models (orders 0..4 over preceding bytes + prefix)
+  - 8 byte-context count models: 6 gapped/sparse (including a lowercase
+    context) plus contiguous orders 1 and 2
+  - 4 bit-level context count models (orders 0..3 over preceding bytes + prefix)
   - 1 local match model (longest continuation among recent repeated contexts)
-  - 1 word-prefix completion count model
   - bias feature
 Existing corpus/adaptive base logits are also mixer experts.  The base
-experts are un-clamped up to +/-30 (previously +/-8) to preserve strong
+experts are clamped only at +/-30 (previously +/-8) to preserve strong
 corpus channels.
 Mixer weights are adapted prequentially with AdaGrad logistic updates, indexed
 by bit position and an optional causal feature bucket (previous-byte class or
@@ -94,23 +93,17 @@ static inline int byte_class(u8 c) {
     return 4;
 }
 
-static const int N_BYTE_EXP = 13;
-static const int N_BIT_EXP = 5;
-static const int N_LOCAL_EXPERTS = 21; // 13 byte + 5 bit + 1 match + 1 bias + 1 word
-static const int BYTE_OFF[13][8] = {
-    {1, 2, 3, 5, 0, 0, 0, 0}, {1, 3, 5, 7, 0, 0, 0, 0},
-    {2, 3, 4, 0, 0, 0, 0, 0}, {1, 4, 8, 0, 0, 0, 0, 0},
-    {1, 2, 4, 8, 0, 0, 0, 0}, {1, 2, 3, 0, 0, 0, 0, 0},
-    {1, 0, 0, 0, 0, 0, 0, 0}, {1, 2, 0, 0, 0, 0, 0, 0},
-    {1, 2, 3, 0, 0, 0, 0, 0}, {1, 2, 3, 4, 0, 0, 0, 0},
-    {1, 2, 3, 4, 5, 0, 0, 0}, {1, 2, 3, 4, 5, 6, 0, 0},
-    {1, 2, 3, 4, 5, 6, 7, 8}
+static const int N_BYTE_EXP = 8;
+static const int N_BIT_EXP = 4;
+static const int N_LOCAL_EXPERTS = 14; // 8 byte + 4 bit + 1 match + 1 bias
+static const int BYTE_OFF[8][4] = {
+    {1, 2, 3, 5}, {1, 3, 5, 7}, {2, 3, 4, 0}, {1, 4, 8, 0},
+    {1, 2, 4, 8}, {1, 2, 3, 0}, {1, 0, 0, 0}, {1, 2, 0, 0}
 };
-static const int BYTE_LEN[13] = {4, 4, 3, 3, 4, 3, 1, 2, 3, 4, 5, 6, 8};
-static const int BYTE_LOWER[13] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
-static const double BYTE_BETA[13] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
-                                     0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
-static const int BIT_ORDERS[5] = {0, 1, 2, 3, 4};
+static const int BYTE_LEN[8] = {4, 4, 3, 3, 4, 3, 1, 2};
+static const int BYTE_LOWER[8] = {0, 0, 0, 0, 0, 1, 0, 0};
+static const double BYTE_BETA[8] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+static const int BIT_ORDERS[4] = {0, 1, 2, 3};
 static const int MATCH_CANDS = 8;
 
 static inline u64 bit_ctx_key(int om, int ord, int b, int pfx,
@@ -150,8 +143,6 @@ extern "C" int sscf_online_mixer_scan(
     const int match_expert_idx = n_base + 10;
     const int bias_expert_idx = n_base + 11;
     const int new_byte_base = n_base + 12;
-    const int new_bit_idx = n_base + 19;
-    const int word_expert_idx = n_base + 20;
     const double eps = 1e-5;
 
     #pragma omp parallel for schedule(dynamic, 1)
@@ -184,13 +175,8 @@ extern "C" int sscf_online_mixer_scan(
         for (int m = 0; m < N_BIT_EXP; m++) bit_maps[m].reserve(4096);
         unordered_map<u64, MatchCands> match_map;
         match_map.reserve(2048);
-        unordered_map<u64, SmallCounts> word_map;
-        word_map.reserve(1024);
-        u64 word_hash = 0;
-        int word_len = 0;
         vector<float> x(n_experts);
         vector<float> byte_logit((size_t)N_BYTE_EXP * 8);
-        float word_logit[8];
         int match_len_cur = 0;
 
         for (int t = 0; t < T; t++) {
@@ -251,16 +237,6 @@ extern "C" int sscf_online_mixer_scan(
                     mc.p[MATCH_CANDS - 1] = t;
                 }
             }
-            // Word-prefix model key (history bytes since last non-word byte).
-            u64 wkey = mix64(word_hash * 1000003ULL +
-                             (u64)word_len * 0x9e3779b97f4a7c15ULL + 0x51ULL);
-            {
-                auto wit = word_map.find(wkey);
-                if (wit != word_map.end())
-                    byte_expert_logits(wit->second, y, 0.5, word_logit);
-                else
-                    for (int b = 0; b < 8; b++) word_logit[b] = 0.0f;
-            }
             int pfx = 0;
             for (int b = 0; b < 8; b++) {
                 int ybit = (y >> (7 - b)) & 1;
@@ -277,8 +253,8 @@ extern "C" int sscf_online_mixer_scan(
                 }
                 // original 6 local byte-context experts
                 for (int m = 0; m < 6; m++) x[e++] = byte_logit[(size_t)m * 8 + b];
-                // original 4 local bit-context experts
-                for (int om = 0; om < 4; om++, e++)
+                // local bit-context experts (orders 0..3)
+                for (int om = 0; om < N_BIT_EXP; om++, e++)
                     x[e] = bit_ctx_logit(bit_maps[om], om, BIT_ORDERS[om],
                                          b, pfx, s, t);
                 // match expert
@@ -298,14 +274,9 @@ extern "C" int sscf_online_mixer_scan(
                 } else x[e++] = 0.0f;
                 // bias (kept at its historical index)
                 x[e++] = 1.0f;
-                // additional contiguous byte-context experts m=6..12
+                // additional contiguous byte-context experts: order 1, order 2
                 for (int m = 6; m < N_BYTE_EXP; m++)
                     x[e++] = byte_logit[(size_t)m * 8 + b];
-                // additional bit context order-4 expert
-                x[e++] = bit_ctx_logit(bit_maps[4], 4, BIT_ORDERS[4],
-                                       b, pfx, s, t);
-                // word-prefix expert
-                x[e++] = word_logit[b];
                 // prediction and causal update for every mode
                 for (int mi = 0; mi < n_modes; mi++) {
                     int kind = mode_bucket_kind[mi];
@@ -374,16 +345,6 @@ extern "C" int sscf_online_mixer_scan(
             // Update local byte context counts after observing full byte.
             for (int m = 0; m < N_BYTE_EXP; m++)
                 if (bvalid[m]) byte_maps[m][bkeys[m]].add(y);
-            word_map[wkey].add(y);
-            if ((y >= 'a' && y <= 'z') || (y >= 'A' && y <= 'Z') ||
-                (y >= '0' && y <= '9') || y == '\'') {
-                u8 lc = lower_ascii(y);
-                word_hash = word_hash * 1000003ULL + (u64)lc + 17ULL;
-                if (word_len < 24) word_len++;
-            } else {
-                word_hash = 0;
-                word_len = 0;
-            }
             if (out_meta) out_meta[(size_t)row * T + t] = match_len_cur;
         }
     }
@@ -422,12 +383,12 @@ def scan_online_mixer(segments: np.ndarray, base_logits: np.ndarray,
                       uniform_base_init: bool = False):
     """Return (bits [M,N,T,8] float32, meta [N,T] int32 match lengths).
 
-    Expert indices 0..n_base-1 are base logits, 20..25 (n_base=20) original
-    byte/bit/local experts, 30 match, 31 bias; newly added contiguous/word
-    experts follow at n_base+12..n_base+20.  Raw expert indices used by old
-    configs therefore stay stable.  With ``uniform_base_init=True`` and no
-    explicit ``init_weights``, all base channels start with equal weight
-    1/n_base, avoiding the cold-start 0-logit penalty.
+    For n_base=20 expert indices are 0..19 base, 20..25 original byte experts,
+    26..29 bit experts, 30 match, 31 bias, 32 contiguous order-1, 33 order-2
+    (new experts start at n_base+12).  Raw expert indices used by old configs
+    therefore stay stable.  With ``uniform_base_init=True`` and no explicit
+    ``init_weights``, all base channels start with equal weight 1/n_base,
+    avoiding the cold-start 0-logit penalty.
     """
     segs = np.asarray(segments, dtype=np.uint8)
     if segs.ndim == 1:
@@ -458,7 +419,7 @@ def scan_online_mixer(segments: np.ndarray, base_logits: np.ndarray,
     kinds = np.ascontiguousarray(np.array(kinds_list, dtype=np.int32))
     lrs = np.ascontiguousarray(np.array(lrs_list, dtype=np.float64))
     init = None
-    n_experts = n_base + 21
+    n_experts = n_base + 14
     if init_weights is not None:
         iw = np.asarray(init_weights, dtype=np.float32)
         if iw.ndim == 1:
