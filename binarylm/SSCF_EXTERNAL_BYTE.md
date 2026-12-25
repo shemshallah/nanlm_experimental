@@ -8,11 +8,11 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.321912 bits/byte**
-(`[1.273394, 1.365867, 1.362314, 1.286071]`), improved from 1.347408 (v20),
-1.366644 (v14), 1.421032 (v8) and 1.450559 (early backup).
+**Promoted true train-calib result: 1.319504 bits/byte**
+(`[1.268940, 1.363988, 1.361022, 1.284066]`), improved from 1.347408 (v20),
+1.321912 (v29), 1.366644 (v14), 1.421032 (v8) and 1.450559 (early).
 
-This is still an honest blocker for sub-1.0: gap **+0.321912 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.319504 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -118,20 +118,11 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
   capacity lease stuck was deleted and a fresh A6000 was restored from snapshot
   before all promoted runs.
 
-## Promoted checkpoint
+## Promoted checkpoint (current; only checkpoint kept)
 
-- Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Params: **302,862,265**; size 1,211,542,827 bytes.
-- SHA-256: `453f77520f2896950d19d558c250de8bb11d3169b1c908e4cc04eef3c3d53aa6`
-- Train-calib true BPB: **1.3474080563** (`[1.3008526564, 1.3859283924,
-  1.3885841370, 1.3142669201]`), report `final_eval_v20_true.json`.
-- Backups:
-  - v14 1.366644: `sscf_bitfirst_unified_v14_1366644.pt`, SHA-256
-    `1390548129c3bada415aad3f01d966681682293e0a734bac613e727656d2dff1`.
-  - v8 1.421032: `sscf_bitfirst_unified_v8_1421032.pt`, SHA-256
-    `a789b1e9f32e8ed9b62d4d35de802a78e1713d0ffb72b5ed95062aac7d16d98a`.
-  - early 1.450559: `sscf_bitfirst_unified_prev14505585.pt`, SHA-256
-    `780fb2d383816945ecf65f90aa7718eac0f13c2a556362370388e139329d03f0`.
+See the final "Promoted checkpoint (v32 ...)" section below for the single
+current best checkpoint.  Older promoted checkpoints and backups were pruned
+per instruction.
 
 ## Verification
 
@@ -200,7 +191,7 @@ runtime files; A6000 only; train-calib selection only; panels never opened):
   `eval_postprocess` and applied automatically by
   `scripts/eval_bitfirst_unified.py`.
 
-## Temporal retrieval fusion architecture refinement (v25-v29)
+## Temporal retrieval fusion architecture refinement (v25-v32)
 
 The fusion head was upgraded again entirely inside
 `binarylm/bitfirst_unified.py` with a **causal bit-time temporal retrieval
@@ -262,6 +253,19 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   `[1.273394, 1.365867, 1.362314, 1.286071]`.  This is a further **0.002230**
   base / **0.001650** residual gain over promoted v27 while reducing total
   params by **69,820,273**.
+- v30 active-capacity expansion pilot: warm-start depth to 8 core layers + 2
+  NoTokenLM/2 ByTeLM layers + frontier delta-memory/MoE active (294,702,736
+  params, ~60M extra dense active capacity, identity-init parity 0.0).
+  Backbone-only training on raw corpus + hard25 at lr1e-4 degraded
+  train-calib (step 100: 1.341673, core_bpb 1.6695); rejected. Dense depth
+  dumping into the small hard-pool fine-tune regime causes forgetting;
+  backbone scaling needs longer, carefully regularized full-corpus training.
+- v32 expanded-memory pool: built train-only top-50% **hard50 v7d** pool
+  (6,144 rows, 6.3MB, 40-channel causal schema; `scripts/build_v7d_hard50.py`)
+  and continued fusion-only training from v29 (best step 500): base
+  **1.322311** training / **1.322314** reloaded, with causal residual
+  **1.3195041418**; segments `[1.268940, 1.363988, 1.361022, 1.284066]`.
+  Gain over promoted v29: base **0.002671**, residual **0.002407**.
 
 ## Why the old external ~0.94/0.91 result is not comparable
 
@@ -281,9 +285,10 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v29) is 233.8M all-fresh params
+The current fresh unified architecture (v32) is 233.8M all-fresh params
 (~43M active dense + sparse context tables) trained from noise with no
-external weights and no canonical branch. Its main missing pieces are:
+external weights and no canonical branch; hard50 v7d memory pool expanded to
+6,144 train-only rows. Its main missing pieces are:
 (1) a strong pretrained/long-context neural byte backbone — current
 `core_bpb` is still ~1.647 while old external raw neural views were ~1.1–1.2;
 (2) multi-view neural expert diversity and calibrated router over them;
@@ -295,20 +300,20 @@ the full 516MB train-only corpus, stronger concrete long-context memory, and
 more active capacity within the parameter budget — not reinstating the old
 external weights.
 
-## Promoted checkpoint (v29 wide temporal pruned + online residual)
+## Promoted checkpoint (v32 hard50 wide temporal pruned + online residual)
 
 - Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Version: `v29-wide-temporal-pruned-1321912`; params **233,831,944**;
-  file size **935,511,460 bytes**.
-- SHA-256: `cf499cbdd70a689e119904c02157e2af4cf8919688a1667b49fe5195538554d4`
-- Base fused BPB (no residual): **1.324989** reloaded / **1.324985** training
-  eval; segments `[1.275478, 1.369510, 1.363850, 1.291116]`.
-- Promoted BPB (with causal online residual): **1.3219115734** (`[1.2733936,
-  1.3658674, 1.3623141, 1.2860711]`), report `final_eval_v29_true.json`; base
-  report `final_eval_v29_base.json`.
+- Version: `v32-hard50-wide-temporal-pruned-1319504`; params **233,831,944**;
+  file size **935,512,530 bytes**.
+- SHA-256: `7140d532abcf00183ce9160e23a17eec502df8725d2c4d9984def0a0ed193cb0`
+- Base fused BPB (no residual): **1.322314** reloaded / **1.322311** training
+  eval; segments `[1.270576, 1.366912, 1.362812, 1.288956]`.
+- Promoted BPB (with causal online residual): **1.3195041418** (`[1.2689401,
+  1.3639882, 1.3610218, 1.2840662]`), report `final_eval_v32_true.json`; base
+  report `final_eval_v32_base.json`.
 - Backups: **pruned per instruction** — only the single current best
   checkpoint `sscf_bitfirst_unified.pt` is kept; all older checkpoint copies
-  were removed.
+  and old snapshots were removed.
 - `eval_postprocess` checkpoint meta stores `online_residual=True`,
   `lr=0.015`, `buckets=5`, and the 40-channel residual mask
   (`[1]*5,0,[1]*4` at 0..9, zeros 10..35, ones 36..39); auto-selected v7d
