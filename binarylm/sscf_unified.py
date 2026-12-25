@@ -1330,8 +1330,13 @@ extern "C" int sscf_corpus_adaptive_scan(
             }
             nk[oi] = (int)mp.size();
         }
-        vector<vector<uint32_t>> counts(n_orders);
-        for (int oi = 0; oi < n_orders; oi++) counts[oi].assign((size_t)nk[oi] * 256, 0);
+        vector<vector<uint32_t>> counts(n_orders), tots(n_orders);
+        vector<vector<uint16_t>> dists(n_orders);
+        for (int oi = 0; oi < n_orders; oi++) {
+            counts[oi].assign((size_t)nk[oi] * 256, 0);
+            tots[oi].assign((size_t)nk[oi], 0);
+            dists[oi].assign((size_t)nk[oi], 0);
+        }
         for (int i = 0; i < T; i++) {
             for (int c = 0; c < n_alphas; c++)
                 for (int v = 0; v < 256; v++) p[(size_t)c * 256 + v] = 1.0 / 256.0;
@@ -1339,12 +1344,13 @@ extern "C" int sscf_corpus_adaptive_scan(
             for (int oi = 0; oi < n_orders; oi++) {
                 int id = qid[oi][i]; if (id < 0) continue;
                 uint32_t* cnt = &counts[oi][(size_t)id * 256];
-                uint32_t tot = 0;
-                for (int v = 0; v < 256; v++) tot += cnt[v];
+                uint32_t tot = tots[oi][id];
                 if (tot == 0) continue;
+                int dist = (int)dists[oi][id];
                 int L = orders[oi]; if (L > maxL) maxL = L; if (tot > maxcov) maxcov = tot;
                 for (int c = 0; c < n_alphas; c++) {
                     double alpha = alphas[c];
+                    if (alpha < 0.0) alpha = (-alpha) * (double)dist;
                     double inv = 1.0 / ((double)tot + alpha);
                     double* pp = &p[(size_t)c * 256];
                     for (int v = 0; v < 256; v++) pp[v] = ((double)cnt[v] + alpha * pp[v]) * inv;
@@ -1371,7 +1377,10 @@ extern "C" int sscf_corpus_adaptive_scan(
             out_meta[(size_t)b * T + i] = (int32_t)((maxL << 24) | (int)cval);
             for (int oi = 0; oi < n_orders; oi++) {
                 int id = qid[oi][i]; if (id < 0) continue;
-                counts[oi][(size_t)id * 256 + s[i]]++;
+                uint32_t& cv = counts[oi][(size_t)id * 256 + s[i]];
+                if (cv == 0) dists[oi][id]++;
+                cv++;
+                tots[oi][id]++;
             }
         }
     }

@@ -372,6 +372,8 @@ def main():
                     help="comma-separated channel labels stored in metadata")
     ap.add_argument("--train-fusion-only", action="store_true",
                     help="freeze core/feeders and train only fusion head (pilot mode)")
+    ap.add_argument("--fusion-adam-only", action="store_true",
+                    help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--enable-frontier-modules", action="store_true",
                     help="activate delta memory, orthogonal mixers and MoE branches")
     ap.add_argument("--wsd-schedule", action="store_true",
@@ -436,7 +438,8 @@ def main():
         clip_params.append(p)
         if (p.ndim == 2 and min(p.shape) >= 16 and max(p.shape) >= 64
                 and not any(tok in name for tok in ("bit_head", "head.", "out_w"))
-                and not name.endswith("bit_encoder.0.weight")):
+                and not name.endswith("bit_encoder.0.weight")
+                and not (a.fusion_adam_only and name.startswith("fusion."))):
             muon_params.append(p)
         else:
             (decay if p.ndim >= 2 else no_decay).append(p)
