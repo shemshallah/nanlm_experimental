@@ -90,6 +90,7 @@ def build_model_cfg(a) -> dict:
     return dict(
         core_config=core_cfg, notokenlm_config=nt_cfg,
         bytelm_config=bt_cfg, fusion_hid=int(a.fusion_hid),
+        fusion_wide_hid=int(a.fusion_wide_hid),
         n_retrieval_channels=int(a.retrieval_channels),
         fusion_hash_buckets=int(a.fusion_hash_buckets),
         fusion_hash_dim=int(a.fusion_hash_dim),
@@ -367,6 +368,8 @@ def main():
     ap.add_argument("--bt-hash-dim", type=int, default=8)
     ap.add_argument("--bt-hash-offsets", default="0,1,2,3,4,5,6,7,8")
     ap.add_argument("--fusion-hid", type=int, default=128)
+    ap.add_argument("--fusion-wide-hid", type=int, default=0,
+                    help="optional wider residual fusion MLP hidden width (zero-impact init)")
     ap.add_argument("--fusion-hash-buckets", type=int, default=9100000)
     ap.add_argument("--fusion-hash-dim", type=int, default=8)
     ap.add_argument("--fusion-hash-offsets", default="0,1,2,3,4,5,7,9,11,13,15")
@@ -435,7 +438,9 @@ def main():
             enable_frontier=frontier_override,
             enable_bayes_fusion=bayes_override,
             retrieval_channel_mask_override=mask_vals,
-            fusion_hash_enabled_override=hash_override)
+            fusion_hash_enabled_override=hash_override,
+            fusion_wide_hid_override=(int(a.fusion_wide_hid)
+                                      if int(a.fusion_wide_hid) > 0 else None))
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({

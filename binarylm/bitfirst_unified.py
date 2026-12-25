@@ -816,11 +816,13 @@ class SymbioticFusionHead(nn.Module):
                  hash_views: int = 4, use_bayes_fusion: bool = True,
                  retrieval_channel_mask: Optional[Tuple[float, ...]] = None,
                  fusion_hash_enabled: bool = True,
-                 include_hash_memory: bool = True):
+                 include_hash_memory: bool = True,
+                 wide_hid: int = 0):
         super().__init__()
         self.use_bayes_fusion = bool(use_bayes_fusion)
         self.fusion_hash_enabled = bool(fusion_hash_enabled)
         self.include_hash_memory = bool(include_hash_memory)
+        self.wide_hid = int(wide_hid)
         if retrieval_channel_mask is None:
             rmask = tuple([1.0] * int(n_retrieval_channels))
         else:
@@ -834,7 +836,8 @@ class SymbioticFusionHead(nn.Module):
             hash_views=int(hash_views), use_bayes_fusion=bool(use_bayes_fusion),
             retrieval_channel_mask=list(rmask),
             fusion_hash_enabled=bool(fusion_hash_enabled),
-            include_hash_memory=bool(include_hash_memory))
+            include_hash_memory=bool(include_hash_memory),
+            wide_hid=int(wide_hid))
         self.register_buffer("retrieval_mask",
                              torch.tensor(rmask, dtype=torch.float32),
                              persistent=False)
@@ -851,6 +854,18 @@ class SymbioticFusionHead(nn.Module):
         self.net = nn.Sequential(
             nn.GELU(), nn.Linear(h, h), nn.GELU(),
         )
+        if self.wide_hid > 0:
+            wh = self.wide_hid
+            self.wide_net = nn.Sequential(
+                nn.GELU(), nn.Linear(h, wh), nn.GELU(),
+                nn.Linear(wh, wh), nn.GELU(),
+            )
+            self.wide_out_w = nn.Parameter(torch.randn(8, wh) * (wh ** -0.5))
+            self.wide_alpha = nn.Parameter(torch.zeros(8))
+        else:
+            self.wide_net = None
+            self.wide_out_w = None
+            self.wide_alpha = None
         self.out_w = nn.Parameter(torch.randn(8, h) * (h ** -0.5))
         self.out_b = nn.Parameter(torch.zeros(8))
         self.core_scale = nn.Parameter(torch.ones(8))
@@ -916,6 +931,11 @@ class SymbioticFusionHead(nn.Module):
             feat = self.net(z)
             delta = (feat * self.out_w[b].view(1, 1, -1)).sum(-1) + self.out_b[b]
             delta = 4.0 * torch.tanh(delta / 4.0)
+            if self.wide_net is not None:
+                wf = self.wide_net(z)
+                wd = (wf * self.wide_out_w[b].view(1, 1, -1)).sum(-1)
+                wd = 4.0 * torch.tanh(wd / 4.0)
+                delta = delta + self.wide_alpha[b].float() * wd
             retr_lin = (self.retr_linear[b].view(1, 1, -1)
                         * retr[..., :, b].to(u.dtype)
                         * mask.unsqueeze(-1).to(u.dtype)).sum(-1)
@@ -1000,7 +1020,8 @@ class BitFirstUnifiedLM(nn.Module):
                  fusion_hash_views: int = 4, use_bayes_fusion: bool = True,
                  retrieval_channel_mask: Optional[Tuple[float, ...]] = None,
                  fusion_hash_enabled: bool = True,
-                 include_hash_memory: bool = True):
+                 include_hash_memory: bool = True,
+                 fusion_wide_hid: int = 0):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -1011,6 +1032,7 @@ class BitFirstUnifiedLM(nn.Module):
             notokenlm_config=notokenlm_config,
             bytelm_config=bytelm_config,
             fusion_hid=int(fusion_hid),
+            fusion_wide_hid=int(fusion_wide_hid),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -1038,7 +1060,8 @@ class BitFirstUnifiedLM(nn.Module):
             use_bayes_fusion=bool(use_bayes_fusion),
             retrieval_channel_mask=retrieval_channel_mask,
             fusion_hash_enabled=bool(fusion_hash_enabled),
-            include_hash_memory=bool(include_hash_memory))
+            include_hash_memory=bool(include_hash_memory),
+            wide_hid=int(fusion_wide_hid))
 
     def forward_components(self, input_bits: torch.Tensor,
                            target_bits: torch.Tensor,
@@ -1163,7 +1186,8 @@ def load_unified_checkpoint(path, device="cpu",
                             enable_bayes_fusion: Optional[bool] = None,
                             retrieval_channel_mask_override=None,
                             fusion_hash_enabled_override: Optional[bool] = None,
-                            include_hash_memory_override: Optional[bool] = None):
+                            include_hash_memory_override: Optional[bool] = None,
+                            fusion_wide_hid_override: Optional[int] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -1206,6 +1230,8 @@ def load_unified_checkpoint(path, device="cpu",
         cfg["fusion_hash_enabled"] = bool(fusion_hash_enabled_override)
     if include_hash_memory_override is not None:
         cfg["include_hash_memory"] = bool(include_hash_memory_override)
+    if fusion_wide_hid_override is not None:
+        cfg["fusion_wide_hid"] = int(fusion_wide_hid_override)
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -1221,6 +1247,7 @@ def load_unified_checkpoint(path, device="cpu",
                                 if cfg.get("retrieval_channel_mask") is not None else None),
         fusion_hash_enabled=bool(cfg.get("fusion_hash_enabled", True)),
         include_hash_memory=bool(cfg.get("include_hash_memory", True)),
+        fusion_wide_hid=int(cfg.get("fusion_wide_hid", 0)),
     )
     weights = dict(payload["weights"])
     target_shapes = {k: tuple(v.shape) for k, v in model.named_parameters()}
@@ -1257,6 +1284,7 @@ def load_unified_checkpoint(path, device="cpu",
     if unexpected or any(k not in allowed_missing
                          and not k.endswith(allowed_suffixes)
                          and not any(s in k for s in allowed_infixes)
+                         and not k.startswith("fusion.wide_")
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)
