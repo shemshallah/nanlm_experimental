@@ -80,7 +80,8 @@ Total **299,830,170** parameters distributed across the whole system:
 ## Promoted new checkpoint and true result
 
 - Checkpoint: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-  (one self-contained ~1.2GB weight set; SHA-256 to be recorded).
+  (one self-contained 1,199,384,083-byte weight set; SHA-256
+  `780fb2d383816945ecf65f90aa7718eac0f13c2a556362370388e139329d03f0`).
 - Parameters: **299,830,170**.
 - **True train-calib conditional-bit BPB: 1.450559 bits/byte**
   (`[1.419351, 1.438987, 1.509860, 1.434035]`).
