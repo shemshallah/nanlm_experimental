@@ -325,6 +325,8 @@ def main():
     ap.add_argument("--stage1-check-every", type=int, default=1)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--log-every", type=int, default=50)
+    ap.add_argument("--save-run-best", action="store_true",
+                    help="also save best eval of this run even if it does not beat resume baseline")
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--no-bf16", action="store_true")
     # Bit core
@@ -540,6 +542,9 @@ def main():
     best_segments = None
     best_step = -1
     best_stage2_step = -1
+    run_best_bpb = float("inf")
+    run_best_segments = None
+    run_best_step = -1
     if a.resume:
         best_bpb = float(existing_meta.get("train_calib_bpb", float("inf")))
         best_segments = existing_meta.get("train_calib_segments")
@@ -767,6 +772,28 @@ def main():
                 print("SAVED_BEST", json.dumps({
                     "path": str(out_path), "train_calib_bpb": best_bpb,
                     "segments": best_segments, "step": best_step,
+                }), flush=True)
+            if a.save_run_best and ev_bpb < run_best_bpb:
+                run_best_bpb = ev_bpb
+                run_best_segments = ev_seg
+                run_best_step = global_step
+                rb_path = out_path.with_name(out_path.stem + ".run_best" + out_path.suffix)
+                meta_rb = dict(meta_common)
+                meta_rb.update({
+                    "step": int(global_step),
+                    "stage2_step": int(s2_step + 1),
+                    "stage1": stage1_hist,
+                    "train_calib_bpb": float(ev_bpb),
+                    "train_calib_segments": [float(x) for x in ev_seg],
+                    "best_step": int(global_step),
+                    "run_best_without_resume_gate": True,
+                    "elapsed_sec": round(time.monotonic() - started, 2),
+                    "training_args": vars(a),
+                })
+                save_unified_checkpoint(rb_path, model, meta_rb)
+                print("SAVED_RUN_BEST", json.dumps({
+                    "path": str(rb_path), "train_calib_bpb": ev_bpb,
+                    "segments": ev_seg, "step": global_step,
                 }), flush=True)
 
         if (s2_step + 1) % int(a.log_every) == 0 or do_eval:
