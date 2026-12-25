@@ -250,3 +250,60 @@ def test_expanded_retrieval_migration_mask_and_causal_bayes(tmp_path):
     o2 = causal_bayesian_probability_mix(z, y2, pr, 0.25, 0.999, chunk=4)
     assert float((o[:, :4] - o2[:, :4]).abs().max()) == 0.0
     assert torch.isfinite(o).all()
+
+
+def test_online_context_mixing_frontend_is_causal(tmp_path):
+    from binarylm.online_mixer import scan_online_mixer
+    from binarylm.online_residual import online_residual_mix
+    from binarylm.corpus_local_mixer import scan_corpus_local_mix
+    rng = np.random.default_rng(11)
+    # Synthetic train-only corpus file for the count-level mixer.
+    corpus = rng.integers(97, 106, size=2048, dtype=np.uint8)
+    corp_path = tmp_path / "corpus.raw"
+    corp_path.write_bytes(corpus.tobytes())
+    rows = rng.integers(97, 106, size=(2, 48), dtype=np.uint8)
+    base = rng.normal(0.0, 1.0, size=(2, 48, 4, 8)).astype(np.float32)
+    configs = [
+        dict(buckets=5, bucket_kind=1, lr=0.04),
+        dict(raw_expert=4 + 10),
+    ]
+    mask = [1, 1, 0, 1]
+    bits, meta = scan_online_mixer(
+        rows, base, configs, base_mask=mask, uniform_base_init=True)
+    assert bits.shape == (2, 2, 48, 8) and meta.shape == (2, 48)
+    assert np.isfinite(bits).all()
+    # Changing future bytes/base logits must not change earlier predictions.
+    rows2 = rows.copy()
+    rows2[:, 24:] = rng.integers(97, 106, size=(2, 24), dtype=np.uint8)
+    base2 = base.copy()
+    base2[:, 24:] = rng.normal(0.0, 1.0, size=(2, 24, 4, 8)).astype(np.float32)
+    bits2, _ = scan_online_mixer(
+        rows2, base2, configs, base_mask=mask, uniform_base_init=True)
+    assert np.array_equal(bits[:, :, :24], bits2[:, :, :24])
+    # Count-level corpus/local mixer is causal and finite.
+    lm, lm_meta = scan_corpus_local_mix(
+        str(corp_path), rows, orders=(1, 2, 4),
+        alphas=(-4.0, -8.0), wlocals=(0.0, 2.0),
+        exclude_span=(128, 160), holdout_bytes=64)
+    assert lm.shape == (2, 2, 48, 8) and np.isfinite(lm).all()
+    lm2, _ = scan_corpus_local_mix(
+        str(corp_path), rows2, orders=(1, 2, 4),
+        alphas=(-4.0, -8.0), wlocals=(0.0, 2.0),
+        exclude_span=(128, 160), holdout_bytes=64)
+    assert np.array_equal(lm[:, :, :24], lm2[:, :, :24])
+    # Top-level prequential residual mixer: first prediction == base clamp,
+    # and future target bits cannot change earlier outputs.
+    t = 16
+    bl = rng.normal(0.0, 2.0, size=(1, t, 8)).astype(np.float32)
+    core = rng.normal(0.0, 2.0, size=(1, t, 8)).astype(np.float32)
+    retr = rng.normal(0.0, 2.0, size=(1, t, 4, 8)).astype(np.float32)
+    y = (rng.random((1, t, 8)) > 0.5).astype(np.float32)
+    out = online_residual_mix(bl, core, retr, y, retr_mask=mask,
+                              lr=0.02, buckets=5, initial_prev_byte=65)
+    assert out.shape == (1, t, 8) and np.isfinite(out).all()
+    assert float(np.abs(out[:, 0] - np.clip(bl[:, 0], -20, 20)).max()) < 1e-5
+    y2 = y.copy()
+    y2[:, 6:] = 1.0 - y2[:, 6:]
+    out2 = online_residual_mix(bl, core, retr, y2, retr_mask=mask,
+                               lr=0.02, buckets=5, initial_prev_byte=65)
+    assert np.array_equal(out[:, :6], out2[:, :6])

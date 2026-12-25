@@ -1300,7 +1300,10 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                              online_bayes: bool = False,
                              bayes_prior_full: float = 10.0,
                              bayes_alpha: float = 0.25,
-                             bayes_gamma: float = 0.999):
+                             bayes_gamma: float = 0.999,
+                             online_residual: bool = False,
+                             online_residual_lr: float = 0.02,
+                             online_residual_buckets: int = 5):
     """Exact causal conditional-bit BPB on train_calib__0..3 (4 x 2048)."""
     was_training = model.training
     model.eval()
@@ -1327,7 +1330,7 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
             rm = (torch.ones((1, inp.shape[1]), device=device, dtype=torch.float32)
                   if retr_mask is None else retr_mask.to(device).reshape(1, -1))
         core_logits = None
-        if (return_breakdown or online_bayes) and hasattr(model, "forward_components"):
+        if (return_breakdown or online_bayes or online_residual) and hasattr(model, "forward_components"):
             logits, aux = model.forward_components(
                 inp, tgt, retr_logits=rl, retr_mask=rm, return_aux=True)
             core_logits = aux.get("core_logits")
@@ -1348,6 +1351,24 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
             logits = causal_bayesian_probability_mix(
                 E_tensor, tgt, prior_log_weights=prior,
                 alpha=float(bayes_alpha), gamma=float(bayes_gamma))
+        if online_residual and core_logits is not None:
+            from binarylm.online_residual import online_residual_mix
+            base_np = logits.detach().float().cpu().numpy()
+            core_np = core_logits.detach().float().cpu().numpy()
+            y_np = tgt.detach().float().cpu().numpy()
+            r_np = None
+            rmask_list = None
+            if rl is not None:
+                r_np = rl.detach().float().cpu().numpy()
+                rmask_t = getattr(model.fusion, "retrieval_mask", None)
+                if rmask_t is not None:
+                    rmask_list = [float(x) for x in rmask_t.detach().float().cpu().tolist()]
+            out_np = online_residual_mix(
+                base_np, core_np, r_np, y_np, retr_mask=rmask_list,
+                lr=float(online_residual_lr),
+                buckets=int(online_residual_buckets),
+                initial_prev_byte=int(arr[0]))
+            logits = torch.from_numpy(out_np).to(device)
         logits = logits.float()
         y = tgt.float()
         bce = F.binary_cross_entropy_with_logits(

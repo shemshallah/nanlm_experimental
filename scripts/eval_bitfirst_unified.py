@@ -51,6 +51,7 @@ def main():
     ap.add_argument("--holdout-bytes", type=int, default=2_000_000)
     ap.add_argument("--segment-bytes", type=int, default=2048)
     ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v4.npz")
+    ap.add_argument("--mask-corpus", default="/home/ubuntu/data/v3data/wiki.train.maskedpool.raw")
     ap.add_argument("--retrieval-orders", default="2,4,6,8,10,12,16")
     ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
     ap.add_argument("--retrieval-wb-beta", type=float, default=0.02)
@@ -59,6 +60,9 @@ def main():
     ap.add_argument("--bayes-prior-full", type=float, default=10.0)
     ap.add_argument("--bayes-alpha", type=float, default=0.25)
     ap.add_argument("--bayes-gamma", type=float, default=0.999)
+    ap.add_argument("--online-residual", action="store_true")
+    ap.add_argument("--online-residual-lr", type=float, default=0.02)
+    ap.add_argument("--online-residual-buckets", type=int, default=5)
     ap.add_argument("--out", default="")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
@@ -79,14 +83,30 @@ def main():
         if cache is not None and cache.exists():
             z = np.load(cache)
             cand = np.asarray(z["feats"], dtype=np.float32)
-            if cand.shape[:2] == calib.shape and cand.shape[2] == R:
+            same_bytes = True
+            if "bytes" in z.files:
+                zb = np.asarray(z["bytes"], dtype=np.uint8)
+                if zb.shape != calib.shape or not np.array_equal(zb, calib):
+                    same_bytes = False
+            if (same_bytes and cand.shape[:2] == calib.shape
+                    and cand.shape[2] == R):
                 feats = cand
         if feats is None:
-            orders = [int(x) for x in str(a.retrieval_orders).split(",") if x.strip()]
-            ctx_alphas = [float(x) for x in str(a.retrieval_ctx_alphas).split(",") if x.strip()]
-            feats = compute_retrieval_feats(
-                a.wiki_train, calib, a.cal_offset, a.cal_hi, a.holdout_bytes,
-                orders, ctx_alphas, a.retrieval_wb_beta)
+            if R == 40:
+                from binarylm.v7d_features import build_v7d_features
+                flat_feats = build_v7d_features(
+                    calib.reshape(-1), raw_path=a.wiki_train,
+                    mask_path=a.mask_corpus, cal_lo=a.cal_offset,
+                    cal_hi=a.cal_hi, holdout_bytes=a.holdout_bytes)
+                feats = np.ascontiguousarray(
+                    flat_feats.reshape(calib.shape[0], calib.shape[1], R, 8),
+                    dtype=np.float32)
+            else:
+                orders = [int(x) for x in str(a.retrieval_orders).split(",") if x.strip()]
+                ctx_alphas = [float(x) for x in str(a.retrieval_ctx_alphas).split(",") if x.strip()]
+                feats = compute_retrieval_feats(
+                    a.wiki_train, calib, a.cal_offset, a.cal_hi, a.holdout_bytes,
+                    orders, ctx_alphas, a.retrieval_wb_beta)
             if cache is not None:
                 cache.parent.mkdir(parents=True, exist_ok=True)
                 np.savez_compressed(cache, bytes=calib, feats=feats)
@@ -96,13 +116,19 @@ def main():
         online_bayes=bool(a.online_bayes),
         bayes_prior_full=float(a.bayes_prior_full),
         bayes_alpha=float(a.bayes_alpha),
-        bayes_gamma=float(a.bayes_gamma))
+        bayes_gamma=float(a.bayes_gamma),
+        online_residual=bool(a.online_residual),
+        online_residual_lr=float(a.online_residual_lr),
+        online_residual_buckets=int(a.online_residual_buckets))
     out = {
         "checkpoint": a.checkpoint,
         "format": CHECKPOINT_FORMAT,
         "train_calib_bpb": bpb,
         "train_calib_segments": segs,
         "online_bayes": bool(a.online_bayes),
+        "online_residual": bool(a.online_residual),
+        "online_residual_lr": float(a.online_residual_lr),
+        "online_residual_buckets": int(a.online_residual_buckets),
         "params": param_count(model),
         "param_breakdown": param_breakdown(model),
         "meta": meta,
