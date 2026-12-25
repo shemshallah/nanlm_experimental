@@ -352,3 +352,15 @@ def test_temporal_fusion_zero_init_and_causal():
     with torch.no_grad():
         ol = longm.forward_bits(inp, tgt, retr_logits=retr, retr_mask=mask)
     assert float((ol - ot).abs().max()) == 0.0
+    # Parallel wider temporal branch is also zero-impact at initialization.
+    cfg_wide = dict(cfg_t)
+    cfg_wide.update(fusion_temporal_wide_dim=24,
+                    fusion_temporal_wide_layers=1,
+                    fusion_temporal_wide_dilations=(1, 2),
+                    fusion_temporal_wide_long_dilations=(4, 8),
+                    fusion_temporal_wide_long_layers=1)
+    widem = BitFirstUnifiedLM(**cfg_wide).eval()
+    widem.load_state_dict(temp.state_dict(), strict=False)
+    with torch.no_grad():
+        ow = widem.forward_bits(inp, tgt, retr_logits=retr, retr_mask=mask)
+    assert float((ow - ot).abs().max()) == 0.0
