@@ -374,6 +374,8 @@ def main():
                     help="freeze core/feeders and train only fusion head (pilot mode)")
     ap.add_argument("--fusion-adam-only", action="store_true",
                     help="route fusion-head matrices to AdamW instead of Muon")
+    ap.add_argument("--adam-only", action="store_true",
+                    help="route all dense parameters to AdamW (disable Muon for this run)")
     ap.add_argument("--enable-frontier-modules", action="store_true",
                     help="activate delta memory, orthogonal mixers and MoE branches")
     ap.add_argument("--enable-bayes-fusion", action="store_true",
@@ -443,6 +445,7 @@ def main():
         if (p.ndim == 2 and min(p.shape) >= 16 and max(p.shape) >= 64
                 and not any(tok in name for tok in ("bit_head", "head.", "out_w"))
                 and not name.endswith("bit_encoder.0.weight")
+                and not bool(a.adam_only)
                 and not (a.fusion_adam_only and name.startswith("fusion."))):
             muon_params.append(p)
         else:
@@ -565,14 +568,15 @@ def main():
         "retrieval_pool_mb": round(float(pool_bytes.nbytes) / 1e6, 2) if pool_bytes is not None else 0.0,
         "orthogonality": {"orthogonal_projection_init": True,
                            "ortho_weight": float(a.ortho_weight)},
-        "muon": {"enabled": True, "lr": float(a.muon_lr),
+        "muon": {"enabled": bool(len(muon_params) > 0), "lr": float(a.muon_lr),
                  "momentum": float(a.muon_momentum),
                  "ns_steps": int(a.muon_ns_steps),
                  "n_params_2d_hidden": int(sum(p.numel() for p in muon_params))},
         "bayes_probability_fusion": bool(getattr(model.fusion, "use_bayes_fusion", False)),
         "frontier_modules_active": bool(any(getattr(b, "use_frontier", False)
                                            for b in model.bit_core.blocks)),
-        "optimizer": "Muon (dense 2D hidden matrices) + AdamW + SparseAdam",
+        "optimizer": ("Muon (dense 2D hidden matrices) + AdamW + SparseAdam"
+                      if muon_params else "AdamW + SparseAdam"),
         "corpus_ingestion": "raw bytes -> MSB-first 8-bit stream via bytes_to_bits_torch",
         "loss": "one unified conditional-bit BPB objective + orthogonality decorrelation regularizer; all components jointly trained",
         "train_calib_eval": "contiguous 4x2048 train-calib bytes; byte0 uniform 8-bit prior; bit-first causal",
