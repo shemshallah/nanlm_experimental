@@ -364,3 +364,14 @@ def test_temporal_fusion_zero_init_and_causal():
     with torch.no_grad():
         ow = widem.forward_bits(inp, tgt, retr_logits=retr, retr_mask=mask)
     assert float((ow - ot).abs().max()) == 0.0
+    # Long-context ultra temporal memory branch is zero-impact at initialization.
+    cfg_ultra = dict(cfg_t)
+    cfg_ultra.update(fusion_temporal_ultra_dim=24,
+                     fusion_temporal_ultra_layers=1,
+                     fusion_temporal_ultra_dilations=(1, 4, 8),
+                     fusion_temporal_ultra_windows=(4, 8))
+    ultram = BitFirstUnifiedLM(**cfg_ultra).eval()
+    ultram.load_state_dict(temp.state_dict(), strict=False)
+    with torch.no_grad():
+        ou = ultram.forward_bits(inp, tgt, retr_logits=retr, retr_mask=mask)
+    assert float((ou - ot).abs().max()) == 0.0

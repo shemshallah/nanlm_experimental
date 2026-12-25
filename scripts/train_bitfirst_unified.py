@@ -107,6 +107,13 @@ def build_model_cfg(a) -> dict:
             int(x) for x in str(a.fusion_temporal_wide_long_dilations).split(",") if x.strip()),
         fusion_temporal_wide_long_layers=int(a.fusion_temporal_wide_long_layers),
         fusion_temporal_wide_kernel=int(a.fusion_temporal_wide_kernel),
+        fusion_temporal_ultra_dim=int(a.fusion_temporal_ultra_dim),
+        fusion_temporal_ultra_layers=int(a.fusion_temporal_ultra_layers),
+        fusion_temporal_ultra_dilations=tuple(
+            int(x) for x in str(a.fusion_temporal_ultra_dilations).split(",") if x.strip()),
+        fusion_temporal_ultra_kernel=int(a.fusion_temporal_ultra_kernel),
+        fusion_temporal_ultra_windows=tuple(
+            int(x) for x in str(a.fusion_temporal_ultra_windows).split(",") if x.strip()),
         n_retrieval_channels=int(a.retrieval_channels),
         fusion_hash_buckets=int(a.fusion_hash_buckets),
         fusion_hash_dim=int(a.fusion_hash_dim),
@@ -403,6 +410,14 @@ def main():
                     default="64,128,256,512,1024")
     ap.add_argument("--fusion-temporal-wide-long-layers", type=int, default=2)
     ap.add_argument("--fusion-temporal-wide-kernel", type=int, default=3)
+    ap.add_argument("--fusion-temporal-ultra-dim", type=int, default=0,
+                    help="optional long-context temporal neural memory branch dim")
+    ap.add_argument("--fusion-temporal-ultra-layers", type=int, default=2)
+    ap.add_argument("--fusion-temporal-ultra-dilations",
+                    default="1,4,16,64,256,1024,2048,4096")
+    ap.add_argument("--fusion-temporal-ultra-kernel", type=int, default=3)
+    ap.add_argument("--fusion-temporal-ultra-windows",
+                    default="64,256,1024,4096")
     ap.add_argument("--fusion-hash-buckets", type=int, default=9100000)
     ap.add_argument("--fusion-hash-dim", type=int, default=8)
     ap.add_argument("--fusion-hash-offsets", default="0,1,2,3,4,5,7,9,11,13,15")
@@ -508,7 +523,22 @@ def main():
                 if int(a.fusion_temporal_wide_dim) > 0 else None),
             fusion_temporal_wide_kernel_override=(
                 int(a.fusion_temporal_wide_kernel)
-                if int(a.fusion_temporal_wide_dim) > 0 else None))
+                if int(a.fusion_temporal_wide_dim) > 0 else None),
+            fusion_temporal_ultra_dim_override=(
+                int(a.fusion_temporal_ultra_dim)
+                if int(a.fusion_temporal_ultra_dim) > 0 else None),
+            fusion_temporal_ultra_layers_override=(
+                int(a.fusion_temporal_ultra_layers)
+                if int(a.fusion_temporal_ultra_dim) > 0 else None),
+            fusion_temporal_ultra_dilations_override=(
+                [int(x) for x in str(a.fusion_temporal_ultra_dilations).split(",") if x.strip()]
+                if int(a.fusion_temporal_ultra_dim) > 0 else None),
+            fusion_temporal_ultra_kernel_override=(
+                int(a.fusion_temporal_ultra_kernel)
+                if int(a.fusion_temporal_ultra_dim) > 0 else None),
+            fusion_temporal_ultra_windows_override=(
+                [int(x) for x in str(a.fusion_temporal_ultra_windows).split(",") if x.strip()]
+                if int(a.fusion_temporal_ultra_dim) > 0 else None))
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({
