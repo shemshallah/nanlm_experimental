@@ -231,7 +231,7 @@ class OrthogonalLoRAExperts(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         logits = self.router(x)  # [B,T,E]
         topv, topi = torch.topk(logits, k=self.top_k, dim=-1)
-        topv = torch.softmax(topv, dim=-1)
+        topv = torch.softmax(topv.float(), dim=-1).to(logits.dtype)
         gate = torch.zeros_like(logits).scatter(-1, topi, topv)
         h = torch.einsum("btd,erd->bter", x, self.down)
         y = torch.einsum("bter,edr->bted", F.gelu(h), self.up)
