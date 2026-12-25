@@ -1360,6 +1360,9 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
             rmask_list = None
             if rl is not None:
                 r_np = rl.detach().float().cpu().numpy()
+                if rm is not None:
+                    rm_np = rm.detach().float().cpu().numpy().reshape(-1)
+                    r_np = r_np * rm_np[None, :, None, None]
                 rmask_t = getattr(model.fusion, "retrieval_mask", None)
                 if rmask_t is not None:
                     rmask_list = [float(x) for x in rmask_t.detach().float().cpu().tolist()]

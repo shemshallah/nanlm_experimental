@@ -60,7 +60,10 @@ def main():
     ap.add_argument("--bayes-prior-full", type=float, default=10.0)
     ap.add_argument("--bayes-alpha", type=float, default=0.25)
     ap.add_argument("--bayes-gamma", type=float, default=0.999)
-    ap.add_argument("--online-residual", action="store_true")
+    ap.add_argument("--online-residual", dest="online_residual",
+                    action="store_true", default=None)
+    ap.add_argument("--no-online-residual", dest="online_residual",
+                    action="store_false")
     ap.add_argument("--online-residual-lr", type=float, default=0.02)
     ap.add_argument("--online-residual-buckets", type=int, default=5)
     ap.add_argument("--out", default="")
@@ -69,6 +72,12 @@ def main():
     device = a.device if (a.device != "cuda" or torch.cuda.is_available()) else "cpu"
     model, meta = load_unified_checkpoint(a.checkpoint, device=device)
     model.eval()
+    if a.online_residual is None:
+        ep = meta.get("eval_postprocess") if isinstance(meta, dict) else None
+        if isinstance(ep, dict) and "online_residual" in ep:
+            a.online_residual = bool(ep["online_residual"])
+        else:
+            a.online_residual = False
     raw = np.memmap(a.wiki_train, mode="r", dtype=np.uint8)
     calib = np.stack([
         np.asarray(raw[a.cal_offset + j * a.segment_bytes:
@@ -94,13 +103,10 @@ def main():
         if feats is None:
             if R == 40:
                 from binarylm.v7d_features import build_v7d_features
-                flat_feats = build_v7d_features(
-                    calib.reshape(-1), raw_path=a.wiki_train,
+                feats = build_v7d_features(
+                    calib, raw_path=a.wiki_train,
                     mask_path=a.mask_corpus, cal_lo=a.cal_offset,
                     cal_hi=a.cal_hi, holdout_bytes=a.holdout_bytes)
-                feats = np.ascontiguousarray(
-                    flat_feats.reshape(calib.shape[0], calib.shape[1], R, 8),
-                    dtype=np.float32)
             else:
                 orders = [int(x) for x in str(a.retrieval_orders).split(",") if x.strip()]
                 ctx_alphas = [float(x) for x in str(a.retrieval_ctx_alphas).split(",") if x.strip()]

@@ -12,7 +12,6 @@ the masked corpus file).
 from __future__ import annotations
 
 import ctypes
-from typing import Optional
 
 import numpy as np
 
@@ -124,21 +123,32 @@ def compute_adaptive10(rows: np.ndarray, raw_path: str = RAW,
     return np.ascontiguousarray(np.concatenate(parts, axis=0), dtype=np.float32)
 
 
-def build_v7d_features(flat_bytes: np.ndarray, raw_path: str = RAW,
+def build_v7d_features(segments: np.ndarray, raw_path: str = RAW,
                        mask_path: str = MASK, cal_lo: int = CAL_LO,
                        cal_hi: int = CAL_HI,
                        holdout_bytes: int = HOLDOUT) -> np.ndarray:
-    """Return causal [T,40,8] float32 logits for one flattened byte stream."""
+    """Return causal [Nseg,T,40,8] float32 logits matching v7b/v7d caches.
+
+    Static corpus channels are scanned per provided segment (matching the
+    v7b cache builder), while adaptive/count-local/online-mixing channels are
+    streamed over the flattened byte sequence (matching the causal evaluator
+    stream).
+    """
     from binarylm.corpus_local_mixer import scan_corpus_local_mix
     from binarylm.online_mixer import scan_online_mixer
-    flat = np.ascontiguousarray(np.asarray(flat_bytes, dtype=np.uint8).reshape(1, -1))
-    T = flat.shape[1]
-    static10 = compute_static10(flat, mask_path, cal_lo, cal_hi, holdout_bytes)
+    arr = np.asarray(segments, dtype=np.uint8)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    if arr.ndim != 2:
+        raise ValueError("segments must be [N,T] or [T]")
+    nseg, T = arr.shape
+    flat = np.ascontiguousarray(arr.reshape(1, nseg * T))
+    static10 = compute_static10(arr, mask_path, cal_lo, cal_hi, holdout_bytes)
     adaptive10 = compute_adaptive10(flat, raw_path, cal_lo, cal_hi, holdout_bytes)
-    # [20,1,T,8] -> [1,T,20,8]
+    static_flat = static10.transpose(1, 2, 0, 3).reshape(nseg * T, 10, 8)
+    adapt_flat = adaptive10[:, 0].transpose(1, 0, 2)  # [N*T,10,8]
     v7b20 = np.ascontiguousarray(
-        np.concatenate([static10, adaptive10], axis=0).transpose(1, 2, 0, 3),
-        dtype=np.float32)
+        np.concatenate([static_flat, adapt_flat], axis=1)[None], dtype=np.float32)
     lm, _ = scan_corpus_local_mix(
         mask_path, flat, alphas=LOCAL_ALPHAS, wlocals=LOCAL_WLOCALS,
         exclude_span=(cal_lo, cal_hi), holdout_bytes=holdout_bytes)
@@ -149,4 +159,5 @@ def build_v7d_features(flat_bytes: np.ndarray, raw_path: str = RAW,
     om = np.ascontiguousarray(om.transpose(1, 2, 0, 3), dtype=np.float32)
     feats = np.ascontiguousarray(np.concatenate([v7b20, lm12, om], axis=2),
                                  dtype=np.float32)
-    return feats[0]
+    return np.ascontiguousarray(feats.reshape(nseg, T, V7D_N_CHANNELS, 8),
+                                dtype=np.float32)
