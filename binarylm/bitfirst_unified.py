@@ -815,10 +815,12 @@ class SymbioticFusionHead(nn.Module):
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15),
                  hash_views: int = 4, use_bayes_fusion: bool = True,
                  retrieval_channel_mask: Optional[Tuple[float, ...]] = None,
-                 fusion_hash_enabled: bool = True):
+                 fusion_hash_enabled: bool = True,
+                 include_hash_memory: bool = True):
         super().__init__()
         self.use_bayes_fusion = bool(use_bayes_fusion)
         self.fusion_hash_enabled = bool(fusion_hash_enabled)
+        self.include_hash_memory = bool(include_hash_memory)
         if retrieval_channel_mask is None:
             rmask = tuple([1.0] * int(n_retrieval_channels))
         else:
@@ -831,7 +833,8 @@ class SymbioticFusionHead(nn.Module):
             hash_offsets=tuple(int(x) for x in hash_offsets),
             hash_views=int(hash_views), use_bayes_fusion=bool(use_bayes_fusion),
             retrieval_channel_mask=list(rmask),
-            fusion_hash_enabled=bool(fusion_hash_enabled))
+            fusion_hash_enabled=bool(fusion_hash_enabled),
+            include_hash_memory=bool(include_hash_memory))
         self.register_buffer("retrieval_mask",
                              torch.tensor(rmask, dtype=torch.float32),
                              persistent=False)
@@ -862,11 +865,16 @@ class SymbioticFusionHead(nn.Module):
         self.bayes_alpha = nn.Parameter(torch.zeros(8))
         nn.init.normal_(self.bit_pos, std=0.02)
         # Large sparse fusion-side context memory (bit-core-conditioned).
-        self.hash_mem = HashedContextMemory(
-            int(hash_buckets), int(hash_dim), offsets=hash_offsets,
-            n_views=int(hash_views))
-        self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), h, bias=False)
-        self.alpha_hash = nn.Parameter(torch.zeros(1))
+        if self.include_hash_memory:
+            self.hash_mem = HashedContextMemory(
+                int(hash_buckets), int(hash_dim), offsets=hash_offsets,
+                n_views=int(hash_views))
+            self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), h, bias=False)
+            self.alpha_hash = nn.Parameter(torch.zeros(1))
+        else:
+            self.hash_mem = None
+            self.hash_proj = None
+            self.alpha_hash = None
 
     def project(self, h_core: torch.Tensor, h_nt: torch.Tensor,
                 h_bt: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -991,7 +999,8 @@ class BitFirstUnifiedLM(nn.Module):
                  fusion_hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15),
                  fusion_hash_views: int = 4, use_bayes_fusion: bool = True,
                  retrieval_channel_mask: Optional[Tuple[float, ...]] = None,
-                 fusion_hash_enabled: bool = True):
+                 fusion_hash_enabled: bool = True,
+                 include_hash_memory: bool = True):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -1011,6 +1020,7 @@ class BitFirstUnifiedLM(nn.Module):
             retrieval_channel_mask=(list(float(x) for x in retrieval_channel_mask)
                                     if retrieval_channel_mask is not None else None),
             fusion_hash_enabled=bool(fusion_hash_enabled),
+            include_hash_memory=bool(include_hash_memory),
         )
         self.bit_core = BitFirstCore(**core_config)
         self.notokenlm = FreshNoTokenLM(**notokenlm_config)
@@ -1027,7 +1037,8 @@ class BitFirstUnifiedLM(nn.Module):
             hash_views=int(fusion_hash_views),
             use_bayes_fusion=bool(use_bayes_fusion),
             retrieval_channel_mask=retrieval_channel_mask,
-            fusion_hash_enabled=bool(fusion_hash_enabled))
+            fusion_hash_enabled=bool(fusion_hash_enabled),
+            include_hash_memory=bool(include_hash_memory))
 
     def forward_components(self, input_bits: torch.Tensor,
                            target_bits: torch.Tensor,
@@ -1045,7 +1056,7 @@ class BitFirstUnifiedLM(nn.Module):
         hash_feat = (F.dropout(
             self.fusion.hash_proj(self.fusion.hash_mem(input_bits)), p=0.3,
             training=self.training)
-            if self.fusion.fusion_hash_enabled else None)
+            if (self.fusion.fusion_hash_enabled and self.fusion.include_hash_memory) else None)
         final_logits = self.fusion.forward_projected(
             pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
             hash_feat=hash_feat)
@@ -1083,7 +1094,7 @@ class BitFirstUnifiedLM(nn.Module):
             pc, pn, pb = self.fusion.project(hc, hn, hb)
             hash_feat = (self.fusion.hash_proj(
                 self.fusion.hash_mem(bits)[:, -1:, :])
-                if self.fusion.fusion_hash_enabled else None)
+                if (self.fusion.fusion_hash_enabled and self.fusion.include_hash_memory) else None)
             prefix = torch.zeros((bits.shape[0], 1, 8), device=dev, dtype=torch.float32)
             nxt = torch.zeros((bits.shape[0], 1, 8), device=dev, dtype=torch.float32)
             for b in range(8):
@@ -1151,7 +1162,8 @@ def load_unified_checkpoint(path, device="cpu",
                             enable_frontier: Optional[bool] = None,
                             enable_bayes_fusion: Optional[bool] = None,
                             retrieval_channel_mask_override=None,
-                            fusion_hash_enabled_override: Optional[bool] = None):
+                            fusion_hash_enabled_override: Optional[bool] = None,
+                            include_hash_memory_override: Optional[bool] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -1192,6 +1204,8 @@ def load_unified_checkpoint(path, device="cpu",
         cfg["retrieval_channel_mask"] = rmask[:Rcfg]
     if fusion_hash_enabled_override is not None:
         cfg["fusion_hash_enabled"] = bool(fusion_hash_enabled_override)
+    if include_hash_memory_override is not None:
+        cfg["include_hash_memory"] = bool(include_hash_memory_override)
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -1206,6 +1220,7 @@ def load_unified_checkpoint(path, device="cpu",
         retrieval_channel_mask=(tuple(cfg.get("retrieval_channel_mask"))
                                 if cfg.get("retrieval_channel_mask") is not None else None),
         fusion_hash_enabled=bool(cfg.get("fusion_hash_enabled", True)),
+        include_hash_memory=bool(cfg.get("include_hash_memory", True)),
     )
     weights = dict(payload["weights"])
     target_shapes = {k: tuple(v.shape) for k, v in model.named_parameters()}

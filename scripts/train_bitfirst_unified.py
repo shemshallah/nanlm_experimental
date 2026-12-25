@@ -96,6 +96,7 @@ def build_model_cfg(a) -> dict:
         fusion_hash_offsets=tuple(int(x) for x in str(a.fusion_hash_offsets).split(",") if x.strip()),
         retrieval_channel_mask=mask,
         fusion_hash_enabled=not bool(a.disable_fusion_hash),
+        include_hash_memory=not bool(a.omit_fusion_hash_memory),
     )
 
 
@@ -383,6 +384,8 @@ def main():
                     help="comma-separated 0/1 gates applied inside the model to retrieval channels")
     ap.add_argument("--disable-fusion-hash", action="store_true",
                     help="bypass the fusion sparse hash memory branch")
+    ap.add_argument("--omit-fusion-hash-memory", action="store_true",
+                    help="omit fusion sparse hash table parameters entirely (for warm-start expansions)")
     ap.add_argument("--train-fusion-only", action="store_true",
                     help="freeze core/feeders and train only fusion head (pilot mode)")
     ap.add_argument("--fusion-adam-only", action="store_true",
