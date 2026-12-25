@@ -61,6 +61,11 @@ def build_model_cfg(a) -> dict:
         hash_buckets=int(a.core_hash_buckets), hash_dim=int(a.core_hash_dim),
         hash_offsets=tuple(int(x) for x in str(a.core_hash_offsets).split(",") if x.strip()),
         use_frontier=not bool(a.disable_frontier_modules),
+        long_mem_buckets=int(a.core_long_mem_buckets),
+        long_mem_dim=int(a.core_long_mem_dim),
+        long_mem_offsets=tuple(
+            int(x) for x in str(a.core_long_mem_offsets).split(",") if x.strip()),
+        long_mem_views=int(a.core_long_mem_views),
     )
     nt_patch = tuple(int(x) for x in str(a.nt_patch_sizes).split(",") if x.strip())
     nt_cfg = dict(
@@ -367,6 +372,12 @@ def main():
     ap.add_argument("--core-hash-buckets", type=int, default=8000000)
     ap.add_argument("--core-hash-dim", type=int, default=8)
     ap.add_argument("--core-hash-offsets", default="0,1,2,4,6,8,10,12,14,15")
+    ap.add_argument("--core-long-mem-buckets", type=int, default=0,
+                    help="optional large long-context hashed neural memory table buckets")
+    ap.add_argument("--core-long-mem-dim", type=int, default=8)
+    ap.add_argument("--core-long-mem-offsets",
+                    default="1,2,4,8,12,16,24,32,48,64")
+    ap.add_argument("--core-long-mem-views", type=int, default=8)
     # Fresh NoTokenLM feeder
     ap.add_argument("--nt-d-model", type=int, default=256)
     ap.add_argument("--nt-layers", type=int, default=1)
@@ -443,6 +454,8 @@ def main():
                     help="freeze core/feeders and train only fusion head (pilot mode)")
     ap.add_argument("--train-backbone-only", action="store_true",
                     help="freeze fusion head and train only core/feeders")
+    ap.add_argument("--train-memory-only", action="store_true",
+                    help="freeze the base and train only the new long_mem branch")
     ap.add_argument("--fusion-adam-only", action="store_true",
                     help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--adam-only", action="store_true",
@@ -538,7 +551,19 @@ def main():
                 if int(a.fusion_temporal_ultra_dim) > 0 else None),
             fusion_temporal_ultra_windows_override=(
                 [int(x) for x in str(a.fusion_temporal_ultra_windows).split(",") if x.strip()]
-                if int(a.fusion_temporal_ultra_dim) > 0 else None))
+                if int(a.fusion_temporal_ultra_dim) > 0 else None),
+            core_long_mem_buckets_override=(
+                int(a.core_long_mem_buckets)
+                if int(a.core_long_mem_buckets) > 0 else None),
+            core_long_mem_dim_override=(
+                int(a.core_long_mem_dim)
+                if int(a.core_long_mem_buckets) > 0 else None),
+            core_long_mem_offsets_override=(
+                [int(x) for x in str(a.core_long_mem_offsets).split(",") if x.strip()]
+                if int(a.core_long_mem_buckets) > 0 else None),
+            core_long_mem_views_override=(
+                int(a.core_long_mem_views)
+                if int(a.core_long_mem_buckets) > 0 else None))
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({
@@ -564,6 +589,13 @@ def main():
         print("TRAIN_BACKBONE_ONLY", json.dumps({
             "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}),
             flush=True)
+    if a.train_memory_only:
+        for name, p in model.named_parameters():
+            p.requires_grad_(name.startswith("bit_core.long_mem"))
+        print("TRAIN_MEMORY_ONLY", json.dumps({
+            "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
+            "names": [n for n, p in model.named_parameters() if p.requires_grad]}),
+            flush=True)
     n_params = param_count(model)
     breakdown = param_breakdown(model)
     print("MODEL", json.dumps({"config": model.config, "params": n_params,
@@ -575,7 +607,7 @@ def main():
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if "hash_mem.table.weight" in name:
+        if "hash_mem.table.weight" in name or "long_mem.table.weight" in name:
             sparse_params.append(p)
             continue
         clip_params.append(p)

@@ -481,9 +481,16 @@ class BitFirstCore(nn.Module):
                  hash_buckets: int = 8000000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 4, 6, 8, 10, 12, 14, 15),
                  hash_views: int = 4, refine_passes: int = 1,
-                 use_frontier: bool = True):
+                 use_frontier: bool = True,
+                 long_mem_buckets: int = 0, long_mem_dim: int = 8,
+                 long_mem_offsets: Tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64),
+                 long_mem_views: int = 8):
         super().__init__()
         self.refine_passes = max(1, int(refine_passes))
+        self.long_mem_buckets = int(long_mem_buckets)
+        self.long_mem_dim = int(long_mem_dim)
+        self.long_mem_offsets = tuple(int(x) for x in long_mem_offsets)
+        self.long_mem_views = int(long_mem_views)
         self.config = dict(
             d_model=int(d_model), n_layers=int(n_layers),
             n_heads=int(n_heads), head_dim=int(head_dim),
@@ -494,6 +501,10 @@ class BitFirstCore(nn.Module):
             hash_views=int(hash_views),
             refine_passes=int(refine_passes),
             use_frontier=bool(use_frontier),
+            long_mem_buckets=int(long_mem_buckets),
+            long_mem_dim=int(long_mem_dim),
+            long_mem_offsets=tuple(int(x) for x in long_mem_offsets),
+            long_mem_views=int(long_mem_views),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -510,6 +521,18 @@ class BitFirstCore(nn.Module):
             n_views=int(hash_views))
         self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), d, bias=False)
         self.alpha_hash = nn.Parameter(torch.zeros(1))
+        if self.long_mem_buckets > 0:
+            self.long_mem = HashedContextMemory(
+                self.long_mem_buckets, self.long_mem_dim,
+                offsets=self.long_mem_offsets, n_views=self.long_mem_views)
+            self.long_mem_proj = nn.Linear(self.long_mem_dim * self.long_mem_views,
+                                           d, bias=False)
+            nn.init.zeros_(self.long_mem_proj.weight)
+            self.long_mem_alpha = nn.Parameter(torch.ones(1))
+        else:
+            self.long_mem = None
+            self.long_mem_proj = None
+            self.long_mem_alpha = None
         self.norm_out = nn.LayerNorm(d)
         self.bit_head = ConditionalBitHead(d, hid=head_hid)
 
@@ -522,6 +545,10 @@ class BitFirstCore(nn.Module):
         hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
                        training=self.training)
         x = x + self.alpha_hash * hf
+        if self.long_mem is not None:
+            lf = F.dropout(self.long_mem_proj(self.long_mem(input_bits)), p=0.3,
+                           training=self.training)
+            x = x + self.long_mem_alpha * lf
         return self.norm_out(x + x0)
 
     def forward_hidden_bits(self, input_bits: torch.Tensor,
@@ -1734,7 +1761,11 @@ def load_unified_checkpoint(path, device="cpu",
                             fusion_temporal_ultra_layers_override: Optional[int] = None,
                             fusion_temporal_ultra_dilations_override=None,
                             fusion_temporal_ultra_kernel_override: Optional[int] = None,
-                            fusion_temporal_ultra_windows_override=None):
+                            fusion_temporal_ultra_windows_override=None,
+                            core_long_mem_buckets_override: Optional[int] = None,
+                            core_long_mem_dim_override: Optional[int] = None,
+                            core_long_mem_offsets_override=None,
+                            core_long_mem_views_override: Optional[int] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -1758,6 +1789,15 @@ def load_unified_checkpoint(path, device="cpu",
         elif "use_frontier" not in sub:
             sub["use_frontier"] = bool(has_frontier_weights)
         cfg[ck] = sub
+    if core_long_mem_buckets_override is not None:
+        cfg["core_config"]["long_mem_buckets"] = int(core_long_mem_buckets_override)
+    if core_long_mem_dim_override is not None:
+        cfg["core_config"]["long_mem_dim"] = int(core_long_mem_dim_override)
+    if core_long_mem_offsets_override is not None:
+        cfg["core_config"]["long_mem_offsets"] = [
+            int(x) for x in core_long_mem_offsets_override]
+    if core_long_mem_views_override is not None:
+        cfg["core_config"]["long_mem_views"] = int(core_long_mem_views_override)
     fusion_hash_views = int(cfg.get("fusion_hash_views", 4))
     cfg["fusion_hash_views"] = fusion_hash_views
     if retrieval_channels_override is not None:
@@ -1908,6 +1948,7 @@ def load_unified_checkpoint(path, device="cpu",
                          and not any(s in k for s in allowed_infixes)
                          and not k.startswith("fusion.wide_")
                          and not k.startswith("fusion.temp_")
+                         and not k.startswith("bit_core.long_mem")
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)
