@@ -12,8 +12,8 @@
 > core only through a core-conditioned orthogonal residual with distributed
 > sparse context memory and an expanded 20-channel causal char/word retrieval
 > and adaptive in-stream PPM context-mixing memory; everything is one
-> `sscf-bitfirst-unified-v5` 302.5M-parameter weight set. Current promoted
-> true train-calib result: **1.366644 bits/byte** (honest gap +0.366644 to
+> `sscf-bitfirst-unified-v5` 302.9M-parameter weight set. Current promoted
+> true train-calib result: **1.347408 bits/byte** (honest gap +0.347408 to
 > sub-1.0; 0.997596 relied on prohibited/lost external pretrained weights).
 > See `SSCF_EXTERNAL_BYTE.md` for full evidence and A6000-only scaling notes.
 
