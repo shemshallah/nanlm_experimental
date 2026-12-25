@@ -177,11 +177,16 @@ class UnifiedOptimizer:
     """One optimizer facade: AdamW for dense params + SparseAdam for hash tables."""
 
     def __init__(self, dense_groups, sparse_params, lr, betas=(0.9, 0.95),
-                 eps=1e-8):
+                 eps=1e-8, sparse_lr_mult: float = 1.0):
         self.dense = torch.optim.AdamW(dense_groups, lr=lr, betas=betas, eps=eps)
         self.sparse = (torch.optim.SparseAdam(sparse_params, lr=lr,
                                               betas=betas, eps=eps)
                        if sparse_params else None)
+        for g in self.dense.param_groups:
+            g["lr_mult"] = 1.0
+        if self.sparse is not None:
+            for g in self.sparse.param_groups:
+                g["lr_mult"] = float(sparse_lr_mult)
 
     @property
     def param_groups(self):
@@ -243,7 +248,7 @@ def set_corpus_lr(opt: torch.optim.Optimizer, step_in_stage: int,
         prog = min(1.0, max(0.0, float(step_in_stage - warmup) / float(denom)))
         lr = min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
     for g in opt.param_groups:
-        g["lr"] = lr
+        g["lr"] = lr * float(g.get("lr_mult", 1.0))
     return lr
 
 
@@ -266,6 +271,8 @@ def main():
     ap.add_argument("--min-lr", type=float, default=4e-5)
     ap.add_argument("--warmup", type=int, default=100)
     ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--sparse-lr-mult", type=float, default=0.3,
+                    help="SparseAdam learning-rate multiplier relative to dense AdamW")
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--ortho-weight", type=float, default=0.2)
     ap.add_argument("--aux-core-weight", type=float, default=1.0,
@@ -370,6 +377,7 @@ def main():
         [{"params": decay, "weight_decay": float(a.weight_decay)},
          {"params": no_decay, "weight_decay": 0.0}],
         sparse_params, lr=float(a.stage1_lr), betas=(0.9, 0.95), eps=1e-8,
+        sparse_lr_mult=float(a.sparse_lr_mult),
     )
     base_lr = float(a.stage1_lr)
     train_model = model
@@ -471,7 +479,7 @@ def main():
             warm = min(20, max(1, int(a.stage1_max_steps)))
             lr = base_lr * float(min(1.0, (s1_step + 1) / warm))
             for g in opt.param_groups:
-                g["lr"] = lr
+                g["lr"] = lr * float(g.get("lr_mult", 1.0))
             inp, tgt = make_noise_mirror_batch(a.batch, a.seq, noise_rng, device)
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
