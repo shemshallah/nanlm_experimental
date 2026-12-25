@@ -372,6 +372,8 @@ def main():
                     help="comma-separated channel labels stored in metadata")
     ap.add_argument("--train-fusion-only", action="store_true",
                     help="freeze core/feeders and train only fusion head (pilot mode)")
+    ap.add_argument("--enable-frontier-modules", action="store_true",
+                    help="activate delta memory, orthogonal mixers and MoE branches")
     ap.add_argument("--wsd-schedule", action="store_true",
                     help="use warmup-stable-decay LR schedule instead of cosine")
     ap.add_argument("--stable-frac", type=float, default=0.6)
@@ -394,14 +396,13 @@ def main():
     existing_meta = {}
     if a.resume:
         expand_R = int(a.expand_retrieval_channels) if a.expand_retrieval_channels > 0 else None
+        frontier_override = True if a.enable_frontier_modules else None
         model, existing_meta = load_unified_checkpoint(
-            a.resume, device=device, retrieval_channels_override=expand_R)
+            a.resume, device=device, retrieval_channels_override=expand_R,
+            enable_frontier=frontier_override)
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({
-                "from": int(existing_meta.get("n_retrieval_channels", 3))
-                        if "n_retrieval_channels" in existing_meta
-                        else int(model.fusion.n_retrieval_channels),
                 "to": int(model.fusion.n_retrieval_channels)}), flush=True)
         if a.reset_retrieval_fusion:
             Rm = int(model.fusion.n_retrieval_channels)

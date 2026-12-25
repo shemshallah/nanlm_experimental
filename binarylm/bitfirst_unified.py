@@ -329,8 +329,10 @@ class BitFieldBlock(nn.Module):
     """Causal local conv + gated linear-attention memory + SwiGLU MLP."""
 
     def __init__(self, dim: int, n_heads: int, head_dim: int,
-                 mlp_hidden: int, conv_kernel: int = 5, chunk: int = 256):
+                 mlp_hidden: int, conv_kernel: int = 5, chunk: int = 256,
+                 use_frontier: bool = True):
         super().__init__()
+        self.use_frontier = bool(use_frontier)
         self.norm_conv = nn.LayerNorm(dim)
         self.conv = CausalDWConv(dim, kernel=conv_kernel)
         self.norm_mem = nn.LayerNorm(dim)
@@ -350,10 +352,12 @@ class BitFieldBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mem * self.mem(self.norm_mem(x))
-        x = x + self.alpha_delta * self.delta_mem(self.norm_delta(x))
+        if self.use_frontier:
+            x = x + self.alpha_delta * self.delta_mem(self.norm_delta(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
-        x = self.ortho_mix(x)
-        x = self.moe(x)
+        if self.use_frontier:
+            x = self.ortho_mix(x)
+            x = self.moe(x)
         return x
 
 
@@ -407,7 +411,8 @@ class BitFirstCore(nn.Module):
                  head_hid: int = 256, chunk: int = 256,
                  hash_buckets: int = 8000000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 4, 6, 8, 10, 12, 14, 15),
-                 hash_views: int = 4, refine_passes: int = 1):
+                 hash_views: int = 4, refine_passes: int = 1,
+                 use_frontier: bool = True):
         super().__init__()
         self.refine_passes = max(1, int(refine_passes))
         self.config = dict(
@@ -419,6 +424,7 @@ class BitFirstCore(nn.Module):
             hash_offsets=tuple(int(x) for x in hash_offsets),
             hash_views=int(hash_views),
             refine_passes=int(refine_passes),
+            use_frontier=bool(use_frontier),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -426,7 +432,8 @@ class BitFirstCore(nn.Module):
         )
         self.blocks = nn.ModuleList([
             BitFieldBlock(d, n_heads, head_dim, mlp_hidden,
-                          conv_kernel=conv_kernel, chunk=chunk)
+                          conv_kernel=conv_kernel, chunk=chunk,
+                          use_frontier=use_frontier)
             for _ in range(int(n_layers))
         ])
         self.hash_mem = HashedContextMemory(
@@ -518,8 +525,10 @@ class HashedContextMemory(nn.Module):
 
 
 class TokenlessLocalBlock(nn.Module):
-    def __init__(self, dim: int, mlp_hidden: int, conv_kernel: int = 5):
+    def __init__(self, dim: int, mlp_hidden: int, conv_kernel: int = 5,
+                 use_frontier: bool = True):
         super().__init__()
+        self.use_frontier = bool(use_frontier)
         self.norm_conv = nn.LayerNorm(dim)
         self.conv = CausalDWConv(dim, kernel=conv_kernel)
         self.norm_mlp = nn.LayerNorm(dim)
@@ -535,9 +544,11 @@ class TokenlessLocalBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
-        x = x + self.alpha_delta * self.delta_mem(self.norm_delta(x))
-        x = self.ortho_mix(x)
-        return self.moe(x)
+        if self.use_frontier:
+            x = x + self.alpha_delta * self.delta_mem(self.norm_delta(x))
+            x = self.ortho_mix(x)
+            x = self.moe(x)
+        return x
 
 
 class TokenlessPatchScale(nn.Module):
@@ -583,7 +594,7 @@ class FreshNoTokenLM(nn.Module):
                  patch_sizes: Tuple[int, ...] = (4, 16), chunk: int = 256,
                  hash_buckets: int = 8000000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 7, 11, 15),
-                 hash_views: int = 4):
+                 hash_views: int = 4, use_frontier: bool = True):
         super().__init__()
         self.config = dict(
             architecture="fresh_notokenlm_tokenless_hierarchy_v3",
@@ -594,13 +605,15 @@ class FreshNoTokenLM(nn.Module):
             hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
             hash_offsets=tuple(int(x) for x in hash_offsets),
             hash_views=int(hash_views),
+            use_frontier=bool(use_frontier),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
             nn.Linear(8, d), nn.GELU(), nn.Linear(d, d), nn.LayerNorm(d),
         )
         self.local_blocks = nn.ModuleList([
-            TokenlessLocalBlock(d, mlp_hidden, conv_kernel=conv_kernel)
+            TokenlessLocalBlock(d, mlp_hidden, conv_kernel=conv_kernel,
+                                use_frontier=use_frontier)
             for _ in range(int(n_layers))
         ])
         self.patch_scales = nn.ModuleList([
@@ -633,8 +646,10 @@ class FreshNoTokenLM(nn.Module):
 # ---------------------------------------------------------------------------
 class ByTeLocalBlock(nn.Module):
     def __init__(self, dim: int, mlp_hidden: int, conv_kernel: int = 3,
-                 dilations: Tuple[int, ...] = (1, 2, 4, 8)):
+                 dilations: Tuple[int, ...] = (1, 2, 4, 8),
+                 use_frontier: bool = True):
         super().__init__()
+        self.use_frontier = bool(use_frontier)
         self.norm_conv = nn.LayerNorm(dim)
         self.conv = CausalDilatedDWConv(dim, kernel=conv_kernel,
                                         dilations=dilations)
@@ -651,9 +666,11 @@ class ByTeLocalBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
-        x = x + self.alpha_delta * self.delta_mem(self.norm_delta(x))
-        x = self.ortho_mix(x)
-        return self.moe(x)
+        if self.use_frontier:
+            x = x + self.alpha_delta * self.delta_mem(self.norm_delta(x))
+            x = self.ortho_mix(x)
+            x = self.moe(x)
+        return x
 
 
 class FreshByTeLM(nn.Module):
@@ -666,7 +683,7 @@ class FreshByTeLM(nn.Module):
                  patch_size: int = 8, chunk: int = 256,
                  hash_buckets: int = 7800000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8),
-                 hash_views: int = 4):
+                 hash_views: int = 4, use_frontier: bool = True):
         super().__init__()
         self.config = dict(
             architecture="fresh_bytelm_dilated_patch_v2",
@@ -678,6 +695,7 @@ class FreshByTeLM(nn.Module):
             hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
             hash_offsets=tuple(int(x) for x in hash_offsets),
             hash_views=int(hash_views),
+            use_frontier=bool(use_frontier),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -685,7 +703,7 @@ class FreshByTeLM(nn.Module):
         )
         self.local_blocks = nn.ModuleList([
             ByTeLocalBlock(d, mlp_hidden, conv_kernel=conv_kernel,
-                           dilations=dilations)
+                           dilations=dilations, use_frontier=use_frontier)
             for _ in range(int(n_layers))
         ])
         self.patch_scale = TokenlessPatchScale(d, patch_size, n_heads=n_heads,
@@ -1007,14 +1025,25 @@ def save_unified_checkpoint(path, model: nn.Module, meta: dict) -> None:
 
 
 def load_unified_checkpoint(path, device="cpu",
-                            retrieval_channels_override: Optional[int] = None):
+                            retrieval_channels_override: Optional[int] = None,
+                            enable_frontier: Optional[bool] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
     cfg = dict(payload["config"])
+    raw_weights = payload.get("weights") or {}
+    has_frontier_weights = any(
+        ".delta_mem." in k or ".moe." in k for k in raw_weights.keys())
     for ck in ("core_config", "notokenlm_config", "bytelm_config"):
         sub = dict(cfg.get(ck) or {})
         sub["hash_views"] = int(sub.get("hash_views", 4))
+        # Legacy checkpoints lack frontier branches; bypass them instead of
+        # executing expensive zero-gated branches.  Explicit override enables
+        # training new frontier branches (alpha zero-initialized).
+        if enable_frontier is not None:
+            sub["use_frontier"] = bool(enable_frontier)
+        elif "use_frontier" not in sub:
+            sub["use_frontier"] = bool(has_frontier_weights)
         cfg[ck] = sub
     fusion_hash_views = int(cfg.get("fusion_hash_views", 4))
     cfg["fusion_hash_views"] = fusion_hash_views
