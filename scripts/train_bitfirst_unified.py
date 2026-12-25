@@ -376,6 +376,8 @@ def main():
                     help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--enable-frontier-modules", action="store_true",
                     help="activate delta memory, orthogonal mixers and MoE branches")
+    ap.add_argument("--enable-bayes-fusion", action="store_true",
+                    help="activate learned Bayesian probability-space mixture head")
     ap.add_argument("--wsd-schedule", action="store_true",
                     help="use warmup-stable-decay LR schedule instead of cosine")
     ap.add_argument("--stable-frac", type=float, default=0.6)
@@ -399,9 +401,11 @@ def main():
     if a.resume:
         expand_R = int(a.expand_retrieval_channels) if a.expand_retrieval_channels > 0 else None
         frontier_override = True if a.enable_frontier_modules else None
+        bayes_override = True if a.enable_bayes_fusion else None
         model, existing_meta = load_unified_checkpoint(
             a.resume, device=device, retrieval_channels_override=expand_R,
-            enable_frontier=frontier_override)
+            enable_frontier=frontier_override,
+            enable_bayes_fusion=bayes_override)
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({
@@ -565,6 +569,9 @@ def main():
                  "momentum": float(a.muon_momentum),
                  "ns_steps": int(a.muon_ns_steps),
                  "n_params_2d_hidden": int(sum(p.numel() for p in muon_params))},
+        "bayes_probability_fusion": bool(getattr(model.fusion, "use_bayes_fusion", False)),
+        "frontier_modules_active": bool(any(getattr(b, "use_frontier", False)
+                                           for b in model.bit_core.blocks)),
         "optimizer": "Muon (dense 2D hidden matrices) + AdamW + SparseAdam",
         "corpus_ingestion": "raw bytes -> MSB-first 8-bit stream via bytes_to_bits_torch",
         "loss": "one unified conditional-bit BPB objective + orthogonality decorrelation regularizer; all components jointly trained",

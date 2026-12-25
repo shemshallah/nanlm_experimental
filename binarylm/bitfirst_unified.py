@@ -748,13 +748,14 @@ class SymbioticFusionHead(nn.Module):
                  hid: int = 128, n_retrieval_channels: int = 3,
                  hash_buckets: int = 9100000, hash_dim: int = 8,
                  hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15),
-                 hash_views: int = 4):
+                 hash_views: int = 4, use_bayes_fusion: bool = True):
         super().__init__()
+        self.use_bayes_fusion = bool(use_bayes_fusion)
         self.config = dict(
             hid=int(hid), n_retrieval_channels=int(n_retrieval_channels),
             hash_buckets=int(hash_buckets), hash_dim=int(hash_dim),
             hash_offsets=tuple(int(x) for x in hash_offsets),
-            hash_views=int(hash_views))
+            hash_views=int(hash_views), use_bayes_fusion=bool(use_bayes_fusion))
         h = int(hid)
         self.n_retrieval_channels = int(n_retrieval_channels)
         self.core_proj = nn.Linear(int(core_dim), h, bias=False)
@@ -774,6 +775,10 @@ class SymbioticFusionHead(nn.Module):
         self.core_bias = nn.Parameter(torch.zeros(8))
         # Direct per-bit retrieval blending weights (zero-init; trained cleanly).
         self.retr_linear = nn.Parameter(torch.zeros(8, self.n_retrieval_channels))
+        # Bayesian probability-space mixture head (experts: fused base, core,
+        # retrieval channels); alpha=0 reproduces the legacy logit base exactly.
+        self.bayes_weights = nn.Parameter(torch.zeros(8, 2 + self.n_retrieval_channels))
+        self.bayes_alpha = nn.Parameter(torch.zeros(8))
         nn.init.normal_(self.bit_pos, std=0.02)
         # Large sparse fusion-side context memory (bit-core-conditioned).
         self.hash_mem = HashedContextMemory(
@@ -824,8 +829,28 @@ class SymbioticFusionHead(nn.Module):
             retr_lin = (self.retr_linear[b].view(1, 1, -1)
                         * retr[..., :, b].to(u.dtype)
                         * mask.unsqueeze(-1).to(u.dtype)).sum(-1)
-            outs.append(core_logits[..., b] * self.core_scale[b]
-                        + self.core_bias[b] + delta + retr_lin)
+            base_b = (core_logits[..., b] * self.core_scale[b]
+                      + self.core_bias[b] + delta + retr_lin)
+            if self.use_bayes_fusion:
+                # Normalized probability-space Bayesian model averaging over
+                # the fused base, core and retrieval experts.  Retrieval
+                # experts with mask=0 are excluded and remaining weights are
+                # renormalized.  At bayes_alpha=0 this reduces exactly to
+                # base_b (zero-impact migration initialization).
+                bw = torch.softmax(self.bayes_weights[b].float(), dim=0)
+                p_base = torch.sigmoid(base_b.float())
+                p_core = torch.sigmoid(core_logits[..., b].float())
+                mf = mask.float()
+                num = bw[0] * p_base + bw[1] * p_core
+                den = bw[0] + bw[1] + torch.zeros_like(mf)
+                if R > 0:
+                    pr = torch.sigmoid(retr[..., :, b].float())
+                    num = num + (pr * mf.unsqueeze(-1) * bw[2:].view(1, 1, -1)).sum(-1)
+                    den = den + mf * bw[2:].sum()
+                pm = (num / den.clamp_min(1e-9)).clamp(1e-6, 1.0 - 1e-6)
+                logit_bayes = torch.log(pm / (1.0 - pm))
+                base_b = base_b + self.bayes_alpha[b].float() * (logit_bayes - base_b)
+            outs.append(base_b)
         return torch.stack(outs, dim=-1)
 
     @staticmethod
@@ -880,7 +905,7 @@ class BitFirstUnifiedLM(nn.Module):
                  fusion_hash_buckets: int = 9100000,
                  fusion_hash_dim: int = 8,
                  fusion_hash_offsets: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15),
-                 fusion_hash_views: int = 4):
+                 fusion_hash_views: int = 4, use_bayes_fusion: bool = True):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -896,6 +921,7 @@ class BitFirstUnifiedLM(nn.Module):
             fusion_hash_dim=int(fusion_hash_dim),
             fusion_hash_offsets=tuple(int(x) for x in fusion_hash_offsets),
             fusion_hash_views=int(fusion_hash_views),
+            use_bayes_fusion=bool(use_bayes_fusion),
         )
         self.bit_core = BitFirstCore(**core_config)
         self.notokenlm = FreshNoTokenLM(**notokenlm_config)
@@ -909,7 +935,8 @@ class BitFirstUnifiedLM(nn.Module):
             hash_buckets=int(fusion_hash_buckets),
             hash_dim=int(fusion_hash_dim),
             hash_offsets=fusion_hash_offsets,
-            hash_views=int(fusion_hash_views))
+            hash_views=int(fusion_hash_views),
+            use_bayes_fusion=bool(use_bayes_fusion))
 
     def forward_components(self, input_bits: torch.Tensor,
                            target_bits: torch.Tensor,
@@ -1028,7 +1055,8 @@ def save_unified_checkpoint(path, model: nn.Module, meta: dict) -> None:
 
 def load_unified_checkpoint(path, device="cpu",
                             retrieval_channels_override: Optional[int] = None,
-                            enable_frontier: Optional[bool] = None):
+                            enable_frontier: Optional[bool] = None,
+                            enable_bayes_fusion: Optional[bool] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -1036,6 +1064,11 @@ def load_unified_checkpoint(path, device="cpu",
     raw_weights = payload.get("weights") or {}
     has_frontier_weights = any(
         ".delta_mem." in k or ".moe." in k for k in raw_weights.keys())
+    has_bayes_weights = "fusion.bayes_weights" in raw_weights
+    if enable_bayes_fusion is not None:
+        cfg["use_bayes_fusion"] = bool(enable_bayes_fusion)
+    elif "use_bayes_fusion" not in cfg:
+        cfg["use_bayes_fusion"] = bool(has_bayes_weights)
     for ck in ("core_config", "notokenlm_config", "bytelm_config"):
         sub = dict(cfg.get(ck) or {})
         sub["hash_views"] = int(sub.get("hash_views", 4))
@@ -1064,6 +1097,7 @@ def load_unified_checkpoint(path, device="cpu",
         fusion_hash_dim=int(cfg.get("fusion_hash_dim", 8)),
         fusion_hash_offsets=tuple(cfg.get("fusion_hash_offsets", (0,1,2,3,4,5,7,9,11,13,15))),
         fusion_hash_views=fusion_hash_views,
+        use_bayes_fusion=bool(cfg.get("use_bayes_fusion", False)),
     )
     weights = dict(payload["weights"])
     target_shapes = {k: tuple(v.shape) for k, v in model.named_parameters()}
@@ -1089,7 +1123,8 @@ def load_unified_checkpoint(path, device="cpu",
                 nw[..., :w.shape[-1]] = w.float()
                 weights[k] = nw
     missing, unexpected = model.load_state_dict(weights, strict=False)
-    allowed_missing = {"fusion.retr_linear", "fusion.core_scale", "fusion.core_bias"}
+    allowed_missing = {"fusion.retr_linear", "fusion.core_scale", "fusion.core_bias",
+                       "fusion.bayes_weights", "fusion.bayes_alpha"}
     allowed_suffixes = (".ortho_mix.v", ".ortho_mix.alpha",
                         ".moe.down", ".moe.up", ".moe.router.weight", ".moe.alpha",
                         ".alpha_delta")
