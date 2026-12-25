@@ -119,6 +119,15 @@ def build_model_cfg(a) -> dict:
         fusion_temporal_ultra_kernel=int(a.fusion_temporal_ultra_kernel),
         fusion_temporal_ultra_windows=tuple(
             int(x) for x in str(a.fusion_temporal_ultra_windows).split(",") if x.strip()),
+        long_branch_dim=int(a.long_branch_dim),
+        long_branch_layers=int(a.long_branch_layers),
+        long_branch_heads=int(a.long_branch_heads),
+        long_branch_head_dim=int(a.long_branch_head_dim),
+        long_branch_mlp_hidden=int(a.long_branch_mlp_hidden),
+        long_branch_conv_kernel=int(a.long_branch_conv_kernel),
+        long_branch_chunk=int(a.long_branch_chunk),
+        long_branch_use_frontier=not bool(a.long_branch_no_frontier),
+        long_branch_gate_init=float(a.long_branch_gate_init),
         n_retrieval_channels=int(a.retrieval_channels),
         fusion_hash_buckets=int(a.fusion_hash_buckets),
         fusion_hash_dim=int(a.fusion_hash_dim),
@@ -429,6 +438,16 @@ def main():
     ap.add_argument("--fusion-temporal-ultra-kernel", type=int, default=3)
     ap.add_argument("--fusion-temporal-ultra-windows",
                     default="64,256,1024,4096")
+    ap.add_argument("--long-branch-dim", type=int, default=0,
+                    help="fresh dense long-context byte encoder branch width")
+    ap.add_argument("--long-branch-layers", type=int, default=8)
+    ap.add_argument("--long-branch-heads", type=int, default=8)
+    ap.add_argument("--long-branch-head-dim", type=int, default=64)
+    ap.add_argument("--long-branch-mlp-hidden", type=int, default=1536)
+    ap.add_argument("--long-branch-conv-kernel", type=int, default=5)
+    ap.add_argument("--long-branch-chunk", type=int, default=256)
+    ap.add_argument("--long-branch-no-frontier", action="store_true")
+    ap.add_argument("--long-branch-gate-init", type=float, default=0.1)
     ap.add_argument("--fusion-hash-buckets", type=int, default=9100000)
     ap.add_argument("--fusion-hash-dim", type=int, default=8)
     ap.add_argument("--fusion-hash-offsets", default="0,1,2,3,4,5,7,9,11,13,15")
@@ -456,6 +475,8 @@ def main():
                     help="freeze fusion head and train only core/feeders")
     ap.add_argument("--train-memory-only", action="store_true",
                     help="freeze the base and train only the new long_mem branch")
+    ap.add_argument("--train-long-branch-only", action="store_true",
+                    help="freeze the base and train only the new dense long_branch encoder")
     ap.add_argument("--fusion-adam-only", action="store_true",
                     help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--adam-only", action="store_true",
@@ -563,7 +584,34 @@ def main():
                 if int(a.core_long_mem_buckets) > 0 else None),
             core_long_mem_views_override=(
                 int(a.core_long_mem_views)
-                if int(a.core_long_mem_buckets) > 0 else None))
+                if int(a.core_long_mem_buckets) > 0 else None),
+            long_branch_dim_override=(
+                int(a.long_branch_dim)
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_layers_override=(
+                int(a.long_branch_layers)
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_heads_override=(
+                int(a.long_branch_heads)
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_head_dim_override=(
+                int(a.long_branch_head_dim)
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_mlp_hidden_override=(
+                int(a.long_branch_mlp_hidden)
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_conv_kernel_override=(
+                int(a.long_branch_conv_kernel)
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_chunk_override=(
+                int(a.long_branch_chunk)
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_use_frontier_override=(
+                (not bool(a.long_branch_no_frontier))
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_gate_init_override=(
+                float(a.long_branch_gate_init)
+                if int(a.long_branch_dim) > 0 else None))
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({
@@ -595,6 +643,12 @@ def main():
         print("TRAIN_MEMORY_ONLY", json.dumps({
             "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
             "names": [n for n, p in model.named_parameters() if p.requires_grad]}),
+            flush=True)
+    if a.train_long_branch_only:
+        for name, p in model.named_parameters():
+            p.requires_grad_(name.startswith("long_branch."))
+        print("TRAIN_LONG_BRANCH_ONLY", json.dumps({
+            "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}),
             flush=True)
     n_params = param_count(model)
     breakdown = param_breakdown(model)

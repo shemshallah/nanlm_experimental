@@ -826,6 +826,63 @@ class FreshByTeLM(nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# Dense long-context neural branch (fresh, zero-impact integration)
+# ---------------------------------------------------------------------------
+class DenseLongContextBranch(nn.Module):
+    """Fresh dense long-context byte encoder (GLA + delta memory + conv + MLP).
+
+    Reads the observed byte stream as bits and produces a zero-initialized
+    residual in the bit-core hidden space.  Keeping the output projection
+    zero-initialized makes the branch exactly zero-impact until trained.
+    """
+
+    def __init__(self, dim: int = 768, n_layers: int = 8,
+                 n_heads: int = 8, head_dim: int = 64,
+                 mlp_hidden: int = 1536, conv_kernel: int = 5,
+                 chunk: int = 256, out_dim: int = 1024,
+                 use_frontier: bool = True, gate_init: float = 0.1):
+        super().__init__()
+        self.config = dict(
+            dim=int(dim), n_layers=int(n_layers), n_heads=int(n_heads),
+            head_dim=int(head_dim), mlp_hidden=int(mlp_hidden),
+            conv_kernel=int(conv_kernel), chunk=int(chunk),
+            out_dim=int(out_dim), use_frontier=bool(use_frontier),
+            gate_init=float(gate_init))
+        self.bit_encoder = nn.Sequential(
+            nn.Linear(8, int(dim)), nn.GELU(),
+            nn.Linear(int(dim), int(dim)), nn.LayerNorm(int(dim)),
+        )
+        self.blocks = nn.ModuleList([
+            BitFieldBlock(int(dim), int(n_heads), int(head_dim),
+                          int(mlp_hidden), conv_kernel=int(conv_kernel),
+                          chunk=int(chunk), use_frontier=bool(use_frontier))
+            for _ in range(int(n_layers))
+        ])
+        with torch.no_grad():
+            for blk in self.blocks:
+                for gn in ("alpha_conv", "alpha_mem", "alpha_delta", "alpha_mlp"):
+                    if hasattr(blk, gn):
+                        getattr(blk, gn).fill_(float(gate_init))
+                if hasattr(blk, "ortho_mix"):
+                    blk.ortho_mix.alpha.fill_(float(gate_init))
+                if hasattr(blk, "moe"):
+                    blk.moe.alpha.fill_(float(gate_init))
+        self.norm_out = nn.LayerNorm(int(dim))
+        self.out_proj = nn.Linear(int(dim), int(out_dim), bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+        self.out_alpha = nn.Parameter(torch.ones(1))
+
+    def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
+        x = self.bit_encoder(input_bits.float())
+        for blk in self.blocks:
+            x = blk(x)
+        return self.out_alpha * self.out_proj(self.norm_out(x))
+
+    def forward(self, input_bits: torch.Tensor) -> torch.Tensor:
+        return self.encode_bits(input_bits)
+
+
+# ---------------------------------------------------------------------------
 # Bit-core conditional residual fusion + orthogonality
 # ---------------------------------------------------------------------------
 class TemporalRetrievalBlock(nn.Module):
@@ -1536,7 +1593,16 @@ class BitFirstUnifiedLM(nn.Module):
                  fusion_temporal_ultra_layers: int = 2,
                  fusion_temporal_ultra_dilations: Tuple[int, ...] = (1, 4, 16, 64, 256, 1024, 2048, 4096),
                  fusion_temporal_ultra_kernel: int = 3,
-                 fusion_temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096)):
+                 fusion_temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096),
+                 long_branch_dim: int = 0,
+                 long_branch_layers: int = 8,
+                 long_branch_heads: int = 8,
+                 long_branch_head_dim: int = 64,
+                 long_branch_mlp_hidden: int = 1536,
+                 long_branch_conv_kernel: int = 5,
+                 long_branch_chunk: int = 256,
+                 long_branch_use_frontier: bool = True,
+                 long_branch_gate_init: float = 0.1):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -1569,6 +1635,15 @@ class BitFirstUnifiedLM(nn.Module):
             fusion_temporal_ultra_kernel=int(fusion_temporal_ultra_kernel),
             fusion_temporal_ultra_windows=tuple(
                 int(x) for x in fusion_temporal_ultra_windows),
+            long_branch_dim=int(long_branch_dim),
+            long_branch_layers=int(long_branch_layers),
+            long_branch_heads=int(long_branch_heads),
+            long_branch_head_dim=int(long_branch_head_dim),
+            long_branch_mlp_hidden=int(long_branch_mlp_hidden),
+            long_branch_conv_kernel=int(long_branch_conv_kernel),
+            long_branch_chunk=int(long_branch_chunk),
+            long_branch_use_frontier=bool(long_branch_use_frontier),
+            long_branch_gate_init=float(long_branch_gate_init),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -1583,6 +1658,18 @@ class BitFirstUnifiedLM(nn.Module):
         self.bit_core = BitFirstCore(**core_config)
         self.notokenlm = FreshNoTokenLM(**notokenlm_config)
         self.bytelm = FreshByTeLM(**bytelm_config)
+        if int(long_branch_dim) > 0:
+            self.long_branch = DenseLongContextBranch(
+                dim=int(long_branch_dim), n_layers=int(long_branch_layers),
+                n_heads=int(long_branch_heads), head_dim=int(long_branch_head_dim),
+                mlp_hidden=int(long_branch_mlp_hidden),
+                conv_kernel=int(long_branch_conv_kernel),
+                chunk=int(long_branch_chunk),
+                out_dim=int(self.bit_core.config["d_model"]),
+                use_frontier=bool(long_branch_use_frontier),
+                gate_init=float(long_branch_gate_init))
+        else:
+            self.long_branch = None
         self.fusion = SymbioticFusionHead(
             int(self.bit_core.config["d_model"]),
             int(self.notokenlm.config["d_model"]),
@@ -1625,6 +1712,12 @@ class BitFirstUnifiedLM(nn.Module):
                            retr_mask: Optional[torch.Tensor] = None,
                            return_aux: bool = False):
         h_core, core_logits = self.bit_core.forward_hidden_bits(input_bits, target_bits)
+        if self.long_branch is not None:
+            h_res = self.long_branch.encode_bits(input_bits)
+            if self.training:
+                h_res = F.dropout(h_res, p=0.1)
+            h_core = h_core + h_res
+            core_logits = self.bit_core.bit_head(h_core, target_bits)
         h_nt = self.notokenlm.encode_bits(input_bits)
         h_bt = self.bytelm.encode_bits(input_bits)
         pc, pn, pb = self.fusion.project(h_core, h_nt, h_bt)
@@ -1668,6 +1761,8 @@ class BitFirstUnifiedLM(nn.Module):
         out_bits = []
         for _ in range(int(max_new_bytes)):
             hc = self.bit_core.encode_bits(bits)[:, -1:, :]
+            if self.long_branch is not None:
+                hc = hc + self.long_branch.encode_bits(bits)[:, -1:, :]
             hn = self.notokenlm.encode_bits(bits)[:, -1:, :]
             hb = self.bytelm.encode_bits(bits)[:, -1:, :]
             pc, pn, pb = self.fusion.project(hc, hn, hb)
@@ -1765,7 +1860,16 @@ def load_unified_checkpoint(path, device="cpu",
                             core_long_mem_buckets_override: Optional[int] = None,
                             core_long_mem_dim_override: Optional[int] = None,
                             core_long_mem_offsets_override=None,
-                            core_long_mem_views_override: Optional[int] = None):
+                            core_long_mem_views_override: Optional[int] = None,
+                            long_branch_dim_override: Optional[int] = None,
+                            long_branch_layers_override: Optional[int] = None,
+                            long_branch_heads_override: Optional[int] = None,
+                            long_branch_head_dim_override: Optional[int] = None,
+                            long_branch_mlp_hidden_override: Optional[int] = None,
+                            long_branch_conv_kernel_override: Optional[int] = None,
+                            long_branch_chunk_override: Optional[int] = None,
+                            long_branch_use_frontier_override: Optional[bool] = None,
+                            long_branch_gate_init_override: Optional[float] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -1860,6 +1964,24 @@ def load_unified_checkpoint(path, device="cpu",
     if fusion_temporal_ultra_windows_override is not None:
         cfg["fusion_temporal_ultra_windows"] = [
             int(x) for x in fusion_temporal_ultra_windows_override]
+    if long_branch_dim_override is not None:
+        cfg["long_branch_dim"] = int(long_branch_dim_override)
+    if long_branch_layers_override is not None:
+        cfg["long_branch_layers"] = int(long_branch_layers_override)
+    if long_branch_heads_override is not None:
+        cfg["long_branch_heads"] = int(long_branch_heads_override)
+    if long_branch_head_dim_override is not None:
+        cfg["long_branch_head_dim"] = int(long_branch_head_dim_override)
+    if long_branch_mlp_hidden_override is not None:
+        cfg["long_branch_mlp_hidden"] = int(long_branch_mlp_hidden_override)
+    if long_branch_conv_kernel_override is not None:
+        cfg["long_branch_conv_kernel"] = int(long_branch_conv_kernel_override)
+    if long_branch_chunk_override is not None:
+        cfg["long_branch_chunk"] = int(long_branch_chunk_override)
+    if long_branch_use_frontier_override is not None:
+        cfg["long_branch_use_frontier"] = bool(long_branch_use_frontier_override)
+    if long_branch_gate_init_override is not None:
+        cfg["long_branch_gate_init"] = float(long_branch_gate_init_override)
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -1905,6 +2027,15 @@ def load_unified_checkpoint(path, device="cpu",
             cfg.get("fusion_temporal_ultra_kernel", 3)),
         fusion_temporal_ultra_windows=tuple(
             cfg.get("fusion_temporal_ultra_windows", (64, 256, 1024, 4096))),
+        long_branch_dim=int(cfg.get("long_branch_dim", 0)),
+        long_branch_layers=int(cfg.get("long_branch_layers", 8)),
+        long_branch_heads=int(cfg.get("long_branch_heads", 8)),
+        long_branch_head_dim=int(cfg.get("long_branch_head_dim", 64)),
+        long_branch_mlp_hidden=int(cfg.get("long_branch_mlp_hidden", 1536)),
+        long_branch_conv_kernel=int(cfg.get("long_branch_conv_kernel", 5)),
+        long_branch_chunk=int(cfg.get("long_branch_chunk", 256)),
+        long_branch_use_frontier=bool(cfg.get("long_branch_use_frontier", True)),
+        long_branch_gate_init=float(cfg.get("long_branch_gate_init", 0.1)),
     )
     weights = dict(payload["weights"])
     if model.fusion.hash_mem is None:
@@ -1949,6 +2080,7 @@ def load_unified_checkpoint(path, device="cpu",
                          and not k.startswith("fusion.wide_")
                          and not k.startswith("fusion.temp_")
                          and not k.startswith("bit_core.long_mem")
+                         and not k.startswith("long_branch.")
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)
