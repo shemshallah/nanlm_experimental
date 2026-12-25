@@ -390,6 +390,8 @@ def main():
                     help="omit fusion sparse hash table parameters entirely (for warm-start expansions)")
     ap.add_argument("--train-fusion-only", action="store_true",
                     help="freeze core/feeders and train only fusion head (pilot mode)")
+    ap.add_argument("--train-backbone-only", action="store_true",
+                    help="freeze fusion head and train only core/feeders")
     ap.add_argument("--fusion-adam-only", action="store_true",
                     help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--adam-only", action="store_true",
@@ -451,6 +453,12 @@ def main():
         for name, p in model.named_parameters():
             p.requires_grad_(name.startswith("fusion."))
         print("TRAIN_FUSION_ONLY", json.dumps({
+            "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}),
+            flush=True)
+    if a.train_backbone_only:
+        for name, p in model.named_parameters():
+            p.requires_grad_(not name.startswith("fusion."))
+        print("TRAIN_BACKBONE_ONLY", json.dumps({
             "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}),
             flush=True)
     n_params = param_count(model)
