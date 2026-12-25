@@ -183,6 +183,92 @@ class GatedLinearAttention(nn.Module):
         return self.out_proj(y)
 
 
+def _chunk_delta_rule(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                      log_decay: torch.Tensor, beta: torch.Tensor,
+                      chunk: int = 64) -> torch.Tensor:
+    """Exact causal gated delta-rule memory with chunkwise WY representation.
+
+    Recurrence: S_i = exp(g_i) S_{i-1} + k_i u_i^T,
+    u_i = beta_i (v_i - k_i^T exp(g_i) S_{i-1}), output q_i^T S_i.
+    q,k,v: [B,H,T,m]; log_decay,beta: [B,H,T].
+    """
+    B, H, T, m = q.shape
+    dev = q.device
+    out_dtype = q.dtype
+    qf, kf, vf = q.float(), k.float(), v.float()
+    gf = log_decay.float()
+    bf = beta.float()
+    S = torch.zeros((B, H, m, m), device=dev, dtype=torch.float32)
+    outs = []
+    C = int(chunk)
+    i = 0
+    while i < T:
+        j = min(i + C, T)
+        n = j - i
+        qc, kc, vc = qf[:, :, i:j], kf[:, :, i:j], vf[:, :, i:j]
+        gc, bc = gf[:, :, i:j], bf[:, :, i:j]
+        G = gc.cumsum(dim=-1)  # [B,H,n]
+        idx = torch.arange(n, device=dev)
+        diff = G.unsqueeze(-1) - G.unsqueeze(-2)
+        lower = torch.tril(torch.ones((n, n), device=dev, dtype=torch.bool), diagonal=-1)
+        W = torch.where(lower, torch.exp(diff.clamp(max=0.0)), torch.zeros((), device=dev))
+        kk = torch.matmul(kc, kc.transpose(-1, -2))
+        A = bc.unsqueeze(-1) * kk * W
+        KA = torch.matmul(kc, S) * torch.exp(G).unsqueeze(-1)
+        rhs = bc.unsqueeze(-1) * (vc - KA)
+        eye = torch.eye(n, device=dev, dtype=torch.float32).view(1, 1, n, n)
+        U = torch.linalg.solve_triangular(eye + A, rhs, upper=False)
+        qk = torch.matmul(qc, kc.transpose(-1, -2))
+        Bm = qk * W
+        # include diagonal q_i^T k_i contribution of u_i
+        diag = torch.diagonal(qk, dim1=-2, dim2=-1)
+        Bm = Bm + torch.diag_embed(diag)
+        out_c = (torch.matmul(qc, S) * torch.exp(G).unsqueeze(-1)
+                 + torch.matmul(Bm, U))
+        outs.append(out_c.to(out_dtype))
+        glast = G[:, :, -1]
+        scale = torch.exp((glast.unsqueeze(-1) - G).clamp(max=0.0))
+        k_scaled = kc * scale.unsqueeze(-1)
+        S = S * torch.exp(glast).unsqueeze(-1).unsqueeze(-1) + torch.matmul(
+            k_scaled.transpose(-1, -2), U)
+        i = j
+    return torch.cat(outs, dim=2)
+
+
+class GatedDeltaMemory(nn.Module):
+    """Gated delta-rule associative memory branch (fresh, orthogonal-aware)."""
+
+    def __init__(self, dim: int, n_heads: int = 4, head_dim: int = 32,
+                 chunk: int = 64):
+        super().__init__()
+        self.dim = int(dim)
+        self.n_heads = int(n_heads)
+        self.head_dim = int(head_dim)
+        self.inner = self.n_heads * self.head_dim
+        self.chunk = int(chunk)
+        self.qkv = nn.Linear(dim, self.inner * 3, bias=False)
+        self.beta_proj = nn.Linear(dim, self.n_heads, bias=True)
+        self.decay_proj = nn.Linear(dim, self.n_heads, bias=True)
+        nn.init.constant_(self.decay_proj.bias, -4.6)
+        nn.init.normal_(self.decay_proj.weight, std=0.02)
+        self.out_gate = nn.Linear(dim, self.inner, bias=False)
+        self.out_proj = nn.Linear(self.inner, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, _ = x.shape
+        qkv = self.qkv(x).view(B, T, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = F.normalize(q, dim=-1, eps=1e-6).transpose(1, 2) * (self.head_dim ** -0.5)
+        k = F.normalize(k, dim=-1, eps=1e-6).transpose(1, 2)
+        v = v.transpose(1, 2)
+        beta = torch.sigmoid(self.beta_proj(x)).transpose(1, 2)
+        log_decay = -F.softplus(self.decay_proj(x)).clamp(min=0.00005, max=8.0).transpose(1, 2)
+        y = _chunk_delta_rule(q, k, v, log_decay, beta, chunk=self.chunk)
+        y = y.transpose(1, 2).reshape(B, T, self.inner)
+        y = y * torch.sigmoid(self.out_gate(x))
+        return self.out_proj(y)
+
+
 class SwiGLUMLP(nn.Module):
     def __init__(self, dim: int, hidden: int):
         super().__init__()
@@ -254,13 +340,17 @@ class BitFieldBlock(nn.Module):
         self.mlp = SwiGLUMLP(dim, mlp_hidden)
         self.alpha_conv = nn.Parameter(torch.zeros(1))
         self.alpha_mem = nn.Parameter(torch.zeros(1))
+        self.alpha_delta = nn.Parameter(torch.zeros(1))
         self.alpha_mlp = nn.Parameter(torch.zeros(1))
         self.ortho_mix = OrthoHouseholderMix(dim)
         self.moe = OrthogonalLoRAExperts(dim)
+        self.norm_delta = nn.LayerNorm(dim)
+        self.delta_mem = GatedDeltaMemory(dim, n_heads=4, head_dim=32, chunk=64)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mem * self.mem(self.norm_mem(x))
+        x = x + self.alpha_delta * self.delta_mem(self.norm_delta(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
         x = self.ortho_mix(x)
         x = self.moe(x)
@@ -436,12 +526,16 @@ class TokenlessLocalBlock(nn.Module):
         self.mlp = SwiGLUMLP(dim, mlp_hidden)
         self.alpha_conv = nn.Parameter(torch.zeros(1))
         self.alpha_mlp = nn.Parameter(torch.zeros(1))
+        self.alpha_delta = nn.Parameter(torch.zeros(1))
         self.ortho_mix = OrthoHouseholderMix(dim)
         self.moe = OrthogonalLoRAExperts(dim)
+        self.norm_delta = nn.LayerNorm(dim)
+        self.delta_mem = GatedDeltaMemory(dim, n_heads=4, head_dim=16, chunk=64)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
+        x = x + self.alpha_delta * self.delta_mem(self.norm_delta(x))
         x = self.ortho_mix(x)
         return self.moe(x)
 
@@ -548,12 +642,16 @@ class ByTeLocalBlock(nn.Module):
         self.mlp = SwiGLUMLP(dim, mlp_hidden)
         self.alpha_conv = nn.Parameter(torch.zeros(1))
         self.alpha_mlp = nn.Parameter(torch.zeros(1))
+        self.alpha_delta = nn.Parameter(torch.zeros(1))
         self.ortho_mix = OrthoHouseholderMix(dim)
         self.moe = OrthogonalLoRAExperts(dim)
+        self.norm_delta = nn.LayerNorm(dim)
+        self.delta_mem = GatedDeltaMemory(dim, n_heads=4, head_dim=16, chunk=64)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.alpha_conv * self.conv(self.norm_conv(x))
         x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
+        x = x + self.alpha_delta * self.delta_mem(self.norm_delta(x))
         x = self.ortho_mix(x)
         return self.moe(x)
 
@@ -943,8 +1041,12 @@ def load_unified_checkpoint(path, device="cpu"):
     missing, unexpected = model.load_state_dict(weights, strict=False)
     allowed_missing = {"fusion.retr_linear", "fusion.core_scale", "fusion.core_bias"}
     allowed_suffixes = (".ortho_mix.v", ".ortho_mix.alpha",
-                        ".moe.down", ".moe.up", ".moe.router.weight", ".moe.alpha")
-    if unexpected or any(k not in allowed_missing and not k.endswith(allowed_suffixes)
+                        ".moe.down", ".moe.up", ".moe.router.weight", ".moe.alpha",
+                        ".alpha_delta")
+    allowed_infixes = (".delta_mem.", ".norm_delta.")
+    if unexpected or any(k not in allowed_missing
+                         and not k.endswith(allowed_suffixes)
+                         and not any(s in k for s in allowed_infixes)
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)
