@@ -198,7 +198,7 @@ runtime files; A6000 only; train-calib selection only; panels never opened):
   `eval_postprocess` and applied automatically by
   `scripts/eval_bitfirst_unified.py`.
 
-## Temporal retrieval fusion architecture refinement (v25-v27)
+## Temporal retrieval fusion architecture refinement (v25-v29)
 
 The fusion head was upgraded again entirely inside
 `binarylm/bitfirst_unified.py` with a **causal bit-time temporal retrieval
@@ -223,11 +223,20 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   `temp_attn_scale`).  At initialization the branch is exactly zero-impact:
   loading a pre-temporal checkpoint reproduces its logits bit-for-bit
   (parity maxdiff 0.0 on GPU/CPU tests).
-- All temporal parameters remain in the one unified `state_dict` and one
-  checkpoint schema; total params **303,652,217** (temporal branch ≈0.79M
-  active params on top of v24).
+- **Parallel wide temporal branch (v29)**: optional dim-192 branch (2 short
+  blocks `[1..32]` + 2 long blocks `[64..2048]` bits) with extra per-channel
+  probability features (`sigmoid(retr)`) and its own zero-initialized
+  input/hidden side projections and fusion/attention readouts.  All wide
+  params are zero-impact at initialization (parity maxdiff 0.0).
+- **Dead-parameter pruning (v29)**: the unused fusion sparse hash table
+  (`fusion.hash_mem`, `hash_proj`, `alpha_hash`: **72,804,113 params**) was
+  removed from the model with exact logit parity; total params dropped from
+  303,652,217 to **233,831,944** while active fusion capacity increased from
+  ~0.79M temporal to ~4.33M active fusion params (wide branch 2,983,840).
+- All parameters remain in the one unified `state_dict` and one checkpoint
+  schema.
 
-### v25-v27 progression (train-calib true BPB, bits/byte)
+### v25-v29 progression (train-calib true BPB, bits/byte)
 
 - v25 short temporal encoder from v24 (fusion-only, lr 4e-5, 800 steps):
   base **1.332316** training eval (reloaded **1.332323**); with prior residual
@@ -244,20 +253,29 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   10..19, localmix 20..31, and neural mixer modes 32..35) on train-calib.
 - Gain of v27 base over v24 base: **0.01388**; promoted v27 residual score
   lowers v24 promoted score by **0.010437** and v20 by **0.023846**.
+- v29 parallel wide temporal (dim192, long dilation to 2048) from v27 with
+  dead fusion hash pruned (fusion-only, 600-step schedule, best step 400,
+  lr 3e-5): base **1.3249886** reloaded (**1.3249848** training eval);
+  with static+raw4 causal residual (lr 0.015): **1.3219115734**; segments
+  `[1.273394, 1.365867, 1.362314, 1.286071]`.  This is a further **0.002230**
+  base / **0.001650** residual gain over promoted v27 while reducing total
+  params by **69,820,273**.
 
-## Promoted checkpoint (v27 temporal + online residual)
+## Promoted checkpoint (v29 wide temporal pruned + online residual)
 
 - Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Version: `v27-temporal-side-online-residual-1323562`; params **303,652,217**;
-  file size **1,214,749,461 bytes**.
-- SHA-256: `ddeb4c50f54237f152646a91f87f979e01f03a3c544ddc30407518503fde6be0`
-- Base fused BPB (no residual): **1.327221** reloaded / **1.327214** training
-  eval; segments `[1.277582, 1.372133, 1.366947, 1.292224]`.
-- Promoted BPB (with causal online residual): **1.3235619068** (`[1.2751176,
-  1.3678129, 1.3646697, 1.2866476]`), report `final_eval_v27_true.json`; base
-  report `final_eval_v27_base.json`.
+- Version: `v29-wide-temporal-pruned-1321912`; params **233,831,944**;
+  file size **935,511,460 bytes**.
+- SHA-256: `cf499cbdd70a689e119904c02157e2af4cf8919688a1667b49fe5195538554d4`
+- Base fused BPB (no residual): **1.324989** reloaded / **1.324985** training
+  eval; segments `[1.275478, 1.369510, 1.363850, 1.291116]`.
+- Promoted BPB (with causal online residual): **1.3219115734** (`[1.2733936,
+  1.3658674, 1.3623141, 1.2860711]`), report `final_eval_v29_true.json`; base
+  report `final_eval_v29_base.json`.
 - Backups preserved:
-  - v27 promoted copy: `sscf_bitfirst_unified_v27_1323562.pt`, SHA-256
+  - v29 promoted copy: `sscf_bitfirst_unified_v29_1321912.pt`, SHA-256
+    `cf499cbdd70a689e119904c02157e2af4cf8919688a1667b49fe5195538554d4`.
+  - v27 1.323562: `sscf_bitfirst_unified_v27_1323562.pt`, SHA-256
     `ddeb4c50f54237f152646a91f87f979e01f03a3c544ddc30407518503fde6be0`.
   - v24 1.333999: `sscf_bitfirst_unified_v24_1333999.pt`, SHA-256
     `86a0d3703db376a4c825d062d264a29a2697b910d764c65fd2dfed32b54e549f`.
