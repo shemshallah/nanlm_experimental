@@ -337,6 +337,54 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   **+0.316659** above 1.0; dense branch saw ~82MB full-corpus pretrain plus
   ~13MB residual alignment, far below multi-GB pretraining scale, and core
   dense BPB remains ~1.6475.  No sparse lookup table was added in v37-v43.
+- **v50 sparse-table pruning + full-corpus dense continuation**: ablating v42
+  showed the three remaining sparse hashed-context tables were harmful:
+  zeroing `bit_core` hash improved base **1.318437 -> 1.317204**, zeroing
+  `bytelm` -> 1.318104, zeroing all three -> **1.316856**.  All three sparse
+  tables (**190,400,000 rows/params**) were pruned, leaving all-dense fresh
+  weights; a slow-decay LongContextBlock (GLA decay bias -6.5, narrow SwiGLU)
+  was added zero-impact.  The dense branch then continued full-corpus LM
+  training for 12,000 steps x 32 x 1024 bytes = **393.2MB** (lr 2e-4,
+  ~55.4k bytes/s, 0.59s/step): branch standalone train-calib BPB fell from
+  10.69 (post-residual sign-corrupted) to **1.373357**; exact full-model
+  gate=0 base was 1.318512 (pruned-hash base components).
+- **Deep symbiotic fusion (v51)**: retrieval was deeply integrated into the
+  dense branch and dense branch hidden into fusion:
+  (1) historical retrieval features (shifted one target byte so all 8 bits
+  belong to the already-observed input byte) are projected and injected at
+  every dense block with learned scalar gates; (2) current-byte retrieval
+  logits condition the dense conditional-bit head **per bit** (bit b sees only
+  its own retrieval bit b + target prefix bits < b); (3) dense branch hidden
+  conditions the full fusion head via `fusion.long_proj` feeding all temporal
+  retrieval branches and the per-bit fusion MLP; (4) branch and full fusion
+  are trained jointly on a mixed batch of **75% hard50 train-only retrieval
+  pool + 25% raw train-only corpus** (batch 16, lr 5e-5, residual dropout
+  0.15).  An initial unshifted retrieval-injection version leaked future target
+  prefix bits within a byte (spurious **0.832**); it was immediately rejected
+  after causal audit.  Fixed v51 passed every causality audit with exact zero
+  future-input/future-retrieval/target-prefix leakage and reached base
+  **1.258013** at step 1400 (segments [1.202987, 1.325834, 1.286166,
+  1.217065]); ablation showed `fusion.long_proj` mattered most (zeroing it
+  degraded to 1.283616), then historical retrieval injection (1.266715) and
+  per-bit retrieval side conditioning (1.258800).
+- **v52 full-pool / continuation rejection**: hard50 continuation at lr 2e-5
+  degraded immediately (step100 **1.269805**); full-clean 12,288-row pool
+  continuation at lr 1e-5 degraded too (step100 **1.265026**).  Both stopped;
+  best v51 retained.
+- **v53 zero-impact deep per-bit fusion head**: added 3,078,829-param
+  LayerNorm+3-layer GELU deep per-bit fusion residual head over 850 causal
+  features (z, same-bit retrieval logits, core logit, mask, prefix, temporal
+  contexts, dense hidden projection), zero-output initialized and trained
+  head-only (lr 8e-5, mixed 75% hard50/25% raw): best step 200 base
+  **1.2578756** training / **1.2578821** reloaded; head-only continuation
+  later degraded and stopped.  This is the first checkpoint to beat v42 by a
+  large margin through genuine deep dense/retrieval symbiosis.
+- **Honest remaining gap after v53**: promoted **1.256596 bits/byte** is still
+  **+0.256596** above 1.0.  Dense fresh weights are **112,439,763** params
+  (all dense; 190.4M harmful sparse params pruned; under the ~300M cap).  The
+  dense branch full-corpus training saw 393MB and standalone BPB 1.373; core
+  dense BPB remains ~1.644.  Further gap closure needs substantially more
+  full-corpus dense training / capacity and richer causal retrieval experts.
 
 ## Why the old external ~0.94/0.91 result is not comparable
 
@@ -356,49 +404,56 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v42) is **296,595,142** all-fresh
-params: 237.4M base bit-first core/feeders/fusion plus a **59,188,322**-param
-dense long-context byte branch (768x8 GLA/conv/SwiGLU + conditional-bit head,
-logit residual with zero-init gate), trained from noise with no external
-weights and no canonical branch.  The base checkpoint (v34) was kept frozen;
-the dense branch was pretrained on 81.92MB of full-corpus streaming and then
-residual-aligned on the hard50 v7d 6,144-row train-only pool.  Its main
-missing pieces are:
-(1) far more full-corpus dense pretraining — `core_bpb` is still ~1.6475 and
-the branch alone reaches 1.8686 standalone after only 82MB, while old
-external raw neural views were ~1.1–1.2;
-(2) multi-view neural expert diversity and calibrated router over them;
+The current fresh unified architecture (v53) is **112,439,763** all-dense
+all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
+fusion (11.08M, including deep per-bit head) + **62.3M dense long-context
+branch** (768x8 GLA/conv/SwiGLU + slow-decay LongContextBlock + retrieval
+injection/conditioning), trained from noise with no external weights and no
+canonical branch.  All 190.4M sparse hashed-context table params were pruned
+after ablation showed they were harmful.  The base core (v34 dense weights
+with pruned hash tables) was frozen; the dense branch was trained on 393.2MB
+full-corpus streaming, then retrieval-conditioned and jointly deep-fused with
+the bit-time fusion stack on mixed 75% hard50 / 25% raw train-only batches.
+Its main missing pieces are:
+(1) far more full-corpus dense training — `core_bpb` is still ~1.644 and the
+dense branch alone reaches 1.373 standalone, while old external raw neural
+views were ~1.1–1.2;
+(2) more dense capacity actually trained over more data (v53 uses 112.4M of
+the ~300M budget; sparse pruning left headroom but capacity not trained at
+scale);
 (3) cached/static warm panel priors (not reproducible causally, intentionally
-dropped); and (4) longer regularized training with more diverse residual
-data (hard50 overfits after ~300-400 residual steps; full-clean dilution
-degraded).  Closing the remaining gap honestly requires scaling fresh dense
-backbone training on the full 516MB train-only corpus many times over —
-not reinstating the old external weights or sparse lookup tables.
+dropped); and (4) richer causal retrieval experts beyond the current 40
+channels and more diverse residual training.  Closing the remaining gap
+honestly requires scaling fresh dense backbone training on the full 516MB
+train-only corpus many times over — not reinstating old external weights or
+sparse lookup tables.
 
-## Promoted checkpoint (v42 dense logit-residual + full-corpus pretrain)
+## Promoted checkpoint (v53 deep symbiotic dense/retrieval fusion)
 
 - Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Version: `v42-dense-logit-residual-1316659`; params **296,595,142**
-  (`bit_core` 100,939,355 + `notokenlm` 64,939,300 + `bytelm` 63,627,297 +
-  `fusion` 7,900,868 + dense `long_branch` 59,188,322);
-  file size **1,186,655,986 bytes**.
-- SHA-256: `d254a6fc51b4151220056d19c9d8691bee0e209c508ba08a47ee2aaa3aca7ad2`
-- Base fused BPB (no residual): **1.3184372187** reloaded / **1.3184293509**
-  training eval; segments `[1.265517, 1.364128, 1.359302, 1.284801]`.
-- Promoted BPB (with causal online residual): **1.3166590929** (`[1.2646685,
-  1.3620310, 1.3588824, 1.2810543]`), report `final_eval_v42_true.json`;
-  base report `eval_v42_base.json`.
+- Version: `v53-deep-symbiotic-fusion-1256596`; params **112,439,763** all
+  dense (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
+  `fusion` 11,078,001 + `long_branch` 62,305,013);
+  file size **450,040,034 bytes**.
+- SHA-256: `4458689e71d1a6d5751bcbc044ef3b513ce1ec2f9e711dfb25f444fa01afc2cb`
+- Base fused BPB (no residual): **1.2578821182** reloaded / **1.2578755617**
+  training eval; segments `[1.202553, 1.326144, 1.285982, 1.216851]`.
+- Promoted BPB (with causal online residual): **1.2565958500**
+  (`[1.2017610, 1.3256198, 1.2843921, 1.2146105]`), report
+  `final_eval_v53_true.json`; base report `eval_v53_base.json`.
 - Dense branch config: width 768, 8 layers, 8 heads x 64, SwiGLU hidden 1792,
-  conv k=5, GLA chunk 256, conditional-bit head hid 256, dropout 0.15,
-  logit-residual gate -0.0150639; mode logits (zero-impact parity at init).
+  conv k=5, GLA chunk 256, slow LongContextBlock (GLA bias -6.5, MLP hidden
+  384), conditional-bit head hid 256, dropout 0.15, retrieval side/history
+  injection, fusion hidden conditioning, logit-residual gate 0.0398; deep
+  per-bit fusion head hid 1024 (3,078,829 params, zero-output init).
 - Backups: **pruned per instruction** — only the single current best
   checkpoint `sscf_bitfirst_unified.pt` is kept; all older checkpoint copies
   and old snapshots were removed.
 - `eval_postprocess` checkpoint meta stores `online_residual=True`,
-  `lr=0.015`, `buckets=5`, and the 40-channel residual mask
-  (`[1]*5,0,[1]*4` at 0..9, zeros 10..35, ones 36..39); auto-selected v7d
-  calibration cache is `/home/ubuntu/work/retr_calib_v7d.npz`; if the cache is
-  absent the evaluator rebuilds exact v7d features via
+  `lr=0.018`, `buckets=5`, and the 40-channel residual mask
+  (`[0]*32 + [1]*8`); auto-selected v7d calibration cache is
+  `/home/ubuntu/work/retr_calib_v7d.npz`; if the cache is absent the evaluator
+  rebuilds exact v7d features via
   `binarylm.bitfirst_unified.build_v7d_features`.  End-to-end evaluation with
   a fresh cache path previously reproduced the cached result exactly
   (`final_eval_v24_nocache.json`), and the v7d builder is unchanged.
