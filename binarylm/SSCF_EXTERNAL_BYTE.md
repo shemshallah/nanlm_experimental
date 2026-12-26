@@ -413,6 +413,32 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   old online-mix frontier (~1.449 standalone); deeper fusion now needs stronger
   new information sources (much longer dense full-corpus training/capacity or
   substantially stronger causal compressors), not redundant mixers.
+- **v55 stronger causal-source probes (all rejected; v54 remains best)**:
+  - Smoothed corpus n-gram context scan (`CausalCorpusMemory.scan_ctx_matrix`,
+    orders 1..32) with tuned negative/Witten-Bell-like alpha -32 improved a
+    standalone corpus channel from ~1.75 to **1.5489 BPB** (best alpha32) --
+    a genuinely stronger static source.  However causal online residual with
+    that source alone reached 1.25595 and combined with PPM 1.25590, worse than
+    PPM-only 1.25561; adding it to the online mixer base gave only 1.4496 from
+    1.4503 standalone.  Not promoted.
+  - Implemented a frontier **causal online meta-mixer + SSE/APM** stack
+    (`scan_meta_mixer` in `binarylm/bitfirst_unified.py`, commit `34ca57de`):
+    4 context-conditioned primary AdaGrad logistic mixers (prev-byte class,
+    bit prefix, prev-byte low nibble, global), a secondary context mixer, and
+    a 33-bin SSE/APM calibration table per bit/byte-class; all updates strictly
+    causal (future-byte/feature audits 0.0).  Standalone over 56 experts it
+    matched top channels at **1.4487 BPB**; including the v54 base logits as an
+    expert diluted calibration and worsened to ~1.42, and SSE did not improve
+    beyond the primary meta-mixer.  Rejected.
+  - Prototyped richer-context online residual buckets (byte/prefix/class
+    combinations): best base-only residual **1.25554** vs promoted 1.25561
+    (~0.00007, within calibration noise); PPM variants (order4/8, alpha
+    1.5/3.0) were similarly ~1.25555-1.25561.  Not promoted to avoid
+    calibration overfitting.
+  - Conclusion: both static corpus and online causal information sources are
+    near a closed frontier around 1.2556 on this train-calib; materially larger
+    gains require much stronger models/data scale, not more redundant causal
+    expert variants.
 
 ## Why the old external ~0.94/0.91 result is not comparable
 
