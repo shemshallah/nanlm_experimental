@@ -1915,7 +1915,7 @@ def param_count(model: nn.Module) -> int:
 
 def param_breakdown(model: nn.Module) -> dict:
     out = {"total": param_count(model)}
-    for name in ("bit_core", "notokenlm", "bytelm", "fusion"):
+    for name in ("bit_core", "notokenlm", "bytelm", "fusion", "long_branch"):
         mod = getattr(model, name, None)
         if mod is not None:
             out[name] = int(sum(p.numel() for p in mod.parameters()))
