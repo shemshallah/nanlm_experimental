@@ -375,6 +375,7 @@ def online_mix_adapt(X, y, zbase, mask, w_init, lr=0.02, eps=0.01):
 
 _CORPUS_MEMORY_CXX = r'''
 #include <vector>
+#include <array>
 #include <unordered_map>
 #include <fstream>
 #include <string>
