@@ -8,12 +8,12 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.318030 bits/byte**
-(`[1.267432, 1.362706, 1.359273, 1.282709]`), improved from 1.347408 (v20),
-1.321912 (v29), 1.319504 (v32), 1.366644 (v14), 1.421032 (v8) and 1.450559
-(early).
+**Promoted true train-calib result: 1.253794 bits/byte**
+(`[1.194019, 1.318773, 1.282081, 1.220302]`), improved from 1.255612 (v54),
+1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030 (v34), 1.319504
+(v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and 1.450559 (early).
 
-This is still an honest blocker for sub-1.0: gap **+0.318030 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.253794 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -23,10 +23,10 @@ All promoted training/verification used only the A6000.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint: **302,862,265 parameters** (`bit_core` 100,939,355,
-`notokenlm` 64,939,300, `bytelm` 63,627,297, `fusion` 73,356,313).  Active
-dense backbone ~37M plus widened fusion residual; rest are distributed sparse
-hashed-context tables and gated frontier parameters.
+Promoted checkpoint (v55): **112,439,763 parameters**, all dense and fresh
+(`bit_core` 36,906,570, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
+11,078,001, `long_branch` 62,305,013).  All 190.4M sparse hashed-context
+table parameters were pruned after ablation showed they were harmful.
 
 - **Unified bytes -> bits path**: raw bytes enter only through
   `bytes_to_bits_torch` / `bytes_to_bits_np`; all components consume `[B,T,8]`
@@ -413,7 +413,28 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   old online-mix frontier (~1.449 standalone); deeper fusion now needs stronger
   new information sources (much longer dense full-corpus training/capacity or
   substantially stronger causal compressors), not redundant mixers.
-- **v55 stronger causal-source probes (all rejected; v54 remains best)**:
+- **v55 recovered dense fusion + selected causal-residual experts (promoted)**:
+  - The v54 dense branch was recovered with full-corpus branch-LM training
+    (`--train-long-branch-lm-only`, dropout 0.15): 500-step probe reached
+    branch train-calib BPB **1.404637**; resumed 1000-step run improved to
+    **1.401637** (checkpoint `sscf_v70_lm.pt`, best saved via new
+    `--save-branch-best`).  This branch was then jointly fine-tuned with the
+    full fusion stack on mixed 75% hard50 / 25% raw train-only batches
+    (1200 steps, batch16, lr3e-5, dropout0.15); best step 1100 gave base
+    **1.25579977** training / **1.25580406** reloaded (segments [1.195632,
+    1.319735, 1.284615, 1.223234]), improving base over v54 by **0.002078**.
+    A low-LR continuation (v72, lr5e-6) degraded immediately to 1.2691 at
+    step100 and was rejected.
+  - A greedy causal online-residual expert search over the concatenated
+    `[old40 | rich16]` channels on the new base selected **channels
+    [39, 6, 43, 45]** (old online_order1, old word_hier_prefix, rich
+    byte_order8, rich raw byte-order3), lr **0.03**, buckets 5.  Promoted
+    true BPB: **1.2537939548** (segments `[1.1940190, 1.3187731, 1.2820815,
+    1.2203023]`), a further **0.001818** gain over v54.
+  - Model weights remain **112,439,763** all-dense fresh params; file
+    `sscf_bitfirst_unified.pt` size **450,039,714 bytes**, SHA-256
+    `41144a3ae02504c6523fa535331b8a7f15801d63460af26a6907a1c3d88231f2`.
+- **Additional causal-source probes (rejected; not promoted)**:
   - Smoothed corpus n-gram context scan (`CausalCorpusMemory.scan_ctx_matrix`,
     orders 1..32) with tuned negative/Witten-Bell-like alpha -32 improved a
     standalone corpus channel from ~1.75 to **1.5489 BPB** (best alpha32) --
@@ -435,10 +456,13 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     (~0.00007, within calibration noise); PPM variants (order4/8, alpha
     1.5/3.0) were similarly ~1.25555-1.25561.  Not promoted to avoid
     calibration overfitting.
-  - Conclusion: both static corpus and online causal information sources are
-    near a closed frontier around 1.2556 on this train-calib; materially larger
-    gains require much stronger models/data scale, not more redundant causal
-    expert variants.
+  - Conclusion: at v54, both static corpus and online causal information
+    sources were near a closed frontier around 1.2556 on train-calib; the
+    substantive gain to **1.253794** instead came from continuing dense
+    full-corpus branch training + joint fusion fine-tuning (v55 above), with
+    selected causal-residual experts as a smaller additional gain.  Further
+    materially larger gains require still stronger dense training/data scale,
+    not redundant causal expert variants.
 
 ## Why the old external ~0.94/0.91 result is not comparable
 
@@ -458,7 +482,7 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v53) is **112,439,763** all-dense
+The current fresh unified architecture (v55) is **112,439,763** all-dense
 all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
 fusion (11.08M, including deep per-bit head) + **62.3M dense long-context
 branch** (768x8 GLA/conv/SwiGLU + slow-decay LongContextBlock + retrieval
@@ -482,36 +506,38 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v54 rich-PPM online residual over v53 deep fusion)
+## Promoted checkpoint (v55 recovered dense fusion + selected causal-residual experts)
 
 - Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Version: `v54-rich-ppm-online-1255612`; params **112,439,763** all dense
+- Version: `v55-recovered-deep-fusion-1253794`; params **112,439,763** all dense
   (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
   `fusion` 11,078,001 + `long_branch` 62,305,013);
-  file size **450,041,122 bytes**.
-- SHA-256: `8a24f1c6ba3c53a9ecc9ed32cd7d7b34f1009555099578feadd7577779b51b94`
-- Base fused BPB (no residual): **1.2578821182** reloaded / **1.2578755617**
-  training eval; segments `[1.202553, 1.326144, 1.285982, 1.216851]`.
-- Promoted BPB (with causal online residual + rich PPM expert): **1.2556120157**
-  (`[1.2005968, 1.3256726, 1.2822206, 1.2139580]`), report
-  `final_eval_v54_true.json`; base report `eval_v54_base.json`.
+  file size **450,039,714 bytes**.
+- SHA-256: `41144a3ae02504c6523fa535331b8a7f15801d63460af26a6907a1c3d88231f2`
+- Base fused BPB (no residual): **1.2558040619** reloaded; segments
+  `[1.195632, 1.319735, 1.284615, 1.223234]`.
+- Promoted BPB (with causal online residual over selected causal channels
+  `[39, 6, 43, 45]`, lr 0.03, buckets 5): **1.2537939548**
+  (`[1.1940190, 1.3187731, 1.2820815, 1.2203023]`), report
+  `final_eval_v55_true.json`; base report `eval_v55_base.json`.
 - Dense branch config: width 768, 8 layers, 8 heads x 64, SwiGLU hidden 1792,
   conv k=5, GLA chunk 256, slow LongContextBlock (GLA bias -6.5, MLP hidden
   384), conditional-bit head hid 256, dropout 0.15, retrieval side/history
   injection, fusion hidden conditioning, logit-residual gate 0.0398; deep
   per-bit fusion head hid 1024 (3,078,829 params, zero-output init).  Rich
   causal retrieval expert stack (PPM backoff, long/multi match, extended
-  contexts, 10 online mixers) implemented in `binarylm/bitfirst_unified.py`;
-  PPM-backoff expert integrated into the causal online residual.
+  contexts, 10 online mixers) implemented in `binarylm/bitfirst_unified.py`.
 - Backups: **pruned per instruction** — only the single current best
   checkpoint `sscf_bitfirst_unified.pt` is kept; all older checkpoint copies
   and old snapshots were removed.
 - `eval_postprocess` checkpoint meta stores `online_residual=True`,
-  `online_residual_rich_ppm=True`, `lr=0.04`, `buckets=5`; the causal
-  PPM-backoff expert is recomputed from observed bytes via
-  `scan_rich_retrieval_extra`; auto-selected v7d calibration cache is
-  `/home/ubuntu/work/retr_calib_v7d.npz`; if the cache is absent the evaluator
-  rebuilds exact v7d features via
-  `binarylm.bitfirst_unified.build_v7d_features`.  End-to-end evaluation with
-  a fresh cache path previously reproduced the cached result exactly
-  (`final_eval_v24_nocache.json`), and the v7d builder is unchanged.
+  `online_residual_lr=0.03`, `online_residual_buckets=5`,
+  `online_residual_rich_ppm=False`, and
+  `online_residual_extra_channels=[39, 6, 43, 45]` indexing the concatenated
+  `[old40 | rich16]` causal expert channels (old online_order1, old
+  word_hier_prefix, rich byte_order8, rich raw byte-order3).  Rich channels
+  are recomputed strictly causally from observed bytes via
+  `scan_rich_retrieval_extra` in `eval_postprocess`.  Auto-selected v7d
+  calibration cache is `/home/ubuntu/work/retr_calib_v7d.npz`; if absent the
+  evaluator rebuilds exact v7d features via
+  `binarylm.bitfirst_unified.build_v7d_features`.
