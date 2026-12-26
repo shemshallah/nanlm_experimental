@@ -2644,7 +2644,10 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                              online_residual_buckets: int = 5,
                              online_residual_mask=None,
                              online_residual_rich_ppm: bool = False,
-                             online_residual_extra_channels=None):
+                             online_residual_extra_channels=None,
+                             online_residual_base_lr_mult: float = 1.0,
+                             online_residual_bias_lr_mult: float = 1.0,
+                             online_residual_grad_decay: float = 1.0):
     """Exact causal conditional-bit BPB on train_calib__0..3 (4 x 2048)."""
     was_training = model.training
     model.eval()
@@ -2748,7 +2751,10 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                 base_np, core_np, r_np, y_np, retr_mask=rmask_list,
                 lr=float(online_residual_lr),
                 buckets=int(online_residual_buckets),
-                initial_prev_byte=int(arr[0]))
+                initial_prev_byte=int(arr[0]),
+                base_lr_mult=float(online_residual_base_lr_mult),
+                bias_lr_mult=float(online_residual_bias_lr_mult),
+                grad_decay=float(online_residual_grad_decay))
             logits = torch.from_numpy(out_np).to(device)
         logits = logits.float()
         y = tgt.float()
@@ -4344,7 +4350,8 @@ extern "C" int sscf_online_residual_mix(
     const int* retr_mask,       // [C]
     const float* target_bits,   // [N,T,8]
     double lr, int buckets, int initial_prev_byte,
-    float* out_logits) {        // [N,T,8]
+    float* out_logits,          // [N,T,8]
+    double base_lr_mult, double bias_lr_mult, double grad_decay) {
     if (N <= 0 || T <= 0 || buckets < 1 || buckets > 8) return 1;
     const int E = 2 + C + 1; // base, core, C retrieval channels, bias
     for (int row = 0; row < N; row++) {
@@ -4395,8 +4402,10 @@ extern "C" int sscf_online_residual_mix(
                 double err = y - p;
                 for (int ee = 0; ee < E; ee++) {
                     double xe = x[ee];
-                    g2[ee] += xe * xe;
-                    double nw = w[ee] + lr * err * xe / sqrt(g2[ee] + 1e-5);
+                    g2[ee] = g2[ee] * grad_decay + xe * xe;
+                    double mult = (ee == 0) ? base_lr_mult
+                                : ((ee == E - 1) ? bias_lr_mult : 1.0);
+                    double nw = w[ee] + lr * mult * err * xe / sqrt(g2[ee] + 1e-5);
                     if (nw > 12.0) nw = 12.0; if (nw < -12.0) nw = -12.0;
                     w[ee] = nw;
                 }
@@ -4430,6 +4439,7 @@ def _get_online_residual_lib():
         ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_double, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double,
     ]
     _ONLINE_RESIDUAL_LIB = lib
     return lib
@@ -4440,7 +4450,10 @@ def online_residual_mix(base_logits: np.ndarray, core_logits: np.ndarray,
                         target_bits: np.ndarray,
                         retr_mask: Optional[Sequence[int]] = None,
                         lr: float = 0.02, buckets: int = 5,
-                        initial_prev_byte: int = 0) -> np.ndarray:
+                        initial_prev_byte: int = 0,
+                        base_lr_mult: float = 1.0,
+                        bias_lr_mult: float = 1.0,
+                        grad_decay: float = 1.0) -> np.ndarray:
     """Return causally online-residual-mixed logits [N,T,8] float32."""
     if base_logits.ndim == 2:
         base_logits = base_logits[None]
@@ -4468,7 +4481,8 @@ def online_residual_mix(base_logits: np.ndarray, core_logits: np.ndarray,
         ctypes.c_void_p(r.ctypes.data), ctypes.c_void_p(rm.ctypes.data),
         ctypes.c_void_p(y.ctypes.data), float(lr), int(buckets),
         int(initial_prev_byte),
-        ctypes.c_void_p(out.ctypes.data))
+        ctypes.c_void_p(out.ctypes.data),
+        float(base_lr_mult), float(bias_lr_mult), float(grad_decay))
     if rc != 0:
         raise RuntimeError(f"online residual mix failed rc={rc}")
     return out

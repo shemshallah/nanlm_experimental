@@ -75,6 +75,9 @@ def main():
                     dest="online_residual_rich_ppm", action="store_false")
     ap.add_argument("--online-residual-extra-channels", default=None,
                     help="comma-separated indices in concatenated [old40 | rich16] extra channels")
+    ap.add_argument("--online-residual-base-lr-mult", type=float, default=None)
+    ap.add_argument("--online-residual-bias-lr-mult", type=float, default=None)
+    ap.add_argument("--online-residual-grad-decay", type=float, default=None)
     ap.add_argument("--out", default="")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
@@ -96,6 +99,12 @@ def main():
         ec = ep.get("online_residual_extra_channels")
         if ec is not None:
             a.online_residual_extra_channels = ",".join(str(int(x)) for x in ec)
+    if a.online_residual_base_lr_mult is None:
+        a.online_residual_base_lr_mult = float(ep.get("online_residual_base_lr_mult", 1.0))
+    if a.online_residual_bias_lr_mult is None:
+        a.online_residual_bias_lr_mult = float(ep.get("online_residual_bias_lr_mult", 1.0))
+    if a.online_residual_grad_decay is None:
+        a.online_residual_grad_decay = float(ep.get("online_residual_grad_decay", 1.0))
     extra_channels = None
     if (a.online_residual_extra_channels is not None
             and str(a.online_residual_extra_channels).strip()):
@@ -176,7 +185,10 @@ def main():
         online_residual_buckets=int(a.online_residual_buckets),
         online_residual_mask=res_mask,
         online_residual_rich_ppm=bool(a.online_residual_rich_ppm),
-        online_residual_extra_channels=extra_channels)
+        online_residual_extra_channels=extra_channels,
+        online_residual_base_lr_mult=float(a.online_residual_base_lr_mult),
+        online_residual_bias_lr_mult=float(a.online_residual_bias_lr_mult),
+        online_residual_grad_decay=float(a.online_residual_grad_decay))
     out = {
         "checkpoint": a.checkpoint,
         "format": CHECKPOINT_FORMAT,
@@ -189,6 +201,9 @@ def main():
         "online_residual_mask": res_mask,
         "online_residual_rich_ppm": bool(a.online_residual_rich_ppm),
         "online_residual_extra_channels": extra_channels,
+        "online_residual_base_lr_mult": float(a.online_residual_base_lr_mult),
+        "online_residual_bias_lr_mult": float(a.online_residual_bias_lr_mult),
+        "online_residual_grad_decay": float(a.online_residual_grad_decay),
         "params": param_count(model),
         "param_breakdown": param_breakdown(model),
         "meta": meta,
