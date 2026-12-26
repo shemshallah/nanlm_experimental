@@ -223,18 +223,19 @@ class GatedLinearAttention(nn.Module):
     """Multi-head gated linear attention with data-dependent per-head decay."""
 
     def __init__(self, dim: int, n_heads: int = 8, head_dim: int = 64,
-                 chunk: int = 64):
+                 chunk: int = 64, decay_bias_init: float = -4.6):
         super().__init__()
         self.dim = int(dim)
         self.n_heads = int(n_heads)
         self.head_dim = int(head_dim)
         self.inner = self.n_heads * self.head_dim
         self.chunk = int(chunk)
+        self.decay_bias_init = float(decay_bias_init)
         self.qkv = nn.Linear(dim, self.inner * 3, bias=False)
         self.out_gate = nn.Linear(dim, self.inner, bias=False)
         self.out_proj = nn.Linear(self.inner, dim, bias=False)
         self.decay_proj = nn.Linear(dim, self.n_heads, bias=True)
-        nn.init.constant_(self.decay_proj.bias, -4.6)
+        nn.init.constant_(self.decay_proj.bias, float(decay_bias_init))
         nn.init.normal_(self.decay_proj.weight, std=0.02)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -866,6 +867,38 @@ class DenseLongBlock(nn.Module):
         return x
 
 
+class LongContextBlock(nn.Module):
+    """Lightweight slow-decay GLA + narrow SwiGLU block for deeper memory."""
+
+    def __init__(self, dim: int, n_heads: int = 8, head_dim: int = 64,
+                 mlp_hidden: int = 384, chunk: int = 256,
+                 decay_bias_init: float = -6.5, gate_init: float = 0.0,
+                 dropout: float = 0.0):
+        super().__init__()
+        self.dropout = float(dropout)
+        self.norm_mem = nn.LayerNorm(dim)
+        self.mem = GatedLinearAttention(
+            dim, n_heads=n_heads, head_dim=head_dim, chunk=chunk,
+            decay_bias_init=decay_bias_init)
+        self.alpha_mem = nn.Parameter(torch.full((1,), float(gate_init)))
+        self.norm_mlp = nn.LayerNorm(dim)
+        self.mlp = SwiGLUMLP(dim, mlp_hidden)
+        self.alpha_mlp = nn.Parameter(torch.full((1,), float(gate_init)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.dropout > 0.0:
+            x = x + self.alpha_mem * F.dropout(
+                self.mem(self.norm_mem(x)), p=self.dropout,
+                training=self.training)
+            x = x + self.alpha_mlp * F.dropout(
+                self.mlp(self.norm_mlp(x)), p=self.dropout,
+                training=self.training)
+        else:
+            x = x + self.alpha_mem * self.mem(self.norm_mem(x))
+            x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
+        return x
+
+
 class DenseLongContextBranch(nn.Module):
     """Fresh dense long-context byte encoder (GLA + conv + SwiGLU stack).
 
@@ -882,7 +915,13 @@ class DenseLongContextBranch(nn.Module):
                  chunk: int = 256, out_dim: int = 1024,
                  use_frontier: bool = True, gate_init: float = 0.1,
                  mode: str = "hidden", head_hid: int = 256,
-                 dropout: float = 0.0):
+                 dropout: float = 0.0,
+                 long_ctx_layers: int = 0,
+                 long_ctx_mlp_hidden: int = 384,
+                 long_ctx_decay_bias: float = -6.5,
+                 retrieval_inject: bool = False,
+                 retrieval_channels: int = 0,
+                 retrieval_channel_mask: Optional[Tuple[float, ...]] = None):
         super().__init__()
         if mode not in ("hidden", "logits"):
             raise ValueError(f"unknown dense long-branch mode: {mode}")
@@ -893,7 +932,12 @@ class DenseLongContextBranch(nn.Module):
             conv_kernel=int(conv_kernel), chunk=int(chunk),
             out_dim=int(out_dim), use_frontier=False,
             gate_init=float(gate_init), mode=self.mode,
-            head_hid=int(head_hid), dropout=float(dropout))
+            head_hid=int(head_hid), dropout=float(dropout),
+            long_ctx_layers=int(long_ctx_layers),
+            long_ctx_mlp_hidden=int(long_ctx_mlp_hidden),
+            long_ctx_decay_bias=float(long_ctx_decay_bias),
+            retrieval_inject=bool(retrieval_inject),
+            retrieval_channels=int(retrieval_channels))
         self.bit_encoder = nn.Sequential(
             nn.Linear(8, int(dim)), nn.GELU(),
             nn.Linear(int(dim), int(dim)), nn.LayerNorm(int(dim)),
@@ -906,6 +950,37 @@ class DenseLongContextBranch(nn.Module):
                            dropout=float(dropout))
             for _ in range(int(n_layers))
         ])
+        self.long_blocks = nn.ModuleList([
+            LongContextBlock(int(dim), n_heads=int(n_heads),
+                             head_dim=int(head_dim),
+                             mlp_hidden=int(long_ctx_mlp_hidden),
+                             chunk=int(chunk),
+                             decay_bias_init=float(long_ctx_decay_bias),
+                             gate_init=0.0, dropout=float(dropout))
+            for _ in range(int(long_ctx_layers))
+        ])
+        n_gates = int(n_layers) + int(long_ctx_layers)
+        if bool(retrieval_inject) and int(retrieval_channels) > 0:
+            rc = int(retrieval_channels)
+            self.retr_norm = nn.LayerNorm(rc * 8)
+            self.retr_proj = nn.Linear(rc * 8, int(dim), bias=False)
+            nn.init.zeros_(self.retr_proj.weight)
+            self.retr_gates = nn.Parameter(torch.ones(n_gates))
+            if retrieval_channel_mask is not None:
+                rmask = tuple(float(x) for x in retrieval_channel_mask)
+                if len(rmask) != rc:
+                    raise ValueError("branch retrieval mask length mismatch")
+            else:
+                rmask = tuple([1.0] * rc)
+            self.register_buffer(
+                "retrieval_channel_mask",
+                torch.tensor(rmask, dtype=torch.float32),
+                persistent=False)
+        else:
+            self.retr_norm = None
+            self.retr_proj = None
+            self.retr_gates = None
+            self.retrieval_channel_mask = None
         self.norm_out = nn.LayerNorm(int(dim))
         if self.mode == "logits":
             self.out_proj = None
@@ -921,9 +996,32 @@ class DenseLongContextBranch(nn.Module):
             self.res_gate = None
             self.out_alpha = nn.Parameter(torch.ones(1))
 
-    def encode_hidden(self, input_bits: torch.Tensor) -> torch.Tensor:
+    def encode_hidden(self, input_bits: torch.Tensor,
+                      retr_logits: Optional[torch.Tensor] = None,
+                      retr_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         x = self.bit_encoder(input_bits.float())
-        for blk in self.blocks:
+        retr_emb = None
+        if self.retr_proj is not None and retr_logits is not None:
+            r = retr_logits.float()
+            if r.ndim == 3:
+                r = r.unsqueeze(-2).expand(
+                    r.shape[0], r.shape[1],
+                    int(self.config["retrieval_channels"]), r.shape[2])
+            r = r * self.retrieval_channel_mask.view(1, 1, -1, 1)
+            if retr_mask is not None:
+                r = r * retr_mask.float().view(
+                    r.shape[0], r.shape[1], 1, 1)
+            r = r.reshape(r.shape[0], r.shape[1], -1)
+            retr_emb = self.retr_proj(
+                self.retr_norm(r)).to(x.dtype)
+        n_base = len(self.blocks)
+        for i, blk in enumerate(self.blocks):
+            if retr_emb is not None:
+                x = x + self.retr_gates[i] * retr_emb
+            x = blk(x)
+        for j, blk in enumerate(self.long_blocks):
+            if retr_emb is not None:
+                x = x + self.retr_gates[n_base + j] * retr_emb
             x = blk(x)
         return self.norm_out(x)
 
@@ -932,20 +1030,40 @@ class DenseLongContextBranch(nn.Module):
             raise RuntimeError("encode_bits hidden mode called on logit branch")
         return self.out_alpha * self.out_proj(self.encode_hidden(input_bits))
 
+    def logits_from_hidden(self, h: torch.Tensor,
+                           target_bits: torch.Tensor) -> torch.Tensor:
+        if self.mode != "logits":
+            raise RuntimeError("logits_from_hidden called on hidden branch")
+        return self.out_alpha * self.bit_head(h, target_bits)
+
     def forward_logits(self, input_bits: torch.Tensor,
-                       target_bits: Optional[torch.Tensor] = None) -> torch.Tensor:
+                       target_bits: Optional[torch.Tensor] = None,
+                       retr_logits: Optional[torch.Tensor] = None,
+                       retr_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.mode != "logits":
             raise RuntimeError("forward_logits called on hidden branch")
         if target_bits is None:
             raise ValueError("logit branch requires target_bits for prefix conditioning")
-        return self.out_alpha * self.bit_head(
-            self.encode_hidden(input_bits), target_bits)
+        return self.logits_from_hidden(
+            self.encode_hidden(input_bits, retr_logits, retr_mask), target_bits)
 
     def forward(self, input_bits: torch.Tensor,
-                target_bits: Optional[torch.Tensor] = None) -> torch.Tensor:
+                target_bits: Optional[torch.Tensor] = None,
+                retr_logits: Optional[torch.Tensor] = None,
+                retr_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.mode == "logits":
-            return self.res_gate * self.forward_logits(input_bits, target_bits)
+            return self.res_gate * self.forward_logits(
+                input_bits, target_bits, retr_logits, retr_mask)
         return self.encode_bits(input_bits)
+
+    def forward_with_hidden(self, input_bits: torch.Tensor,
+                            target_bits: torch.Tensor,
+                            retr_logits: Optional[torch.Tensor] = None,
+                            retr_mask: Optional[torch.Tensor] = None):
+        if self.mode != "logits":
+            raise RuntimeError("forward_with_hidden called on hidden branch")
+        h = self.encode_hidden(input_bits, retr_logits, retr_mask)
+        return self.res_gate * self.logits_from_hidden(h, target_bits), h
 
 
 # ---------------------------------------------------------------------------
@@ -1007,8 +1125,10 @@ class SymbioticFusionHead(nn.Module):
                  temporal_ultra_layers: int = 2,
                  temporal_ultra_dilations: Tuple[int, ...] = (1, 4, 16, 64, 256, 1024, 2048, 4096),
                  temporal_ultra_kernel: int = 3,
-                 temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096)):
+                 temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096),
+                 long_dim: int = 0):
         super().__init__()
+        self.long_dim = int(long_dim)
         self.use_bayes_fusion = bool(use_bayes_fusion)
         self.fusion_hash_enabled = bool(fusion_hash_enabled)
         self.include_hash_memory = bool(include_hash_memory)
@@ -1061,7 +1181,8 @@ class SymbioticFusionHead(nn.Module):
             temporal_ultra_layers=int(temporal_ultra_layers),
             temporal_ultra_dilations=list(int(x) for x in temporal_ultra_dilations),
             temporal_ultra_kernel=int(temporal_ultra_kernel),
-            temporal_ultra_windows=list(int(x) for x in temporal_ultra_windows))
+            temporal_ultra_windows=list(int(x) for x in temporal_ultra_windows),
+            long_dim=int(long_dim))
         self.register_buffer("retrieval_mask",
                              torch.tensor(rmask, dtype=torch.float32),
                              persistent=False)
@@ -1072,6 +1193,11 @@ class SymbioticFusionHead(nn.Module):
         self.bt_proj = nn.Linear(int(bt_dim), h, bias=False)
         for proj in (self.core_proj, self.nt_proj, self.bt_proj):
             nn.init.orthogonal_(proj.weight)
+        if self.long_dim > 0:
+            self.long_proj = nn.Linear(int(self.long_dim), h, bias=False)
+            nn.init.zeros_(self.long_proj.weight)
+        else:
+            self.long_proj = None
         self.prefix_proj = nn.Linear(8, h, bias=False)
         self.bit_pos = nn.Parameter(torch.zeros(8, h))
         self.scalar_proj = nn.Linear(2 + self.n_retrieval_channels, h, bias=False)
@@ -1452,7 +1578,8 @@ class SymbioticFusionHead(nn.Module):
                           retr_logits: Optional[torch.Tensor] = None,
                           retr_mask: Optional[torch.Tensor] = None,
                           hash_feat: Optional[torch.Tensor] = None,
-                          input_bits: Optional[torch.Tensor] = None) -> torch.Tensor:
+                          input_bits: Optional[torch.Tensor] = None,
+                          long_hidden: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, T, _ = pc.shape
         dev = pc.device
         R = self.n_retrieval_channels
@@ -1467,6 +1594,8 @@ class SymbioticFusionHead(nn.Module):
                     if retr_mask is None else retr_mask.to(pc.dtype))
         retr = retr * self.retrieval_mask.view(1, 1, R, 1).to(retr.dtype)
         u = pc + pn + pb
+        if self.long_proj is not None and long_hidden is not None:
+            u = u + self.long_proj(long_hidden).to(u.dtype)
         if hash_feat is not None and self.fusion_hash_enabled:
             u = u + self.alpha_hash * hash_feat.to(u.dtype)
         temp_ctx = (self._temporal_features(
@@ -1671,7 +1800,12 @@ class BitFirstUnifiedLM(nn.Module):
                  long_branch_gate_init: float = 0.1,
                  long_branch_mode: str = "hidden",
                  long_branch_head_hid: int = 256,
-                 long_branch_dropout: float = 0.0):
+                 long_branch_dropout: float = 0.0,
+                 long_branch_long_ctx_layers: int = 0,
+                 long_branch_long_ctx_mlp_hidden: int = 384,
+                 long_branch_long_ctx_decay_bias: float = -6.5,
+                 long_branch_retrieval_inject: bool = False,
+                 long_branch_fuse_hidden: bool = False):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -1716,6 +1850,11 @@ class BitFirstUnifiedLM(nn.Module):
             long_branch_mode=str(long_branch_mode),
             long_branch_head_hid=int(long_branch_head_hid),
             long_branch_dropout=float(long_branch_dropout),
+            long_branch_long_ctx_layers=int(long_branch_long_ctx_layers),
+            long_branch_long_ctx_mlp_hidden=int(long_branch_long_ctx_mlp_hidden),
+            long_branch_long_ctx_decay_bias=float(long_branch_long_ctx_decay_bias),
+            long_branch_retrieval_inject=bool(long_branch_retrieval_inject),
+            long_branch_fuse_hidden=bool(long_branch_fuse_hidden),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -1743,9 +1882,20 @@ class BitFirstUnifiedLM(nn.Module):
                 gate_init=float(long_branch_gate_init),
                 mode=str(long_branch_mode),
                 head_hid=int(long_branch_head_hid),
-                dropout=float(long_branch_dropout))
+                dropout=float(long_branch_dropout),
+                long_ctx_layers=int(long_branch_long_ctx_layers),
+                long_ctx_mlp_hidden=int(long_branch_long_ctx_mlp_hidden),
+                long_ctx_decay_bias=float(long_branch_long_ctx_decay_bias),
+                retrieval_inject=bool(long_branch_retrieval_inject),
+                retrieval_channels=int(n_retrieval_channels),
+                retrieval_channel_mask=retrieval_channel_mask)
         else:
             self.long_branch = None
+        fusion_long_dim = (int(long_branch_dim)
+                           if (bool(long_branch_fuse_hidden)
+                               and int(long_branch_dim) > 0
+                               and str(long_branch_mode) == "logits")
+                           else 0)
         self.fusion = SymbioticFusionHead(
             int(self.bit_core.config["d_model"]),
             int(self.notokenlm.config["d_model"]),
@@ -1780,12 +1930,14 @@ class BitFirstUnifiedLM(nn.Module):
                 int(x) for x in fusion_temporal_ultra_dilations),
             temporal_ultra_kernel=int(fusion_temporal_ultra_kernel),
             temporal_ultra_windows=tuple(
-                int(x) for x in fusion_temporal_ultra_windows))
+                int(x) for x in fusion_temporal_ultra_windows),
+            long_dim=fusion_long_dim)
 
     def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
                         input_bits: torch.Tensor, target_bits: torch.Tensor,
                         retr_logits: Optional[torch.Tensor],
-                        retr_mask: Optional[torch.Tensor]):
+                        retr_mask: Optional[torch.Tensor],
+                        long_hidden: Optional[torch.Tensor] = None):
         h_nt = self.notokenlm.encode_bits(input_bits)
         h_bt = self.bytelm.encode_bits(input_bits)
         pc, pn, pb = self.fusion.project(h_core, h_nt, h_bt)
@@ -1799,7 +1951,8 @@ class BitFirstUnifiedLM(nn.Module):
             if (self.fusion.fusion_hash_enabled and self.fusion.include_hash_memory) else None)
         final_logits = self.fusion.forward_projected(
             pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
-            hash_feat=hash_feat, input_bits=input_bits)
+            hash_feat=hash_feat, input_bits=input_bits,
+            long_hidden=long_hidden)
         return final_logits, {
             "core_logits": core_logits,
             "ortho_loss": self.fusion.orthogonal_loss(pc, pn, pb),
@@ -1809,12 +1962,14 @@ class BitFirstUnifiedLM(nn.Module):
                                 target_bits: torch.Tensor,
                                 retr_logits: Optional[torch.Tensor] = None,
                                 retr_mask: Optional[torch.Tensor] = None,
-                                return_aux: bool = False):
+                                return_aux: bool = False,
+                                long_hidden: Optional[torch.Tensor] = None):
         """Base unified path without the dense long-context branch."""
         h_core, core_logits = self.bit_core.forward_hidden_bits(
             input_bits, target_bits)
         final_logits, aux = self._fuse_from_core(
-            h_core, core_logits, input_bits, target_bits, retr_logits, retr_mask)
+            h_core, core_logits, input_bits, target_bits, retr_logits, retr_mask,
+            long_hidden=long_hidden)
         return (final_logits, aux) if return_aux else final_logits
 
     def forward_components(self, input_bits: torch.Tensor,
@@ -1836,12 +1991,23 @@ class BitFirstUnifiedLM(nn.Module):
                 h_core, core_logits, input_bits, target_bits,
                 retr_logits, retr_mask)
         else:
+            branch_logits = None
+            long_hidden = None
+            if branch_mode == "logits":
+                if self.fusion.long_proj is not None:
+                    branch_logits, long_hidden = self.long_branch.forward_with_hidden(
+                        input_bits, target_bits,
+                        retr_logits=retr_logits, retr_mask=retr_mask)
+                else:
+                    branch_logits = self.long_branch(
+                        input_bits, target_bits,
+                        retr_logits=retr_logits, retr_mask=retr_mask)
             final_logits, aux = self.forward_base_components(
                 input_bits, target_bits, retr_logits=retr_logits,
-                retr_mask=retr_mask, return_aux=True)
+                retr_mask=retr_mask, return_aux=True,
+                long_hidden=long_hidden)
             if branch_mode == "logits":
-                final_logits = final_logits + self.long_branch(
-                    input_bits, target_bits)
+                final_logits = final_logits + branch_logits
         return (final_logits, aux) if return_aux else final_logits
 
     def forward_bits(self, input_bits: torch.Tensor, target_bits: torch.Tensor,
@@ -1884,7 +2050,7 @@ class BitFirstUnifiedLM(nn.Module):
                 cl = self.bit_core.bit_head.logits_step(hc, prefix)
                 fl = self.fusion.forward_projected(
                     pc, pn, pb, prefix, cl, hash_feat=hash_feat,
-                    input_bits=bits[:, -1:, :])
+                    input_bits=bits[:, -1:, :], long_hidden=branch_h)
                 if branch_h is not None:
                     bl = self.long_branch.bit_head.logits_step(branch_h, prefix)
                     fl = fl + (self.long_branch.out_alpha
@@ -1985,7 +2151,12 @@ def load_unified_checkpoint(path, device="cpu",
                             long_branch_gate_init_override: Optional[float] = None,
                             long_branch_mode_override: Optional[str] = None,
                             long_branch_head_hid_override: Optional[int] = None,
-                            long_branch_dropout_override: Optional[float] = None):
+                            long_branch_dropout_override: Optional[float] = None,
+                            long_branch_long_ctx_layers_override: Optional[int] = None,
+                            long_branch_long_ctx_mlp_hidden_override: Optional[int] = None,
+                            long_branch_long_ctx_decay_bias_override: Optional[float] = None,
+                            long_branch_retrieval_inject_override: Optional[bool] = None,
+                            long_branch_fuse_hidden_override: Optional[bool] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -2104,6 +2275,21 @@ def load_unified_checkpoint(path, device="cpu",
         cfg["long_branch_head_hid"] = int(long_branch_head_hid_override)
     if long_branch_dropout_override is not None:
         cfg["long_branch_dropout"] = float(long_branch_dropout_override)
+    if long_branch_long_ctx_layers_override is not None:
+        cfg["long_branch_long_ctx_layers"] = int(
+            long_branch_long_ctx_layers_override)
+    if long_branch_long_ctx_mlp_hidden_override is not None:
+        cfg["long_branch_long_ctx_mlp_hidden"] = int(
+            long_branch_long_ctx_mlp_hidden_override)
+    if long_branch_long_ctx_decay_bias_override is not None:
+        cfg["long_branch_long_ctx_decay_bias"] = float(
+            long_branch_long_ctx_decay_bias_override)
+    if long_branch_retrieval_inject_override is not None:
+        cfg["long_branch_retrieval_inject"] = bool(
+            long_branch_retrieval_inject_override)
+    if long_branch_fuse_hidden_override is not None:
+        cfg["long_branch_fuse_hidden"] = bool(
+            long_branch_fuse_hidden_override)
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -2161,6 +2347,15 @@ def load_unified_checkpoint(path, device="cpu",
         long_branch_mode=str(cfg.get("long_branch_mode", "hidden")),
         long_branch_head_hid=int(cfg.get("long_branch_head_hid", 256)),
         long_branch_dropout=float(cfg.get("long_branch_dropout", 0.0)),
+        long_branch_long_ctx_layers=int(cfg.get("long_branch_long_ctx_layers", 0)),
+        long_branch_long_ctx_mlp_hidden=int(
+            cfg.get("long_branch_long_ctx_mlp_hidden", 384)),
+        long_branch_long_ctx_decay_bias=float(
+            cfg.get("long_branch_long_ctx_decay_bias", -6.5)),
+        long_branch_retrieval_inject=bool(
+            cfg.get("long_branch_retrieval_inject", False)),
+        long_branch_fuse_hidden=bool(
+            cfg.get("long_branch_fuse_hidden", False)),
     )
     weights = dict(payload["weights"])
     if model.fusion.hash_mem is None:
@@ -2206,6 +2401,7 @@ def load_unified_checkpoint(path, device="cpu",
                          and not k.startswith("fusion.temp_")
                          and not k.startswith("bit_core.long_mem")
                          and not k.startswith("long_branch.")
+                         and not k.startswith("fusion.long_proj")
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)

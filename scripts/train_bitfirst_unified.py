@@ -494,6 +494,8 @@ def main():
                     help="fast path: train logit-mode long_branch as standalone byte LM on full corpus")
     ap.add_argument("--train-long-branch-residual", action="store_true",
                     help="fast path: train logit-mode long_branch as residual on frozen base logits")
+    ap.add_argument("--train-long-branch-fusion", action="store_true",
+                    help="deep symbiotic: freeze base core/feeders and jointly train long_branch + full fusion")
     ap.add_argument("--cache-residual-base-logits", action="store_true",
                     help="precompute frozen base logits for retrieval pool before residual training")
     ap.add_argument("--residual-raw-every", type=int, default=0,
@@ -692,6 +694,19 @@ def main():
         if ((a.train_long_branch_lm_only or a.train_long_branch_residual)
                 and model.long_branch.mode != "logits"):
             raise RuntimeError("lm/residual fast paths require --long-branch-mode logits")
+    if a.train_long_branch_fusion:
+        for name, p in model.named_parameters():
+            p.requires_grad_(name.startswith("long_branch.")
+                             or name.startswith("fusion."))
+        print("TRAIN_LONG_BRANCH_FUSION", json.dumps({
+            "trainable": int(sum(p.numel() for p in model.parameters()
+                                 if p.requires_grad)),
+            "long_branch": int(sum(p.numel() for n, p in model.named_parameters()
+                                   if n.startswith("long_branch."))),
+            "fusion": int(sum(p.numel() for n, p in model.named_parameters()
+                              if n.startswith("fusion.")))}), flush=True)
+        if model.long_branch is None:
+            raise RuntimeError("long-branch fusion training requires a long_branch")
     n_params = param_count(model)
     breakdown = param_breakdown(model)
     print("MODEL", json.dumps({"config": model.config, "params": n_params,
