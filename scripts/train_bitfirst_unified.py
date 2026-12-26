@@ -338,6 +338,7 @@ class _ConcatRows:
         self.shape = (sum(int(p.shape[0]) for p in self.parts),) + tuple(self.parts[0].shape[1:])
         self.dtype = self.parts[0].dtype
         self.ndim = len(self.shape)
+        self.nbytes = int(sum(int(p.nbytes) for p in self.parts))
         self._cum = np.cumsum([0] + [int(p.shape[0]) for p in self.parts])
 
     def __len__(self):
