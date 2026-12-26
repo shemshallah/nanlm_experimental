@@ -45,7 +45,7 @@ def main():
     rmask = rmask[:Rold] + [1.0] * (Rnew - Rold)
     cfg["retrieval_channel_mask"] = rmask
     model = BitFirstUnifiedLM(**cfg)
-    target = {k: v for k, v in model.state_dict().items()}
+    target = {k: tuple(v.shape) for k, v in model.state_dict().items()}
     oldw = payload["weights"]
     neww = {}
     dR = Rnew - Rold
@@ -54,7 +54,7 @@ def main():
         if k not in oldw:
             raise RuntimeError(f"missing old weight {k}")
         w = oldw[k].float()
-        if tuple(w.shape) == tuple(tgt.shape):
+        if tuple(w.shape) == tuple(tgt):
             neww[k] = w
             continue
         if k == "fusion.scalar_proj.weight":
@@ -131,7 +131,7 @@ def main():
             ], dim=1)
             neww[k] = nw
         else:
-            raise RuntimeError(f"unhandled shape change {k}: {tuple(w.shape)} -> {tuple(tgt.shape)}")
+            raise RuntimeError(f"unhandled shape change {k}: {tuple(w.shape)} -> {tuple(tgt)}")
     missing, unexpected = model.load_state_dict(neww, strict=False)
     if missing or unexpected:
         raise RuntimeError(f"load mismatch missing={missing} unexpected={unexpected}")
