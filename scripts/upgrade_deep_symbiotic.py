@@ -70,6 +70,7 @@ def main():
         "long_branch.long_blocks.",
         "long_branch.retr_norm.",
         "long_branch.retr_proj.",
+        "long_branch.retr_bit_proj.",
         "long_branch.retr_gates",
         "fusion.long_proj.",
     )
@@ -87,6 +88,8 @@ def main():
         if model.long_branch.retr_proj is not None:
             model.long_branch.retr_proj.weight.zero_()
             model.long_branch.retr_gates.fill_(1.0)
+        if model.long_branch.retr_bit_proj is not None:
+            model.long_branch.retr_bit_proj.weight.zero_()
         for blk in model.long_branch.long_blocks:
             blk.alpha_mem.zero_()
             blk.alpha_mlp.zero_()

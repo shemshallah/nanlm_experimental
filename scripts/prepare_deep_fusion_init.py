@@ -27,6 +27,9 @@ def main():
     if "long_branch.retr_proj.weight" in w:
         w["long_branch.retr_proj.weight"] = torch.zeros_like(
             w["long_branch.retr_proj.weight"])
+    if "long_branch.retr_bit_proj.weight" in w:
+        w["long_branch.retr_bit_proj.weight"] = torch.zeros_like(
+            w["long_branch.retr_bit_proj.weight"])
     if "long_branch.retr_gates" in w:
         w["long_branch.retr_gates"] = torch.ones_like(w["long_branch.retr_gates"])
     p["weights"] = w

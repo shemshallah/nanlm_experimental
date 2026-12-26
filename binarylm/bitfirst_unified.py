@@ -453,22 +453,31 @@ class ConditionalBitHead(nn.Module):
     def _prep(self, h: torch.Tensor):
         return self.h_proj(h)
 
-    def _logit_b(self, u: torch.Tensor, prefix: torch.Tensor, bit: int) -> torch.Tensor:
+    def _logit_b(self, u: torch.Tensor, prefix: torch.Tensor, bit: int,
+                 side_b: Optional[torch.Tensor] = None) -> torch.Tensor:
         p = torch.zeros_like(prefix)
         if bit > 0:
             p[..., :bit] = prefix[..., :bit].to(u.dtype)
         z = u + self.prefix_proj(p) + self.bit_pos[bit].view(1, 1, -1)
+        if side_b is not None:
+            z = z + side_b.to(z.dtype)
         feat = self.net(z)
         return (feat * self.out_w[bit].view(1, 1, -1)).sum(-1) + self.out_b[bit]
 
-    def forward(self, h: torch.Tensor, target_prefix: torch.Tensor) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, target_prefix: torch.Tensor,
+                side: Optional[list] = None) -> torch.Tensor:
         u = self._prep(h)
-        logits = [self._logit_b(u, target_prefix, b) for b in range(8)]
+        logits = [self._logit_b(u, target_prefix, b,
+                                None if side is None else side[b])
+                  for b in range(8)]
         return torch.stack(logits, dim=-1)
 
-    def logits_step(self, h: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+    def logits_step(self, h: torch.Tensor, prefix: torch.Tensor,
+                    side: Optional[list] = None) -> torch.Tensor:
         u = self._prep(h)
-        return torch.stack([self._logit_b(u, prefix, b) for b in range(8)], dim=-1)
+        return torch.stack([self._logit_b(u, prefix, b,
+                                          None if side is None else side[b])
+                            for b in range(8)], dim=-1)
 
 
 # ---------------------------------------------------------------------------
@@ -978,6 +987,8 @@ class DenseLongContextBranch(nn.Module):
             self.retr_proj = nn.Linear(rc * 8, int(dim), bias=False)
             nn.init.zeros_(self.retr_proj.weight)
             self.retr_gates = nn.Parameter(torch.ones(n_gates))
+            self.retr_bit_proj = nn.Linear(rc, int(head_hid), bias=False)
+            nn.init.zeros_(self.retr_bit_proj.weight)
             if retrieval_channel_mask is not None:
                 rmask = tuple(float(x) for x in retrieval_channel_mask)
                 if len(rmask) != rc:
@@ -992,6 +1003,7 @@ class DenseLongContextBranch(nn.Module):
             self.retr_norm = None
             self.retr_proj = None
             self.retr_gates = None
+            self.retr_bit_proj = None
             self.retrieval_channel_mask = None
         self.norm_out = nn.LayerNorm(int(dim))
         if self.mode == "logits":
@@ -1008,24 +1020,36 @@ class DenseLongContextBranch(nn.Module):
             self.res_gate = None
             self.out_alpha = nn.Parameter(torch.ones(1))
 
+    def _masked_retrieval(self, retr_logits: Optional[torch.Tensor],
+                          retr_mask: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if retr_logits is None or self.retr_proj is None:
+            return None
+        r = retr_logits.float()
+        if r.ndim == 3:
+            r = r.unsqueeze(-2).expand(
+                r.shape[0], r.shape[1],
+                int(self.config["retrieval_channels"]), r.shape[2])
+        r = r * self.retrieval_channel_mask.view(1, 1, -1, 1)
+        if retr_mask is not None:
+            r = r * retr_mask.float().view(r.shape[0], r.shape[1], 1, 1)
+        return r
+
     def encode_hidden(self, input_bits: torch.Tensor,
                       retr_logits: Optional[torch.Tensor] = None,
                       retr_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         x = self.bit_encoder(input_bits.float())
         retr_emb = None
-        if self.retr_proj is not None and retr_logits is not None:
-            r = retr_logits.float()
-            if r.ndim == 3:
-                r = r.unsqueeze(-2).expand(
-                    r.shape[0], r.shape[1],
-                    int(self.config["retrieval_channels"]), r.shape[2])
-            r = r * self.retrieval_channel_mask.view(1, 1, -1, 1)
-            if retr_mask is not None:
-                r = r * retr_mask.float().view(
-                    r.shape[0], r.shape[1], 1, 1)
-            r = r.reshape(r.shape[0], r.shape[1], -1)
+        r = self._masked_retrieval(retr_logits, retr_mask)
+        if r is not None:
+            # Use only retrieval features from the previous target byte for
+            # the byte-level hidden stack; current-byte conditional bit logits
+            # must never enter the shared hidden state (they encode target
+            # prefix bits and would leak future bits within the byte).
+            zero = torch.zeros_like(r[:, :1])
+            r_hist = torch.cat([zero, r[:, :-1]], dim=1)
+            r_flat = r_hist.reshape(r_hist.shape[0], r_hist.shape[1], -1)
             retr_emb = self.retr_proj(
-                self.retr_norm(r)).to(x.dtype)
+                self.retr_norm(r_flat)).to(x.dtype)
         n_base = len(self.blocks)
         for i, blk in enumerate(self.blocks):
             if retr_emb is not None:
@@ -1043,10 +1067,19 @@ class DenseLongContextBranch(nn.Module):
         return self.out_alpha * self.out_proj(self.encode_hidden(input_bits))
 
     def logits_from_hidden(self, h: torch.Tensor,
-                           target_bits: torch.Tensor) -> torch.Tensor:
+                           target_bits: torch.Tensor,
+                           retr_logits: Optional[torch.Tensor] = None,
+                           retr_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.mode != "logits":
             raise RuntimeError("logits_from_hidden called on hidden branch")
-        return self.out_alpha * self.bit_head(h, target_bits)
+        side = None
+        r = self._masked_retrieval(retr_logits, retr_mask)
+        if r is not None and self.retr_bit_proj is not None:
+            # Per-bit retrieval conditioning: bit b sees only retrieval
+            # logits for bit b at this byte (never future bits of the byte).
+            side = [self.retr_bit_proj(r[:, :, :, b]).to(h.dtype)
+                    for b in range(8)]
+        return self.out_alpha * self.bit_head(h, target_bits, side=side)
 
     def forward_logits(self, input_bits: torch.Tensor,
                        target_bits: Optional[torch.Tensor] = None,
@@ -1056,8 +1089,9 @@ class DenseLongContextBranch(nn.Module):
             raise RuntimeError("forward_logits called on hidden branch")
         if target_bits is None:
             raise ValueError("logit branch requires target_bits for prefix conditioning")
+        h = self.encode_hidden(input_bits, retr_logits, retr_mask)
         return self.logits_from_hidden(
-            self.encode_hidden(input_bits, retr_logits, retr_mask), target_bits)
+            h, target_bits, retr_logits=retr_logits, retr_mask=retr_mask)
 
     def forward(self, input_bits: torch.Tensor,
                 target_bits: Optional[torch.Tensor] = None,
@@ -1075,7 +1109,8 @@ class DenseLongContextBranch(nn.Module):
         if self.mode != "logits":
             raise RuntimeError("forward_with_hidden called on hidden branch")
         h = self.encode_hidden(input_bits, retr_logits, retr_mask)
-        return self.res_gate * self.logits_from_hidden(h, target_bits), h
+        return (self.res_gate * self.logits_from_hidden(
+            h, target_bits, retr_logits=retr_logits, retr_mask=retr_mask), h)
 
 
 # ---------------------------------------------------------------------------
