@@ -565,6 +565,8 @@ def main():
                     help="loss scale for raw-corpus auxiliary branch-LM steps")
     ap.add_argument("--save-final", action="store_true",
                     help="unconditionally save final weights at end of stage2 (for staged runs)")
+    ap.add_argument("--save-branch-best", action="store_true",
+                    help="save checkpoint to --out whenever standalone branch train-calib BPB improves")
     ap.add_argument("--fusion-adam-only", action="store_true",
                     help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--adam-only", action="store_true",
@@ -899,6 +901,7 @@ def main():
     run_best_bpb = float("inf")
     run_best_segments = None
     run_best_step = -1
+    branch_best_bpb = float("inf")
     if a.resume:
         best_bpb = float(existing_meta.get("train_calib_bpb", float("inf")))
         best_segments = existing_meta.get("train_calib_segments")
@@ -1261,6 +1264,29 @@ def main():
             if model.long_branch is not None and model.long_branch.mode == "logits":
                 eval_rec["res_gate"] = float(model.long_branch.res_gate.item())
             print("EVAL", json.dumps(eval_rec), flush=True)
+            if (a.save_branch_best and branch_bpb is not None
+                    and branch_bpb < branch_best_bpb):
+                branch_best_bpb = branch_bpb
+                meta_b = dict(meta_common)
+                meta_b.update({
+                    "step": int(global_step),
+                    "stage2_step": int(s2_step + 1),
+                    "stage1": stage1_hist,
+                    "train_calib_bpb": float(ev_bpb),
+                    "train_calib_segments": [float(x) for x in ev_seg],
+                    "branch_train_calib_bpb": float(branch_bpb),
+                    "branch_train_calib_segments": branch_seg,
+                    "best_step": int(global_step),
+                    "elapsed_sec": round(time.monotonic() - started, 2),
+                    "training_args": vars(a),
+                    "saved_branch_best": True,
+                })
+                save_unified_checkpoint(out_path, model, meta_b)
+                print("SAVED_BRANCH_BEST", json.dumps({
+                    "path": str(out_path),
+                    "branch_train_calib_bpb": float(branch_bpb),
+                    "branch_segments": branch_seg,
+                    "step": int(global_step)}), flush=True)
             if ev_bpb < best_bpb:
                 best_bpb = ev_bpb
                 best_segments = ev_seg
