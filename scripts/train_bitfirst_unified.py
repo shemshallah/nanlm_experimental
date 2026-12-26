@@ -875,7 +875,7 @@ def main():
                 m = torch.zeros_like(p, dtype=torch.bool)
                 if name.endswith(".w13.weight"):
                     m[old_h:new_h] = True
-                    m[2 * new_h + old_h:2 * new_h + new_h] = True
+                    m[new_h + old_h:2 * new_h] = True
                 else:
                     m[:, old_h:new_h] = True
                 rich_masks[p] = m
