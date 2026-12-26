@@ -670,6 +670,8 @@ def main():
                     help="unconditionally save final weights at end of stage2 (for staged runs)")
     ap.add_argument("--save-branch-best", action="store_true",
                     help="save checkpoint to --out whenever standalone branch train-calib BPB improves")
+    ap.add_argument("--save-eval-dir", default="",
+                    help="optional directory to save a checkpoint at every train-calib eval for SWA/selection")
     ap.add_argument("--save-core-best", action="store_true",
                     help="save checkpoint to --out whenever standalone bit_core train-calib BPB improves")
     ap.add_argument("--fusion-adam-only", action="store_true",
@@ -1418,6 +1420,20 @@ def main():
             if model.long_branch is not None and model.long_branch.mode == "logits":
                 eval_rec["res_gate"] = float(model.long_branch.res_gate.item())
             print("EVAL", json.dumps(eval_rec), flush=True)
+            if str(a.save_eval_dir).strip():
+                _edir = Path(str(a.save_eval_dir))
+                _edir.mkdir(parents=True, exist_ok=True)
+                _meta_ev = dict(meta_common)
+                _meta_ev.update({
+                    "step": int(global_step), "stage2_step": int(s2_step + 1),
+                    "stage1": stage1_hist, "train_calib_bpb": float(ev_bpb),
+                    "train_calib_segments": [float(x) for x in ev_seg],
+                    "best_step": int(global_step),
+                    "eval_checkpoint": True,
+                    "elapsed_sec": round(time.monotonic() - started, 2),
+                    "training_args": vars(a),
+                })
+                save_unified_checkpoint(_edir / f"step_{global_step}.pt", model, _meta_ev)
             core_bpb_ev = evd.get("core_bpb")
             if (a.save_core_best and core_bpb_ev is not None
                     and float(core_bpb_ev) < core_best_bpb):
