@@ -46,6 +46,7 @@ def main():
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format {payload.get('format')!r}")
     cfg = copy.deepcopy(payload["config"])
+    cfg.pop("architecture", None)
     if a.prune_hash:
         for ck in ("core_config", "notokenlm_config", "bytelm_config"):
             cfg[ck]["hash_buckets"] = 0
