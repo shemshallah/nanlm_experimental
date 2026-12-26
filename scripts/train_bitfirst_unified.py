@@ -664,6 +664,8 @@ def main():
                     help="every K residual steps insert one raw full-corpus branch-LM step (0=off)")
     ap.add_argument("--residual-raw-weight", type=float, default=1.0,
                     help="loss scale for raw-corpus auxiliary branch-LM steps")
+    ap.add_argument("--retrieval-channel-dropout", type=float, default=0.0,
+                    help="random per-row retrieval-channel dropout probability during fusion training")
     ap.add_argument("--save-final", action="store_true",
                     help="unconditionally save final weights at end of stage2 (for staged runs)")
     ap.add_argument("--save-branch-best", action="store_true",
@@ -1332,6 +1334,11 @@ def main():
                     retr_batch[:n_pool] = retr_feats
                     retr_mask = torch.zeros((a.batch, a.seq), device=device, dtype=torch.float32)
                     retr_mask[:n_pool] = 1.0
+                    drop_p = float(a.retrieval_channel_dropout)
+                    if drop_p > 0.0:
+                        keep = (torch.rand((a.batch, 1, R, 1), device=device)
+                                >= drop_p).to(retr_batch.dtype)
+                        retr_batch = retr_batch * keep
                 raw_batch = torch.from_numpy(rows).to(device)
                 bits = bytes_to_bits_torch(raw_batch)
                 inp = bits[:, :-1].contiguous()
