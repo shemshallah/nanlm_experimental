@@ -331,14 +331,63 @@ class UnifiedOptimizer:
             self.muon.step()
 
 
-def load_retrieval_pool(a):
-    p = Path(a.retrieval_pool) if a.retrieval_pool else None
-    if p is None or not p.exists():
-        return None, None
-    R_expected = int(a.retrieval_channels)
-    # Memory-mapped .npy pool format for memory-constrained workers (Kaggle):
-    # pool_bytes.npy [N, seq+1] uint8 and pool_feats_f16.npy or pool_feats.npy
-    # [N, seq+1, R, 8]; random fancy indexing works directly on the memmap.
+class _ConcatRows:
+    """Row-sharded wrapper over multiple memmap arrays (no disk copy)."""
+    def __init__(self, parts):
+        self.parts = list(parts)
+        self.shape = (sum(int(p.shape[0]) for p in self.parts),) + tuple(self.parts[0].shape[1:])
+        self.dtype = self.parts[0].dtype
+        self.ndim = len(self.shape)
+        self._cum = np.cumsum([0] + [int(p.shape[0]) for p in self.parts])
+
+    def __len__(self):
+        return int(self.shape[0])
+
+    def _rows(self, idx):
+        idx = np.asarray(idx)
+        if idx.ndim == 0:
+            idx = idx.reshape(1)
+        outs = []
+        for pi, part in enumerate(self.parts):
+            lo, hi = int(self._cum[pi]), int(self._cum[pi + 1])
+            j = np.nonzero((idx >= lo) & (idx < hi))[0]
+            if j.size:
+                # map back to original fancy-index order later via argsort
+                local = idx[j] - lo
+                vals = np.asarray(part[local])
+                outs.append((j, vals))
+        if not outs:
+            raise IndexError("empty row index")
+        out = None
+        for j, vals in outs:
+            if out is None:
+                out = np.empty((idx.shape[0],) + vals.shape[1:], dtype=vals.dtype)
+            out[j] = vals
+        return out
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple):
+            idx = key[0]
+            rest = key[1:]
+            if isinstance(idx, slice):
+                idx = np.arange(self.shape[0])[idx]
+            rows = self._rows(idx)
+            return rows[(slice(None),) + rest]
+        if isinstance(key, slice):
+            idx = np.arange(self.shape[0])[key]
+            return self._rows(idx)
+        if isinstance(key, (int, np.integer)):
+            k = int(key)
+            if k < 0: k += self.shape[0]
+            for pi, part in enumerate(self.parts):
+                lo, hi = int(self._cum[pi]), int(self._cum[pi + 1])
+                if lo <= k < hi:
+                    return part[k - lo]
+            raise IndexError(k)
+        return self._rows(key)
+
+
+def _load_one_pool_dir(p, R_expected, seq):
     if p.is_dir():
         for feat_name in ("pool_feats_f16.npy", "pool_feats.npy"):
             fp = p / feat_name
@@ -347,11 +396,40 @@ def load_retrieval_pool(a):
                 pb = np.load(bp, mmap_mode="r")
                 pf = np.load(fp, mmap_mode="r")
                 if (pb.ndim == 2 and pf.ndim == 4
-                        and pb.shape[1] == a.seq + 1
-                        and pf.shape[1] == a.seq + 1
+                        and pb.shape[1] == seq + 1
+                        and pf.shape[1] == seq + 1
                         and pf.shape[2] == R_expected
                         and pb.shape[0] == pf.shape[0]):
                     return pb, pf
+    return None, None
+
+
+def load_retrieval_pool(a):
+    raw_pool = str(a.retrieval_pool) if a.retrieval_pool else ""
+    if not raw_pool:
+        return None, None
+    R_expected = int(a.retrieval_channels)
+    # Optional comma-separated multiple pool directories; concatenated logically.
+    paths = [Path(x.strip()) for x in raw_pool.split(',') if x.strip()]
+    if len(paths) > 1:
+        pbs, pfs = [], []
+        for pth in paths:
+            if not pth.exists():
+                continue
+            pb, pf = _load_one_pool_dir(pth, R_expected, a.seq)
+            if pb is not None:
+                pbs.append(pb); pfs.append(pf)
+        if not pbs:
+            return None, None
+        if len(pbs) == 1:
+            return pbs[0], pfs[0]
+        return _ConcatRows(pbs), _ConcatRows(pfs)
+    p = paths[0] if paths else None
+    if p is None or not p.exists():
+        return None, None
+    pb, pf = _load_one_pool_dir(p, R_expected, a.seq)
+    if pb is not None:
+        return pb, pf
     files = sorted(p.glob("*.npz")) if p.is_dir() else [p]
     parts_b, parts_f = [], []
     for f in files:
