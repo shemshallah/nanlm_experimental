@@ -98,6 +98,15 @@ def main():
             nw = torch.zeros(tgt, dtype=torch.float32)
             nw[:, :Rold] = w[:, :Rold]
             neww[k] = nw
+        elif k == "long_branch.retr_norm.weight":
+            nw = torch.zeros(tgt, dtype=torch.float32)
+            nw[:Rold * 8] = w[:Rold * 8] * float(
+                (float(Rold) / float(Rnew)) ** 0.5)
+            neww[k] = nw
+        elif k == "long_branch.retr_norm.bias":
+            nw = torch.zeros(tgt, dtype=torch.float32)
+            nw[:Rold * 8] = w[:Rold * 8]
+            neww[k] = nw
         elif k == "fusion.deep_net.0.weight":
             # LayerNorm weight: layout [z(h), retr(R), rest]
             nw = torch.cat([
