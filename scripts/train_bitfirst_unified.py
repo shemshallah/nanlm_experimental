@@ -335,9 +335,25 @@ def load_retrieval_pool(a):
     p = Path(a.retrieval_pool) if a.retrieval_pool else None
     if p is None or not p.exists():
         return None, None
+    R_expected = int(a.retrieval_channels)
+    # Memory-mapped .npy pool format for memory-constrained workers (Kaggle):
+    # pool_bytes.npy [N, seq+1] uint8 and pool_feats_f16.npy or pool_feats.npy
+    # [N, seq+1, R, 8]; random fancy indexing works directly on the memmap.
+    if p.is_dir():
+        for feat_name in ("pool_feats_f16.npy", "pool_feats.npy"):
+            fp = p / feat_name
+            bp = p / "pool_bytes.npy"
+            if fp.exists() and bp.exists():
+                pb = np.load(bp, mmap_mode="r")
+                pf = np.load(fp, mmap_mode="r")
+                if (pb.ndim == 2 and pf.ndim == 4
+                        and pb.shape[1] == a.seq + 1
+                        and pf.shape[1] == a.seq + 1
+                        and pf.shape[2] == R_expected
+                        and pb.shape[0] == pf.shape[0]):
+                    return pb, pf
     files = sorted(p.glob("*.npz")) if p.is_dir() else [p]
     parts_b, parts_f = [], []
-    R_expected = int(a.retrieval_channels)
     for f in files:
         z = np.load(f)
         b = np.asarray(z["bytes"], dtype=np.uint8)
