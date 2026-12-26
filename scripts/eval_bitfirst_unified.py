@@ -69,6 +69,10 @@ def main():
     ap.add_argument("--online-residual-lr", type=float, default=None)
     ap.add_argument("--online-residual-buckets", type=int, default=None)
     ap.add_argument("--online-residual-mask", default="")
+    ap.add_argument("--online-residual-rich-ppm", dest="online_residual_rich_ppm",
+                    action="store_true", default=None)
+    ap.add_argument("--no-online-residual-rich-ppm",
+                    dest="online_residual_rich_ppm", action="store_false")
     ap.add_argument("--out", default="")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
@@ -84,6 +88,8 @@ def main():
         a.online_residual_lr = float(ep.get("online_residual_lr", 0.02))
     if a.online_residual_buckets is None:
         a.online_residual_buckets = int(ep.get("online_residual_buckets", 5))
+    if a.online_residual_rich_ppm is None:
+        a.online_residual_rich_ppm = bool(ep.get("online_residual_rich_ppm", False))
     res_mask = None
     if str(a.online_residual_mask).strip():
         res_mask = [float(x) for x in str(a.online_residual_mask).split(",") if x.strip()]
@@ -157,7 +163,8 @@ def main():
         online_residual=bool(a.online_residual),
         online_residual_lr=float(a.online_residual_lr),
         online_residual_buckets=int(a.online_residual_buckets),
-        online_residual_mask=res_mask)
+        online_residual_mask=res_mask,
+        online_residual_rich_ppm=bool(a.online_residual_rich_ppm))
     out = {
         "checkpoint": a.checkpoint,
         "format": CHECKPOINT_FORMAT,
@@ -168,6 +175,7 @@ def main():
         "online_residual_lr": float(a.online_residual_lr),
         "online_residual_buckets": int(a.online_residual_buckets),
         "online_residual_mask": res_mask,
+        "online_residual_rich_ppm": bool(a.online_residual_rich_ppm),
         "params": param_count(model),
         "param_breakdown": param_breakdown(model),
         "meta": meta,

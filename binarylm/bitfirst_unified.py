@@ -2594,7 +2594,8 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                              online_residual: bool = False,
                              online_residual_lr: float = 0.02,
                              online_residual_buckets: int = 5,
-                             online_residual_mask=None):
+                             online_residual_mask=None,
+                             online_residual_rich_ppm: bool = False):
     """Exact causal conditional-bit BPB on train_calib__0..3 (4 x 2048)."""
     was_training = model.training
     model.eval()
@@ -2648,7 +2649,16 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
             y_np = tgt.detach().float().cpu().numpy()
             r_np = None
             rmask_list = None
-            if rl is not None:
+            if online_residual_rich_ppm:
+                flat_b = np.ascontiguousarray(arr.reshape(1, -1), dtype=np.uint8)
+                zero_base = np.zeros((1, flat_b.shape[1], 40, 8),
+                                     dtype=np.float32)
+                rich = scan_rich_retrieval_extra(
+                    flat_b, zero_base, base_mask=[1] * 40)
+                r_np = np.ascontiguousarray(
+                    rich[0, 1:, 0, :].reshape(1, -1, 1, 8).astype(np.float32))
+                rmask_list = [1.0]
+            elif rl is not None:
                 r_np = rl.detach().float().cpu().numpy()
                 if rm is not None:
                     rm_np = rm.detach().float().cpu().numpy().reshape(-1)
