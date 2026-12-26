@@ -3707,6 +3707,218 @@ def scan_rich_retrieval_extra(segments: np.ndarray, base_logits: np.ndarray,
 
 
 # ---------------------------------------------------------------------------
+# Frontier causal online meta-mixer + SSE/APM over causal expert channels
+# ---------------------------------------------------------------------------
+
+# Implement the real causal scan (the block above is kept minimal/placeholder
+# only for ABI shape; real definition below replaces it at compile time).
+_META_MIXER_CXX = r'''
+#include <vector>
+#include <cmath>
+#include <cstdint>
+#include <algorithm>
+#include <omp.h>
+using namespace std;
+using u8 = uint8_t;
+
+static inline int mm_byte_class(u8 c) {
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') return 0;
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 2;
+    if (c >= '0' && c <= '9') return 3;
+    return 4;
+}
+static inline double mm_clamp(double x, double lo, double hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+extern "C" int sscf_meta_mixer_scan(
+    int N, int T, const unsigned char* queries,
+    int E, const float* feats, const int* expert_mask,
+    double lr1, double lr2, double lr_apm, float* out) {
+    if (N <= 0 || T <= 1 || E <= 0) return 1;
+    const int NM = 4;
+    static const int BK[4] = {5, 8, 16, 1};
+    const int B2 = 8;
+    const int APM_BINS = 33;
+    const double eps = 1e-5;
+    int active = 0;
+    for (int e = 0; e < E; e++)
+        if (!expert_mask || expert_mask[e]) active++;
+    if (active <= 0) active = 1;
+
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int row = 0; row < N; row++) {
+        const u8* srow = queries + (size_t)row * T;
+        const float* frow = feats + (size_t)row * T * E * 8;
+        vector<vector<double>> W(NM), G2(NM);
+        for (int k = 0; k < NM; k++) {
+            size_t sz = (size_t)8 * BK[k] * (E + 1);
+            W[k].assign(sz, 0.0);
+            G2[k].assign(sz, 1e-6);
+            for (int b = 0; b < 8; b++)
+                for (int bk = 0; bk < BK[k]; bk++)
+                    for (int e = 0; e < E; e++)
+                        if (!expert_mask || expert_mask[e])
+                            W[k][((size_t)b * BK[k] + bk) * (E + 1) + e] =
+                                1.0 / (double)active;
+        }
+        vector<double> W2((size_t)8 * B2 * (NM + 1), 0.0);
+        vector<double> G22((size_t)8 * B2 * (NM + 1), 1e-6);
+        for (int b = 0; b < 8; b++)
+            for (int bk = 0; bk < B2; bk++)
+                for (int k = 0; k < NM; k++)
+                    W2[((size_t)b * B2 + bk) * (NM + 1) + k] = 1.0 / (double)NM;
+        vector<double> P((size_t)8 * 5 * APM_BINS, 0.5);
+        for (int c = 0; c < 8 * 5; c++)
+            for (int i = 0; i < APM_BINS; i++) {
+                double z = -8.0 + 16.0 * (double)i / (double)(APM_BINS - 1);
+                P[(size_t)c * APM_BINS + i] = 1.0 / (1.0 + exp(-z));
+            }
+        vector<float> x(E + 1);
+        int prev_byte = 0;
+        for (int t = 0; t < T; t++) {
+            const float* ft = frow + (size_t)t * E * 8;
+            int prev_cls = mm_byte_class((u8)prev_byte);
+            int pfx = 0;
+            for (int b = 0; b < 8; b++) {
+                for (int e = 0; e < E; e++) {
+                    double v = 0.0;
+                    if (!expert_mask || expert_mask[e]) {
+                        v = (double)ft[(size_t)e * 8 + b];
+                        if (!isfinite(v)) v = 0.0;
+                        v = mm_clamp(v, -30.0, 30.0);
+                    }
+                    x[e] = (float)v;
+                }
+                x[E] = 1.0f;
+                int bk[4];
+                bk[0] = prev_cls % BK[0];
+                bk[1] = (pfx & 7) % BK[1];
+                bk[2] = (prev_byte & 15) % BK[2];
+                bk[3] = 0;
+                double z[4];
+                for (int k = 0; k < NM; k++) {
+                    size_t si = ((size_t)b * BK[k] + bk[k]) * (E + 1);
+                    double* w = &W[k][si];
+                    double zz = 0.0;
+                    for (int ee = 0; ee <= E; ee++) zz += w[ee] * (double)x[ee];
+                    z[k] = mm_clamp(zz, -15.0, 15.0);
+                }
+                int sec_bk = (prev_cls + (pfx & 1) * 5) % B2;
+                double sint[5] = {z[0], z[1], z[2], z[3], 1.0};
+                size_t si2 = ((size_t)b * B2 + sec_bk) * (NM + 1);
+                double zmix = 0.0;
+                for (int k = 0; k <= NM; k++) zmix += W2[si2 + k] * sint[k];
+                zmix = mm_clamp(zmix, -15.0, 15.0);
+                int actx = b * 5 + prev_cls;
+                double* pt = &P[(size_t)actx * APM_BINS];
+                double pos = (mm_clamp(zmix, -8.0, 8.0) + 8.0) * (double)(APM_BINS - 1) / 16.0;
+                int i0 = (int)floor(pos);
+                if (i0 < 0) i0 = 0;
+                if (i0 >= APM_BINS - 1) i0 = APM_BINS - 2;
+                double frac = pos - (double)i0;
+                double p_apm = (1.0 - frac) * pt[i0] + frac * pt[i0 + 1];
+                p_apm = mm_clamp(p_apm, 1e-5, 1.0 - 1e-5);
+                double z_sse = mm_clamp(log(p_apm / (1.0 - p_apm)), -15.0, 15.0);
+                out[(((size_t)0 * N + row) * T + t) * 8 + b] = (float)zmix;
+                out[(((size_t)1 * N + row) * T + t) * 8 + b] = (float)z_sse;
+                int ybit = (srow[t] >> (7 - b)) & 1;
+                double y = (double)ybit;
+                // Primary updates
+                for (int k = 0; k < NM; k++) {
+                    size_t si = ((size_t)b * BK[k] + bk[k]) * (E + 1);
+                    double* w = &W[k][si];
+                    double* g2 = &G2[k][si];
+                    double p = 1.0 / (1.0 + exp(-z[k]));
+                    double err = y - p;
+                    for (int ee = 0; ee <= E; ee++) {
+                        double xe = (double)x[ee];
+                        g2[ee] += xe * xe;
+                        double nw = w[ee] + lr1 * err * xe / sqrt(g2[ee] + eps);
+                        w[ee] = mm_clamp(nw, -12.0, 12.0);
+                    }
+                }
+                // Secondary update
+                double ps = 1.0 / (1.0 + exp(-zmix));
+                double err2 = y - ps;
+                for (int k = 0; k <= NM; k++) {
+                    double sv = sint[k];
+                    G22[si2 + k] += sv * sv;
+                    double nw = W2[si2 + k] + lr2 * err2 * sv / sqrt(G22[si2 + k] + eps);
+                    W2[si2 + k] = mm_clamp(nw, -12.0, 12.0);
+                }
+                // APM update (interpolated bins)
+                pt[i0] = mm_clamp(pt[i0] + lr_apm * (y - p_apm) * (1.0 - frac),
+                                  1e-5, 1.0 - 1e-5);
+                pt[i0 + 1] = mm_clamp(pt[i0 + 1] + lr_apm * (y - p_apm) * frac,
+                                      1e-5, 1.0 - 1e-5);
+                pfx = (pfx << 1) | ybit;
+            }
+            prev_byte = (int)srow[t];
+        }
+    }
+    return 0;
+}
+'''
+
+_META_MIXER_LIB = None
+
+
+def _get_meta_mixer_lib():
+    global _META_MIXER_LIB
+    if _META_MIXER_LIB is not None:
+        return _META_MIXER_LIB
+    tmp = Path(tempfile.mkdtemp(prefix="sscf_meta_mixer_"))
+    src = tmp / "mm.cpp"; so = tmp / "mm.so"
+    src.write_text(_META_MIXER_CXX)
+    subprocess.run(["g++", "-O3", "-march=native", "-std=c++17", "-fopenmp",
+                    "-shared", "-fPIC", str(src), "-o", str(so)], check=True)
+    lib = ctypes.CDLL(str(so))
+    lib.sscf_meta_mixer_scan.restype = ctypes.c_int
+    lib.sscf_meta_mixer_scan.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_void_p,
+    ]
+    _META_MIXER_LIB = lib
+    return lib
+
+
+def scan_meta_mixer(segments: np.ndarray, feats: np.ndarray,
+                    expert_mask: Optional[Sequence[int]] = None,
+                    lr1: float = 0.02, lr2: float = 0.02,
+                    lr_apm: float = 0.02):
+    """Causal online meta-mixer + SSE over expert logits [N,T,E,8]."""
+    segs = np.asarray(segments, dtype=np.uint8)
+    if segs.ndim == 1:
+        segs = segs[None, :]
+    segs = np.ascontiguousarray(segs)
+    N, T = segs.shape
+    f = np.ascontiguousarray(feats, dtype=np.float32)
+    if f.ndim != 4 or f.shape[0] != N or f.shape[1] != T or f.shape[3] != 8:
+        raise ValueError(f"feats must be [N,T,E,8], got {f.shape}")
+    E = int(f.shape[2])
+    if expert_mask is None:
+        em = np.ones((E,), dtype=np.int32)
+    else:
+        em = np.ascontiguousarray(np.asarray(expert_mask, dtype=np.int32))
+        if len(em) != E:
+            raise ValueError("expert_mask length mismatch")
+    out = np.zeros((2, N, T, 8), dtype=np.float32)
+    rc = _get_meta_mixer_lib().sscf_meta_mixer_scan(
+        int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+        int(E), ctypes.c_void_p(f.ctypes.data),
+        ctypes.c_void_p(em.ctypes.data),
+        float(lr1), float(lr2), float(lr_apm),
+        ctypes.c_void_p(out.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"meta mixer scan failed rc={rc}")
+    return np.ascontiguousarray(out.transpose(1, 2, 0, 3), dtype=np.float32)
+
+
+# ---------------------------------------------------------------------------
 # Count-level corpus-prior + in-stream local context mixer
 # ---------------------------------------------------------------------------
 _CORPUS_LOCAL_MIXER_CXX = r'''
