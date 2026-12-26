@@ -8,7 +8,7 @@ exactly zero output while still receiving nonzero gradients.  Exact source
 model parity is preserved.
 """
 from __future__ import annotations
-import argparse, inspect, json, sys
+import argparse, inspect, json, math, sys
 from pathlib import Path
 import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -46,21 +46,26 @@ def main():
     model = BitFirstUnifiedLM(**kwargs)
     src_sd = dict(payload['weights']); tgt_sd = model.state_dict(); new_sd = {}
     rng = torch.Generator().manual_seed(int(a.seed))
+    dim = int(tgt_sd['long_branch.blocks.0.mlp.w13.weight'].shape[1])
     for k, t in tgt_sd.items():
         if k.startswith('long_branch.blocks.') and (k.endswith('.mlp.w13.weight') or k.endswith('.mlp.w2.weight')):
             # map to source key with same prefix/suffix
-            sk = k
-            old = src_sd[sk]
+            old = src_sd[k]
             v = torch.zeros_like(t)
             if k.endswith('.mlp.w13.weight'):
-                # old [2H, D] -> new [2(H+K), D]: a block rows 0:H, b block rows H:2H
+                # old [2H, D] -> new [2(H+K), D]: a block rows 0:H, b block rows H:2H.
+                # Keep new silu gate rows (a) zero -> output exactly unchanged,
+                # but give new b rows the normal init scale so dL/da is nonzero.
                 v[:old_h] = old[:old_h]
                 v[new_h:new_h + old_h] = old[old_h:old_h * 2]
-                # new rows remain zero
+                bound = 1.0 / math.sqrt(max(1, dim))
+                # new gate rows (a) stay zero; only new b rows and w2 cols are random
+                v[new_h + old_h:] = torch.empty((K, dim), dtype=v.dtype).uniform_(-bound, bound, generator=rng)
             else:
                 # old [D, H] -> new [D, H+K]
                 v[:, :old_h] = old
-                v[:, old_h:] = torch.randn(v[:, old_h:].shape, generator=rng) * 0.02
+                bound = 1.0 / math.sqrt(max(1, old_h))
+                v[:, old_h:] = torch.empty((dim, K), dtype=v.dtype).uniform_(-bound, bound, generator=rng)
             new_sd[k] = v
         elif k in src_sd and tuple(src_sd[k].shape) == tuple(t.shape):
             new_sd[k] = src_sd[k].clone()
