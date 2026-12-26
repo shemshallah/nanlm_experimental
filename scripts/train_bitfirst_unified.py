@@ -132,6 +132,8 @@ def build_model_cfg(a) -> dict:
         long_branch_gate_init=float(a.long_branch_gate_init),
         long_branch_mode=str(a.long_branch_mode or "hidden"),
         long_branch_head_hid=int(a.long_branch_head_hid),
+        long_branch_dropout=(float(a.long_branch_dropout)
+                             if float(a.long_branch_dropout) >= 0 else 0.0),
         n_retrieval_channels=int(a.retrieval_channels),
         fusion_hash_buckets=int(a.fusion_hash_buckets),
         fusion_hash_dim=int(a.fusion_hash_dim),
@@ -455,6 +457,8 @@ def main():
     ap.add_argument("--long-branch-mode", choices=("hidden", "logits"), default=None,
                     help="dense branch output mode: hidden residual or conditional-bit logit residual")
     ap.add_argument("--long-branch-head-hid", type=int, default=256)
+    ap.add_argument("--long-branch-dropout", type=float, default=-1.0,
+                    help="dense branch residual dropout (-1 keeps checkpoint/branch default)")
     ap.add_argument("--fusion-hash-buckets", type=int, default=9100000)
     ap.add_argument("--fusion-hash-dim", type=int, default=8)
     ap.add_argument("--fusion-hash-offsets", default="0,1,2,3,4,5,7,9,11,13,15")
@@ -639,7 +643,10 @@ def main():
                     and a.long_branch_mode is not None) else None),
             long_branch_head_hid_override=(
                 int(a.long_branch_head_hid)
-                if int(a.long_branch_dim) > 0 else None))
+                if int(a.long_branch_dim) > 0 else None),
+            long_branch_dropout_override=(
+                float(a.long_branch_dropout)
+                if float(a.long_branch_dropout) >= 0 else None))
         model = model.to(device)
         if a.expand_retrieval_channels > 0:
             print("EXPANDED_RETRIEVAL_CHANNELS", json.dumps({

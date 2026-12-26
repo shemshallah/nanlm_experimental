@@ -833,8 +833,10 @@ class DenseLongBlock(nn.Module):
 
     def __init__(self, dim: int, n_heads: int = 8, head_dim: int = 64,
                  mlp_hidden: int = 1792, conv_kernel: int = 5,
-                 chunk: int = 256, gate_init: float = 0.1):
+                 chunk: int = 256, gate_init: float = 0.1,
+                 dropout: float = 0.0):
         super().__init__()
+        self.dropout = float(dropout)
         self.norm_conv = nn.LayerNorm(dim)
         self.conv = CausalDWConv(dim, kernel=conv_kernel)
         self.alpha_conv = nn.Parameter(torch.full((1,), float(gate_init)))
@@ -847,9 +849,20 @@ class DenseLongBlock(nn.Module):
         self.alpha_mlp = nn.Parameter(torch.full((1,), float(gate_init)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.alpha_conv * self.conv(self.norm_conv(x))
-        x = x + self.alpha_mem * self.mem(self.norm_mem(x))
-        x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
+        if self.dropout > 0.0:
+            x = x + self.alpha_conv * F.dropout(
+                self.conv(self.norm_conv(x)), p=self.dropout,
+                training=self.training)
+            x = x + self.alpha_mem * F.dropout(
+                self.mem(self.norm_mem(x)), p=self.dropout,
+                training=self.training)
+            x = x + self.alpha_mlp * F.dropout(
+                self.mlp(self.norm_mlp(x)), p=self.dropout,
+                training=self.training)
+        else:
+            x = x + self.alpha_conv * self.conv(self.norm_conv(x))
+            x = x + self.alpha_mem * self.mem(self.norm_mem(x))
+            x = x + self.alpha_mlp * self.mlp(self.norm_mlp(x))
         return x
 
 
@@ -868,7 +881,8 @@ class DenseLongContextBranch(nn.Module):
                  mlp_hidden: int = 1792, conv_kernel: int = 5,
                  chunk: int = 256, out_dim: int = 1024,
                  use_frontier: bool = True, gate_init: float = 0.1,
-                 mode: str = "hidden", head_hid: int = 256):
+                 mode: str = "hidden", head_hid: int = 256,
+                 dropout: float = 0.0):
         super().__init__()
         if mode not in ("hidden", "logits"):
             raise ValueError(f"unknown dense long-branch mode: {mode}")
@@ -879,7 +893,7 @@ class DenseLongContextBranch(nn.Module):
             conv_kernel=int(conv_kernel), chunk=int(chunk),
             out_dim=int(out_dim), use_frontier=False,
             gate_init=float(gate_init), mode=self.mode,
-            head_hid=int(head_hid))
+            head_hid=int(head_hid), dropout=float(dropout))
         self.bit_encoder = nn.Sequential(
             nn.Linear(8, int(dim)), nn.GELU(),
             nn.Linear(int(dim), int(dim)), nn.LayerNorm(int(dim)),
@@ -888,7 +902,8 @@ class DenseLongContextBranch(nn.Module):
             DenseLongBlock(int(dim), n_heads=int(n_heads),
                            head_dim=int(head_dim), mlp_hidden=int(mlp_hidden),
                            conv_kernel=int(conv_kernel), chunk=int(chunk),
-                           gate_init=float(gate_init))
+                           gate_init=float(gate_init),
+                           dropout=float(dropout))
             for _ in range(int(n_layers))
         ])
         self.norm_out = nn.LayerNorm(int(dim))
@@ -1655,7 +1670,8 @@ class BitFirstUnifiedLM(nn.Module):
                  long_branch_use_frontier: bool = True,
                  long_branch_gate_init: float = 0.1,
                  long_branch_mode: str = "hidden",
-                 long_branch_head_hid: int = 256):
+                 long_branch_head_hid: int = 256,
+                 long_branch_dropout: float = 0.0):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -1699,6 +1715,7 @@ class BitFirstUnifiedLM(nn.Module):
             long_branch_gate_init=float(long_branch_gate_init),
             long_branch_mode=str(long_branch_mode),
             long_branch_head_hid=int(long_branch_head_hid),
+            long_branch_dropout=float(long_branch_dropout),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -1725,7 +1742,8 @@ class BitFirstUnifiedLM(nn.Module):
                 use_frontier=bool(long_branch_use_frontier),
                 gate_init=float(long_branch_gate_init),
                 mode=str(long_branch_mode),
-                head_hid=int(long_branch_head_hid))
+                head_hid=int(long_branch_head_hid),
+                dropout=float(long_branch_dropout))
         else:
             self.long_branch = None
         self.fusion = SymbioticFusionHead(
@@ -1966,7 +1984,8 @@ def load_unified_checkpoint(path, device="cpu",
                             long_branch_use_frontier_override: Optional[bool] = None,
                             long_branch_gate_init_override: Optional[float] = None,
                             long_branch_mode_override: Optional[str] = None,
-                            long_branch_head_hid_override: Optional[int] = None):
+                            long_branch_head_hid_override: Optional[int] = None,
+                            long_branch_dropout_override: Optional[float] = None):
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format: {payload.get('format')!r}")
@@ -2083,6 +2102,8 @@ def load_unified_checkpoint(path, device="cpu",
         cfg["long_branch_mode"] = str(long_branch_mode_override)
     if long_branch_head_hid_override is not None:
         cfg["long_branch_head_hid"] = int(long_branch_head_hid_override)
+    if long_branch_dropout_override is not None:
+        cfg["long_branch_dropout"] = float(long_branch_dropout_override)
     model = BitFirstUnifiedLM(
         core_config=cfg.get("core_config"),
         notokenlm_config=cfg.get("notokenlm_config"),
@@ -2139,6 +2160,7 @@ def load_unified_checkpoint(path, device="cpu",
         long_branch_gate_init=float(cfg.get("long_branch_gate_init", 0.1)),
         long_branch_mode=str(cfg.get("long_branch_mode", "hidden")),
         long_branch_head_hid=int(cfg.get("long_branch_head_hid", 256)),
+        long_branch_dropout=float(cfg.get("long_branch_dropout", 0.0)),
     )
     weights = dict(payload["weights"])
     if model.fusion.hash_mem is None:
