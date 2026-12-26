@@ -1175,11 +1175,13 @@ class SymbioticFusionHead(nn.Module):
                  temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096),
                  long_dim: int = 0,
                  deep_hid: int = 0,
+                 deep_extra_layers: int = 0,
                  rich_head_hid: int = 0,
                  rich_channels: int = 0):
         super().__init__()
         self.long_dim = int(long_dim)
         self.deep_hid = int(deep_hid)
+        self.deep_extra_layers = int(deep_extra_layers)
         self.rich_head_hid = int(rich_head_hid)
         self.rich_channels = int(rich_channels)
         self.use_bayes_fusion = bool(use_bayes_fusion)
@@ -1454,6 +1456,17 @@ class SymbioticFusionHead(nn.Module):
             self.deep_out_w = nn.Parameter(torch.zeros(8, dh))
             self.deep_out_b = nn.Parameter(torch.zeros(8))
             self.deep_alpha = nn.Parameter(torch.ones(1))
+            self.deep_extra = None
+            if int(deep_extra_layers) > 0:
+                self.deep_extra = nn.ModuleList([
+                    nn.Sequential(
+                        nn.LayerNorm(dh), nn.Linear(dh, dh), nn.GELU(),
+                        nn.Linear(dh, dh))
+                    for _ in range(int(deep_extra_layers))
+                ])
+                for blk in self.deep_extra:
+                    nn.init.zeros_(blk[-1].weight)
+                    nn.init.zeros_(blk[-1].bias)
         else:
             self.deep_long_proj = None
             self.deep_in_dim = 0
@@ -1461,6 +1474,7 @@ class SymbioticFusionHead(nn.Module):
             self.deep_out_w = None
             self.deep_out_b = None
             self.deep_alpha = None
+            self.deep_extra = None
         if self.rich_head_hid > 0 and self.rich_channels > 0:
             rdin = h + self.rich_channels + 1 + 1 + 8
             self.rich_in_dim = int(rdin)
@@ -1820,6 +1834,11 @@ class SymbioticFusionHead(nn.Module):
                 if self.deep_long_proj is not None:
                     parts.append(deep_long.to(z.dtype))
                 fd = self.deep_net(torch.cat(parts, dim=-1))
+                if self.deep_extra is not None:
+                    fe = fd
+                    for blk in self.deep_extra:
+                        fe = fe + blk(fe)
+                    fd = fe
                 dd = ((fd * self.deep_out_w[b].to(fd.dtype).view(1, 1, -1)).sum(-1)
                       + self.deep_out_b[b].to(fd.dtype))
                 dd = 4.0 * torch.tanh(dd.float() / 4.0)
@@ -1941,6 +1960,7 @@ class BitFirstUnifiedLM(nn.Module):
                  fusion_temporal_ultra_kernel: int = 3,
                  fusion_temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096),
                  fusion_deep_hid: int = 0,
+                 fusion_deep_extra_layers: int = 0,
                  fusion_rich_head_hid: int = 0,
                  fusion_rich_channels: int = 0,
                  long_branch_dim: int = 0,
@@ -1993,6 +2013,7 @@ class BitFirstUnifiedLM(nn.Module):
             fusion_temporal_ultra_windows=tuple(
                 int(x) for x in fusion_temporal_ultra_windows),
             fusion_deep_hid=int(fusion_deep_hid),
+            fusion_deep_extra_layers=int(fusion_deep_extra_layers),
             fusion_rich_head_hid=int(fusion_rich_head_hid),
             fusion_rich_channels=int(fusion_rich_channels),
             long_branch_dim=int(long_branch_dim),
@@ -2090,6 +2111,7 @@ class BitFirstUnifiedLM(nn.Module):
                 int(x) for x in fusion_temporal_ultra_windows),
             long_dim=fusion_long_dim,
             deep_hid=int(fusion_deep_hid),
+            deep_extra_layers=int(fusion_deep_extra_layers),
             rich_head_hid=int(fusion_rich_head_hid),
             rich_channels=int(fusion_rich_channels))
 
@@ -2496,6 +2518,7 @@ def load_unified_checkpoint(path, device="cpu",
         fusion_temporal_ultra_windows=tuple(
             cfg.get("fusion_temporal_ultra_windows", (64, 256, 1024, 4096))),
         fusion_deep_hid=int(cfg.get("fusion_deep_hid", 0)),
+        fusion_deep_extra_layers=int(cfg.get("fusion_deep_extra_layers", 0)),
         fusion_rich_head_hid=int(cfg.get("fusion_rich_head_hid", 0)),
         fusion_rich_channels=int(cfg.get("fusion_rich_channels", 0)),
         long_branch_dim=int(cfg.get("long_branch_dim", 0)),

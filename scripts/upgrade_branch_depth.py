@@ -34,6 +34,8 @@ def main():
     ap.add_argument("--src", default="/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt")
     ap.add_argument("--out", default="/home/ubuntu/data/ckpt/bitfirst_unified/sscf_branch_depth.pt")
     ap.add_argument("--extra-layers", type=int, default=4)
+    ap.add_argument("--extra-long-ctx-layers", type=int, default=0,
+                    help="also append zero-impact slow LongContextBlocks")
     ap.add_argument("--mirror-cycle", action="store_true",
                     help="cycle source layers instead of cloning the last block")
     a = ap.parse_args()
@@ -47,6 +49,9 @@ def main():
     old_layers = int(cfg["long_branch_layers"])
     new_layers = old_layers + int(a.extra_layers)
     cfg["long_branch_layers"] = new_layers
+    old_long = int(cfg.get("long_branch_long_ctx_layers", 0))
+    new_long = old_long + int(a.extra_long_ctx_layers)
+    cfg["long_branch_long_ctx_layers"] = new_long
 
     sig = inspect.signature(BitFirstUnifiedLM.__init__).parameters
     kwargs = {k: cfg[k] for k in sig if k != "self" and k in cfg}
@@ -75,6 +80,25 @@ def main():
                 raise RuntimeError(f"cannot map {k} <- {sk}")
             v = src_sd[sk].clone()
             if bi >= old_layers and suffix in ZERO_ALPHAS:
+                v.zero_()
+            new_sd[k] = v
+        elif k.startswith("long_branch.long_blocks."):
+            parts = k.split(".")
+            bi = int(parts[2])
+            suffix = ".".join(parts[3:])
+            if old_long <= 0:
+                raise RuntimeError("extra long blocks requested but source has none to clone")
+            if bi < old_long:
+                src_bi = bi
+            elif a.mirror_cycle:
+                src_bi = (bi - old_long) % old_long
+            else:
+                src_bi = old_long - 1
+            sk = f"long_branch.long_blocks.{src_bi}.{suffix}"
+            if sk not in src_sd or tuple(src_sd[sk].shape) != tuple(t.shape):
+                raise RuntimeError(f"cannot map {k} <- {sk}")
+            v = src_sd[sk].clone()
+            if bi >= old_long and suffix in ZERO_ALPHAS:
                 v.zero_()
             new_sd[k] = v
         elif k == "long_branch.retr_gates":
@@ -106,6 +130,9 @@ def main():
         "old_layers": old_layers,
         "new_layers": new_layers,
         "extra_layers": int(a.extra_layers),
+        "old_long_ctx_layers": old_long,
+        "new_long_ctx_layers": new_long,
+        "extra_long_ctx_layers": int(a.extra_long_ctx_layers),
         "mirror_cycle": bool(a.mirror_cycle),
         "identity_init": True,
     }
@@ -117,6 +144,7 @@ def main():
     save_unified_checkpoint(a.out, model, meta)
     print("BRANCH_DEPTH_UPGRADE", json.dumps({
         "out": a.out, "old_layers": old_layers, "new_layers": new_layers,
+        "old_long_ctx_layers": old_long, "new_long_ctx_layers": new_long,
         "params": params, "breakdown": param_breakdown(model),
     }), flush=True)
 
