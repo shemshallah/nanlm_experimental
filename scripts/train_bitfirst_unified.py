@@ -144,6 +144,60 @@ def build_model_cfg(a) -> dict:
     )
 
 
+def build_rich_access_masks(model, r_old: int, r_new: int):
+    """Boolean update masks for only the new rich-channel slices/readouts."""
+    h = int(model.fusion.core_proj.out_features)
+    masks = {}
+    for name, p in model.named_parameters():
+        shape = p.shape
+        m = None
+        if name.startswith("fusion.rich_"):
+            m = torch.ones(shape, dtype=torch.bool, device=p.device)
+        elif name == "fusion.scalar_proj.weight":
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[:, 2 + r_old:2 + r_new] = True
+        elif name == "fusion.retr_linear":
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[:, r_old:r_new] = True
+        elif name == "fusion.bayes_weights":
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[:, 2 + r_old:2 + r_new] = True
+        elif any(tok in name for tok in (".temp_attn.", ".temp_wide_attn.",
+                                         ".temp_ultra_attn.")):
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            if name.endswith(".weight"):
+                m[1 + r_old:1 + r_new, :] = True
+            else:
+                m[1 + r_old:1 + r_new] = True
+        elif name == "fusion.temp_in_proj.weight":
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[:, r_old:r_new] = True
+        elif name in ("fusion.temp_wide_in_proj.weight",
+                      "fusion.temp_ultra_in_proj.weight"):
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[:, r_old:r_new] = True
+            m[:, r_new + r_old:r_new + r_new] = True
+        elif name == "long_branch.retr_proj.weight":
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[:, r_old * 8:r_new * 8] = True
+        elif name == "long_branch.retr_bit_proj.weight":
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[:, r_old:r_new] = True
+        elif name in ("long_branch.retr_norm.weight",
+                      "long_branch.retr_norm.bias"):
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[r_old * 8:r_new * 8] = True
+        elif name in ("fusion.deep_net.0.weight", "fusion.deep_net.0.bias"):
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[h + r_old:h + r_new] = True
+        elif name == "fusion.deep_net.1.weight":
+            m = torch.zeros(shape, dtype=torch.bool, device=p.device)
+            m[:, h + r_old:h + r_new] = True
+        if m is not None and bool(m.any()):
+            masks[name] = m
+    return masks
+
+
 def make_noise_mirror_batch(B: int, T: int, rng: np.random.Generator,
                             device: str):
     src = rng.integers(0, 256, size=(B, 1), dtype=np.uint8)
@@ -500,6 +554,9 @@ def main():
                     help="freeze base/branch/legacy fusion and train only fusion.deep_* residual head")
     ap.add_argument("--train-rich-head-only", action="store_true",
                     help="freeze everything and train only fusion.rich_* rich-expert residual head")
+    ap.add_argument("--train-rich-access-only", action="store_true",
+                    help="freeze all old weights and train only the expanded R-channel slices in fusion/branch/deep head")
+    ap.add_argument("--rich-base-channels", type=int, default=40)
     ap.add_argument("--cache-residual-base-logits", action="store_true",
                     help="precompute frozen base logits for retrieval pool before residual training")
     ap.add_argument("--residual-raw-every", type=int, default=0,
@@ -685,6 +742,8 @@ def main():
             "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
             "names": [n for n, p in model.named_parameters() if p.requires_grad]}),
             flush=True)
+    rich_masks = None
+    rich_anchors = None
     if (a.train_long_branch_only or a.train_long_branch_lm_only
             or a.train_long_branch_residual):
         for name, p in model.named_parameters():
@@ -727,6 +786,23 @@ def main():
                                  if p.requires_grad)),
             "names": [n for n, p in model.named_parameters()
                       if p.requires_grad]}), flush=True)
+    if a.train_rich_access_only:
+        r_new = int(model.fusion.n_retrieval_channels)
+        name_masks = build_rich_access_masks(
+            model, int(a.rich_base_channels), r_new)
+        for name, p in model.named_parameters():
+            p.requires_grad_(name in name_masks)
+        rich_masks = {}
+        rich_anchors = {}
+        for name, p in model.named_parameters():
+            if name in name_masks:
+                rich_masks[p] = name_masks[name]
+                rich_anchors[p] = p.detach().clone()
+        print("TRAIN_RICH_ACCESS_ONLY", json.dumps({
+            "r_old": int(a.rich_base_channels), "r_new": r_new,
+            "trainable_entries": int(sum(int(m.sum().item())
+                                         for m in rich_masks.values())),
+            "param_names": [n for n in name_masks]}), flush=True)
     n_params = param_count(model)
     breakdown = param_breakdown(model)
     print("MODEL", json.dumps({"config": model.config, "params": n_params,
@@ -1147,8 +1223,16 @@ def main():
                         + float(a.ortho_weight) * aux["ortho_loss"])
                 ortho_val = float(aux["ortho_loss"].item())
         loss.backward()
+        if rich_masks:
+            for p, m in rich_masks.items():
+                if p.grad is not None:
+                    p.grad.mul_(m)
         gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
         opt.step()
+        if rich_masks:
+            with torch.no_grad():
+                for p, m in rich_masks.items():
+                    p.data[~m] = rich_anchors[p][~m]
         global_step += 1
 
         do_eval = ((s2_step + 1) % int(a.eval_every) == 0)
