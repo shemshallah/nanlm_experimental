@@ -1,0 +1,65 @@
+{
+  "status": "UNIFIED_JOINT_HOUR1_BEST",
+  "checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_external_byte_joint_hour1_best.pt",
+  "bytes": 2293431628,
+  "sha256": "b4a7efa4667e2fe132b92728007fe247a4fa8165763672a7f31aed6e3d65f717",
+  "params_total": 570927620,
+  "params_canonical": 50673080,
+  "params_external": 520149196,
+  "params_self_extension": 105344,
+  "bit_head_config_scalars": 34,
+  "source_checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_external_byte_portable_reasoning_shared_ext.pt",
+  "train_calib_same_harness": {
+    "initial_router_bpb": 1.0905044324096875,
+    "initial_extension_bpb": 1.087805358184878,
+    "best_step": 600,
+    "best_eval_extension_bpb": 1.086002,
+    "reload_router_bpb": 1.0883726859544116,
+    "reload_extension_bpb": 1.0859722381049939,
+    "delta_extension_bpb": 0.0018331200798841,
+    "delta_router_bpb": 0.0021317464552762
+  },
+  "heldout_general_domains_4seg_2048B": {
+    "baseline_extension_bpb": {
+      "code": 0.600370011573117,
+      "fineweb_edu": 1.0510947584492945,
+      "finemath": 1.0346115542296384,
+      "openwebmath": 1.1212986569729395,
+      "ultrachat": 0.811146197800687,
+      "mean": 0.9237042358051353
+    },
+    "best_extension_bpb": {
+      "code": 0.565860058842311,
+      "fineweb_edu": 0.9921128138857729,
+      "finemath": 0.9683797670103206,
+      "openwebmath": 1.0590806438551208,
+      "ultrachat": 0.7469739243232827,
+      "mean": 0.8664814415833616
+    },
+    "delta_mean": 0.0572227942217737
+  },
+  "training": {
+    "time_limit_sec": 3600,
+    "steps_completed_before_oom": "~1090 (~52 min)",
+    "best_step": 600,
+    "latest_saved_step": 900,
+    "batch": 4,
+    "seq": 2048,
+    "ext_window": 256,
+    "wiki_weight": 0.5,
+    "nt_train_views": ["notokenlm_ft24", "notokenlm_ft20"],
+    "lr_canonical": 5e-6,
+    "lr_nt": 2e-6,
+    "lr_bytelm": 2e-6,
+    "lr_ext": 1e-4,
+    "lr_head": 5e-5,
+    "oom_note": "OOM near step ~1090 on a high-patch NoTokenLM ft20 batch; best step600 and latest step900 checkpoints were already saved. Future runs should sample only ft24 or lower batch/grad-checkpoint NoTokenLM."
+  },
+  "generation_smoke_greedy_8bytes": {
+    "prompt_factual": "The capital of ",
+    "continuation_factual": "The capital of Malaysia",
+    "prompt_coding": "def add(a, b):\n",
+    "continuation_coding": "def add(a, b):\n        "
+  },
+  "panels_opened": false
+}

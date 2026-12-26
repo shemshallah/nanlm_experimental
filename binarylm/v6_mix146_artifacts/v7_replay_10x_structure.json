@@ -1,0 +1,22 @@
+{
+  "status": "V7_10X_REPLAY_STRUCTURE_IMPLEMENTED_NOT_GPU_BENCHMARKED",
+  "script": "scripts/train_unified_v7_joint.py",
+  "flags": {
+    "cached-batch": 24,
+    "cache-capacity": 8192,
+    "alternate-nt-views": true,
+    "no-nt-grad-checkpoint": true,
+    "batch": 2,
+    "seq": 2048
+  },
+  "structure": [
+    "live mini-batch: backbones update every step (NoTokenLM one shared-weight view, alternating ft24/ft20; bytelm dual live)",
+    "rolling CPU ring-buffer cache: detached expert bit logits + tokenizer features + target bits from each live step",
+    "head-heavy replay: fusion/tokenizer head trains on live rows plus 24 cached rows per step with CE + EMA KD",
+    "all components still receive gradients/updates every step: head on all rows; NT/bytm on live rows via final CE, aux CE, expert KD",
+    "memory safety: NT one view live with batch 2, cached head batch with gradient checkpointing; prior two-view mode remains available"
+  ],
+  "expected_throughput": "B2 live + 24 cached head rows ~= 26 rows*2048B per ~1.5-2s => ~27-35KB/s, ~13-17x prior v7 ~2KB/s (needs GPU smoke validation)",
+  "not_benchmarked_gpu": true,
+  "instance_state": "deleted; snapshot sscf-v7-halfhour1-20261223 available for restore"
+}

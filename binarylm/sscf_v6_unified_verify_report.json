@@ -1,0 +1,18 @@
+{
+  "status": "SSCF_V6_UNIFIED_VERIFIED",
+  "unified_module": "/tmp/v6pkg/binarylm/sscf_external_unified.py",
+  "base_params": 570822276,
+  "v6_params": 570876506,
+  "self_extension_params": 54230,
+  "v5_bpb": 1.0003345012664795,
+  "v6_zeroinit_bpb": 1.0003345012664795,
+  "max_abs_bit_diff": 0.0,
+  "exact_equal": true,
+  "self_info": {
+    "self_enabled": true,
+    "gate": 0.0,
+    "self_model_loss": 0.20273303985595703,
+    "meta_loss": 0.27100110054016113
+  },
+  "elapsed": 40.33527509300001
+}

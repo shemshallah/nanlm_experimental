@@ -1,0 +1,52 @@
+{
+  "status": "V7_IMPLEMENTED_PILOT_ONLY",
+  "architecture": "sscf-unified-external-byte-v7",
+  "param_reallocation": {
+    "removed": ["canonical HashContextStream50M base (~50.03M)", "canonical wiki adapters (~0.67M)", "v6 self-extension (105,344)"],
+    "retained_backbones": {"notokenlm": 168862668, "bytelm": 351286528},
+    "new_tokenizer_fusion_head": 50758583,
+    "total_params": 570907779,
+    "original_budget": 570927620
+  },
+  "head": {
+    "d_model": 512,
+    "n_layers": 10,
+    "n_heads": 8,
+    "ffn": 2048,
+    "tokenizer_vocab": 16372,
+    "partial_buckets": 16384,
+    "gate_hidden": 1280,
+    "experts": ["notokenlm_ft24", "bytelm56", "static64"],
+    "first_byte_logits": 256
+  },
+  "tokenizer": {
+    "algorithm": "train-only ByteLevel BPE vocabulary + strictly causal streaming trie tokenizer",
+    "vocab_size": 16372,
+    "max_token_len": 32,
+    "mean_token_len": 5.7984,
+    "file": "/home/ubuntu/data/v7_tokenizer.json"
+  },
+  "objective": {
+    "fused_bit_ce": 1.0,
+    "expert_aux_ce_weights": [0.25, 0.15, 0.15],
+    "ema_teacher_head_kd_weight": 0.3,
+    "backbone_to_ema_kd_weight": 0.05,
+    "ema_decay": 0.995,
+    "first_byte_ce_weight": 0.05
+  },
+  "pilot": {
+    "steps": 120,
+    "elapsed_sec": 331.1,
+    "train_calib_bytes1_bpb": {"initial": 1.1078906960311925, "step30": 1.093457, "step60": 1.093242, "step90": 1.091994, "step120": 1.0911069736269854},
+    "note": "pilot checkpoint predates first_byte_logits training; first byte scored uniform 8.0 bits -> protocol-aligned approx +0.003906 BPB",
+    "heldout_domains_bpb_step120_including_uniform_first_byte": {
+      "code": 0.576942, "fineweb_edu": 0.985559, "finemath": 0.974063,
+      "openwebmath": 1.059646, "ultrachat": 0.757149, "mean": 0.8706718
+    },
+    "step_time_sec_typical": "~1.3-1.5 (saves excluded)",
+    "peak_memory_gb": 32.1,
+    "checkpoint": "/home/ubuntu/data/v7_pilot1/sscf_unified_v7_best.pt",
+    "compared_to_hour2_v6": "still slightly behind v6 on calib at only 120 pilot steps; faster (~2x) and lower memory; longer time-based run needed to see if tokenizer/fusion head surpasses v6"
+  },
+  "panels_opened": false
+}

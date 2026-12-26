@@ -1,0 +1,177 @@
+{
+  "date": "2026-12-23/24",
+  "run": "30-minute unified architecture optimization validation",
+  "source_checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_positive_run1/sscf_unified_external_byte_joint_best.pt",
+  "out_dir": "/home/ubuntu/data/ckpt/sscf_unified_arch1",
+  "implemented_upgrades": [
+    "All six NT theta views rotated during joint training (shared NT weights learn all patch granularities; zero extra step compute).",
+    "Bytelm alternating decoder windows 56/64: one active window computed per step, inactive slot filled detached from active logits; eval still computes both windows.",
+    "Direct byte-CE expert auxiliary loss for canonical, active NT, and active bytelm logits (canonical scaled 0.1 to avoid dominating on code-heavy data).",
+    "Enabled existing causal latent reasoning scratchpad in SelfExtension (reasoning_steps=1) using already-present 25,920 scratch params; no parameter growth.",
+    "Extension trained on 2 random 256-byte windows per row per step (B_ext=8) for broader joint supervision.",
+    "Curve JSONL logging and domain-weight CLI in unified trainer.",
+    "Fixed configuration export/load handling of reasoning_steps and multi-window extension."
+  ],
+  "params_total": 570927620,
+  "recipe": {
+    "steps_done": 656,
+    "elapsed_sec": 1813.14,
+    "time_limit_sec": 1800,
+    "batch": 4,
+    "seq": 2048,
+    "ext_window": 256,
+    "wiki_weight": 0.5,
+    "domain_weights": {
+      "code_extra": 0.3,
+      "code": 0.22,
+      "openwebmath": 0.09,
+      "finemath": 0.09,
+      "ultrachat": 0.07,
+      "fineweb_edu": 0.07,
+      "fineweb": 0.04
+    },
+    "lr_canonical": 3e-06,
+    "lr_nt": 1e-06,
+    "lr_bytelm": 1e-06,
+    "lr_ext": 0.0001,
+    "lr_head": 5e-05,
+    "warmup": 50,
+    "nt_train_views": "all",
+    "bytm_alternate_windows": true,
+    "expert_aux_weight": 0.05,
+    "canonical_aux_scale": 0.1,
+    "ext_reasoning_steps": 1,
+    "ext_windows_per_step": 2,
+    "peak_mem_gb": 49.86,
+    "steady_step_sec": "~2.2-2.8"
+  },
+  "initial_eval": {
+    "extension_bpb": 1.0857474137846534,
+    "router_bpb": 1.0881341030220022
+  },
+  "best_eval": {
+    "step": 50,
+    "extension_bpb": 1.0857181767340067,
+    "router_bpb": 1.088119
+  },
+  "all_time_best_note": "Beats prior positive_run1 best 1.0858077 and historical hour2 best 1.085845; reasoning_steps=1 alone improved initial eval from 1.0858077 to 1.0857474.",
+  "curve": [
+    {
+      "step": 0,
+      "elapsed_min": 1.1,
+      "extension_bpb": 1.0857474,
+      "router_bpb": 1.0881341
+    },
+    {
+      "step": 50,
+      "elapsed_min": 3.4,
+      "extension_bpb": 1.0857182,
+      "router_bpb": 1.088119
+    },
+    {
+      "step": 100,
+      "elapsed_min": 5.5,
+      "extension_bpb": 1.085921,
+      "router_bpb": 1.088242
+    },
+    {
+      "step": 150,
+      "elapsed_min": 7.6,
+      "extension_bpb": 1.086321,
+      "router_bpb": 1.088565
+    },
+    {
+      "step": 200,
+      "elapsed_min": 10.2,
+      "extension_bpb": 1.087179,
+      "router_bpb": 1.089172
+    },
+    {
+      "step": 250,
+      "elapsed_min": 12.5,
+      "extension_bpb": 1.087337,
+      "router_bpb": 1.089079
+    },
+    {
+      "step": 300,
+      "elapsed_min": 14.6,
+      "extension_bpb": 1.087498,
+      "router_bpb": 1.089238
+    },
+    {
+      "step": 350,
+      "elapsed_min": 16.7,
+      "extension_bpb": 1.08756,
+      "router_bpb": 1.089301
+    },
+    {
+      "step": 400,
+      "elapsed_min": 18.8,
+      "extension_bpb": 1.087667,
+      "router_bpb": 1.089411
+    },
+    {
+      "step": 450,
+      "elapsed_min": 21.1,
+      "extension_bpb": 1.087786,
+      "router_bpb": 1.089512
+    },
+    {
+      "step": 500,
+      "elapsed_min": 23.2,
+      "extension_bpb": 1.087533,
+      "router_bpb": 1.089305
+    },
+    {
+      "step": 550,
+      "elapsed_min": 25.3,
+      "extension_bpb": 1.087638,
+      "router_bpb": 1.089467
+    },
+    {
+      "step": 600,
+      "elapsed_min": 27.4,
+      "extension_bpb": 1.087626,
+      "router_bpb": 1.08949
+    },
+    {
+      "step": 650,
+      "elapsed_min": 29.7,
+      "extension_bpb": 1.087508,
+      "router_bpb": 1.089371
+    }
+  ],
+  "best_checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_arch1/sscf_unified_external_byte_joint_best.pt",
+  "best_sha256": "7577c020d19460cf3f61370afb94246e4c77b33cb3641ffe633a8a6201b4928e",
+  "latest_checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_arch1/sscf_unified_external_byte_joint_latest.pt",
+  "latest_sha256": "2028ddb8b331954799bdc378828106e1eeb99e7adae69dcc618c09b3421c76bc",
+  "snapshot_name": "sscf-unified-arch1-20261223",
+  "snapshot_id": "ATr2SjjAbmCb36NAX87c",
+  "domain_eval": {
+    "start": {
+      "code": 0.564714,
+      "fineweb_edu": 0.991062,
+      "finemath": 0.967366,
+      "openwebmath": 1.05767,
+      "ultrachat": 0.744781,
+      "mean": 0.865119
+    },
+    "best_step50": {
+      "code": 0.564679,
+      "fineweb_edu": 0.990903,
+      "finemath": 0.966518,
+      "openwebmath": 1.057396,
+      "ultrachat": 0.744831,
+      "mean": 0.864865
+    },
+    "latest_step656": {
+      "code": 0.563143,
+      "fineweb_edu": 0.987761,
+      "finemath": 0.960758,
+      "openwebmath": 1.053424,
+      "ultrachat": 0.742209,
+      "mean": 0.861459
+    },
+    "note": "Best checkpoint improves both train-calib and mean held-out domains; latest gives stronger code/general domain gains at slight wiki-calib tradeoff."
+  }
+}
