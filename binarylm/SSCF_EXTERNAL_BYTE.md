@@ -285,6 +285,58 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   **1.3180298805**; segments `[1.267432, 1.362706, 1.359273, 1.282709]`.
   Gain over v32: base **0.002077**, residual **0.001474**.  Lower-lr
   continuation v35 (step 100: 1.320251) did not beat v34 and was stopped.
+- **Fresh dense long-context neural branch (v37-v43)**: added a genuinely
+  dense fresh byte-stream branch in `binarylm/bitfirst_unified.py`:
+  `DenseLongContextBranch` = width **768**, **8** `DenseLongBlock`s
+  (causal depthwise conv k=5 + chunked **GatedLinearAttention** + SwiGLU
+  hidden 1792, each ReZero-gated with no inactive frontier/delta/MoE code),
+  fresh conditional-bit head (hid 256), and fused residual output.  Dense
+  branch parameters **59,188,322**; total **296,595,142** (~300M).  Hidden
+  mode used a zero-init output projection; logit-residual mode gates
+  `out_alpha * ConditionalBitHead(hidden, target_prefix)` with a zero-init
+  `res_gate` and a nonzero fresh head, giving exact zero-impact parity while
+  keeping `d(loss)/d(gate)` non-dead.  Bit-prefix/future causality and parity
+  verified locally.
+- **Speed-optimized training paths**: added full-corpus branch-LM path and
+  cached-frozen-base-logit residual path plus conditional dropout.  Measured
+  A6000 throughput: dense branch LM **~60.9k bytes/s**, cached residual
+  **~55-60k bytes/s**, online base-forward residual **~34k bytes/s**, versus
+  ~7.4k bytes/s for the earlier hidden-injection full path; base-logit cache
+  for 6,144 hard50 rows built in 96s (12,288 full-clean rows in 192s).
+  Eval cadence used train-calib only throughout.
+- **v37/v38/v39 hidden-residual rejection**: injecting the dense branch into
+  bit-core hidden space (`h_core += h_res`) while base/fusion were frozen
+  degraded train-calib (v37 step100 **1.332963** raw+hard25; v38 step100
+  **1.321358** hard50; v39 core-only branch full-calib **1.321648** at step200
+  and **1.324479** at step400 despite training core loss dropping).  Hidden
+  space injection misaligned with frozen fusion and was removed from the
+  promoted path.
+- **v40 dense logit-residual branch**: pretrained the logit-mode dense branch
+  alone on full train-only corpus streaming (2,500 steps x 32 x 1024 bytes =
+  **81.92 MB**, lr 2e-4, bf16, 60.9k bytes/s); branch standalone train-calib
+  BPB improved from random to **1.8686068** (eval every 200 steps;
+  exact full-model gate=0 parity preserved at **1.320234**).  Then aligned
+  residual logits on hard50 with cached frozen base logits (branch gated,
+  lr 1e-4, 3,600 planned): best step 300 base **1.3188428879**; it then
+  overfitted (step400 1.319652, step700 1.322210) and was stopped; exhausted
+  best preserved.  With causal online residual: **1.316850662**.
+- **v41 full-clean-pool residual rejection**: continuing residual training on
+  all 12,288 clean-pool rows with cached base logits, dropout 0.15, lr 5e-5
+  degraded immediately (step100 **1.31945**, step400 **1.31929**, step500
+  **1.31944** vs v40 1.318843); rejected.
+- **v42 dropout-regularized hard50 residual (promoted)**: from the v40
+  full-corpus pretrain checkpoint, residual training on hard50 cached base
+  logits with branch residual dropout **0.15**, lr **5e-5**, wd 0.05, best
+  step 400: base **1.3184293509** training / **1.3184372187** reloaded;
+  with causal online residual **1.3166590929**; segments `[1.264668, 1.362031,
+  1.358882, 1.281054]`.  Reloaded base gain over promoted v34 base:
+  **0.001805 bits/byte**; promoted online-residual gain: **0.001371**.
+  Continuation v43 (dropout 0.25, lr 2e-5) degraded at step100/200
+  (**1.320140 / 1.322406**) and was rejected.
+- **Honest remaining gap**: promoted **1.316659 bits/byte** is still
+  **+0.316659** above 1.0; dense branch saw ~82MB full-corpus pretrain plus
+  ~13MB residual alignment, far below multi-GB pretraining scale, and core
+  dense BPB remains ~1.6475.  No sparse lookup table was added in v37-v43.
 
 ## Why the old external ~0.94/0.91 result is not comparable
 
@@ -304,32 +356,41 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v34) is 237.4M all-fresh params
-(~43M active dense + sparse context tables) trained from noise with no
-external weights and no canonical branch; hard50 v7d memory pool expanded to
-6,144 train-only rows. Its main missing pieces are:
-(1) a strong pretrained/long-context neural byte backbone — current
-`core_bpb` is still ~1.647 while old external raw neural views were ~1.1–1.2;
+The current fresh unified architecture (v42) is **296,595,142** all-fresh
+params: 237.4M base bit-first core/feeders/fusion plus a **59,188,322**-param
+dense long-context byte branch (768x8 GLA/conv/SwiGLU + conditional-bit head,
+logit residual with zero-init gate), trained from noise with no external
+weights and no canonical branch.  The base checkpoint (v34) was kept frozen;
+the dense branch was pretrained on 81.92MB of full-corpus streaming and then
+residual-aligned on the hard50 v7d 6,144-row train-only pool.  Its main
+missing pieces are:
+(1) far more full-corpus dense pretraining — `core_bpb` is still ~1.6475 and
+the branch alone reaches 1.8686 standalone after only 82MB, while old
+external raw neural views were ~1.1–1.2;
 (2) multi-view neural expert diversity and calibrated router over them;
 (3) cached/static warm panel priors (not reproducible causally, intentionally
-dropped); and (4) substantially longer full-corpus training (current fusion
-only fine-tunes on 3.15MB hard25 pool; backbone trained on ~245MB sampled).
-Closing the remaining gap honestly requires scaling fresh backbone training on
-the full 516MB train-only corpus, stronger concrete long-context memory, and
-more active capacity within the parameter budget — not reinstating the old
-external weights.
+dropped); and (4) longer regularized training with more diverse residual
+data (hard50 overfits after ~300-400 residual steps; full-clean dilution
+degraded).  Closing the remaining gap honestly requires scaling fresh dense
+backbone training on the full 516MB train-only corpus many times over —
+not reinstating the old external weights or sparse lookup tables.
 
-## Promoted checkpoint (v34 hard50 ultra long-context + online residual)
+## Promoted checkpoint (v42 dense logit-residual + full-corpus pretrain)
 
 - Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Version: `v34-hard50-ultra-1318030`; params **237,406,820**;
-  file size **949,850,676 bytes**.
-- SHA-256: `8cb4e534847c84daa3df453bde64e8ddaddc2928fe037a5125f1dea4fa02e116`
-- Base fused BPB (no residual): **1.320242** reloaded / **1.320234** training
-  eval; segments `[1.268539, 1.364918, 1.360481, 1.287030]`.
-- Promoted BPB (with causal online residual): **1.3180298805** (`[1.2674320,
-  1.3627058, 1.3592730, 1.2827085]`), report `final_eval_v34_true.json`; base
-  report `eval_v34_base.json`.
+- Version: `v42-dense-logit-residual-1316659`; params **296,595,142**
+  (`bit_core` 100,939,355 + `notokenlm` 64,939,300 + `bytelm` 63,627,297 +
+  `fusion` 7,900,868 + dense `long_branch` 59,188,322);
+  file size **1,186,655,986 bytes**.
+- SHA-256: `d254a6fc51b4151220056d19c9d8691bee0e209c508ba08a47ee2aaa3aca7ad2`
+- Base fused BPB (no residual): **1.3184372187** reloaded / **1.3184293509**
+  training eval; segments `[1.265517, 1.364128, 1.359302, 1.284801]`.
+- Promoted BPB (with causal online residual): **1.3166590929** (`[1.2646685,
+  1.3620310, 1.3588824, 1.2810543]`), report `final_eval_v42_true.json`;
+  base report `eval_v42_base.json`.
+- Dense branch config: width 768, 8 layers, 8 heads x 64, SwiGLU hidden 1792,
+  conv k=5, GLA chunk 256, conditional-bit head hid 256, dropout 0.15,
+  logit-residual gate -0.0150639; mode logits (zero-impact parity at init).
 - Backups: **pruned per instruction** — only the single current best
   checkpoint `sscf_bitfirst_unified.pt` is kept; all older checkpoint copies
   and old snapshots were removed.
