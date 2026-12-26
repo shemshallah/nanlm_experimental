@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from binarylm.bitfirst_unified import (
     CHECKPOINT_FORMAT,
     build_v7d_features,
+    build_v8_rich_features,
     evaluate_train_calib_bpb,
     load_unified_checkpoint,
     param_breakdown,
@@ -99,6 +100,8 @@ def main():
     if not a.no_retrieval and R > 0:
         if str(a.retrieval_calib_cache).strip():
             cache = Path(a.retrieval_calib_cache)
+        elif R == 56:
+            cache = Path("/home/ubuntu/work/retr_calib_v8.npz")
         elif R == 40:
             cache = Path("/home/ubuntu/work/retr_calib_v7d.npz")
         elif R == 25:
@@ -122,7 +125,12 @@ def main():
             if same_bytes and cache_shape_match:
                 feats = cand
         if feats is None:
-            if R == 40:
+            if R == 56:
+                feats = build_v8_rich_features(
+                    calib, raw_path=a.wiki_train,
+                    mask_path=a.mask_corpus, cal_lo=a.cal_offset,
+                    cal_hi=a.cal_hi, holdout_bytes=a.holdout_bytes)
+            elif R == 40:
                 feats = build_v7d_features(
                     calib, raw_path=a.wiki_train,
                     mask_path=a.mask_corpus, cal_lo=a.cal_offset,

@@ -3093,6 +3093,560 @@ def scan_online_mixer(segments: np.ndarray, base_logits: np.ndarray,
 
 
 # ---------------------------------------------------------------------------
+# Rich causal retrieval expert stack (PPM backoff + long/multi matches +
+# extended byte/bit context maps + richer online logistic experts)
+# ---------------------------------------------------------------------------
+_RICH_RETRIEVAL_CXX = r'''
+#include <vector>
+#include <unordered_map>
+#include <cmath>
+#include <cstdint>
+#include <algorithm>
+#include <cstring>
+#include <omp.h>
+using namespace std;
+using u8 = uint8_t; using u32 = uint32_t; using u64 = uint64_t;
+
+static inline u64 mix64(u64 x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+static inline u8 lower_ascii(u8 c) { return (c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; }
+static inline int byte_class(u8 c) {
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') return 0;
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 2;
+    if (c >= '0' && c <= '9') return 3;
+    return 4;
+}
+struct SmallCounts {
+    vector<pair<u8, u32>> v;
+    void add(u8 c) {
+        for (auto &p : v) if (p.first == c) { if (p.second < 1000000000u) p.second++; return; }
+        if (v.size() < 256) v.push_back({c, 1});
+    }
+};
+static inline void byte_expert_logits(const SmallCounts& sc, u8 y, double beta,
+                                      float* out8) {
+    for (int b = 0; b < 8; b++) {
+        int width = 1 << (8 - b);
+        int pfx = (b == 0) ? 0 : ((int)y >> (8 - b));
+        int lo = pfx * width, mid = lo + (width >> 1), hi = lo + width;
+        double m0 = 0.0, m1 = 0.0;
+        for (const auto& p : sc.v) {
+            int v = (int)p.first;
+            if (v >= lo && v < hi) {
+                if (v < mid) m0 += (double)p.second; else m1 += (double)p.second;
+            }
+        }
+        double tot = m0 + m1;
+        double logit = 0.0;
+        if (tot > 0.0) {
+            double p1 = (m1 + beta) / (tot + 2.0 * beta);
+            if (p1 < 1e-6) p1 = 1e-6; if (p1 > 1.0 - 1e-6) p1 = 1.0 - 1e-6;
+            logit = log(p1 / (1.0 - p1));
+            if (logit < -6.0) logit = -6.0; if (logit > 6.0) logit = 6.0;
+        }
+        out8[b] = (float)logit;
+    }
+}
+
+static const int N_BYTE_R = 16;
+static const int BR_OFF[16][12] = {
+    {1,0,0,0,0,0,0,0,0,0,0,0},
+    {1,2,0,0,0,0,0,0,0,0,0,0},
+    {1,2,3,0,0,0,0,0,0,0,0,0},
+    {1,3,5,0,0,0,0,0,0,0,0,0},
+    {1,2,4,8,0,0,0,0,0,0,0,0},
+    {1,2,3,4,0,0,0,0,0,0,0,0},
+    {1,0,0,0,0,0,0,0,0,0,0,0},
+    {1,2,3,4,5,6,0,0,0,0,0,0},
+    {1,2,3,4,5,6,7,8,0,0,0,0},
+    {1,2,4,6,8,12,0,0,0,0,0,0},
+    {2,3,4,0,0,0,0,0,0,0,0,0},
+    {1,2,3,4,5,0,0,0,0,0,0,0},
+    {1,2,3,4,5,6,7,8,10,12,0,0},
+    {1,2,0,0,0,0,0,0,0,0,0,0},
+    {1,2,3,0,0,0,0,0,0,0,0,0},
+    {1,2,3,4,5,6,7,8,9,10,11,12}
+};
+static const int BR_LEN[16] = {1,2,3,3,4,4,1,6,8,6,3,5,10,2,3,12};
+static const int BR_LOWER[16] = {1,1,1,1,1,1,0,1,1,1,1,1,1,0,0,1};
+static const double BR_BETA[16] = {
+    0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5
+};
+static const int BR_MAXOFF[16] = {1,2,3,5,8,4,1,6,8,12,4,5,12,2,3,12};
+
+static const int N_BIT_R = 9;
+static const int BIT_ORD_R[9] = {0,1,2,3,4,5,6,8,12};
+static inline u64 rich_bit_key(int om, int ord, int b, int pfx,
+                               const u8* s, int t) {
+    u64 h = (u64)(((b & 7) << 8) | (pfx & 255));
+    for (int j = 1; j <= ord; j++)
+        h = h * 1000003ULL + (u64)s[t - j] + 1ULL;
+    return mix64(h ^ ((u64)(om + 1) << 56));
+}
+static inline float rich_bit_logit(
+    const unordered_map<u64, pair<u32, u32>>& bm, int om, int ord,
+    int b, int pfx, const u8* s, int t) {
+    if (t < ord) return 0.0f;
+    u64 h = rich_bit_key(om, ord, b, pfx, s, t);
+    auto it = bm.find(h);
+    if (it == bm.end()) return 0.0f;
+    double n0 = (double)it->second.first, n1 = (double)it->second.second;
+    double p1 = (n1 + 0.5) / (n0 + n1 + 1.0);
+    double lg = log(p1 / (1.0 - p1));
+    if (lg < -5.0) lg = -5.0; if (lg > 5.0) lg = 5.0;
+    return (float)lg;
+}
+static inline u64 rich_byte_key(int m, const u8* s, int t) {
+    u64 h = (u64)(m + 1) * 0x9e3779b97f4a7c15ULL + 17ULL;
+    int len = BR_LEN[m];
+    for (int j = 0; j < len; j++) {
+        u8 c = s[t - BR_OFF[m][j]];
+        if (BR_LOWER[m]) c = lower_ascii(c);
+        h = h * 1000003ULL + (u64)c + 17ULL + (u64)j * 131ULL;
+    }
+    return mix64(h ^ ((u64)(m + 1) << 52));
+}
+static inline u64 rich_ppm_key(int ord, const u8* s, int t) {
+    u64 h = 1000003ULL + (u64)ord * 9176ULL;
+    for (int j = 1; j <= ord; j++)
+        h = h * 1000003ULL + (u64)s[t - j] + 1ULL;
+    return mix64(h ^ ((u64)ord << 56));
+}
+struct MatchList { int p[16]; int n = 0; };
+static inline void add_match(MatchList &ml, int pos, int cap) {
+    if (ml.n < cap) ml.p[ml.n++] = pos;
+    else {
+        for (int i = 1; i < ml.n; i++) ml.p[i - 1] = ml.p[i];
+        ml.p[ml.n - 1] = pos;
+    }
+}
+struct MatchCand { int pred; int len; double w; };
+
+extern "C" int sscf_rich_retrieval_scan(
+    int N, int T, const unsigned char* queries,
+    int R_base, const float* base_logits, const int* base_mask,
+    int n_modes, const int* mode_buckets, const int* mode_kind,
+    const double* mode_lr, const float* init_w,
+    float* out_bits) {
+    if (N <= 0 || T <= 1 || R_base <= 0 || n_modes <= 0) return 1;
+    const int E_BYTE = R_base;
+    const int E_BIT = E_BYTE + N_BYTE_R;
+    const int E_PPM = E_BIT + N_BIT_R;
+    const int E_MATCH = E_PPM + 1;
+    const int E_MATCH_PROB = E_PPM + 2;
+    const int E_BIAS = E_PPM + 3;
+    const int n_experts = E_PPM + 4;
+    const double eps = 1e-5;
+    int active_base = 0;
+    for (int c = 0; c < R_base; c++) if (!base_mask || base_mask[c]) active_base++;
+    if (active_base <= 0) active_base = 1;
+
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int row = 0; row < N; row++) {
+        const u8* s = queries + (size_t)row * T;
+        const float* brow = base_logits
+            ? base_logits + (size_t)row * T * R_base * 8 : nullptr;
+        vector<unordered_map<u64, SmallCounts>> byte_maps(N_BYTE_R);
+        for (int m = 0; m < N_BYTE_R; m++) byte_maps[m].reserve(768);
+        vector<unordered_map<u64, SmallCounts>> ppm_maps(9);
+        for (int o = 1; o <= 8; o++) ppm_maps[o].reserve(1024);
+        vector<unordered_map<u64, pair<u32, u32>>> bit_maps(N_BIT_R);
+        for (int m = 0; m < N_BIT_R; m++) bit_maps[m].reserve(2048);
+        unordered_map<u64, MatchList> match4_map, match8_map;
+        match4_map.reserve(1024); match8_map.reserve(1024);
+
+        vector<int> WB(n_modes, 0);
+        vector<vector<double>> W(n_modes), G2(n_modes);
+        for (int mi = 0; mi < n_modes; mi++) {
+            if (mode_kind[mi] >= 100) continue;
+            int B = max(1, min(32, mode_buckets[mi]));
+            WB[mi] = B;
+            size_t sz = (size_t)8 * B * n_experts;
+            W[mi].assign(sz, 0.0);
+            G2[mi].assign(sz, 1e-6);
+            float *iw = init_w ? nullptr : nullptr;
+            if (init_w) {
+                for (int b = 0; b < 8; b++)
+                    for (int bk = 0; bk < B; bk++)
+                        for (int e = 0; e < n_experts; e++)
+                            W[mi][((size_t)b * B + bk) * n_experts + e] =
+                                (double)init_w[(size_t)b * n_experts + e];
+            } else {
+                for (int b = 0; b < 8; b++)
+                    for (int bk = 0; bk < B; bk++)
+                        for (int c = 0; c < R_base; c++)
+                            if (!base_mask || base_mask[c])
+                                W[mi][((size_t)b * B + bk) * n_experts + c] =
+                                    1.0 / (double)active_base;
+            }
+        }
+        vector<float> x(n_experts);
+        vector<float> byte_logit((size_t)N_BYTE_R * 8);
+        int match_len_cur = 0;
+
+        for (int t = 0; t < T; t++) {
+            u8 y = s[t];
+            // Build history byte context keys for this position.
+            u64 bkeys[N_BYTE_R];
+            bool bvalid[N_BYTE_R];
+            for (int m = 0; m < N_BYTE_R; m++) {
+                bvalid[m] = (t >= BR_MAXOFF[m]);
+                bkeys[m] = bvalid[m] ? rich_byte_key(m, s, t) : 0ULL;
+                if (bvalid[m]) {
+                    auto it = byte_maps[m].find(bkeys[m]);
+                    if (it != byte_maps[m].end())
+                        byte_expert_logits(it->second, y, BR_BETA[m],
+                                           &byte_logit[(size_t)m * 8]);
+                    else
+                        for (int b = 0; b < 8; b++)
+                            byte_logit[(size_t)m * 8 + b] = 0.0f;
+                } else
+                    for (int b = 0; b < 8; b++)
+                        byte_logit[(size_t)m * 8 + b] = 0.0f;
+            }
+            // PPM history map pointers (orders 1..8).
+            const SmallCounts* ppm_ptr[9] = {nullptr};
+            for (int o = 1; o <= 8; o++) {
+                if (t < o) continue;
+                u64 k = rich_ppm_key(o, s, t);
+                auto it = ppm_maps[o].find(k);
+                if (it != ppm_maps[o].end()) ppm_ptr[o] = &it->second;
+            }
+            // Match candidates from hash-4 and hash-8 history maps.
+            MatchCand cands[32];
+            int nc = 0;
+            int best_len = 0, best_pred = -1;
+            double best_w = 0.0;
+            auto collect_match = [&](unordered_map<u64, MatchList>& mp,
+                                     u64 key, int base_len, int max_len) {
+                auto it = mp.find(key);
+                if (it == mp.end()) return;
+                for (int ci = 0; ci < it->second.n; ci++) {
+                    int p = it->second.p[ci];
+                    if (p <= 0 || p >= t) continue;
+                    int len = base_len;
+                    while (len < max_len && t - 1 - len >= 0 &&
+                           p - 1 - len >= 0 &&
+                           s[t - 1 - len] == s[p - 1 - len]) len++;
+                    if (len < base_len) continue;
+                    int pred = (int)s[p];
+                    double w = exp(0.16 * (double)min(len, 80));
+                    bool dup = false;
+                    for (int q = 0; q < nc; q++)
+                        if (cands[q].pred == pred) { dup = true;
+                            if (w > cands[q].w) cands[q].w = w;
+                            if (len > cands[q].len) cands[q].len = len;
+                            break; }
+                    if (!dup && nc < 32) cands[nc++] = {pred, len, w};
+                    if (len > best_len || (len == best_len && w > best_w)) {
+                        best_len = len; best_pred = pred; best_w = w;
+                    }
+                }
+            };
+            u64 h4 = 0ULL, h8 = 0ULL;
+            if (t >= 4) {
+                for (int j = 4; j >= 1; j--)
+                    h4 = h4 * 1315423911ULL + (u64)s[t - j] + 1ULL;
+                h4 = mix64(h4 ^ 0x9e3779b97f4a7c15ULL);
+                collect_match(match4_map, h4, 4, 256);
+            }
+            if (t >= 8) {
+                for (int j = 8; j >= 1; j--)
+                    h8 = h8 * 1315423911ULL + (u64)s[t - j] + 1ULL;
+                h8 = mix64(h8 ^ 0xd6e8feb86659fd93ULL);
+                collect_match(match8_map, h8, 8, 256);
+            }
+            match_len_cur = best_len;
+            int pfx = 0;
+            for (int b = 0; b < 8; b++) {
+                int ybit = (y >> (7 - b)) & 1;
+                int e = 0;
+                for (int c = 0; c < R_base; c++, e++) {
+                    float v = 0.0f;
+                    if (brow && (!base_mask || base_mask[c])) {
+                        v = brow[((size_t)t * R_base + c) * 8 + b];
+                        if (!isfinite(v)) v = 0.0f;
+                        if (v < -30.0f) v = -30.0f;
+                        if (v > 30.0f) v = 30.0f;
+                    }
+                    x[e] = v;
+                }
+                for (int m = 0; m < N_BYTE_R; m++, e++)
+                    x[e] = byte_logit[(size_t)m * 8 + b];
+                for (int om = 0; om < N_BIT_R; om++, e++)
+                    x[e] = rich_bit_logit(bit_maps[om], om, BIT_ORD_R[om],
+                                          b, pfx, s, t);
+                // Hierarchical PPM-bit interpolated expert.
+                double ppm_p = 0.5;
+                int width = 1 << (8 - b);
+                int lo = pfx * width, mid = lo + (width >> 1), hi = lo + width;
+                for (int o = 1; o <= 8; o++) {
+                    if (!ppm_ptr[o]) continue;
+                    double m0 = 0.0, m1 = 0.0;
+                    for (const auto& pr : ppm_ptr[o]->v) {
+                        int v = (int)pr.first;
+                        if (v >= lo && v < hi) {
+                            if (v < mid) m0 += (double)pr.second;
+                            else m1 += (double)pr.second;
+                        }
+                    }
+                    double alpha = 1.5;
+                    ppm_p = (m1 + alpha * ppm_p) / (m0 + m1 + alpha);
+                }
+                if (ppm_p < 1e-5) ppm_p = 1e-5;
+                if (ppm_p > 1.0 - 1e-5) ppm_p = 1.0 - 1e-5;
+                double ppm_lg = log(ppm_p / (1.0 - ppm_p));
+                if (ppm_lg < -6.0) ppm_lg = -6.0;
+                if (ppm_lg > 6.0) ppm_lg = 6.0;
+                x[e++] = (float)ppm_lg;
+                // Single best match expert.
+                float ms = 0.0f;
+                if (best_pred >= 0) {
+                    bool ok = true;
+                    for (int pb = 0; pb < b; pb++) {
+                        int want = (best_pred >> (7 - pb)) & 1;
+                        int got = (y >> (7 - pb)) & 1;
+                        if (want != got) { ok = false; break; }
+                    }
+                    if (ok) {
+                        double strength = min(8.0, 1.0 + 0.42 * (double)best_len);
+                        int pbit = (best_pred >> (7 - b)) & 1;
+                        ms = (float)(pbit ? strength : -strength);
+                    }
+                }
+                x[e++] = ms;
+                // Multi-candidate weighted match expert.
+                double mw0 = 0.0, mw1 = 0.0;
+                for (int q = 0; q < nc; q++) {
+                    bool ok = true;
+                    for (int pb = 0; pb < b; pb++) {
+                        int want = (cands[q].pred >> (7 - pb)) & 1;
+                        int got = (y >> (7 - pb)) & 1;
+                        if (want != got) { ok = false; break; }
+                    }
+                    if (!ok) continue;
+                    int pbit = (cands[q].pred >> (7 - b)) & 1;
+                    if (pbit) mw1 += cands[q].w; else mw0 += cands[q].w;
+                }
+                double mp_lg = 0.0;
+                if (mw0 + mw1 > 0.0) {
+                    double p1 = (mw1 + 0.5) / (mw0 + mw1 + 1.0);
+                    if (p1 < 1e-5) p1 = 1e-5;
+                    if (p1 > 1.0 - 1e-5) p1 = 1.0 - 1e-5;
+                    mp_lg = log(p1 / (1.0 - p1));
+                    if (mp_lg < -6.0) mp_lg = -6.0;
+                    if (mp_lg > 6.0) mp_lg = 6.0;
+                }
+                x[e++] = (float)mp_lg;
+                x[e++] = 1.0f;
+                // Every mode predicts from x, then updates causally.
+                for (int mi = 0; mi < n_modes; mi++) {
+                    int kind = mode_kind[mi];
+                    if (kind >= 100) {
+                        int ee = kind - 100;
+                        if (ee < 0) ee = 0;
+                        if (ee >= n_experts) ee = n_experts - 1;
+                        out_bits[(((size_t)mi * N + row) * T + t) * 8 + b] = x[ee];
+                        continue;
+                    }
+                    int B = WB[mi];
+                    int bk = 0;
+                    int cls = (t > 0) ? byte_class(s[t - 1]) : 0;
+                    if (kind == 1) {
+                        bk = cls % B;
+                    } else if (kind == 2) {
+                        int mc = 0;
+                        if (match_len_cur >= 4)
+                            mc = (match_len_cur < 7) ? 1 :
+                                 ((match_len_cur < 13) ? 2 : 3);
+                        bk = mc % B;
+                    } else if (kind == 5) {
+                        int mt = (match_len_cur >= 4) ? 1 : 0;
+                        bk = (cls + mt * 5) % B;
+                    } else if (kind == 8) {
+                        bk = pfx % B;
+                    } else if (kind == 9) {
+                        bk = (cls + (pfx & 7) * 5) % B;
+                    } else {
+                        bk = 0;
+                    }
+                    size_t si = ((size_t)b * B + bk) * n_experts;
+                    double* w = &W[mi][si];
+                    double* g2 = &G2[mi][si];
+                    double z = 0.0;
+                    for (int ee = 0; ee < n_experts; ee++) z += w[ee] * (double)x[ee];
+                    if (z > 15.0) z = 15.0;
+                    if (z < -15.0) z = -15.0;
+                    out_bits[(((size_t)mi * N + row) * T + t) * 8 + b] = (float)z;
+                    double p = 1.0 / (1.0 + exp(-z));
+                    double err = (double)ybit - p;
+                    double lr = mode_lr[mi];
+                    for (int ee = 0; ee < n_experts; ee++) {
+                        double xe = (double)x[ee];
+                        g2[ee] += xe * xe;
+                        double nw = w[ee] + lr * err * xe / sqrt(g2[ee] + eps);
+                        if (nw > 12.0) nw = 12.0;
+                        if (nw < -12.0) nw = -12.0;
+                        w[ee] = nw;
+                    }
+                }
+                // Update bit-context maps after observing this bit.
+                for (int om = 0; om < N_BIT_R; om++) {
+                    int ord = BIT_ORD_R[om];
+                    if (t < ord) continue;
+                    u64 k = rich_bit_key(om, ord, b, pfx, s, t);
+                    auto &ab = bit_maps[om][k];
+                    if (ybit) { if (ab.second < 1000000000u) ab.second++; }
+                    else { if (ab.first < 1000000000u) ab.first++; }
+                }
+                pfx = (pfx << 1) | ybit;
+            }
+            // Update byte/PPM/match maps after observing the full byte.
+            for (int m = 0; m < N_BYTE_R; m++)
+                if (bvalid[m]) byte_maps[m][bkeys[m]].add(y);
+            for (int o = 1; o <= 8; o++)
+                if (t >= o) ppm_maps[o][rich_ppm_key(o, s, t)].add(y);
+            if (t >= 4) add_match(match4_map[h4], t, 16);
+            if (t >= 8) add_match(match8_map[h8], t, 16);
+        }
+    }
+    return 0;
+}
+'''
+
+_RICH_RETRIEVAL_LIB = None
+
+
+def _get_rich_retrieval_lib():
+    global _RICH_RETRIEVAL_LIB
+    if _RICH_RETRIEVAL_LIB is not None:
+        return _RICH_RETRIEVAL_LIB
+    tmp = Path(tempfile.mkdtemp(prefix="sscf_rich_retrieval_"))
+    src = tmp / "rr.cpp"; so = tmp / "rr.so"
+    src.write_text(_RICH_RETRIEVAL_CXX)
+    subprocess.run(["g++", "-O3", "-march=native", "-std=c++17", "-fopenmp",
+                    "-shared", "-fPIC", str(src), "-o", str(so)], check=True)
+    lib = ctypes.CDLL(str(so))
+    lib.sscf_rich_retrieval_scan.restype = ctypes.c_int
+    lib.sscf_rich_retrieval_scan.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    _RICH_RETRIEVAL_LIB = lib
+    return lib
+
+
+# Expert indices in the rich stack relative to R_base:
+#   base experts: 0 .. R_base-1
+#   extended byte contexts: R_base + 0..15
+#   bit contexts: R_base + 16..24
+#   PPM backoff: R_base + 25
+#   single match: R_base + 26
+#   weighted match: R_base + 27
+#   bias: R_base + 28
+RICH_N_EXTRA = 16
+RICH_NAMES = [
+    "rich_ppm_backoff",
+    "rich_match_single",
+    "rich_match_weighted",
+    "rich_byte_order8",
+    "rich_byte_order12",
+    "rich_byte_raw3",
+    "rich_mix_k1b5_lr03",
+    "rich_mix_k1b5_lr05",
+    "rich_mix_k1b8_lr04",
+    "rich_mix_k2b4_lr05",
+    "rich_mix_k5b8_lr05",
+    "rich_mix_k8b8_lr04",
+    "rich_mix_k9b8_lr04",
+    "rich_mix_k1b10_lr04",
+    "rich_mix_k5b12_lr03",
+    "rich_mix_k2b8_lr07",
+]
+
+
+def _rich_configs_for_base(r_base: int = 40):
+    off = int(r_base)
+    return [
+        dict(raw_expert=off + 25),                 # PPM backoff
+        dict(raw_expert=off + 26),                 # single match
+        dict(raw_expert=off + 27),                 # weighted match
+        dict(raw_expert=off + 8),                  # byte order8
+        dict(raw_expert=off + 12),                 # byte order12
+        dict(raw_expert=off + 14),                 # raw byte order3
+        dict(buckets=5, bucket_kind=1, lr=0.03),
+        dict(buckets=5, bucket_kind=1, lr=0.05),
+        dict(buckets=8, bucket_kind=1, lr=0.04),
+        dict(buckets=4, bucket_kind=2, lr=0.05),
+        dict(buckets=8, bucket_kind=5, lr=0.05),
+        dict(buckets=8, bucket_kind=8, lr=0.04),
+        dict(buckets=8, bucket_kind=9, lr=0.04),
+        dict(buckets=10, bucket_kind=1, lr=0.04),
+        dict(buckets=12, bucket_kind=5, lr=0.03),
+        dict(buckets=8, bucket_kind=2, lr=0.07),
+    ]
+
+
+def scan_rich_retrieval_extra(segments: np.ndarray, base_logits: np.ndarray,
+                              base_mask: Optional[Sequence[int]] = None):
+    """Return extra causal features [N,T,RICH_N_EXTRA,8] from bytes + base40."""
+    segs = np.asarray(segments, dtype=np.uint8)
+    if segs.ndim == 1:
+        segs = segs[None, :]
+    segs = np.ascontiguousarray(segs)
+    N, T = segs.shape
+    bl = np.ascontiguousarray(base_logits, dtype=np.float32)
+    if bl.ndim != 4 or bl.shape[0] != N or bl.shape[1] != T or bl.shape[3] != 8:
+        raise ValueError(f"base_logits must be [N,T,R,8], got {bl.shape}")
+    R_base = int(bl.shape[2])
+    if base_mask is None:
+        bm = np.ones((R_base,), dtype=np.int32)
+    else:
+        bm = np.ascontiguousarray(np.asarray(base_mask, dtype=np.int32))
+        if len(bm) != R_base:
+            raise ValueError("base_mask length mismatch")
+    configs = _rich_configs_for_base(R_base)
+    if len(configs) != RICH_N_EXTRA:
+        raise RuntimeError("rich config count mismatch")
+    buckets = np.ascontiguousarray(
+        np.array([int(c.get("buckets", 1)) for c in configs], dtype=np.int32))
+    kinds = np.ascontiguousarray(
+        np.array([(100 + int(c["raw_expert"])) if "raw_expert" in c
+                  else int(c.get("bucket_kind", 0)) for c in configs],
+                 dtype=np.int32))
+    lrs = np.ascontiguousarray(
+        np.array([0.0 if "raw_expert" in c else float(c.get("lr", 0.05))
+                  for c in configs], dtype=np.float64))
+    n_experts = R_base + 29
+    iw = np.zeros((8, n_experts), dtype=np.float32)
+    active = int((bm > 0).sum())
+    if active <= 0:
+        active = 1
+    for c in range(R_base):
+        if bm[c]:
+            iw[:, c] = 1.0 / float(active)
+    init = np.ascontiguousarray(iw)
+    out = np.zeros((RICH_N_EXTRA, N, T, 8), dtype=np.float32)
+    rc = _get_rich_retrieval_lib().sscf_rich_retrieval_scan(
+        int(N), int(T), ctypes.c_void_p(segs.ctypes.data),
+        int(R_base), ctypes.c_void_p(bl.ctypes.data),
+        ctypes.c_void_p(bm.ctypes.data),
+        int(RICH_N_EXTRA), ctypes.c_void_p(buckets.ctypes.data),
+        ctypes.c_void_p(kinds.ctypes.data), ctypes.c_void_p(lrs.ctypes.data),
+        ctypes.c_void_p(init.ctypes.data), ctypes.c_void_p(out.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"rich retrieval scan failed rc={rc}")
+    return np.ascontiguousarray(out.transpose(1, 2, 0, 3), dtype=np.float32)
+
+
+# ---------------------------------------------------------------------------
 # Count-level corpus-prior + in-stream local context mixer
 # ---------------------------------------------------------------------------
 _CORPUS_LOCAL_MIXER_CXX = r'''
@@ -3724,3 +4278,39 @@ def build_v7d_features(segments: np.ndarray, raw_path: str = RAW,
                                  dtype=np.float32)
     return np.ascontiguousarray(feats.reshape(nseg, T, V7D_N_CHANNELS, 8),
                                 dtype=np.float32)
+
+
+V8_CHANNEL_NAMES = V7D_CHANNEL_NAMES + RICH_NAMES
+V8_N_CHANNELS = len(V8_CHANNEL_NAMES)
+V8_BASE_MASK = [1] * 40
+V8_BASE_MASK[5] = 0
+V8_CHANNEL_MASK = V7D_CHANNEL_MASK + [1.0] * RICH_N_EXTRA
+
+
+def build_v8_rich_features(segments: np.ndarray, raw_path: str = RAW,
+                           mask_path: str = MASK, cal_lo: int = CAL_LO,
+                           cal_hi: int = CAL_HI,
+                           holdout_bytes: int = HOLDOUT) -> np.ndarray:
+    """Build [nseg,T,56,8] causal features = v7d 40 + rich 16 channels.
+
+    Matches build_v7d_features streaming semantics: static models are scanned
+    per provided segment, while adaptive/local/online/rich models stream over
+    the flattened byte sequence.  For already-built pool shards use
+    scan_rich_retrieval_extra(rows, feats40, base_mask=V8_BASE_MASK) per-row.
+    """
+    arr = np.asarray(segments, dtype=np.uint8)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    if arr.ndim != 2:
+        raise ValueError("segments must be [N,T] or [T]")
+    nseg, T = arr.shape
+    base40 = build_v7d_features(arr, raw_path=raw_path, mask_path=mask_path,
+                                cal_lo=cal_lo, cal_hi=cal_hi,
+                                holdout_bytes=holdout_bytes)
+    flat = np.ascontiguousarray(arr.reshape(1, nseg * T))
+    base_flat = np.ascontiguousarray(base40.reshape(1, nseg * T, 40, 8))
+    extra = scan_rich_retrieval_extra(flat, base_flat,
+                                      base_mask=V8_BASE_MASK)
+    extra = np.ascontiguousarray(extra.reshape(nseg, T, RICH_N_EXTRA, 8))
+    return np.ascontiguousarray(
+        np.concatenate([base40, extra], axis=2), dtype=np.float32)
