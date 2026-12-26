@@ -416,6 +416,8 @@ def main():
     ap.add_argument("--calib-seg-bytes", type=int, default=2048)
     ap.add_argument("--steps", type=int, default=15000)
     ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--grad-accum", type=int, default=1,
+                    help="number of micro-batches per optimizer step for normal/fusion training")
     ap.add_argument("--seq", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=20261224)
     ap.add_argument("--lr", type=float, default=4e-4)
@@ -1140,145 +1142,155 @@ def main():
                            wsd=bool(a.wsd_schedule),
                            stable_frac=float(a.stable_frac))
         opt.zero_grad(set_to_none=True)
-        do_branch_lm = bool(a.train_long_branch_lm_only)
-        do_core_lm = bool(a.train_core_lm_only)
-        do_branch_res = bool(a.train_long_branch_residual)
-        do_raw_aux = (do_branch_res and int(a.residual_raw_every) > 0
-                      and (s2_step + 1) % int(a.residual_raw_every) == 0)
+        accum = max(1, int(a.grad_accum))
+        accum_bce = 0.0; accum_core = 0.0; accum_ortho = 0.0
         kind = "normal"
-        if do_core_lm:
-            rows = corpus.sample_rows(a.batch)
-            raw_batch = torch.from_numpy(rows).to(device)
-            bits = bytes_to_bits_torch(raw_batch)
-            inp = bits[:, :-1].contiguous()
-            tgt = bits[:, 1:].contiguous()
-            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
-                                    enabled=amp_enabled):
-                core_logits = model.bit_core.forward_bits(inp, tgt)
-                loss = F.binary_cross_entropy_with_logits(
-                    core_logits.float(), tgt)
-            bce = loss
-            core_bce = loss
-            ortho_val = 0.0
-            kind = "core_lm"
-        elif do_branch_lm or do_raw_aux:
-            rows = corpus.sample_rows(a.batch)
-            raw_batch = torch.from_numpy(rows).to(device)
-            bits = bytes_to_bits_torch(raw_batch)
-            inp = bits[:, :-1].contiguous()
-            tgt = bits[:, 1:].contiguous()
-            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
-                                    enabled=amp_enabled):
-                branch_logits = model.long_branch.forward_logits(inp, tgt)
-                loss = F.binary_cross_entropy_with_logits(
-                    branch_logits.float(), tgt)
-                if do_raw_aux:
-                    loss = loss * float(a.residual_raw_weight)
-            bce = loss
-            core_bce = loss
-            ortho_val = 0.0
-            kind = "raw_aux" if do_raw_aux else "branch_lm"
-        elif do_branch_res:
-            if cached_base_logits is not None:
-                idx = rng_pool.integers(0, pool_bytes.shape[0], size=a.batch)
-                rows = np.ascontiguousarray(pool_bytes[idx])
+        for micro in range(accum):
+            do_branch_lm = bool(a.train_long_branch_lm_only)
+            do_core_lm = bool(a.train_core_lm_only)
+            do_branch_res = bool(a.train_long_branch_residual)
+            do_raw_aux = (do_branch_res and int(a.residual_raw_every) > 0
+                          and (s2_step + 1) % int(a.residual_raw_every) == 0)
+            kind = "normal"
+            if do_core_lm:
+                rows = corpus.sample_rows(a.batch)
                 raw_batch = torch.from_numpy(rows).to(device)
                 bits = bytes_to_bits_torch(raw_batch)
                 inp = bits[:, :-1].contiguous()
                 tgt = bits[:, 1:].contiguous()
-                idx_t = torch.from_numpy(idx).to(device)
-                base_logits = cached_base_logits[idx_t]
                 with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
                                         enabled=amp_enabled):
-                    branch_logits = model.long_branch(inp, tgt)
-                    logits = base_logits + branch_logits.float()
+                    core_logits = model.bit_core.forward_bits(inp, tgt)
                     loss = F.binary_cross_entropy_with_logits(
-                        logits.float(), tgt)
+                        core_logits.float(), tgt)
                 bce = loss
                 core_bce = loss
                 ortho_val = 0.0
-                kind = "residual_cached"
-            else:
-                if pool_bytes is None or pool_feats_cpu is None:
-                    raise RuntimeError("residual training requires retrieval pool")
-                idx = rng_pool.integers(0, pool_bytes.shape[0], size=a.batch)
-                rows = np.ascontiguousarray(pool_bytes[idx])
+                kind = "core_lm"
+            elif do_branch_lm or do_raw_aux:
+                rows = corpus.sample_rows(a.batch)
                 raw_batch = torch.from_numpy(rows).to(device)
                 bits = bytes_to_bits_torch(raw_batch)
                 inp = bits[:, :-1].contiguous()
                 tgt = bits[:, 1:].contiguous()
-                retr_batch = torch.from_numpy(np.ascontiguousarray(
-                    pool_feats_cpu[idx, 1:a.seq + 1])).to(device)
-                retr_mask = torch.ones(
-                    (a.batch, a.seq), device=device, dtype=torch.float32)
-                was_training = model.training
-                model.eval()
-                with torch.no_grad(), torch.amp.autocast(
-                        device_type="cuda", dtype=amp_dtype,
-                        enabled=amp_enabled):
-                    base_logits = model.forward_base_components(
-                        inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask)
-                model.train(was_training)
                 with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
                                         enabled=amp_enabled):
-                    branch_logits = model.long_branch(inp, tgt)
-                    logits = base_logits.float() + branch_logits.float()
+                    branch_logits = model.long_branch.forward_logits(inp, tgt)
                     loss = F.binary_cross_entropy_with_logits(
-                        logits.float(), tgt)
+                        branch_logits.float(), tgt)
+                    if do_raw_aux:
+                        loss = loss * float(a.residual_raw_weight)
                 bce = loss
                 core_bce = loss
                 ortho_val = 0.0
-                kind = "residual_online"
-        elif do_branch_lm:
-            raise RuntimeError("unreachable")
-        else:
-            rows = corpus.sample_rows(a.batch)
-            retr_batch = None
-            retr_mask = None
-            if pool_feats_cpu is not None and a.retrieval_pool_frac > 0:
-                n_pool = max(1, int(round(a.batch * float(a.retrieval_pool_frac))))
-                n_pool = min(n_pool, a.batch)
-                idx = rng_pool.integers(0, pool_bytes.shape[0], size=n_pool)
-                rows[:n_pool] = pool_bytes[idx]
-                retr_batch = torch.zeros((a.batch, a.seq, R, 8), device=device,
-                                         dtype=torch.float32)
-                retr_feats = torch.from_numpy(
-                    np.ascontiguousarray(pool_feats_cpu[idx, 1:a.seq + 1])).to(device)
-                retr_batch[:n_pool] = retr_feats
-                retr_mask = torch.zeros((a.batch, a.seq), device=device, dtype=torch.float32)
-                retr_mask[:n_pool] = 1.0
-            raw_batch = torch.from_numpy(rows).to(device)
-            bits = bytes_to_bits_torch(raw_batch)
-            inp = bits[:, :-1].contiguous()
-            tgt = bits[:, 1:].contiguous()
-            if a.train_long_branch_core_only:
-                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
-                                        enabled=amp_enabled):
-                    h_core, core_logits = model.bit_core.forward_hidden_bits(inp, tgt)
-                    if model.long_branch is not None:
-                        h_res = model.long_branch.encode_bits(inp)
-                        if model.training:
-                            h_res = F.dropout(h_res, p=0.1)
-                        h_core = h_core + h_res
-                        core_logits = model.bit_core.bit_head(h_core, tgt)
-                    loss = F.binary_cross_entropy_with_logits(core_logits.float(), tgt)
-                bce = loss
-                core_bce = loss
-                ortho_val = 0.0
-                kind = "core_only"
+                kind = "raw_aux" if do_raw_aux else "branch_lm"
+            elif do_branch_res:
+                if cached_base_logits is not None:
+                    idx = rng_pool.integers(0, pool_bytes.shape[0], size=a.batch)
+                    rows = np.ascontiguousarray(pool_bytes[idx])
+                    raw_batch = torch.from_numpy(rows).to(device)
+                    bits = bytes_to_bits_torch(raw_batch)
+                    inp = bits[:, :-1].contiguous()
+                    tgt = bits[:, 1:].contiguous()
+                    idx_t = torch.from_numpy(idx).to(device)
+                    base_logits = cached_base_logits[idx_t]
+                    with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                            enabled=amp_enabled):
+                        branch_logits = model.long_branch(inp, tgt)
+                        logits = base_logits + branch_logits.float()
+                        loss = F.binary_cross_entropy_with_logits(
+                            logits.float(), tgt)
+                    bce = loss
+                    core_bce = loss
+                    ortho_val = 0.0
+                    kind = "residual_cached"
+                else:
+                    if pool_bytes is None or pool_feats_cpu is None:
+                        raise RuntimeError("residual training requires retrieval pool")
+                    idx = rng_pool.integers(0, pool_bytes.shape[0], size=a.batch)
+                    rows = np.ascontiguousarray(pool_bytes[idx])
+                    raw_batch = torch.from_numpy(rows).to(device)
+                    bits = bytes_to_bits_torch(raw_batch)
+                    inp = bits[:, :-1].contiguous()
+                    tgt = bits[:, 1:].contiguous()
+                    retr_batch = torch.from_numpy(np.ascontiguousarray(
+                        pool_feats_cpu[idx, 1:a.seq + 1])).to(device)
+                    retr_mask = torch.ones(
+                        (a.batch, a.seq), device=device, dtype=torch.float32)
+                    was_training = model.training
+                    model.eval()
+                    with torch.no_grad(), torch.amp.autocast(
+                            device_type="cuda", dtype=amp_dtype,
+                            enabled=amp_enabled):
+                        base_logits = model.forward_base_components(
+                            inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask)
+                    model.train(was_training)
+                    with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                            enabled=amp_enabled):
+                        branch_logits = model.long_branch(inp, tgt)
+                        logits = base_logits.float() + branch_logits.float()
+                        loss = F.binary_cross_entropy_with_logits(
+                            logits.float(), tgt)
+                    bce = loss
+                    core_bce = loss
+                    ortho_val = 0.0
+                    kind = "residual_online"
+            elif do_branch_lm:
+                raise RuntimeError("unreachable")
             else:
-                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
-                                        enabled=amp_enabled):
-                    logits, aux = train_model.forward_components(
-                        inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
-                        return_aux=True)
-                bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
-                core_bce = F.binary_cross_entropy_with_logits(
-                    aux["core_logits"].float(), tgt)
-                loss = (bce + float(a.aux_core_weight) * core_bce
-                        + float(a.ortho_weight) * aux["ortho_loss"])
-                ortho_val = float(aux["ortho_loss"].item())
-        scaler.scale(loss).backward()
+                rows = corpus.sample_rows(a.batch)
+                retr_batch = None
+                retr_mask = None
+                if pool_feats_cpu is not None and a.retrieval_pool_frac > 0:
+                    n_pool = max(1, int(round(a.batch * float(a.retrieval_pool_frac))))
+                    n_pool = min(n_pool, a.batch)
+                    idx = rng_pool.integers(0, pool_bytes.shape[0], size=n_pool)
+                    rows[:n_pool] = pool_bytes[idx]
+                    retr_batch = torch.zeros((a.batch, a.seq, R, 8), device=device,
+                                             dtype=torch.float32)
+                    retr_feats = torch.from_numpy(
+                        np.ascontiguousarray(pool_feats_cpu[idx, 1:a.seq + 1])).to(device)
+                    retr_batch[:n_pool] = retr_feats
+                    retr_mask = torch.zeros((a.batch, a.seq), device=device, dtype=torch.float32)
+                    retr_mask[:n_pool] = 1.0
+                raw_batch = torch.from_numpy(rows).to(device)
+                bits = bytes_to_bits_torch(raw_batch)
+                inp = bits[:, :-1].contiguous()
+                tgt = bits[:, 1:].contiguous()
+                if a.train_long_branch_core_only:
+                    with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                            enabled=amp_enabled):
+                        h_core, core_logits = model.bit_core.forward_hidden_bits(inp, tgt)
+                        if model.long_branch is not None:
+                            h_res = model.long_branch.encode_bits(inp)
+                            if model.training:
+                                h_res = F.dropout(h_res, p=0.1)
+                            h_core = h_core + h_res
+                            core_logits = model.bit_core.bit_head(h_core, tgt)
+                        loss = F.binary_cross_entropy_with_logits(core_logits.float(), tgt)
+                    bce = loss
+                    core_bce = loss
+                    ortho_val = 0.0
+                    kind = "core_only"
+                else:
+                    with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                            enabled=amp_enabled):
+                        logits, aux = train_model.forward_components(
+                            inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
+                            return_aux=True)
+                    bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
+                    core_bce = F.binary_cross_entropy_with_logits(
+                        aux["core_logits"].float(), tgt)
+                    loss = (bce + float(a.aux_core_weight) * core_bce
+                            + float(a.ortho_weight) * aux["ortho_loss"])
+                    ortho_val = float(aux["ortho_loss"].item())
+            scaler.scale(loss / accum).backward()
+            accum_bce += float(bce.item())
+            accum_core += float(core_bce.item())
+            accum_ortho += float(ortho_val)
+        bce = torch.tensor(accum_bce / accum)
+        core_bce = torch.tensor(accum_core / accum)
+        ortho_val = accum_ortho / accum
         if rich_masks:
             for p, m in rich_masks.items():
                 if p.grad is not None:
