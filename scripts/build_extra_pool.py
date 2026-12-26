@@ -111,7 +111,7 @@ def main():
         maxoff=e0-s0-SEQ
         s=s0 if maxoff<=0 else s0+int(rng.integers(0,maxoff+1))
         if s < CAL_HI and s+SEQ > CAL_LO: continue
-        if e0 > len(raw)-HOLDOUT+SEQ: continue
+        if s+SEQ > len(raw)-HOLDOUT: continue
         seg_raw=np.asarray(raw[s:s+SEQ]).copy()
         if seg_raw.min()==0: continue
         key=bytes(seg_raw.tobytes())
