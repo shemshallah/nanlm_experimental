@@ -8,25 +8,32 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.253794 bits/byte**
-(`[1.194019, 1.318773, 1.282081, 1.220302]`), improved from 1.255612 (v54),
-1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030 (v34), 1.319504
-(v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and 1.450559 (early).
+**Promoted true train-calib result: 1.246256 bits/byte**
+(`[1.189317, 1.309395, 1.274416, 1.211898]`), improved from 1.253794 (v55),
+1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030
+(v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and
+1.450559 (early).
 
-This is still an honest blocker for sub-1.0: gap **+0.253794 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.246256 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
 cached static warm features for fixed panels; they are not fresh unified
 results (see "Why the old external ~0.94/0.91 result is not comparable").
-All promoted training/verification used only the A6000.
+Promoted v55 training/verification used Thunder A6000.  v56 depth expansion
+training/verification used Kaggle (Tesla T4 15.6 GB per process; fp16 +
+GradScaler for memory) and CPU exact evaluation; official panels were never
+opened.  Thunder instances were stopped after migration; the current best
+checkpoint is stored in private Kaggle dataset
+`shem42/nanlm-sscf-bitfirst-v56-ckpt`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v55): **112,439,763 parameters**, all dense and fresh
+Promoted checkpoint (v56): **141,599,235 parameters**, all dense and fresh
 (`bit_core` 36,906,570, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
-11,078,001, `long_branch` 62,305,013).  All 190.4M sparse hashed-context
-table parameters were pruned after ablation showed they were harmful.
+11,078,001, `long_branch` 91,464,485, with 12 dense branch blocks including 4
+zero-impact added blocks).  All 190.4M sparse hashed-context table parameters
+were pruned after ablation showed they were harmful.
 
 - **Unified bytes -> bits path**: raw bytes enter only through
   `bytes_to_bits_torch` / `bytes_to_bits_np`; all components consume `[B,T,8]`
@@ -434,6 +441,33 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   - Model weights remain **112,439,763** all-dense fresh params; file
     `sscf_bitfirst_unified.pt` size **450,039,714 bytes**, SHA-256
     `41144a3ae02504c6523fa535331b8a7f15801d63460af26a6907a1c3d88231f2`.
+- **v56 dense branch depth expansion + retuned causal residual (promoted)**:
+  - Added `scripts/upgrade_branch_depth.py` and expanded v55's dense branch
+    from 8 to 12 dense blocks (`extra_layers=4`) with cloned blocks and all new
+    ReZero gates plus new retrieval-injection gates zeroed, preserving exact
+    v55 base parity (1.25580406).  Joint branch+fusion training used mixed
+    **50% hard50 retrieval rows / 50% raw train-only corpus** (batch 4,
+    seq 1024, AdamW lr 1.5e-5 cosine to 1e-6, warmup 50, weight decay 0.05,
+    dropout 0.15, fp16+GradScaler on Kaggle T4, 500 steps); best step 350 gave
+    base **1.24731696** reloaded (segments `[1.190077, 1.309720, 1.275710,
+    1.213760]`), improving base over v55 by **0.008487**.
+  - Retuning the strictly causal online residual on the new base selected
+    the same causal channels `[39, 6, 43, 45]` with **lr 0.02, buckets 5**;
+    promoted true BPB **1.24625647** (segments `[1.189317, 1.309395, 1.274416,
+    1.211898]`), **0.007538** better than v55.  Model weights are
+    **141,599,235** all-dense fresh params; file size **566,702,678 bytes**,
+    SHA-256 `2e2c97042d1c6fcbd5c8ed09fd399a97fa7ad73a7313ef58c1496b1b69c0b285`.
+  - Rejected v56 probes (not promoted): 12-block seed2 peaked at 1.24962
+    (worse than seed1 1.24732); 75%-raw mix peaked at 1.25418; depth 16 from
+    raw50 reached base 1.24728 but residual 1.24637 (worse than depth12);
+    fusion deep-head expansion (+2 latent layers) reached 1.24911; grad-accum2
+    reached 1.24942; extra valid clean/hard pool variants (fixed zero-run pool
+    sampling, no self-leak) peaked ~1.249-1.253; low-lr continuation from best
+    degraded immediately (1.2477 at step25 to 1.2549 at150); dynamic feature
+    readout and suffix/corpus probes gave only ~0.0001 or worse and were
+    rejected.  `scripts/upgrade_branch_retr_lags.py` and
+    `scripts/upgrade_fusion_depth.py` remain available for further capacity
+    experiments.
 - **Additional causal-source probes (rejected; not promoted)**:
   - Smoothed corpus n-gram context scan (`CausalCorpusMemory.scan_ctx_matrix`,
     orders 1..32) with tuned negative/Witten-Bell-like alpha -32 improved a
@@ -482,10 +516,11 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v55) is **112,439,763** all-dense
+The current fresh unified architecture (v56) is **141,599,235** all-dense
 all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
-fusion (11.08M, including deep per-bit head) + **62.3M dense long-context
-branch** (768x8 GLA/conv/SwiGLU + slow-decay LongContextBlock + retrieval
+fusion (11.08M, including deep per-bit head) + **91.46M dense long-context
+branch** (12 dense blocks after zero-impact expansion of the original 8-block
+768-wide GLA/conv/SwiGLU stack, plus slow-decay LongContextBlock and retrieval
 injection/conditioning), trained from noise with no external weights and no
 canonical branch.  All 190.4M sparse hashed-context table params were pruned
 after ablation showed they were harmful.  The base core (v34 dense weights
@@ -496,9 +531,9 @@ Its main missing pieces are:
 (1) far more full-corpus dense training — `core_bpb` is still ~1.644 and the
 dense branch alone reaches 1.373 standalone, while old external raw neural
 views were ~1.1–1.2;
-(2) more dense capacity actually trained over more data (v53 uses 112.4M of
-the ~300M budget; sparse pruning left headroom but capacity not trained at
-scale);
+(2) more dense capacity actually trained over more data (v56 uses 141.6M of
+the ~300M budget; depth expansion gave ~0.0075 gain but further scale/training
+headroom remains);
 (3) cached/static warm panel priors (not reproducible causally, intentionally
 dropped); and (4) richer causal retrieval experts beyond the current 40
 channels and more diverse residual training.  Closing the remaining gap
@@ -506,38 +541,41 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v55 recovered dense fusion + selected causal-residual experts)
+## Promoted checkpoint (v56 depth-expanded dense fusion + retuned causal residual)
 
-- Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Version: `v55-recovered-deep-fusion-1253794`; params **112,439,763** all dense
-  (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
-  `fusion` 11,078,001 + `long_branch` 62,305,013);
-  file size **450,039,714 bytes**.
-- SHA-256: `41144a3ae02504c6523fa535331b8a7f15801d63460af26a6907a1c3d88231f2`
-- Base fused BPB (no residual): **1.2558040619** reloaded; segments
-  `[1.195632, 1.319735, 1.284615, 1.223234]`.
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v56-ckpt`
+  (`sscf_bitfirst_unified.pt`); Thunder snapshot preserved on Thunder storage.
+- Version: `v56-depth12-recovered-fusion-1246256`; params **141,599,235** all
+  dense (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
+  `fusion` 11,078,001 + `long_branch` 91,464,485);
+  file size **566,702,678 bytes**.
+- SHA-256: `2e2c97042d1c6fcbd5c8ed09fd399a97fa7ad73a7313ef58c1496b1b69c0b285`
+- Base fused BPB (no residual): **1.2473169565** reloaded; segments
+  `[1.190077, 1.309720, 1.275710, 1.213760]`.
 - Promoted BPB (with causal online residual over selected causal channels
-  `[39, 6, 43, 45]`, lr 0.03, buckets 5): **1.2537939548**
-  (`[1.1940190, 1.3187731, 1.2820815, 1.2203023]`), report
-  `final_eval_v55_true.json`; base report `eval_v55_base.json`.
-- Dense branch config: width 768, 8 layers, 8 heads x 64, SwiGLU hidden 1792,
-  conv k=5, GLA chunk 256, slow LongContextBlock (GLA bias -6.5, MLP hidden
-  384), conditional-bit head hid 256, dropout 0.15, retrieval side/history
-  injection, fusion hidden conditioning, logit-residual gate 0.0398; deep
-  per-bit fusion head hid 1024 (3,078,829 params, zero-output init).  Rich
-  causal retrieval expert stack (PPM backoff, long/multi match, extended
-  contexts, 10 online mixers) implemented in `binarylm/bitfirst_unified.py`.
+  `[39, 6, 43, 45]`, lr 0.02, buckets 5): **1.2462564707**
+  (`[1.1893169, 1.3093950, 1.2744159, 1.2118981]`), report
+  `final_eval_v56_true.json`; base report `final_eval_v56_base.json`.
+- Dense branch config: width 768, **12 dense layers** (8 original + 4
+  zero-impact added cloned blocks, zero new ReZero/retrieval gates before
+  training), 8 heads x 64, SwiGLU hidden 1792, conv k=5, GLA chunk 256, slow
+  LongContextBlock (GLA bias -6.5, MLP hidden 384), conditional-bit head hid
+  256, dropout 0.15, retrieval side/history injection, fusion hidden
+  conditioning, logit-residual gate 0.060; deep per-bit fusion head hid 1024
+  (3,078,829 params, zero-output init).  Rich causal retrieval expert stack
+  (PPM backoff, long/multi match, extended contexts, 10 online mixers)
+  implemented in `binarylm/bitfirst_unified.py`.
 - Backups: **pruned per instruction** — only the single current best
-  checkpoint `sscf_bitfirst_unified.pt` is kept; all older checkpoint copies
-  and old snapshots were removed.
+  checkpoint is kept in the promoted Kaggle dataset; experiment checkpoint
+  datasets and old snapshots were removed.
 - `eval_postprocess` checkpoint meta stores `online_residual=True`,
-  `online_residual_lr=0.03`, `online_residual_buckets=5`,
+  `online_residual_lr=0.02`, `online_residual_buckets=5`,
   `online_residual_rich_ppm=False`, and
   `online_residual_extra_channels=[39, 6, 43, 45]` indexing the concatenated
   `[old40 | rich16]` causal expert channels (old online_order1, old
   word_hier_prefix, rich byte_order8, rich raw byte-order3).  Rich channels
   are recomputed strictly causally from observed bytes via
   `scan_rich_retrieval_extra` in `eval_postprocess`.  Auto-selected v7d
-  calibration cache is `/home/ubuntu/work/retr_calib_v7d.npz`; if absent the
-  evaluator rebuilds exact v7d features via
-  `binarylm.bitfirst_unified.build_v7d_features`.
+  calibration cache is `/home/ubuntu/work/retr_calib_v7d.npz` (or mounted
+  Kaggle pool dataset `retr_calib_v7d.npz`); if absent the evaluator rebuilds
+  exact v7d features via `binarylm.bitfirst_unified.build_v7d_features`.
