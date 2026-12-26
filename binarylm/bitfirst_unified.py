@@ -1173,9 +1173,11 @@ class SymbioticFusionHead(nn.Module):
                  temporal_ultra_dilations: Tuple[int, ...] = (1, 4, 16, 64, 256, 1024, 2048, 4096),
                  temporal_ultra_kernel: int = 3,
                  temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096),
-                 long_dim: int = 0):
+                 long_dim: int = 0,
+                 deep_hid: int = 0):
         super().__init__()
         self.long_dim = int(long_dim)
+        self.deep_hid = int(deep_hid)
         self.use_bayes_fusion = bool(use_bayes_fusion)
         self.fusion_hash_enabled = bool(fusion_hash_enabled)
         self.include_hash_memory = bool(include_hash_memory)
@@ -1229,7 +1231,7 @@ class SymbioticFusionHead(nn.Module):
             temporal_ultra_dilations=list(int(x) for x in temporal_ultra_dilations),
             temporal_ultra_kernel=int(temporal_ultra_kernel),
             temporal_ultra_windows=list(int(x) for x in temporal_ultra_windows),
-            long_dim=int(long_dim))
+            long_dim=int(long_dim), deep_hid=int(deep_hid))
         self.register_buffer("retrieval_mask",
                              torch.tensor(rmask, dtype=torch.float32),
                              persistent=False)
@@ -1422,6 +1424,37 @@ class SymbioticFusionHead(nn.Module):
             self.temp_ultra_out = None
             self.temp_ultra_attn = None
             self.temp_ultra_attn_scale = None
+        if self.deep_hid > 0:
+            din = h + self.n_retrieval_channels + 1 + 1 + 8
+            if self.temporal_dim > 0:
+                din += self.temporal_dim
+            if self.temporal_wide_dim > 0:
+                din += self.temporal_wide_dim
+            if self.temporal_ultra_dim > 0:
+                din += self.temporal_ultra_dim
+            if self.long_dim > 0:
+                self.deep_long_proj = nn.Linear(self.long_dim, h, bias=False)
+                din += h
+            else:
+                self.deep_long_proj = None
+            self.deep_in_dim = int(din)
+            dh = int(self.deep_hid)
+            self.deep_net = nn.Sequential(
+                nn.LayerNorm(self.deep_in_dim),
+                nn.Linear(self.deep_in_dim, dh), nn.GELU(),
+                nn.Linear(dh, dh), nn.GELU(),
+                nn.Linear(dh, dh), nn.GELU(),
+            )
+            self.deep_out_w = nn.Parameter(torch.zeros(8, dh))
+            self.deep_out_b = nn.Parameter(torch.zeros(8))
+            self.deep_alpha = nn.Parameter(torch.ones(1))
+        else:
+            self.deep_long_proj = None
+            self.deep_in_dim = 0
+            self.deep_net = None
+            self.deep_out_w = None
+            self.deep_out_b = None
+            self.deep_alpha = None
         self.out_w = nn.Parameter(torch.randn(8, h) * (h ** -0.5))
         self.out_b = nn.Parameter(torch.zeros(8))
         self.core_scale = nn.Parameter(torch.ones(8))
@@ -1657,6 +1690,13 @@ class SymbioticFusionHead(nn.Module):
             retr, core_logits, target_prefix, mask,
             input_bits=input_bits, u_hidden=u)
             if self.temporal_ultra_dim > 0 else None)
+        deep_long = None
+        if self.deep_net is not None and self.deep_long_proj is not None:
+            if long_hidden is not None:
+                deep_long = self.deep_long_proj(long_hidden).to(u.dtype)
+            else:
+                deep_long = torch.zeros(
+                    (B, T, u.shape[-1]), device=u.device, dtype=u.dtype)
         outs = []
         for b in range(8):
             p = torch.zeros_like(target_prefix)
@@ -1738,6 +1778,29 @@ class SymbioticFusionHead(nn.Module):
                 mixu = (wu * expertsu).sum(-1)
                 base_b = base_b + self.temp_ultra_attn_scale[b].to(base_b.dtype) * (
                     mixu - core_logits[..., b].to(base_b.dtype))
+            if self.deep_net is not None:
+                parts = [
+                    z,
+                    retr[..., :, b].to(z.dtype),
+                    core_logits[..., b:b + 1].to(z.dtype),
+                    mask.unsqueeze(-1).to(z.dtype),
+                    p.to(z.dtype),
+                ]
+                if ctx_b is not None:
+                    parts.append(ctx_b.to(z.dtype))
+                if ctxw_b is not None:
+                    parts.append(ctxw_b.to(z.dtype))
+                if ctxu_b is not None:
+                    parts.append(ctxu_b.to(z.dtype))
+                if self.deep_long_proj is not None:
+                    parts.append(deep_long.to(z.dtype))
+                fd = self.deep_net(torch.cat(parts, dim=-1))
+                dd = ((fd * self.deep_out_w[b].to(fd.dtype).view(1, 1, -1)).sum(-1)
+                      + self.deep_out_b[b].to(fd.dtype))
+                dd = 4.0 * torch.tanh(dd.float() / 4.0)
+                base_b = (base_b
+                          + self.deep_alpha.to(base_b.dtype)
+                          * dd.to(base_b.dtype))
             if self.use_bayes_fusion:
                 # Normalized probability-space Bayesian model averaging over
                 # the fused base, core and retrieval experts.  Retrieval
@@ -1836,6 +1899,7 @@ class BitFirstUnifiedLM(nn.Module):
                  fusion_temporal_ultra_dilations: Tuple[int, ...] = (1, 4, 16, 64, 256, 1024, 2048, 4096),
                  fusion_temporal_ultra_kernel: int = 3,
                  fusion_temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096),
+                 fusion_deep_hid: int = 0,
                  long_branch_dim: int = 0,
                  long_branch_layers: int = 8,
                  long_branch_heads: int = 8,
@@ -1885,6 +1949,7 @@ class BitFirstUnifiedLM(nn.Module):
             fusion_temporal_ultra_kernel=int(fusion_temporal_ultra_kernel),
             fusion_temporal_ultra_windows=tuple(
                 int(x) for x in fusion_temporal_ultra_windows),
+            fusion_deep_hid=int(fusion_deep_hid),
             long_branch_dim=int(long_branch_dim),
             long_branch_layers=int(long_branch_layers),
             long_branch_heads=int(long_branch_heads),
@@ -1978,7 +2043,8 @@ class BitFirstUnifiedLM(nn.Module):
             temporal_ultra_kernel=int(fusion_temporal_ultra_kernel),
             temporal_ultra_windows=tuple(
                 int(x) for x in fusion_temporal_ultra_windows),
-            long_dim=fusion_long_dim)
+            long_dim=fusion_long_dim,
+            deep_hid=int(fusion_deep_hid))
 
     def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
                         input_bits: torch.Tensor, target_bits: torch.Tensor,
@@ -2382,6 +2448,7 @@ def load_unified_checkpoint(path, device="cpu",
             cfg.get("fusion_temporal_ultra_kernel", 3)),
         fusion_temporal_ultra_windows=tuple(
             cfg.get("fusion_temporal_ultra_windows", (64, 256, 1024, 4096))),
+        fusion_deep_hid=int(cfg.get("fusion_deep_hid", 0)),
         long_branch_dim=int(cfg.get("long_branch_dim", 0)),
         long_branch_layers=int(cfg.get("long_branch_layers", 8)),
         long_branch_heads=int(cfg.get("long_branch_heads", 8)),
@@ -2457,6 +2524,7 @@ def load_unified_checkpoint(path, device="cpu",
                          and not k.startswith("bit_core.long_mem")
                          and not k.startswith("long_branch.")
                          and not k.startswith("fusion.long_proj")
+                         and not k.startswith("fusion.deep_")
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)
