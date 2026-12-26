@@ -38,6 +38,7 @@ def main():
     ap.add_argument("--retrieval-inject", action="store_true")
     ap.add_argument("--fuse-hidden", action="store_true")
     ap.add_argument("--dropout", type=float, default=0.05)
+    ap.add_argument("--prune-hash", action="store_true")
     ap.add_argument("--flip-branch-sign", action="store_true")
     a = ap.parse_args()
 
@@ -45,6 +46,9 @@ def main():
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"unexpected checkpoint format {payload.get('format')!r}")
     cfg = copy.deepcopy(payload["config"])
+    if a.prune_hash:
+        for ck in ("core_config", "notokenlm_config", "bytelm_config"):
+            cfg[ck]["hash_buckets"] = 0
     cfg["long_branch_long_ctx_layers"] = int(a.long_ctx_layers)
     cfg["long_branch_long_ctx_mlp_hidden"] = int(a.long_ctx_mlp_hidden)
     cfg["long_branch_long_ctx_decay_bias"] = float(a.long_ctx_decay_bias)
@@ -53,6 +57,13 @@ def main():
     cfg["long_branch_dropout"] = float(a.dropout)
     model = BitFirstUnifiedLM(**cfg)
     weights = dict(payload["weights"])
+    if a.prune_hash:
+        for prefix in ("bit_core", "notokenlm", "bytelm"):
+            for k in list(weights.keys()):
+                if (k.startswith(prefix + ".hash_mem.")
+                        or k in (prefix + ".hash_proj.weight",
+                                 prefix + ".alpha_hash")):
+                    weights.pop(k)
     missing, unexpected = model.load_state_dict(weights, strict=False)
     allowed_missing_prefixes = (
         "long_branch.long_blocks.",
@@ -90,6 +101,7 @@ def main():
         "retrieval_inject": bool(a.retrieval_inject),
         "fuse_hidden": bool(a.fuse_hidden),
         "dropout": float(a.dropout),
+        "prune_hash": bool(a.prune_hash),
         "flip_branch_sign": bool(a.flip_branch_sign),
         "params": int(breakdown["total"]),
         "param_breakdown": breakdown,

@@ -517,11 +517,14 @@ class BitFirstCore(nn.Module):
                           use_frontier=use_frontier)
             for _ in range(int(n_layers))
         ])
-        self.hash_mem = HashedContextMemory(
+        self.hash_mem = (HashedContextMemory(
             int(hash_buckets), int(hash_dim), offsets=hash_offsets,
-            n_views=int(hash_views))
-        self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), d, bias=False)
-        self.alpha_hash = nn.Parameter(torch.zeros(1))
+            n_views=int(hash_views)) if int(hash_buckets) > 0 else None)
+        self.hash_proj = (nn.Linear(int(hash_dim) * int(hash_views), d,
+                                    bias=False)
+                          if int(hash_buckets) > 0 else None)
+        self.alpha_hash = (nn.Parameter(torch.zeros(1))
+                           if int(hash_buckets) > 0 else None)
         if self.long_mem_buckets > 0:
             self.long_mem = HashedContextMemory(
                 self.long_mem_buckets, self.long_mem_dim,
@@ -543,9 +546,10 @@ class BitFirstCore(nn.Module):
         for _ in range(max(1, int(self.refine_passes))):
             for blk in self.blocks:
                 x = blk(x)
-        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
-                       training=self.training)
-        x = x + self.alpha_hash * hf
+        if self.hash_mem is not None:
+            hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
+                           training=self.training)
+            x = x + self.alpha_hash * hf
         if self.long_mem is not None:
             lf = F.dropout(self.long_mem_proj(self.long_mem(input_bits)), p=0.3,
                            training=self.training)
@@ -720,11 +724,14 @@ class FreshNoTokenLM(nn.Module):
                                 chunk=chunk)
             for p in tuple(patch_sizes)
         ])
-        self.hash_mem = HashedContextMemory(
+        self.hash_mem = (HashedContextMemory(
             int(hash_buckets), int(hash_dim), offsets=hash_offsets,
-            n_views=int(hash_views))
-        self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), d, bias=False)
-        self.alpha_hash = nn.Parameter(torch.zeros(1))
+            n_views=int(hash_views)) if int(hash_buckets) > 0 else None)
+        self.hash_proj = (nn.Linear(int(hash_dim) * int(hash_views), d,
+                                    bias=False)
+                          if int(hash_buckets) > 0 else None)
+        self.alpha_hash = (nn.Parameter(torch.zeros(1))
+                           if int(hash_buckets) > 0 else None)
         self.norm_out = nn.LayerNorm(d)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
@@ -734,9 +741,10 @@ class FreshNoTokenLM(nn.Module):
             x = blk(x)
         for scale in self.patch_scales:
             x = scale(x)
-        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
-                       training=self.training)
-        x = x + self.alpha_hash * hf
+        if self.hash_mem is not None:
+            hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
+                           training=self.training)
+            x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
 
 
@@ -807,11 +815,14 @@ class FreshByTeLM(nn.Module):
         ])
         self.patch_scale = TokenlessPatchScale(d, patch_size, n_heads=n_heads,
                                                head_dim=head_dim, chunk=chunk)
-        self.hash_mem = HashedContextMemory(
+        self.hash_mem = (HashedContextMemory(
             int(hash_buckets), int(hash_dim), offsets=hash_offsets,
-            n_views=int(hash_views))
-        self.hash_proj = nn.Linear(int(hash_dim) * int(hash_views), d, bias=False)
-        self.alpha_hash = nn.Parameter(torch.zeros(1))
+            n_views=int(hash_views)) if int(hash_buckets) > 0 else None)
+        self.hash_proj = (nn.Linear(int(hash_dim) * int(hash_views), d,
+                                    bias=False)
+                          if int(hash_buckets) > 0 else None)
+        self.alpha_hash = (nn.Parameter(torch.zeros(1))
+                           if int(hash_buckets) > 0 else None)
         self.norm_out = nn.LayerNorm(d)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
@@ -820,9 +831,10 @@ class FreshByTeLM(nn.Module):
         for blk in self.local_blocks:
             x = blk(x)
         x = self.patch_scale(x)
-        hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
-                       training=self.training)
-        x = x + self.alpha_hash * hf
+        if self.hash_mem is not None:
+            hf = F.dropout(self.hash_proj(self.hash_mem(input_bits)), p=0.3,
+                           training=self.training)
+            x = x + self.alpha_hash * hf
         return self.norm_out(x + x0)
 
 
@@ -2363,6 +2375,14 @@ def load_unified_checkpoint(path, device="cpu",
             if (k.startswith("fusion.hash_mem.")
                     or k in ("fusion.hash_proj.weight", "fusion.alpha_hash")):
                 weights.pop(k)
+    for prefix in ("bit_core", "notokenlm", "bytelm"):
+        mod = getattr(model, prefix)
+        if getattr(mod, "hash_mem", None) is None:
+            for k in list(weights.keys()):
+                if (k.startswith(prefix + ".hash_mem.")
+                        or k in (prefix + ".hash_proj.weight",
+                                 prefix + ".alpha_hash")):
+                    weights.pop(k)
     target_shapes = {k: tuple(v.shape) for k, v in model.named_parameters()}
     for k in list(weights.keys()):
         if k.endswith("hash_proj.weight") and k in target_shapes:
