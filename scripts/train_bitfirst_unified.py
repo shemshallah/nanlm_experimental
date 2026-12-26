@@ -429,6 +429,8 @@ def main():
     ap.add_argument("--compile-mode", default="default",
                     help="torch.compile mode (default, reduce-overhead, max-autotune)")
     ap.add_argument("--no-bf16", action="store_true")
+    ap.add_argument("--fp16", action="store_true",
+                    help="use float16 autocast + GradScaler (for T4/P100 Kaggle GPUs)")
     # Bit core
     ap.add_argument("--d-model", type=int, default=1024)
     ap.add_argument("--n-layers", type=int, default=3)
@@ -593,7 +595,9 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cpu":
         raise RuntimeError("GPU required for bit-first unified training")
-    use_bf16 = not bool(a.no_bf16)
+    use_bf16 = (not bool(a.no_bf16)) and (not bool(a.fp16))
+    amp_dtype = torch.float16 if bool(a.fp16) else torch.bfloat16
+    amp_enabled = bool(use_bf16 or a.fp16)
 
     cfg = build_model_cfg(a)
     existing_meta = {}
@@ -839,6 +843,7 @@ def main():
         muon_ns_steps=int(a.muon_ns_steps),
         weight_decay=float(a.weight_decay),
     )
+    scaler = torch.amp.GradScaler("cuda", enabled=bool(a.fp16))
     base_lr = float(a.stage1_lr)
     train_model = model
     if not a.no_compile:
@@ -1001,17 +1006,20 @@ def main():
                 g["lr"] = lr * float(g.get("lr_mult", 1.0))
             inp, tgt = make_noise_mirror_batch(a.batch, a.seq, noise_rng, device)
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                    enabled=use_bf16):
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                    enabled=amp_enabled):
                 logits, aux = train_model.forward_components(inp, tgt, return_aux=True)
             bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
             core_bce = F.binary_cross_entropy_with_logits(
                 aux["core_logits"].float(), tgt)
             loss = (bce + float(a.aux_core_weight) * core_bce
                     + float(a.ortho_weight) * aux["ortho_loss"])
-            loss.backward()
+            scaler.scale(loss).backward()
+            if scaler.is_enabled():
+                scaler.unscale_(opt)
             gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             global_step += 1
             with torch.no_grad():
                 pred = (logits.detach() > 0).float()
@@ -1076,8 +1084,8 @@ def main():
                         pool_feats_cpu[lo:hi, 1:int(a.seq) + 1])).to(device)
                 mask_c = torch.ones((nb, int(a.seq)), device=device,
                                     dtype=torch.float32)
-                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                        enabled=use_bf16):
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                        enabled=amp_enabled):
                     base_c = model.forward_base_components(
                         inp_c, tgt_c, retr_logits=retr_c, retr_mask=mask_c)
                 cached_base_logits[lo:hi] = base_c.float()
@@ -1114,8 +1122,8 @@ def main():
             bits = bytes_to_bits_torch(raw_batch)
             inp = bits[:, :-1].contiguous()
             tgt = bits[:, 1:].contiguous()
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                    enabled=use_bf16):
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                    enabled=amp_enabled):
                 branch_logits = model.long_branch.forward_logits(inp, tgt)
                 loss = F.binary_cross_entropy_with_logits(
                     branch_logits.float(), tgt)
@@ -1135,8 +1143,8 @@ def main():
                 tgt = bits[:, 1:].contiguous()
                 idx_t = torch.from_numpy(idx).to(device)
                 base_logits = cached_base_logits[idx_t]
-                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                        enabled=use_bf16):
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                        enabled=amp_enabled):
                     branch_logits = model.long_branch(inp, tgt)
                     logits = base_logits + branch_logits.float()
                     loss = F.binary_cross_entropy_with_logits(
@@ -1161,13 +1169,13 @@ def main():
                 was_training = model.training
                 model.eval()
                 with torch.no_grad(), torch.amp.autocast(
-                        device_type="cuda", dtype=torch.bfloat16,
-                        enabled=use_bf16):
+                        device_type="cuda", dtype=amp_dtype,
+                        enabled=amp_enabled):
                     base_logits = model.forward_base_components(
                         inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask)
                 model.train(was_training)
-                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                        enabled=use_bf16):
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                        enabled=amp_enabled):
                     branch_logits = model.long_branch(inp, tgt)
                     logits = base_logits.float() + branch_logits.float()
                     loss = F.binary_cross_entropy_with_logits(
@@ -1199,8 +1207,8 @@ def main():
             inp = bits[:, :-1].contiguous()
             tgt = bits[:, 1:].contiguous()
             if a.train_long_branch_core_only:
-                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                        enabled=use_bf16):
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                        enabled=amp_enabled):
                     h_core, core_logits = model.bit_core.forward_hidden_bits(inp, tgt)
                     if model.long_branch is not None:
                         h_res = model.long_branch.encode_bits(inp)
@@ -1214,8 +1222,8 @@ def main():
                 ortho_val = 0.0
                 kind = "core_only"
             else:
-                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                        enabled=use_bf16):
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                        enabled=amp_enabled):
                     logits, aux = train_model.forward_components(
                         inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
                         return_aux=True)
@@ -1225,13 +1233,16 @@ def main():
                 loss = (bce + float(a.aux_core_weight) * core_bce
                         + float(a.ortho_weight) * aux["ortho_loss"])
                 ortho_val = float(aux["ortho_loss"].item())
-        loss.backward()
+        scaler.scale(loss).backward()
         if rich_masks:
             for p, m in rich_masks.items():
                 if p.grad is not None:
                     p.grad.mul_(m)
+        if scaler.is_enabled():
+            scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         if rich_masks:
             with torch.no_grad():
                 for p, m in rich_masks.items():
@@ -1401,8 +1412,8 @@ def main():
                 inp = bits[:, :-1].contiguous()
                 tgt = bits[:, 1:].contiguous()
                 opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                        enabled=use_bf16):
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                        enabled=amp_enabled):
                     logits, aux = train_model.forward_components(
                         inp, tgt, retr_logits=retr_batch, retr_mask=retr_mask,
                         return_aux=True)
@@ -1411,9 +1422,12 @@ def main():
                     aux["core_logits"].float(), tgt)
                 loss = (bce + float(a.aux_core_weight) * core_bce
                         + float(a.ortho_weight) * aux["ortho_loss"])
-                loss.backward()
+                scaler.scale(loss).backward()
+                if scaler.is_enabled():
+                    scaler.unscale_(opt)
                 gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
-                opt.step()
+                scaler.step(opt)
+                scaler.update()
                 global_step += 1
                 do_eval = ((s3 + 1) % int(a.adapt_eval_every) == 0
                            or s3 == int(a.adapt_steps) - 1)
