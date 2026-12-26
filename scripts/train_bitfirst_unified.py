@@ -564,6 +564,8 @@ def main():
                     help="fast path: train long_branch against bit-core loss only (skip fusion/feeders forward)")
     ap.add_argument("--train-long-branch-lm-only", action="store_true",
                     help="fast path: train logit-mode long_branch as standalone byte LM on full corpus")
+    ap.add_argument("--train-core-lm-only", action="store_true",
+                    help="fast path: train bit_core alone as standalone byte LM on full corpus")
     ap.add_argument("--train-long-branch-residual", action="store_true",
                     help="fast path: train logit-mode long_branch as residual on frozen base logits")
     ap.add_argument("--train-long-branch-fusion", action="store_true",
@@ -585,6 +587,8 @@ def main():
                     help="unconditionally save final weights at end of stage2 (for staged runs)")
     ap.add_argument("--save-branch-best", action="store_true",
                     help="save checkpoint to --out whenever standalone branch train-calib BPB improves")
+    ap.add_argument("--save-core-best", action="store_true",
+                    help="save checkpoint to --out whenever standalone bit_core train-calib BPB improves")
     ap.add_argument("--fusion-adam-only", action="store_true",
                     help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--adam-only", action="store_true",
@@ -792,6 +796,13 @@ def main():
                               if n.startswith("fusion.")))}), flush=True)
         if model.long_branch is None:
             raise RuntimeError("long-branch fusion training requires a long_branch")
+    if a.train_core_lm_only:
+        for name, p in model.named_parameters():
+            p.requires_grad_(name.startswith("bit_core."))
+        print("TRAIN_CORE_LM_ONLY", json.dumps({
+            "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
+            "core": int(sum(p.numel() for n, p in model.named_parameters()
+                             if n.startswith("bit_core.")))}), flush=True)
     if a.train_deep_fusion_head_only:
         for name, p in model.named_parameters():
             p.requires_grad_(name.startswith("fusion.deep_"))
@@ -889,7 +900,8 @@ def main():
                   if (a.retrieval_pool_frac > 0
                       or a.train_long_branch_core_only
                       or a.train_long_branch_lm_only
-                      or a.train_long_branch_residual) else None)
+                      or a.train_long_branch_residual
+                      or a.train_core_lm_only) else None)
     if calib_retr is not None:
         print("CALIB_RETRIEVAL", tuple(calib_retr.shape), flush=True)
 
@@ -923,6 +935,7 @@ def main():
     run_best_segments = None
     run_best_step = -1
     branch_best_bpb = float("inf")
+    core_best_bpb = float("inf")
     if a.resume:
         best_bpb = float(existing_meta.get("train_calib_bpb", float("inf")))
         best_segments = existing_meta.get("train_calib_segments")
@@ -1128,11 +1141,27 @@ def main():
                            stable_frac=float(a.stable_frac))
         opt.zero_grad(set_to_none=True)
         do_branch_lm = bool(a.train_long_branch_lm_only)
+        do_core_lm = bool(a.train_core_lm_only)
         do_branch_res = bool(a.train_long_branch_residual)
         do_raw_aux = (do_branch_res and int(a.residual_raw_every) > 0
                       and (s2_step + 1) % int(a.residual_raw_every) == 0)
         kind = "normal"
-        if do_branch_lm or do_raw_aux:
+        if do_core_lm:
+            rows = corpus.sample_rows(a.batch)
+            raw_batch = torch.from_numpy(rows).to(device)
+            bits = bytes_to_bits_torch(raw_batch)
+            inp = bits[:, :-1].contiguous()
+            tgt = bits[:, 1:].contiguous()
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
+                                    enabled=amp_enabled):
+                core_logits = model.bit_core.forward_bits(inp, tgt)
+                loss = F.binary_cross_entropy_with_logits(
+                    core_logits.float(), tgt)
+            bce = loss
+            core_bce = loss
+            ortho_val = 0.0
+            kind = "core_lm"
+        elif do_branch_lm or do_raw_aux:
             rows = corpus.sample_rows(a.batch)
             raw_batch = torch.from_numpy(rows).to(device)
             bits = bytes_to_bits_torch(raw_batch)
@@ -1291,6 +1320,27 @@ def main():
             if model.long_branch is not None and model.long_branch.mode == "logits":
                 eval_rec["res_gate"] = float(model.long_branch.res_gate.item())
             print("EVAL", json.dumps(eval_rec), flush=True)
+            core_bpb_ev = evd.get("core_bpb")
+            if (a.save_core_best and core_bpb_ev is not None
+                    and float(core_bpb_ev) < core_best_bpb):
+                core_best_bpb = float(core_bpb_ev)
+                meta_c = dict(meta_common)
+                meta_c.update({
+                    "step": int(global_step),
+                    "stage2_step": int(s2_step + 1),
+                    "stage1": stage1_hist,
+                    "train_calib_bpb": float(ev_bpb),
+                    "train_calib_segments": [float(x) for x in ev_seg],
+                    "core_train_calib_bpb": float(core_bpb_ev),
+                    "best_step": int(global_step),
+                    "elapsed_sec": round(time.monotonic() - started, 2),
+                    "training_args": vars(a),
+                    "saved_core_best": True,
+                })
+                save_unified_checkpoint(out_path, model, meta_c)
+                print("SAVED_CORE_BEST", json.dumps({
+                    "path": str(out_path), "core_train_calib_bpb": float(core_bpb_ev),
+                    "train_calib_bpb": float(ev_bpb), "step": int(global_step)}), flush=True)
             if (a.save_branch_best and branch_bpb is not None
                     and branch_bpb < branch_best_bpb):
                 branch_best_bpb = branch_bpb
