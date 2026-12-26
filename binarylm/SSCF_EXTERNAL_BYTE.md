@@ -385,6 +385,34 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
   dense branch full-corpus training saw 393MB and standalone BPB 1.373; core
   dense BPB remains ~1.644.  Further gap closure needs substantially more
   full-corpus dense training / capacity and richer causal retrieval experts.
+- **v54 frontier causal retrieval expert stack**: implemented a self-contained
+  embedded C++/OpenMP rich causal retrieval stack (`scan_rich_retrieval_extra`
+  in `binarylm/bitfirst_unified.py`) adding 16 new causal channels over v7d:
+  hierarchical **PPM bit backoff** over orders 1..8, long single/multi-candidate
+  match models (hash4/hash8, max match length 256, weighted multi-match),
+  16 byte-context experts (orders up to 12, lower/raw/sparse), 9 bit-context
+  experts (orders 0..12), and 10 richer online AdaGrad logistic mixers with new
+  bucket kinds/rates.  Pool/calib builders:
+  `scripts/build_v8_rich_pool.py` produced 12 train-only R56 hard50 shards
+  (11GB) plus `retr_calib_v8.npz`; all features passed exact future-input and
+  future-base causality audits (0.0 leakage).  Standalone new channels:
+  PPM-backoff **3.237**, single/weighted match 5.80/5.63, richer online mixes
+  **1.4489–1.4684** (comparable to existing top channels 1.4488–1.4671).
+  R40->R56 checkpoint expansion (`scripts/upgrade_rich_retrieval.py`) and
+  frozen-base/fresh-rich-head/selective-slice joint training were tested
+  (`scripts/upgrade_rich_head.py`, `--train-rich-access-only`); none improved
+  train-calib over v53 (best stayed ~1.2581–1.259) and all were rejected.
+  **Promoted integration**: the causal PPM-backoff expert is added as an extra
+  online-residual input at evaluation time (with `scan_rich_retrieval_extra`
+  recomputing it strictly causally from observed bytes; lr 0.04, buckets 5).
+  True BPB improved **1.25659585 -> 1.25561202** (gain **0.000984**);
+  segments `[1.200597, 1.325673, 1.282221, 1.213958]`.  Model dense weights
+  remain identical to v53 (112,439,763 params).
+- **Honest remaining gap after v54**: promoted **1.255612 bits/byte** is still
+  **+0.255612** above 1.0.  Rich nonparametric experts are saturating near the
+  old online-mix frontier (~1.449 standalone); deeper fusion now needs stronger
+  new information sources (much longer dense full-corpus training/capacity or
+  substantially stronger causal compressors), not redundant mixers.
 
 ## Why the old external ~0.94/0.91 result is not comparable
 
@@ -428,30 +456,34 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v53 deep symbiotic dense/retrieval fusion)
+## Promoted checkpoint (v54 rich-PPM online residual over v53 deep fusion)
 
 - Path: `/home/ubuntu/data/ckpt/bitfirst_unified/sscf_bitfirst_unified.pt`
-- Version: `v53-deep-symbiotic-fusion-1256596`; params **112,439,763** all
-  dense (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
+- Version: `v54-rich-ppm-online-1255612`; params **112,439,763** all dense
+  (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
   `fusion` 11,078,001 + `long_branch` 62,305,013);
-  file size **450,040,034 bytes**.
-- SHA-256: `4458689e71d1a6d5751bcbc044ef3b513ce1ec2f9e711dfb25f444fa01afc2cb`
+  file size **450,041,122 bytes**.
+- SHA-256: `8a24f1c6ba3c53a9ecc9ed32cd7d7b34f1009555099578feadd7577779b51b94`
 - Base fused BPB (no residual): **1.2578821182** reloaded / **1.2578755617**
   training eval; segments `[1.202553, 1.326144, 1.285982, 1.216851]`.
-- Promoted BPB (with causal online residual): **1.2565958500**
-  (`[1.2017610, 1.3256198, 1.2843921, 1.2146105]`), report
-  `final_eval_v53_true.json`; base report `eval_v53_base.json`.
+- Promoted BPB (with causal online residual + rich PPM expert): **1.2556120157**
+  (`[1.2005968, 1.3256726, 1.2822206, 1.2139580]`), report
+  `final_eval_v54_true.json`; base report `eval_v54_base.json`.
 - Dense branch config: width 768, 8 layers, 8 heads x 64, SwiGLU hidden 1792,
   conv k=5, GLA chunk 256, slow LongContextBlock (GLA bias -6.5, MLP hidden
   384), conditional-bit head hid 256, dropout 0.15, retrieval side/history
   injection, fusion hidden conditioning, logit-residual gate 0.0398; deep
-  per-bit fusion head hid 1024 (3,078,829 params, zero-output init).
+  per-bit fusion head hid 1024 (3,078,829 params, zero-output init).  Rich
+  causal retrieval expert stack (PPM backoff, long/multi match, extended
+  contexts, 10 online mixers) implemented in `binarylm/bitfirst_unified.py`;
+  PPM-backoff expert integrated into the causal online residual.
 - Backups: **pruned per instruction** — only the single current best
   checkpoint `sscf_bitfirst_unified.pt` is kept; all older checkpoint copies
   and old snapshots were removed.
 - `eval_postprocess` checkpoint meta stores `online_residual=True`,
-  `lr=0.018`, `buckets=5`, and the 40-channel residual mask
-  (`[0]*32 + [1]*8`); auto-selected v7d calibration cache is
+  `online_residual_rich_ppm=True`, `lr=0.04`, `buckets=5`; the causal
+  PPM-backoff expert is recomputed from observed bytes via
+  `scan_rich_retrieval_extra`; auto-selected v7d calibration cache is
   `/home/ubuntu/work/retr_calib_v7d.npz`; if the cache is absent the evaluator
   rebuilds exact v7d features via
   `binarylm.bitfirst_unified.build_v7d_features`.  End-to-end evaluation with
