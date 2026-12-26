@@ -87,19 +87,39 @@ def main():
     ap.add_argument('--raw',required=True); ap.add_argument('--mask',required=True)
     ap.add_argument('--out-dir',required=True); ap.add_argument('--rows',type=int,default=2048)
     ap.add_argument('--seed',type=int,default=20261226); ap.add_argument('--hard-frac',type=float,default=1.0)
+    ap.add_argument('--exclude-pool-bytes',default='')
     a=ap.parse_args()
     raw=np.memmap(a.raw,mode='r',dtype=np.uint8); mask=np.memmap(a.mask,mode='r',dtype=np.uint8)
-    L=len(raw); max_start=L-HOLDOUT-SEQ
-    rng=np.random.default_rng(a.seed); rows=[]; tried=0; t0=time.time()
-    while len(rows)<a.rows:
+    # Sample rows ONLY from spans already zeroed in maskedpool.raw (original
+    # train-only pool query spans), so the corpus scanner cannot self-match the
+    # query row itself.  Exclude rows already present in an existing pool.
+    existing=set()
+    if a.exclude_pool_bytes:
+        eb=np.load(a.exclude_pool_bytes)
+        for i in range(eb.shape[0]):
+            existing.add(bytes(np.asarray(eb[i]).tobytes()))
+        print('EXCLUDE_EXISTING',len(existing),flush=True)
+    z=(np.asarray(mask)==0).astype(np.int8)
+    d=np.diff(np.concatenate(([0],z,[0])))
+    starts=np.where(d==1)[0]; ends=np.where(d==-1)[0]
+    lens=ends-starts
+    candidates=[(int(s),int(e)) for s,e,l in zip(starts,ends,lens) if l>=SEQ]
+    rng=np.random.default_rng(a.seed); rng.shuffle(candidates)
+    rows=[]; tried=0; t0=time.time()
+    for s0,e0 in candidates:
         tried+=1
-        s=int(rng.integers(0,max_start))
+        maxoff=e0-s0-SEQ
+        s=s0 if maxoff<=0 else s0+int(rng.integers(0,maxoff+1))
         if s < CAL_HI and s+SEQ > CAL_LO: continue
-        seg_mask=np.asarray(mask[s:s+SEQ]); seg_raw=np.asarray(raw[s:s+SEQ])
-        if not np.array_equal(seg_mask,seg_raw): continue
+        if e0 > len(raw)-HOLDOUT+SEQ: continue
+        seg_raw=np.asarray(raw[s:s+SEQ]).copy()
         if seg_raw.min()==0: continue
-        rows.append(seg_raw.copy())
+        key=bytes(seg_raw.tobytes())
+        if key in existing: continue
+        existing.add(key); rows.append(seg_raw)
         if len(rows)%256==0: print('SAMPLE',len(rows),'tried',tried,'sec',round(time.time()-t0,1),flush=True)
+        if len(rows)>=a.rows: break
+    if len(rows)<a.rows: raise RuntimeError(f'only {len(rows)} zero-run rows found')
     rows=np.ascontiguousarray(np.stack(rows))
     print('ROWS_READY',rows.shape,'tried',tried,'sec',round(time.time()-t0,1),flush=True)
     t1=time.time(); static=compute_static10(rows,a.raw,a.mask); print('STATIC_DONE',static.shape,'sec',round(time.time()-t1,1),flush=True)
