@@ -73,6 +73,8 @@ def main():
                     action="store_true", default=None)
     ap.add_argument("--no-online-residual-rich-ppm",
                     dest="online_residual_rich_ppm", action="store_false")
+    ap.add_argument("--online-residual-extra-channels", default=None,
+                    help="comma-separated indices in concatenated [old40 | rich16] extra channels")
     ap.add_argument("--out", default="")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
@@ -90,6 +92,15 @@ def main():
         a.online_residual_buckets = int(ep.get("online_residual_buckets", 5))
     if a.online_residual_rich_ppm is None:
         a.online_residual_rich_ppm = bool(ep.get("online_residual_rich_ppm", False))
+    if a.online_residual_extra_channels is None:
+        ec = ep.get("online_residual_extra_channels")
+        if ec is not None:
+            a.online_residual_extra_channels = ",".join(str(int(x)) for x in ec)
+    extra_channels = None
+    if (a.online_residual_extra_channels is not None
+            and str(a.online_residual_extra_channels).strip()):
+        extra_channels = [int(x) for x in str(a.online_residual_extra_channels).split(",")
+                          if x.strip()]
     res_mask = None
     if str(a.online_residual_mask).strip():
         res_mask = [float(x) for x in str(a.online_residual_mask).split(",") if x.strip()]
@@ -164,7 +175,8 @@ def main():
         online_residual_lr=float(a.online_residual_lr),
         online_residual_buckets=int(a.online_residual_buckets),
         online_residual_mask=res_mask,
-        online_residual_rich_ppm=bool(a.online_residual_rich_ppm))
+        online_residual_rich_ppm=bool(a.online_residual_rich_ppm),
+        online_residual_extra_channels=extra_channels)
     out = {
         "checkpoint": a.checkpoint,
         "format": CHECKPOINT_FORMAT,
@@ -176,6 +188,7 @@ def main():
         "online_residual_buckets": int(a.online_residual_buckets),
         "online_residual_mask": res_mask,
         "online_residual_rich_ppm": bool(a.online_residual_rich_ppm),
+        "online_residual_extra_channels": extra_channels,
         "params": param_count(model),
         "param_breakdown": param_breakdown(model),
         "meta": meta,

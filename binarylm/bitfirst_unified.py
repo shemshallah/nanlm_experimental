@@ -2595,7 +2595,8 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
                              online_residual_lr: float = 0.02,
                              online_residual_buckets: int = 5,
                              online_residual_mask=None,
-                             online_residual_rich_ppm: bool = False):
+                             online_residual_rich_ppm: bool = False,
+                             online_residual_extra_channels=None):
     """Exact causal conditional-bit BPB on train_calib__0..3 (4 x 2048)."""
     was_training = model.training
     model.eval()
@@ -2649,7 +2650,29 @@ def evaluate_train_calib_bpb(model: nn.Module, calib_bytes: np.ndarray,
             y_np = tgt.detach().float().cpu().numpy()
             r_np = None
             rmask_list = None
-            if online_residual_rich_ppm:
+            if (online_residual_extra_channels is not None
+                    and len(online_residual_extra_channels) > 0):
+                if rl is None:
+                    raise ValueError(
+                        "online_residual_extra_channels requires retr_logits")
+                flat_b = np.ascontiguousarray(arr.reshape(1, -1), dtype=np.uint8)
+                zero_base = np.zeros((1, flat_b.shape[1], 40, 8),
+                                     dtype=np.float32)
+                rich = scan_rich_retrieval_extra(
+                    flat_b, zero_base, base_mask=[1] * 40)
+                rich_np = np.ascontiguousarray(rich[0, 1:, :, :][None],
+                                               dtype=np.float32)
+                old_np = rl.detach().float().cpu().numpy()
+                comb = np.ascontiguousarray(
+                    np.concatenate([old_np, rich_np], axis=2),
+                    dtype=np.float32)
+                sel = [int(c) for c in online_residual_extra_channels]
+                if any(c < 0 or c >= comb.shape[2] for c in sel):
+                    raise ValueError("online residual extra channel out of range")
+                r_np = np.ascontiguousarray(comb[:, :, sel, :],
+                                            dtype=np.float32)
+                rmask_list = [1.0] * len(sel)
+            elif online_residual_rich_ppm:
                 flat_b = np.ascontiguousarray(arr.reshape(1, -1), dtype=np.uint8)
                 zero_base = np.zeros((1, flat_b.shape[1], 40, 8),
                                      dtype=np.float32)
