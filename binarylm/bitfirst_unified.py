@@ -1174,10 +1174,14 @@ class SymbioticFusionHead(nn.Module):
                  temporal_ultra_kernel: int = 3,
                  temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096),
                  long_dim: int = 0,
-                 deep_hid: int = 0):
+                 deep_hid: int = 0,
+                 rich_head_hid: int = 0,
+                 rich_channels: int = 0):
         super().__init__()
         self.long_dim = int(long_dim)
         self.deep_hid = int(deep_hid)
+        self.rich_head_hid = int(rich_head_hid)
+        self.rich_channels = int(rich_channels)
         self.use_bayes_fusion = bool(use_bayes_fusion)
         self.fusion_hash_enabled = bool(fusion_hash_enabled)
         self.include_hash_memory = bool(include_hash_memory)
@@ -1231,7 +1235,9 @@ class SymbioticFusionHead(nn.Module):
             temporal_ultra_dilations=list(int(x) for x in temporal_ultra_dilations),
             temporal_ultra_kernel=int(temporal_ultra_kernel),
             temporal_ultra_windows=list(int(x) for x in temporal_ultra_windows),
-            long_dim=int(long_dim), deep_hid=int(deep_hid))
+            long_dim=int(long_dim), deep_hid=int(deep_hid),
+            rich_head_hid=int(rich_head_hid),
+            rich_channels=int(rich_channels))
         self.register_buffer("retrieval_mask",
                              torch.tensor(rmask, dtype=torch.float32),
                              persistent=False)
@@ -1455,6 +1461,25 @@ class SymbioticFusionHead(nn.Module):
             self.deep_out_w = None
             self.deep_out_b = None
             self.deep_alpha = None
+        if self.rich_head_hid > 0 and self.rich_channels > 0:
+            rdin = h + self.rich_channels + 1 + 1 + 8
+            self.rich_in_dim = int(rdin)
+            rh = int(self.rich_head_hid)
+            self.rich_net = nn.Sequential(
+                nn.LayerNorm(self.rich_in_dim),
+                nn.Linear(self.rich_in_dim, rh), nn.GELU(),
+                nn.Linear(rh, rh), nn.GELU(),
+                nn.Linear(rh, rh), nn.GELU(),
+            )
+            self.rich_out_w = nn.Parameter(torch.zeros(8, rh))
+            self.rich_out_b = nn.Parameter(torch.zeros(8))
+            self.rich_alpha = nn.Parameter(torch.ones(1))
+        else:
+            self.rich_in_dim = 0
+            self.rich_net = None
+            self.rich_out_w = None
+            self.rich_out_b = None
+            self.rich_alpha = None
         self.out_w = nn.Parameter(torch.randn(8, h) * (h ** -0.5))
         self.out_b = nn.Parameter(torch.zeros(8))
         self.core_scale = nn.Parameter(torch.ones(8))
@@ -1801,6 +1826,22 @@ class SymbioticFusionHead(nn.Module):
                 base_b = (base_b
                           + self.deep_alpha.to(base_b.dtype)
                           * dd.to(base_b.dtype))
+            if self.rich_net is not None and R >= self.rich_channels:
+                rich_part = retr[..., R - self.rich_channels:R, b].to(z.dtype)
+                r_in = torch.cat([
+                    z,
+                    rich_part,
+                    core_logits[..., b:b + 1].to(z.dtype),
+                    mask.unsqueeze(-1).to(z.dtype),
+                    p.to(z.dtype),
+                ], dim=-1)
+                rf = self.rich_net(r_in)
+                rd = ((rf * self.rich_out_w[b].to(rf.dtype).view(1, 1, -1)).sum(-1)
+                      + self.rich_out_b[b].to(rf.dtype))
+                rd = 4.0 * torch.tanh(rd.float() / 4.0)
+                base_b = (base_b
+                          + self.rich_alpha.to(base_b.dtype)
+                          * rd.to(base_b.dtype))
             if self.use_bayes_fusion:
                 # Normalized probability-space Bayesian model averaging over
                 # the fused base, core and retrieval experts.  Retrieval
@@ -1900,6 +1941,8 @@ class BitFirstUnifiedLM(nn.Module):
                  fusion_temporal_ultra_kernel: int = 3,
                  fusion_temporal_ultra_windows: Tuple[int, ...] = (64, 256, 1024, 4096),
                  fusion_deep_hid: int = 0,
+                 fusion_rich_head_hid: int = 0,
+                 fusion_rich_channels: int = 0,
                  long_branch_dim: int = 0,
                  long_branch_layers: int = 8,
                  long_branch_heads: int = 8,
@@ -1950,6 +1993,8 @@ class BitFirstUnifiedLM(nn.Module):
             fusion_temporal_ultra_windows=tuple(
                 int(x) for x in fusion_temporal_ultra_windows),
             fusion_deep_hid=int(fusion_deep_hid),
+            fusion_rich_head_hid=int(fusion_rich_head_hid),
+            fusion_rich_channels=int(fusion_rich_channels),
             long_branch_dim=int(long_branch_dim),
             long_branch_layers=int(long_branch_layers),
             long_branch_heads=int(long_branch_heads),
@@ -2044,7 +2089,9 @@ class BitFirstUnifiedLM(nn.Module):
             temporal_ultra_windows=tuple(
                 int(x) for x in fusion_temporal_ultra_windows),
             long_dim=fusion_long_dim,
-            deep_hid=int(fusion_deep_hid))
+            deep_hid=int(fusion_deep_hid),
+            rich_head_hid=int(fusion_rich_head_hid),
+            rich_channels=int(fusion_rich_channels))
 
     def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
                         input_bits: torch.Tensor, target_bits: torch.Tensor,
@@ -2449,6 +2496,8 @@ def load_unified_checkpoint(path, device="cpu",
         fusion_temporal_ultra_windows=tuple(
             cfg.get("fusion_temporal_ultra_windows", (64, 256, 1024, 4096))),
         fusion_deep_hid=int(cfg.get("fusion_deep_hid", 0)),
+        fusion_rich_head_hid=int(cfg.get("fusion_rich_head_hid", 0)),
+        fusion_rich_channels=int(cfg.get("fusion_rich_channels", 0)),
         long_branch_dim=int(cfg.get("long_branch_dim", 0)),
         long_branch_layers=int(cfg.get("long_branch_layers", 8)),
         long_branch_heads=int(cfg.get("long_branch_heads", 8)),
@@ -2525,6 +2574,7 @@ def load_unified_checkpoint(path, device="cpu",
                          and not k.startswith("long_branch.")
                          and not k.startswith("fusion.long_proj")
                          and not k.startswith("fusion.deep_")
+                         and not k.startswith("fusion.rich_")
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)

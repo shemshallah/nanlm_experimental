@@ -498,6 +498,8 @@ def main():
                     help="deep symbiotic: freeze base core/feeders and jointly train long_branch + full fusion")
     ap.add_argument("--train-deep-fusion-head-only", action="store_true",
                     help="freeze base/branch/legacy fusion and train only fusion.deep_* residual head")
+    ap.add_argument("--train-rich-head-only", action="store_true",
+                    help="freeze everything and train only fusion.rich_* rich-expert residual head")
     ap.add_argument("--cache-residual-base-logits", action="store_true",
                     help="precompute frozen base logits for retrieval pool before residual training")
     ap.add_argument("--residual-raw-every", type=int, default=0,
@@ -713,6 +715,14 @@ def main():
         for name, p in model.named_parameters():
             p.requires_grad_(name.startswith("fusion.deep_"))
         print("TRAIN_DEEP_FUSION_HEAD_ONLY", json.dumps({
+            "trainable": int(sum(p.numel() for p in model.parameters()
+                                 if p.requires_grad)),
+            "names": [n for n, p in model.named_parameters()
+                      if p.requires_grad]}), flush=True)
+    if a.train_rich_head_only:
+        for name, p in model.named_parameters():
+            p.requires_grad_(name.startswith("fusion.rich_"))
+        print("TRAIN_RICH_HEAD_ONLY", json.dumps({
             "trainable": int(sum(p.numel() for p in model.parameters()
                                  if p.requires_grad)),
             "names": [n for n, p in model.named_parameters()
