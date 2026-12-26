@@ -674,6 +674,10 @@ def main():
                     help="optional directory to save a checkpoint at every train-calib eval for SWA/selection")
     ap.add_argument("--save-core-best", action="store_true",
                     help="save checkpoint to --out whenever standalone bit_core train-calib BPB improves")
+    ap.add_argument("--train-new-branch-mlp-only", action="store_true",
+                    help="freeze all params except the zero-impact expanded branch MLP slices")
+    ap.add_argument("--branch-mlp-old-hidden", type=int, default=1792,
+                    help="original SwiGLU hidden width before zero-impact MLP width expansion")
     ap.add_argument("--fusion-adam-only", action="store_true",
                     help="route fusion-head matrices to AdamW instead of Muon")
     ap.add_argument("--adam-only", action="store_true",
@@ -855,6 +859,31 @@ def main():
             flush=True)
     rich_masks = None
     rich_anchors = None
+    if a.train_new_branch_mlp_only:
+        old_h = int(a.branch_mlp_old_hidden)
+        for p in model.parameters():
+            p.requires_grad_(False)
+        rich_masks = {}
+        rich_anchors = {}
+        for name, p in model.named_parameters():
+            if (".mlp.w13.weight" in name and name.startswith("long_branch.blocks.")) or (
+                    ".mlp.w2.weight" in name and name.startswith("long_branch.blocks.")):
+                new_h = int(p.shape[0] // 2) if name.endswith(".w13.weight") else int(p.shape[1])
+                if new_h <= old_h:
+                    continue
+                p.requires_grad_(True)
+                m = torch.zeros_like(p, dtype=torch.bool)
+                if name.endswith(".w13.weight"):
+                    m[old_h:new_h] = True
+                    m[2 * new_h + old_h:2 * new_h + new_h] = True
+                else:
+                    m[:, old_h:new_h] = True
+                rich_masks[p] = m
+                rich_anchors[p] = p.detach().clone()
+        print("TRAIN_NEW_BRANCH_MLP_ONLY", json.dumps({
+            "old_hidden": old_h,
+            "trainable_params": int(sum(int(m.sum().item()) for m in rich_masks.values())),
+            "tensors": len(rich_masks)}), flush=True)
     if (a.train_long_branch_only or a.train_long_branch_lm_only
             or a.train_long_branch_residual):
         for name, p in model.named_parameters():
