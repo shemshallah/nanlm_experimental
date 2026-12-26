@@ -942,7 +942,8 @@ class DenseLongContextBranch(nn.Module):
                  long_ctx_decay_bias: float = -6.5,
                  retrieval_inject: bool = False,
                  retrieval_channels: int = 0,
-                 retrieval_channel_mask: Optional[Tuple[float, ...]] = None):
+                 retrieval_channel_mask: Optional[Tuple[float, ...]] = None,
+                 retrieval_hist_lags: int = 1):
         super().__init__()
         if mode not in ("hidden", "logits"):
             raise ValueError(f"unknown dense long-branch mode: {mode}")
@@ -958,7 +959,8 @@ class DenseLongContextBranch(nn.Module):
             long_ctx_mlp_hidden=int(long_ctx_mlp_hidden),
             long_ctx_decay_bias=float(long_ctx_decay_bias),
             retrieval_inject=bool(retrieval_inject),
-            retrieval_channels=int(retrieval_channels))
+            retrieval_channels=int(retrieval_channels),
+            retrieval_hist_lags=max(1, int(retrieval_hist_lags)))
         self.bit_encoder = nn.Sequential(
             nn.Linear(8, int(dim)), nn.GELU(),
             nn.Linear(int(dim), int(dim)), nn.LayerNorm(int(dim)),
@@ -989,6 +991,14 @@ class DenseLongContextBranch(nn.Module):
             self.retr_gates = nn.Parameter(torch.ones(n_gates))
             self.retr_bit_proj = nn.Linear(rc, int(head_hid), bias=False)
             nn.init.zeros_(self.retr_bit_proj.weight)
+            self.retr_lag_proj = None
+            if int(retrieval_hist_lags) > 1:
+                self.retr_lag_proj = nn.ModuleList([
+                    nn.Linear(rc * 8, int(dim), bias=False)
+                    for _ in range(int(retrieval_hist_lags) - 1)
+                ])
+                for lin in self.retr_lag_proj:
+                    nn.init.zeros_(lin.weight)
             if retrieval_channel_mask is not None:
                 rmask = tuple(float(x) for x in retrieval_channel_mask)
                 if len(rmask) != rc:
@@ -1004,6 +1014,7 @@ class DenseLongContextBranch(nn.Module):
             self.retr_proj = None
             self.retr_gates = None
             self.retr_bit_proj = None
+            self.retr_lag_proj = None
             self.retrieval_channel_mask = None
         self.norm_out = nn.LayerNorm(int(dim))
         if self.mode == "logits":
@@ -1050,6 +1061,15 @@ class DenseLongContextBranch(nn.Module):
             r_flat = r_hist.reshape(r_hist.shape[0], r_hist.shape[1], -1)
             retr_emb = self.retr_proj(
                 self.retr_norm(r_flat)).to(x.dtype)
+            if self.retr_lag_proj is not None:
+                T_r = r.shape[1]
+                for j, lin in enumerate(self.retr_lag_proj, start=2):
+                    shift = min(j, T_r)
+                    z = torch.zeros_like(r[:, :shift])
+                    r_lag = torch.cat([z, r[:, :-shift]], dim=1)
+                    rl_flat = r_lag.reshape(r_lag.shape[0], r_lag.shape[1], -1)
+                    retr_emb = retr_emb + lin(
+                        self.retr_norm(rl_flat)).to(x.dtype)
         n_base = len(self.blocks)
         for i, blk in enumerate(self.blocks):
             if retr_emb is not None:
@@ -1979,7 +1999,8 @@ class BitFirstUnifiedLM(nn.Module):
                  long_branch_long_ctx_mlp_hidden: int = 384,
                  long_branch_long_ctx_decay_bias: float = -6.5,
                  long_branch_retrieval_inject: bool = False,
-                 long_branch_fuse_hidden: bool = False):
+                 long_branch_fuse_hidden: bool = False,
+                 long_branch_retrieval_hist_lags: int = 1):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -2033,6 +2054,7 @@ class BitFirstUnifiedLM(nn.Module):
             long_branch_long_ctx_decay_bias=float(long_branch_long_ctx_decay_bias),
             long_branch_retrieval_inject=bool(long_branch_retrieval_inject),
             long_branch_fuse_hidden=bool(long_branch_fuse_hidden),
+            long_branch_retrieval_hist_lags=max(1, int(long_branch_retrieval_hist_lags)),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -2066,7 +2088,8 @@ class BitFirstUnifiedLM(nn.Module):
                 long_ctx_decay_bias=float(long_branch_long_ctx_decay_bias),
                 retrieval_inject=bool(long_branch_retrieval_inject),
                 retrieval_channels=int(n_retrieval_channels),
-                retrieval_channel_mask=retrieval_channel_mask)
+                retrieval_channel_mask=retrieval_channel_mask,
+                retrieval_hist_lags=int(long_branch_retrieval_hist_lags))
         else:
             self.long_branch = None
         fusion_long_dim = (int(long_branch_dim)
@@ -2542,6 +2565,8 @@ def load_unified_checkpoint(path, device="cpu",
             cfg.get("long_branch_retrieval_inject", False)),
         long_branch_fuse_hidden=bool(
             cfg.get("long_branch_fuse_hidden", False)),
+        long_branch_retrieval_hist_lags=int(
+            cfg.get("long_branch_retrieval_hist_lags", 1)),
     )
     weights = dict(payload["weights"])
     if model.fusion.hash_mem is None:
