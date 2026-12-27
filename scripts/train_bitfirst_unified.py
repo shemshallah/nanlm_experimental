@@ -669,6 +669,8 @@ def main():
                     help="optional raw byte file for extra held-out validation BPB logging")
     ap.add_argument("--extra-val-offset", type=int, default=0,
                     help="byte offset in --extra-val-file for an 8192-byte validation span")
+    ap.add_argument("--extra-val-feats", default="",
+                    help="optional .npy causal retrieval features for --extra-val-file")
     ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v4.npz")
     ap.add_argument("--retrieval-orders", default="2,4,6,8,10,12,16")
     ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
@@ -1073,13 +1075,28 @@ def main():
         ])
         print("EXTRA_VAL", json.dumps({
             "path": str(a.extra_val_file), "offset": _ev_off}), flush=True)
+    extra_val_feats = None
+    if extra_val_bytes is not None and str(a.extra_val_feats).strip():
+        extra_val_feats = torch.from_numpy(
+            np.load(a.extra_val_feats).astype(np.float32)).to(device)
+        print("EXTRA_VAL_FEATS", json.dumps({
+            "path": str(a.extra_val_feats),
+            "shape": list(extra_val_feats.shape)}), flush=True)
 
+    rng_extra_mix = np.random.default_rng(int(a.seed) + 424242)
     def sample_raw_rows(n: int) -> np.ndarray:
         n = int(n)
         if extra_corpus is None or float(a.extra_train_frac) <= 0.0:
             return corpus.sample_rows(n)
         frac = max(0.0, min(1.0, float(a.extra_train_frac)))
-        n_ex = int(round(n * frac))
+        if frac >= 1.0:
+            return extra_corpus.sample_rows(n)
+        # Stochastic rounding makes expected extra-corpus fraction exact even
+        # for micro-batches of 1 local row.
+        exp_ex = n * frac
+        n_ex = int(np.floor(exp_ex))
+        if rng_extra_mix.random() < (exp_ex - n_ex):
+            n_ex += 1
         if n_ex >= n:
             return extra_corpus.sample_rows(n)
         if n_ex <= 0:
@@ -1134,6 +1151,7 @@ def main():
     best_step = -1
     best_stage2_step = -1
     run_best_bpb = float("inf")
+    run_best_true_bpb = float("inf")
     run_best_segments = None
     run_best_step = -1
     branch_best_bpb = float("inf")
@@ -1438,14 +1456,19 @@ def main():
             elif do_branch_lm:
                 raise RuntimeError("unreachable")
             else:
-                rows = sample_raw_rows(a.batch)
                 retr_batch = None
                 retr_mask = None
                 if pool_feats_cpu is not None and a.retrieval_pool_frac > 0:
                     n_pool = max(1, int(round(a.batch * float(a.retrieval_pool_frac))))
                     n_pool = min(n_pool, a.batch)
+                    n_local = a.batch - n_pool
                     idx = rng_pool.integers(0, pool_bytes.shape[0], size=n_pool)
-                    rows[:n_pool] = pool_bytes[idx]
+                    pool_rows = np.ascontiguousarray(pool_bytes[idx])
+                    if n_local > 0:
+                        local_rows = sample_raw_rows(n_local)
+                        rows = np.concatenate([pool_rows, local_rows], axis=0)
+                    else:
+                        rows = np.ascontiguousarray(pool_rows)
                     retr_batch = torch.zeros((a.batch, a.seq, R, 8), device=device,
                                              dtype=torch.float32)
                     retr_feats = torch.from_numpy(
@@ -1458,6 +1481,14 @@ def main():
                         keep = (torch.rand((a.batch, 1, R, 1), device=device)
                                 >= drop_p).to(retr_batch.dtype)
                         retr_batch = retr_batch * keep
+                else:
+                    rows = sample_raw_rows(a.batch)
+                    if R > 0:
+                        # Match the zero-retrieval local-row path used by the
+                        # mixed pool batches (masked-out zero features).
+                        retr_batch = torch.zeros((a.batch, a.seq, R, 8), device=device,
+                                                 dtype=torch.float32)
+                        retr_mask = torch.zeros((a.batch, a.seq), device=device, dtype=torch.float32)
                 raw_batch = torch.from_numpy(rows).to(device)
                 bits = bytes_to_bits_torch(raw_batch)
                 inp = bits[:, :-1].contiguous()
@@ -1519,11 +1550,38 @@ def main():
                 return_breakdown=True)
             ev_bpb = evd["bpb"]
             ev_seg = evd["segments"]
+            true_bpb = None
+            true_seg = None
+            _res_ep = (existing_meta.get("eval_postprocess") or {}) if isinstance(existing_meta, dict) else {}
+            if _res_ep.get("online_residual", False):
+                _true_bpb, _true_seg = evaluate_train_calib_bpb(
+                    model, calib, device=device, retr_logits=calib_logits,
+                    online_residual=True,
+                    online_residual_lr=float(_res_ep.get("online_residual_lr", 0.02)),
+                    online_residual_buckets=int(_res_ep.get("online_residual_buckets", 5)),
+                    online_residual_extra_channels=_res_ep.get("online_residual_extra_channels"),
+                    online_residual_rich_ppm=bool(_res_ep.get("online_residual_rich_ppm", False)),
+                    online_residual_base_lr_mult=float(_res_ep.get("online_residual_base_lr_mult", 1.0)),
+                    online_residual_bias_lr_mult=float(_res_ep.get("online_residual_bias_lr_mult", 1.0)),
+                    online_residual_grad_decay=float(_res_ep.get("online_residual_grad_decay", 1.0)))
+                true_bpb = float(_true_bpb)
+                true_seg = [float(x) for x in _true_seg]
             extra_val_bpb = None
             if extra_val_bytes is not None:
+                if extra_val_feats is not None:
+                    _ev_retr = extra_val_feats
+                    _ev_mask = None
+                else:
+                    _ev_retr = None
+                    _ev_mask = None
+                    if R > 0:
+                        _ev_retr = torch.zeros((int(extra_val_bytes.size) - 1, R, 8),
+                                               device=device, dtype=torch.float32)
+                        _ev_mask = torch.zeros((1, int(extra_val_bytes.size) - 1),
+                                               device=device, dtype=torch.float32)
                 _evb, _ = evaluate_train_calib_bpb(
-                    model, extra_val_bytes, device=device, retr_logits=None,
-                    return_breakdown=False)
+                    model, extra_val_bytes, device=device, retr_logits=_ev_retr,
+                    retr_mask=_ev_mask, return_breakdown=False)
                 extra_val_bpb = float(_evb)
             branch_bpb = None
             branch_seg = None
@@ -1537,6 +1595,9 @@ def main():
                 "train_calib_bpb": ev_bpb, "core_bpb": evd.get("core_bpb"),
                 "segments": ev_seg, "elapsed_sec": round(elapsed2, 2),
             }
+            if true_bpb is not None:
+                eval_rec["true_calib_bpb"] = true_bpb
+                eval_rec["true_segments"] = true_seg
             if extra_val_bpb is not None:
                 eval_rec["extra_val_bpb"] = extra_val_bpb
             if branch_bpb is not None:
@@ -1553,6 +1614,8 @@ def main():
                     "step": int(global_step), "stage2_step": int(s2_step + 1),
                     "stage1": stage1_hist, "train_calib_bpb": float(ev_bpb),
                     "train_calib_segments": [float(x) for x in ev_seg],
+                    "true_calib_bpb": true_bpb,
+                    "true_calib_segments": true_seg,
                     "best_step": int(global_step),
                     "eval_checkpoint": True,
                     "elapsed_sec": round(time.monotonic() - started, 2),
@@ -1627,6 +1690,25 @@ def main():
                     "path": str(out_path), "train_calib_bpb": best_bpb,
                     "segments": best_segments, "step": best_step,
                 }), flush=True)
+            if true_bpb is not None and true_bpb < run_best_true_bpb:
+                run_best_true_bpb = true_bpb
+                meta_tb = dict(meta_common)
+                meta_tb.update({
+                    "step": int(global_step), "stage2_step": int(s2_step + 1),
+                    "stage1": stage1_hist, "train_calib_bpb": float(ev_bpb),
+                    "train_calib_segments": [float(x) for x in ev_seg],
+                    "true_calib_bpb": float(true_bpb),
+                    "true_calib_segments": true_seg,
+                    "best_step": int(global_step),
+                    "save_true_best": True,
+                    "elapsed_sec": round(time.monotonic() - started, 2),
+                    "training_args": vars(a),
+                })
+                tb_path = out_path.with_name(out_path.stem + ".true_best" + out_path.suffix)
+                save_unified_checkpoint(tb_path, model, meta_tb)
+                print("SAVED_TRUE_BEST", json.dumps({
+                    "path": str(tb_path), "train_calib_bpb": float(ev_bpb),
+                    "true_calib_bpb": float(true_bpb), "step": int(global_step)}), flush=True)
             if a.save_run_best and ev_bpb < run_best_bpb:
                 run_best_bpb = ev_bpb
                 run_best_segments = ev_seg
