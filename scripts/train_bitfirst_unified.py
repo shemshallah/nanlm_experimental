@@ -719,6 +719,10 @@ def main():
                     help="loss scale for raw-corpus auxiliary branch-LM steps")
     ap.add_argument("--retrieval-channel-dropout", type=float, default=0.0,
                     help="random per-row retrieval-channel dropout probability during fusion training")
+    ap.add_argument("--self-distill-weight", type=float, default=0.0,
+                    help="student-teacher self-distillation weight (teacher = same model clean view under no_grad)")
+    ap.add_argument("--label-weight", type=float, default=1.0,
+                    help="ground-truth conditional-bit BCE weight (self-distill-only uses 0)")
     ap.add_argument("--save-final", action="store_true",
                     help="unconditionally save final weights at end of stage2 (for staged runs)")
     ap.add_argument("--save-branch-best", action="store_true",
@@ -1458,6 +1462,7 @@ def main():
             else:
                 retr_batch = None
                 retr_mask = None
+                retr_batch_clean = None
                 if pool_feats_cpu is not None and a.retrieval_pool_frac > 0:
                     n_pool = max(1, int(round(a.batch * float(a.retrieval_pool_frac))))
                     n_pool = min(n_pool, a.batch)
@@ -1478,6 +1483,7 @@ def main():
                     retr_mask[:n_pool] = 1.0
                     drop_p = float(a.retrieval_channel_dropout)
                     if drop_p > 0.0:
+                        retr_batch_clean = retr_batch
                         keep = (torch.rand((a.batch, 1, R, 1), device=device)
                                 >= drop_p).to(retr_batch.dtype)
                         retr_batch = retr_batch * keep
@@ -1489,6 +1495,8 @@ def main():
                         retr_batch = torch.zeros((a.batch, a.seq, R, 8), device=device,
                                                  dtype=torch.float32)
                         retr_mask = torch.zeros((a.batch, a.seq), device=device, dtype=torch.float32)
+                if retr_batch_clean is None or (pool_feats_cpu is not None and a.retrieval_pool_frac > 0 and float(a.retrieval_channel_dropout) <= 0.0):
+                    retr_batch_clean = retr_batch
                 raw_batch = torch.from_numpy(rows).to(device)
                 bits = bytes_to_bits_torch(raw_batch)
                 inp = bits[:, :-1].contiguous()
@@ -1509,6 +1517,18 @@ def main():
                     ortho_val = 0.0
                     kind = "core_only"
                 else:
+                    self_distill_val = 0.0
+                    if float(a.self_distill_weight) > 0.0:
+                        was_training_t = train_model.training
+                        train_model.eval()
+                        with torch.no_grad(), torch.amp.autocast(
+                                device_type="cuda", dtype=amp_dtype,
+                                enabled=amp_enabled):
+                            t_logits = train_model.forward_components(
+                                inp, tgt, retr_logits=retr_batch_clean,
+                                retr_mask=retr_mask, return_aux=False)
+                            t_prob = torch.sigmoid(t_logits.float())
+                        train_model.train(was_training_t)
                     with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
                                             enabled=amp_enabled):
                         logits, aux = train_model.forward_components(
@@ -1517,8 +1537,14 @@ def main():
                     bce = F.binary_cross_entropy_with_logits(logits.float(), tgt)
                     core_bce = F.binary_cross_entropy_with_logits(
                         aux["core_logits"].float(), tgt)
-                    loss = (bce + float(a.aux_core_weight) * core_bce
+                    loss = (float(a.label_weight) * bce
+                            + float(a.aux_core_weight) * core_bce
                             + float(a.ortho_weight) * aux["ortho_loss"])
+                    if float(a.self_distill_weight) > 0.0:
+                        distill = F.binary_cross_entropy_with_logits(
+                            logits.float(), t_prob)
+                        loss = loss + float(a.self_distill_weight) * distill
+                        self_distill_val = float(distill.item())
                     ortho_val = float(aux["ortho_loss"].item())
             scaler.scale(loss / accum).backward()
             accum_bce += float(bce.item())

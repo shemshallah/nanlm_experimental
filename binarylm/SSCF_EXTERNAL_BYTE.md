@@ -8,15 +8,15 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.244576 bits/byte**
-(`[1.187787, 1.306519, 1.273172, 1.210826]`), improved from 1.245682 (v60),
-1.245684 (v59), 1.245740 (v58), 1.245798 (v57), 1.246256 (v56), 1.253794
-(v55), 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion line),
-1.318030 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14), 1.421032
-(v8) and 1.450559 (early).  Base fused BPB also improved to **1.245659**
-from 1.246848 (v60).
+**Promoted true train-calib result: 1.244523 bits/byte**
+(`[1.187500, 1.306614, 1.273229, 1.210749]`), improved from 1.244576 (v61),
+1.245682 (v60), 1.245684 (v59), 1.245740 (v58), 1.245798 (v57), 1.246256
+(v56), 1.253794 (v55), 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42
+fusion line), 1.318030 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644
+(v14), 1.421032 (v8) and 1.450559 (early).  Base fused BPB also improved to
+**1.245625** from 1.245659 (v61).
 
-This is still an honest blocker for sub-1.0: gap **+0.244576 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244523 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -28,18 +28,18 @@ GradScaler for memory); v57 retuned the causal online residual on the v56
 depth-12 weights and verified exact train-calib BPB on Kaggle Tesla T4 with
 `scripts/eval_bitfirst_unified.py`; v58 low-LR long-sequence fine-tune, v59
 grounded interpolation from public text corpora, v60 half-hour replay
-grounding interpolation, and v61 retrieval-active seq2048 fine-tune were
-selected/verified on Kaggle T4 with the same exact evaluator; official panels
-were never opened.  Thunder instances were stopped after migration; the
-current best checkpoint is stored in private Kaggle dataset
-`shem42/nanlm-sscf-bitfirst-v61-ckpt`, and the prepared general grounding
-corpus in `shem42/nanlm-general-grounding-mix`.
+grounding interpolation, v61 retrieval-active seq2048 fine-tune, and v62
+30-minute pure self-distillation on OpenThoughts-114k were selected/verified
+on Kaggle T4 with the same exact evaluator; official panels were never opened.
+Thunder instances were stopped after migration; the current best checkpoint is
+stored in private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v62-ckpt`, and the
+prepared general grounding corpus in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v61; direct retrieval-active seq2048 fine-tune of v60
-on paired train-only wiki/general_mix rows with real causal retrieval
-features): **141,599,235 parameters**, all dense and fresh
+Promoted checkpoint (v62; 30-minute pure self-distillation of v61 on
+OpenThoughts-114k self-reflection reasoning inputs, selected step75):
+**141,599,235 parameters**, all dense and fresh
 (`bit_core` 36,906,570, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 91,464,485, with 12 dense branch blocks including 4
 zero-impact added blocks).  All 190.4M sparse hashed-context table parameters
@@ -138,7 +138,7 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Promoted checkpoint (current; only checkpoint kept)
 
-See the final "Promoted checkpoint (v61 retrieval-active seq2048 fine-tune + causal residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+See the final "Promoted checkpoint (v62 pure self-distillation on OpenThoughts-114k + causal residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
 
 ## Verification
 
@@ -491,8 +491,63 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
+  - **v62 30-minute pure self-distillation on OpenThoughts-114k
+    (promoted; self-training dataset)**:
+    - **Dataset**: `open-thoughts/OpenThoughts-114k` shard 0
+      (Apache-2.0; `https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k`);
+      first 1,536 conversations extracted as raw text (system + role-labelled
+      reasoning/reflection turns) -> **52,047,953 bytes train raw** and **32KB
+      held-out val raw**; 0 documents overlapped 48-byte anchors from the
+      wiki train-calib span or tail holdout.  This synthetic reasoning/reflection
+      corpus fosters self-training because each example contains explicit
+      analysis/reflection/backtracking traces, and the training objective itself
+      is pure self-distillation (no external labels/teacher weights).
+    - **Pure self-training loop**: resumed from v61; teacher is the same model
+      evaluated cleanly under `torch.no_grad()`, student is the same model with
+      `--retrieval-channel-dropout 0.15`; loss is only self-distillation BCE
+      against teacher soft bit targets (`--self-distill-weight 1.0
+      --label-weight 0.0`, no ground-truth next-bit loss), all-param fused
+      AdamW fp16, seq2048 batch2, lr 1e-7 cosine to 1e-8, warmup 20, wd 0.01.
+      Training inputs were 512 paired 2049-byte rows from 1024 random 1025-byte
+      OpenThoughts train spans carrying real 40-channel causal v7d retrieval
+      features built from the train-only wiki corpus memory (query/calib/
+      holdout safe, no self-leak).  Wall-clock run **30 min** (~800 steps);
+      best checkpoint at **step 75** (global 38801), then gradually degraded;
+      1 transient non-finite fp16 grad event occurred at step50; selected
+      checkpoint verified finite (0 non-finite tensors).
+    - **Promoted v62 direct checkpoint**: stage2 step75 (global 38801).
+      Train-calib base fused **1.2456591129 -> 1.2456248999**
+      (`[1.1888417, 1.3057569, 1.2747620, 1.2131391]`); true with inherited
+      causal online residual (`[6,43,45]`, lr0.025, buckets5, base lr mult0,
+      bias lr mult2, grad decay0.995) **1.2445757389 -> 1.2445230484**
+      (`[1.1875000, 1.3066139, 1.2732294, 1.2107487]`).  File size
+      **566,702,535 bytes**, SHA-256
+      `4e69267109eb7203e9e1a37c33cd7b98a74a8aea52153304d714180aefda3681`.
+      Reports `final_eval_v62_true.json`, `final_eval_v62_base.json`,
+      `grounding_val_v62.json`.
+    - **Held-out train-only audit** (offset 25,000,000, 8192 bytes, features
+      exclude the span): v61 base 1.1035458 / true 1.1033032 -> v62 base
+      **1.1035280** / true **1.1032727** (both improve, matching train-calib).
+    - **Grounding validation**: old zero-retrieval splits (v61 -> v62):
+      external_val **3.258875 -> 3.256789**, FineWeb-Edu 2.156397 -> 2.155511,
+      OpenWebMath 4.070538 -> 4.067450, Cosmopedia OpenStax 2.872972 ->
+      2.871660, Cosmopedia Khan 3.479418 -> 3.477432.  New self-training
+      splits (v61 -> v62): OpenThoughts val zero-retrieval 2.688788 -> 2.686780,
+      with causal wiki-memory retrieval features 1.910094 -> 1.907273;
+      Self-Instruct val zero 3.565386 -> 3.561984, retrieval 2.501778 ->
+      2.500970.
+    - **Rejected self-training probes (same round)**: Self-Instruct dataset
+      30-min self-distill and plain 75/25 wiki/Self-Instruct runs degraded
+      train-calib (e.g. `si_sd` true 1.24494 at step750, `si_ctl` 1.24511 at
+      step1000) despite improving Self-Instruct val; 75/25 wiki/OpenThoughts
+      mixed self-distill also degraded (`sd_mix` true 1.24463 at step75);
+      lower-lr2e-8 OpenThoughts pure self-distill peaked at step425 true
+      1.244537 (worse than lr1e-7 step75 1.244523); plain OpenThoughts
+      ground-truth training at lr6e-8 degraded calib from step50 onward.
+      Only the 30-minute pure self-distillation OpenThoughts step75 checkpoint
+      improved train-calib and held-out wiki validation.
   - **v61 retrieval-active seq2048 fine-tune + retrieval-channel dropout
-    (promoted; fixes early plateau/forgetting)**:
+    (historical; superseded by v62)**:
     - Root cause found for the repeated early plateau and train-calib
       forgetting: evaluation supplies 40-channel causal v7d retrieval features
       (train-only wiki memory, calib/holdout excluded) at every byte, and v60
@@ -712,8 +767,8 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v61 = retrieval-active seq2048
-fine-tune of v60 with retrieval-channel dropout 0.15) is **141,599,235** all-dense
+The current fresh unified architecture (v62 = 30-minute pure self-distillation
+of v61 on OpenThoughts-114k reasoning inputs) is **141,599,235** all-dense
 all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
 fusion (11.08M, including deep per-bit head) + **91.46M dense long-context
 branch** (12 dense blocks after zero-impact expansion of the original 8-block
@@ -738,39 +793,40 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v61 retrieval-active seq2048 fine-tune + causal residual)
+## Promoted checkpoint (v62 pure self-distillation on OpenThoughts-114k + causal residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v61-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v60 checkpoint dataset deleted after v61
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v62-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v61 checkpoint dataset deleted after v62
   promotion/verification.  Prepared general corpus: private dataset
-  `shem42/nanlm-general-grounding-mix`.  Thunder snapshot preserved on Thunder
-  storage.
-- Version: `v61-retrieval-active-seq2048-d15`; params **141,599,235** all
-  dense (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
-  `fusion` 11,078,001 + `long_branch` 91,464,485): direct fine-tune of v60
-  (`v60-halfhour-replay-interp-1245682`) at stage2 step 200 with retrieval-active
-  paired seq2048 rows and retrieval-channel dropout 0.15; file size
-  **566,701,959 bytes**.
-- SHA-256: `e84df96965883f3cdc08a191ff3ec7414e63c20b716f353e292c2edb9331c530`
-- Base fused BPB (no residual): **1.2456591129** reloaded; segments
-  `[1.1890912, 1.3056945, 1.2746738, 1.2131770]`.
+  `shem42/nanlm-general-grounding-mix`.  New self-training corpus:
+  `open-thoughts/OpenThoughts-114k` shard 0 (Apache-2.0; 1536 decontaminated
+  conversations, 52,047,953 train bytes + 32KB val).  Thunder snapshot
+  preserved on Thunder storage.
+- Version: `v62-open-thoughts-self-distill-1244523`; params **141,599,235**
+  all dense (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
+  `fusion` 11,078,001 + `long_branch` 91,464,485): pure self-distillation of
+  v61 at stage2 step75 (global 38801), no ground-truth label loss, teacher =
+  clean same-model view, student = 0.15 retrieval-channel dropout; file size
+  **566,702,535 bytes**.
+- SHA-256: `4e69267109eb7203e9e1a37c33cd7b98a74a8aea52153304d714180aefda3681`
+- Base fused BPB (no residual): **1.2456248999** reloaded; segments
+  `[1.1888417, 1.3057569, 1.2747620, 1.2131391]`.
 - Promoted BPB (with inherited causal online residual over selected causal
   channels `[6, 43, 45]`, lr 0.025, buckets 5, frozen base coefficient, bias
-  lr x2, decaying AdaGrad 0.995): **1.2445757389**
-  (`[1.1877868, 1.3065186, 1.2731717, 1.2108259]`), report
-  `final_eval_v61_true.json`; base report `final_eval_v61_base.json`;
-  external grounding validation report `grounding_val_v61.json`.
-- Grounding validation (8KB held-out spans; first 8192 bytes, zero retrieval
-  features): external_val **3.258875** (v60 3.374888), FineWeb-Edu 2.156397
-  (2.198443), OpenWebMath 4.070538 (4.240265), Cosmopedia OpenStax 2.872972
-  (2.939972), Cosmopedia Khan 3.479418 (3.608501).  With causal 40-channel
-  wiki-memory retrieval features: external_val **2.379493** (v60 2.458736),
-  FineWeb-Edu 1.811739 (1.843272), OpenWebMath 2.326175 (2.427734),
-  Cosmopedia OpenStax 2.132051 (2.182346), Cosmopedia Khan 2.184539
-  (2.263442).  Both modes reported; official panels were never opened.
+  lr x2, decaying AdaGrad 0.995): **1.2445230484**
+  (`[1.1875000, 1.3066139, 1.2732294, 1.2107487]`), report
+  `final_eval_v62_true.json`; base report `final_eval_v62_base.json`;
+  external grounding validation report `grounding_val_v62.json`.
+- Grounding validation (8KB held-out spans; zero retrieval features):
+  external_val **3.256789** (v61 3.258875), FineWeb-Edu 2.155511 (2.156397),
+  OpenWebMath 4.067450 (4.070538), Cosmopedia OpenStax 2.871660 (2.872972),
+  Cosmopedia Khan 3.477432 (3.479418).  New self-training splits: OpenThoughts
+  val zero 2.686780 / wiki-memory retrieval features **1.907273**; Self-Instruct
+  val zero 3.561984 / retrieval **2.500970**.  Official panels were never
+  opened.
 - Held-out train-only span audit (offset 25,000,000, 8192 bytes, retrieval
-  features exclude the span): v60 base 1.1063601 / true 1.1061658 -> v61 base
-  **1.1035458** / true **1.1033032**.
+  features exclude the span): v61 base 1.1035458 / true 1.1033032 -> v62 base
+  **1.1035280** / true **1.1032727**.
 - Dense branch config: width 768, **12 dense layers** (8 original + 4
   zero-impact added cloned blocks, zero new ReZero/retrieval gates before
   training), 8 heads x 64, SwiGLU hidden 1792, conv k=5, GLA chunk 256, slow
