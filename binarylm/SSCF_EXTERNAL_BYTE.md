@@ -8,13 +8,13 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.245798 bits/byte**
-(`[1.188601, 1.310190, 1.273418, 1.210984]`), improved from 1.246256 (v56),
-1.253794 (v55), 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion
-line), 1.318030 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14),
-1.421032 (v8) and 1.450559 (early).
+**Promoted true train-calib result: 1.245740 bits/byte**
+(`[1.188549, 1.309938, 1.273225, 1.211250]`), improved from 1.245798 (v57),
+1.246256 (v56), 1.253794 (v55), 1.255612 (v54), 1.256596 (v53), 1.257882
+(v53/v42 fusion line), 1.318030 (v34), 1.319504 (v32), 1.347408 (v20),
+1.366644 (v14), 1.421032 (v8) and 1.450559 (early).
 
-This is still an honest blocker for sub-1.0: gap **+0.245798 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.245740 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -24,14 +24,16 @@ Promoted v55 training/verification used Thunder A6000.  v56 depth expansion
 training/verification used Kaggle (Tesla T4 15.6 GB per process; fp16 +
 GradScaler for memory); v57 retuned the causal online residual on the v56
 depth-12 weights and verified exact train-calib BPB on Kaggle Tesla T4 with
-`scripts/eval_bitfirst_unified.py`; official panels were never opened.
-Thunder instances were stopped after migration; the current best checkpoint is
-stored in private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v57-ckpt`.
+`scripts/eval_bitfirst_unified.py`; v58 low-LR long-sequence fine-tune was
+selected/verified on Kaggle T4 with the same exact evaluator; official panels
+were never opened.  Thunder instances were stopped after migration; the
+current best checkpoint is stored in private Kaggle dataset
+`shem42/nanlm-sscf-bitfirst-v58-ckpt`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v57; weights unchanged from v56): **141,599,235
-parameters**, all dense and fresh
+Promoted checkpoint (v58; v57 lineage + 20-step all-param raw seq2048
+low-LR fine-tune): **141,599,235 parameters**, all dense and fresh
 (`bit_core` 36,906,570, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 91,464,485, with 12 dense branch blocks including 4
 zero-impact added blocks).  All 190.4M sparse hashed-context table parameters
@@ -485,6 +487,32 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
+  - **v58 low-LR seq2048 raw-corpus fine-tune (promoted)**: resumed the v57
+    weights and ran 20 steps of all-parameter AdamW on raw train-only
+    seq=2048 windows (batch 2, lr 1e-6 cosine to 1e-7, warmup 5, wd 0.01,
+    auxiliary/ortho weights 0, Kaggle T4 fp16+GradScaler).  Base fused BPB
+    improved 1.24731696 -> **1.24713469** (segments `[1.189990, 1.309288,
+    1.275295, 1.213966]`) and promoted true BPB improved 1.24579835 ->
+    **1.24574053** (segments `[1.188549, 1.309938, 1.273225, 1.211250]`),
+    improving v57 by **0.0000578** true / **0.0001823** base.  It also
+    improved a held-out train-only hard-pool validation split
+    (1.250877 -> 1.250582).  File size **566,702,919 bytes**, SHA-256
+    `86c6d0bdbd153e78415c345041d9ad1e37ea3aee13ff0e6b22432b7e5d3e8885`.
+  - Rejected v58 probes (not promoted; Kaggle 2xT4): full-corpus core
+    LM-only and branch LM-only recovery stayed misaligned with fused eval;
+    branch LM-only interpolation toward v57 produced a local train-calib
+    optimum but degraded train-only validation and was discarded; depth 16/20
+    zero-impact branch expansions and MLP-width expansions degraded fused eval
+    or OOM at batch 4 (depth 20 required grad-accum batch 2); retrieval-pool-
+    only fine-tuning improved held-out hard-pool validation
+    (1.271845 -> 1.270020) but degraded train-calib; fitting a linear blend
+    of several training-checkpoint directions directly to train-calib reached
+    1.24487 true but worsened held-out train-only validation (pool +0.0047),
+    so it was rejected as calibration overfitting.  A contiguous held-out
+    train-only span audit (features built with the span excluded from corpus
+    scans) showed the train-calib-selected causal residual is calibration-
+    specific (v57 residual: train-calib -0.00152, held-out span +0.00032);
+    kept only as the declared train-calib-selection runtime postprocess.
   - Rejected v56 probes (not promoted): 12-block seed2 peaked at 1.24962
     (worse than seed1 1.24732); 75%-raw mix peaked at 1.25418; depth 16 from
     raw50 reached base 1.24728 but residual 1.24637 (worse than depth12);
@@ -544,8 +572,8 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v57 weights = v56 depth-12) is
-**141,599,235** all-dense
+The current fresh unified architecture (v58 = v56 depth-12 + v58 low-LR
+seq2048 fine-tune) is **141,599,235** all-dense
 all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
 fusion (11.08M, including deep per-bit head) + **91.46M dense long-context
 branch** (12 dense blocks after zero-impact expansion of the original 8-block
@@ -570,24 +598,25 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v57 causal online residual retune on v56 depth-12 weights)
+## Promoted checkpoint (v58 low-LR raw seq2048 fine-tune + causal residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v57-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v56 checkpoint dataset deleted after v57
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v58-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v57 checkpoint dataset deleted after v58
   promotion/verification.  Thunder snapshot preserved on Thunder storage.
-- Version: `v57-online-residual-frozen-base-1245798`; params **141,599,235**
-  all dense (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088
-  + `fusion` 11,078,001 + `long_branch` 91,464,485), weights identical to
-  v56 depth-12 (`v56-depth12-recovered-fusion-1246256`); file size
-  **566,700,551 bytes**.
-- SHA-256: `9d9341a6c4e2a653447b682c98554d5873ed2398bd94c0035cf1e1f07abf9111`
-- Base fused BPB (no residual): **1.2473169565** reloaded; segments
-  `[1.190077, 1.309720, 1.275710, 1.213760]`.
+- Version: `v58-rawseq2048-step20-1245740`; params **141,599,235** all dense
+  (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
+  `fusion` 11,078,001 + `long_branch` 91,464,485), derived from v57
+  (`v57-online-residual-frozen-base-1245798`, v56 depth-12 weights) via
+  20 all-param AdamW steps on train-only raw seq=2048 windows; file size
+  **566,702,919 bytes**.
+- SHA-256: `86c6d0bdbd153e78415c345041d9ad1e37ea3aee13ff0e6b22432b7e5d3e8885`
+- Base fused BPB (no residual): **1.2471346855** reloaded; segments
+  `[1.1899904, 1.3092878, 1.2752948, 1.2139661]`.
 - Promoted BPB (with causal online residual over selected causal channels
   `[6, 43, 45]`, lr 0.025, buckets 5, frozen base coefficient, bias lr x2,
-  decaying AdaGrad 0.995): **1.2457983494**
-  (`[1.1886008, 1.3101902, 1.2734182, 1.2109845]`), report
-  `final_eval_v57_true.json`; base report `final_eval_v57_base.json`.
+  decaying AdaGrad 0.995): **1.2457405329**
+  (`[1.1885486, 1.3099384, 1.2732249, 1.2112497]`), report
+  `final_eval_v58_true.json`; base report `final_eval_v58_base.json`.
 - Dense branch config: width 768, **12 dense layers** (8 original + 4
   zero-impact added cloned blocks, zero new ReZero/retrieval gates before
   training), 8 heads x 64, SwiGLU hidden 1792, conv k=5, GLA chunk 256, slow

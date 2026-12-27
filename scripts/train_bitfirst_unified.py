@@ -423,13 +423,20 @@ def load_retrieval_pool(a):
         if not pbs:
             return None, None
         if len(pbs) == 1:
-            return pbs[0], pfs[0]
+            pb, pf = pbs[0], pfs[0]
+            ncap = int(getattr(a, "retrieval_pool_max_rows", 0) or 0)
+            if ncap > 0:
+                pb = pb[:ncap]; pf = pf[:ncap]
+            return pb, pf
         return _ConcatRows(pbs), _ConcatRows(pfs)
     p = paths[0] if paths else None
     if p is None or not p.exists():
         return None, None
     pb, pf = _load_one_pool_dir(p, R_expected, a.seq)
     if pb is not None:
+        ncap = int(getattr(a, "retrieval_pool_max_rows", 0) or 0)
+        if ncap > 0:
+            pb = pb[:ncap]; pf = pf[:ncap]
         return pb, pf
     files = sorted(p.glob("*.npz")) if p.is_dir() else [p]
     parts_b, parts_f = [], []
@@ -618,6 +625,8 @@ def main():
     # Frontier causal multi-channel char-context + word-bigram retrieval
     ap.add_argument("--retrieval-pool", default="/home/ubuntu/data/retr_pool_v4_shards")
     ap.add_argument("--retrieval-pool-frac", type=float, default=0.25)
+    ap.add_argument("--retrieval-pool-max-rows", type=int, default=0,
+                    help="optional cap to use only the first N rows of the retrieval pool (train/val split)")
     ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v4.npz")
     ap.add_argument("--retrieval-orders", default="2,4,6,8,10,12,16")
     ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
