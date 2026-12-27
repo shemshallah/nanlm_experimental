@@ -244,6 +244,26 @@ class CorpusBitsSampler:
         return bits[:, :-1].contiguous(), bits[:, 1:].contiguous()
 
 
+class ExtraCorpusSampler:
+    """Uniform random-window sampler over an extra train-only raw corpus."""
+
+    def __init__(self, path: str, seq: int, seed: int):
+        self.data = np.memmap(path, mode="r", dtype=np.uint8)
+        self.seq = int(seq)
+        self.length = len(self.data)
+        self.max_start = self.length - (self.seq + 1)
+        if self.max_start <= 1:
+            raise ValueError("extra corpus too short for requested sequence")
+        self.rng = np.random.default_rng(int(seed) + 104729)
+
+    def sample_rows(self, n: int) -> np.ndarray:
+        offs = self.rng.integers(0, self.max_start, size=int(n), dtype=np.int64)
+        return np.stack([
+            np.asarray(self.data[int(o):int(o) + self.seq + 1], dtype=np.uint8)
+            for o in offs
+        ])
+
+
 def compute_retrieval_feats(wiki: str, segments: np.ndarray, cal_lo: int,
                             cal_hi: int, holdout: int,
                             orders, ctx_alphas, wb_beta: float) -> np.ndarray:
@@ -289,8 +309,18 @@ class UnifiedOptimizer:
                  eps=1e-8, sparse_lr_mult: float = 1.0,
                  muon_params=None, muon_lr_mult: float = 1.0,
                  muon_momentum: float = 0.95, muon_ns_steps: int = 5,
-                 weight_decay: float = 0.01):
-        self.dense = torch.optim.AdamW(dense_groups, lr=lr, betas=betas, eps=eps)
+                 weight_decay: float = 0.01, fused_adam: bool = False):
+        fused_ok = False
+        if bool(fused_adam) and torch.cuda.is_available():
+            try:
+                self.dense = torch.optim.AdamW(
+                    dense_groups, lr=lr, betas=betas, eps=eps, fused=True)
+                fused_ok = True
+            except Exception:
+                fused_ok = False
+        if not fused_ok:
+            self.dense = torch.optim.AdamW(
+                dense_groups, lr=lr, betas=betas, eps=eps)
         self.sparse = (torch.optim.SparseAdam(sparse_params, lr=lr,
                                               betas=betas, eps=eps)
                        if sparse_params else None)
@@ -535,6 +565,10 @@ def main():
     ap.add_argument("--no-bf16", action="store_true")
     ap.add_argument("--fp16", action="store_true",
                     help="use float16 autocast + GradScaler (for T4/P100 Kaggle GPUs)")
+    ap.add_argument("--fused-adam", action="store_true",
+                    help="use CUDA fused AdamW for dense parameters")
+    ap.add_argument("--cudnn-benchmark", action="store_true",
+                    help="enable cudnn benchmark (fixed-shape speed option)")
     # Bit core
     ap.add_argument("--d-model", type=int, default=1024)
     ap.add_argument("--n-layers", type=int, default=3)
@@ -627,6 +661,14 @@ def main():
     ap.add_argument("--retrieval-pool-frac", type=float, default=0.25)
     ap.add_argument("--retrieval-pool-max-rows", type=int, default=0,
                     help="optional cap to use only the first N rows of the retrieval pool (train/val split)")
+    ap.add_argument("--extra-train-corpus", default="",
+                    help="optional extra train-only raw byte corpus mixed into raw training batches")
+    ap.add_argument("--extra-train-frac", type=float, default=1.0,
+                    help="fraction of raw training rows drawn from --extra-train-corpus")
+    ap.add_argument("--extra-val-file", default="",
+                    help="optional raw byte file for extra held-out validation BPB logging")
+    ap.add_argument("--extra-val-offset", type=int, default=0,
+                    help="byte offset in --extra-val-file for an 8192-byte validation span")
     ap.add_argument("--retrieval-calib-cache", default="/home/ubuntu/work/retr_calib_v4.npz")
     ap.add_argument("--retrieval-orders", default="2,4,6,8,10,12,16")
     ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
@@ -710,6 +752,11 @@ def main():
     torch.manual_seed(int(a.seed))
     np.random.seed(int(a.seed))
     torch.backends.cuda.matmul.allow_tf32 = True
+    if bool(a.cudnn_benchmark):
+        try:
+            torch.backends.cudnn.benchmark = True
+        except Exception:
+            pass
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cpu":
         raise RuntimeError("GPU required for bit-first unified training")
@@ -992,6 +1039,7 @@ def main():
         muon_momentum=float(a.muon_momentum),
         muon_ns_steps=int(a.muon_ns_steps),
         weight_decay=float(a.weight_decay),
+        fused_adam=bool(a.fused_adam),
     )
     scaler = torch.amp.GradScaler("cuda", enabled=bool(a.fp16))
     base_lr = float(a.stage1_lr)
@@ -1007,6 +1055,37 @@ def main():
     ])
     corpus = CorpusBitsSampler(a.wiki_train, a.seq, a.cal_lo, a.cal_hi,
                                a.holdout_bytes, a.seed)
+    extra_corpus = None
+    if str(a.extra_train_corpus).strip():
+        extra_corpus = ExtraCorpusSampler(a.extra_train_corpus, a.seq, a.seed)
+        print("EXTRA_TRAIN_CORPUS", json.dumps({
+            "path": str(a.extra_train_corpus), "bytes": int(extra_corpus.length),
+            "frac": float(a.extra_train_frac), "seq": int(a.seq)}), flush=True)
+    extra_val_bytes = None
+    if str(a.extra_val_file).strip():
+        _ev_raw = np.memmap(a.extra_val_file, mode="r", dtype=np.uint8)
+        _ev_off = int(a.extra_val_offset)
+        if len(_ev_raw) < _ev_off + 8192:
+            raise ValueError("extra-val-file too short for 8192-byte span")
+        extra_val_bytes = np.stack([
+            np.asarray(_ev_raw[_ev_off + j * 2048:_ev_off + (j + 1) * 2048],
+                       dtype=np.uint8).copy() for j in range(4)
+        ])
+        print("EXTRA_VAL", json.dumps({
+            "path": str(a.extra_val_file), "offset": _ev_off}), flush=True)
+
+    def sample_raw_rows(n: int) -> np.ndarray:
+        n = int(n)
+        if extra_corpus is None or float(a.extra_train_frac) <= 0.0:
+            return corpus.sample_rows(n)
+        frac = max(0.0, min(1.0, float(a.extra_train_frac)))
+        n_ex = int(round(n * frac))
+        if n_ex >= n:
+            return extra_corpus.sample_rows(n)
+        if n_ex <= 0:
+            return corpus.sample_rows(n)
+        return np.concatenate([extra_corpus.sample_rows(n_ex),
+                               corpus.sample_rows(n - n_ex)], axis=0)
     # Frontier retrieval cache: large multi-channel precomputed training pool.
     pool_bytes = pool_feats_cpu = None
     if a.retrieval_pool_frac > 0 and a.retrieval_pool:
@@ -1274,7 +1353,7 @@ def main():
                           and (s2_step + 1) % int(a.residual_raw_every) == 0)
             kind = "normal"
             if do_core_lm:
-                rows = corpus.sample_rows(a.batch)
+                rows = sample_raw_rows(a.batch)
                 raw_batch = torch.from_numpy(rows).to(device)
                 bits = bytes_to_bits_torch(raw_batch)
                 inp = bits[:, :-1].contiguous()
@@ -1289,7 +1368,7 @@ def main():
                 ortho_val = 0.0
                 kind = "core_lm"
             elif do_branch_lm or do_raw_aux:
-                rows = corpus.sample_rows(a.batch)
+                rows = sample_raw_rows(a.batch)
                 raw_batch = torch.from_numpy(rows).to(device)
                 bits = bytes_to_bits_torch(raw_batch)
                 inp = bits[:, :-1].contiguous()
@@ -1359,7 +1438,7 @@ def main():
             elif do_branch_lm:
                 raise RuntimeError("unreachable")
             else:
-                rows = corpus.sample_rows(a.batch)
+                rows = sample_raw_rows(a.batch)
                 retr_batch = None
                 retr_mask = None
                 if pool_feats_cpu is not None and a.retrieval_pool_frac > 0:
@@ -1440,6 +1519,12 @@ def main():
                 return_breakdown=True)
             ev_bpb = evd["bpb"]
             ev_seg = evd["segments"]
+            extra_val_bpb = None
+            if extra_val_bytes is not None:
+                _evb, _ = evaluate_train_calib_bpb(
+                    model, extra_val_bytes, device=device, retr_logits=None,
+                    return_breakdown=False)
+                extra_val_bpb = float(_evb)
             branch_bpb = None
             branch_seg = None
             if (model.long_branch is not None
@@ -1452,6 +1537,8 @@ def main():
                 "train_calib_bpb": ev_bpb, "core_bpb": evd.get("core_bpb"),
                 "segments": ev_seg, "elapsed_sec": round(elapsed2, 2),
             }
+            if extra_val_bpb is not None:
+                eval_rec["extra_val_bpb"] = extra_val_bpb
             if branch_bpb is not None:
                 eval_rec["branch_bpb"] = branch_bpb
                 eval_rec["branch_segments"] = branch_seg

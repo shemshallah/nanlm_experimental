@@ -8,13 +8,13 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.245740 bits/byte**
-(`[1.188549, 1.309938, 1.273225, 1.211250]`), improved from 1.245798 (v57),
-1.246256 (v56), 1.253794 (v55), 1.255612 (v54), 1.256596 (v53), 1.257882
-(v53/v42 fusion line), 1.318030 (v34), 1.319504 (v32), 1.347408 (v20),
-1.366644 (v14), 1.421032 (v8) and 1.450559 (early).
+**Promoted true train-calib result: 1.245684 bits/byte**
+(`[1.188544, 1.310071, 1.272645, 1.211478]`), improved from 1.245740 (v58),
+1.245798 (v57), 1.246256 (v56), 1.253794 (v55), 1.255612 (v54), 1.256596
+(v53), 1.257882 (v53/v42 fusion line), 1.318030 (v34), 1.319504 (v32),
+1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and 1.450559 (early).
 
-This is still an honest blocker for sub-1.0: gap **+0.245740 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.245684 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -24,16 +24,18 @@ Promoted v55 training/verification used Thunder A6000.  v56 depth expansion
 training/verification used Kaggle (Tesla T4 15.6 GB per process; fp16 +
 GradScaler for memory); v57 retuned the causal online residual on the v56
 depth-12 weights and verified exact train-calib BPB on Kaggle Tesla T4 with
-`scripts/eval_bitfirst_unified.py`; v58 low-LR long-sequence fine-tune was
-selected/verified on Kaggle T4 with the same exact evaluator; official panels
-were never opened.  Thunder instances were stopped after migration; the
-current best checkpoint is stored in private Kaggle dataset
-`shem42/nanlm-sscf-bitfirst-v58-ckpt`.
+`scripts/eval_bitfirst_unified.py`; v58 low-LR long-sequence fine-tune and
+v59 grounded interpolation from public text corpora were selected/verified on
+Kaggle T4 with the same exact evaluator; official panels were never opened.
+Thunder instances were stopped after migration; the current best checkpoint is
+stored in private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v59-ckpt`, and the
+prepared general grounding corpus in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v58; v57 lineage + 20-step all-param raw seq2048
-low-LR fine-tune): **141,599,235 parameters**, all dense and fresh
+Promoted checkpoint (v59; 10% grounding interpolation of v58 toward a
+2000-step general-mix trained checkpoint): **141,599,235 parameters**, all
+dense and fresh
 (`bit_core` 36,906,570, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 91,464,485, with 12 dense branch blocks including 4
 zero-impact added blocks).  All 190.4M sparse hashed-context table parameters
@@ -487,7 +489,54 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
-  - **v58 low-LR seq2048 raw-corpus fine-tune (promoted)**: resumed the v57
+  - **v59 public general/reasoning grounding + GPU optimization (promoted)**:
+    - **GPU/numerical optimization learned during this round**: clamped the
+      `_chunk_gated_linear_attention` (and delta-rule) output to +/-60000
+      before fp16 cast under autocast, eliminating forward fp16 overflow that
+      had skipped ~36-45% of external batches as NaN; disabled
+      `cudnn.benchmark` (it caused persistent fp16 weight NaN corruption on
+      T4); added optional fused CUDA AdamW (safe, ~6% faster); added
+      `--extra-train-corpus`/`--extra-train-frac`, `--extra-val-file`,
+      `--retrieval-pool-max-rows`; training throughput ~1.0 s/step at
+      seq2048 batch2 all-param (fp16) and ~0.98 s/step branch+fusion.
+    - **Prepared general dataset** (`shem42/nanlm-general-grounding-mix`,
+      private, derived raw-byte packing, all text-only, no external weights):
+      FineWeb-Edu sample-10BT shard0 (ODC-BY 1.0; 80MB train, 17,724 docs),
+      OpenWebMath train shard0 (ODC-BY 1.0; 60MB, 8,546 docs), Cosmopedia
+      OpenStax shard0 (Apache-2.0; 25MB, 6,767 docs), Cosmopedia KhanAcademy
+      (Apache-2.0; 15MB, 4,586 docs), plus 32KB held-out validation per source.
+      All documents checked for 48-byte anchors from the train-calib span and
+      tail holdout (0 overlaps skipped).  Mixtures: `general_mix.raw` (50%
+      FineWeb-Edu / 25% OpenWebMath / 15% OpenStax / 10% Khan, 150MB, SHA-256
+      `f6d31844...5ba91`), `reasoning_mix.raw` (20/50/20/10, 150MB, SHA-256
+      `b3710c20...76353`), `external_val.raw` (32KB, SHA-256
+      `65335277...57576`); full manifest in the dataset.
+    - **One-hour grounding runs (2xT4 parallel)**: Run A all-param AdamW lr
+      1e-6 seq2048 batch2 fused-fp16 on `general_mix.raw` (valid 2000 steps
+      ~37min before an unrelated fp16 overflow corrupted later steps; step2000
+      checkpoint kept: train-calib base 1.260057 / true 1.257777, external-val
+      2.685565, OpenWebMath 3.240988, OpenStax 2.522166, Khan 2.880696,
+      FineWeb-Edu 1.856342); Run B branch+fusion-only on `reasoning_mix.raw`
+      completed 3500 steps (~57min; train-calib base 1.274793 / true 1.271450,
+      external-val 2.665492, OpenStax 2.444886, Khan 2.824399, OpenWebMath
+      3.280966, FineWeb-Edu 1.878835).  Direct runs strongly improve external
+      grounding/reasoning BPB (-0.90 external) but regress train-calib, so
+      neither was promoted directly.
+    - **Promoted v59 grounded interpolation**: `weights(v59) = weights(v58) +
+      0.10 * (weights(hourA_step2000) - weights(v58))`.  Small-alpha sweep
+      0.002-0.8 showed alpha 0.10 improves **both** held-out train-calib and all
+      external grounding splits vs v58: train-calib base **1.24713469 ->
+      1.24686575**, true **1.24574053 -> 1.24568450** (segments
+      `[1.1885440, 1.3100710, 1.2726446, 1.2114785]`), external_val
+      **3.580619 -> 3.406977**, FineWeb-Edu 2.281012 -> 2.211903,
+      OpenWebMath 4.518733 -> 4.283550, Cosmopedia OpenStax 3.075457 -> 2.960990,
+      Cosmopedia Khan 3.839305 -> 3.643733.  File size **566,704,519 bytes**,
+      SHA-256
+      `286d88941f8f352a28e15e261674c53ab17ab704227f1fea1e9244f7206be1cb`.
+      Reports `final_eval_v59_true.json`, `final_eval_v59_base.json`,
+      `grounding_val_v59.json`.
+  - **v58 low-LR seq2048 raw-corpus fine-tune (historical; superseded by v59)**:
+    resumed the v57
     weights and ran 20 steps of all-parameter AdamW on raw train-only
     seq=2048 windows (batch 2, lr 1e-6 cosine to 1e-7, warmup 5, wd 0.01,
     auxiliary/ortho weights 0, Kaggle T4 fp16+GradScaler).  Base fused BPB
@@ -572,8 +621,8 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v58 = v56 depth-12 + v58 low-LR
-seq2048 fine-tune) is **141,599,235** all-dense
+The current fresh unified architecture (v59 = v58 + 10% public-text
+grounding interpolation) is **141,599,235** all-dense
 all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
 fusion (11.08M, including deep per-bit head) + **91.46M dense long-context
 branch** (12 dense blocks after zero-impact expansion of the original 8-block
@@ -598,25 +647,31 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v58 low-LR raw seq2048 fine-tune + causal residual)
+## Promoted checkpoint (v59 grounded interpolation + causal residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v58-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v57 checkpoint dataset deleted after v58
-  promotion/verification.  Thunder snapshot preserved on Thunder storage.
-- Version: `v58-rawseq2048-step20-1245740`; params **141,599,235** all dense
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v59-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v58 checkpoint dataset deleted after v59
+  promotion/verification.  Prepared general corpus: private dataset
+  `shem42/nanlm-general-grounding-mix`.  Thunder snapshot preserved on Thunder
+  storage.
+- Version: `v59-grounded-interp-1245685`; params **141,599,235** all dense
   (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
-  `fusion` 11,078,001 + `long_branch` 91,464,485), derived from v57
-  (`v57-online-residual-frozen-base-1245798`, v56 depth-12 weights) via
-  20 all-param AdamW steps on train-only raw seq=2048 windows; file size
-  **566,702,919 bytes**.
-- SHA-256: `86c6d0bdbd153e78415c345041d9ad1e37ea3aee13ff0e6b22432b7e5d3e8885`
-- Base fused BPB (no residual): **1.2471346855** reloaded; segments
-  `[1.1899904, 1.3092878, 1.2752948, 1.2139661]`.
+  `fusion` 11,078,001 + `long_branch` 91,464,485): weights = v58
+  (`v58-rawseq2048-step20-1245740`) + 0.10 * (2000-step all-param
+  general-mix grounding checkpoint - v58); file size **566,704,519 bytes**.
+- SHA-256: `286d88941f8f352a28e15e261674c53ab17ab704227f1fea1e9244f7206be1cb`
+- Base fused BPB (no residual): **1.2468657494** reloaded; segments
+  `[1.1898934, 1.3091620, 1.2742760, 1.2141316]`.
 - Promoted BPB (with causal online residual over selected causal channels
   `[6, 43, 45]`, lr 0.025, buckets 5, frozen base coefficient, bias lr x2,
-  decaying AdaGrad 0.995): **1.2457405329**
-  (`[1.1885486, 1.3099384, 1.2732249, 1.2112497]`), report
-  `final_eval_v58_true.json`; base report `final_eval_v58_base.json`.
+  decaying AdaGrad 0.995): **1.2456845045**
+  (`[1.1885440, 1.3100710, 1.2726446, 1.2114785]`), report
+  `final_eval_v59_true.json`; base report `final_eval_v59_base.json`;
+  external grounding validation report `grounding_val_v59.json`.
+- Grounding validation (zero retrieval features, 8KB held-out spans):
+  external_val **3.406977** (v58 3.580619), FineWeb-Edu 2.211903 (2.281012),
+  OpenWebMath 4.283550 (4.518733), Cosmopedia OpenStax 2.960990 (3.075457),
+  Cosmopedia Khan 3.643733 (3.839305).
 - Dense branch config: width 768, **12 dense layers** (8 original + 4
   zero-impact added cloned blocks, zero new ReZero/retrieval gates before
   training), 8 heads x 64, SwiGLU hidden 1792, conv k=5, GLA chunk 256, slow

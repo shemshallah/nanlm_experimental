@@ -208,7 +208,10 @@ def _chunk_gated_linear_attention(
         A = torch.matmul(qc, kc.transpose(-1, -2)) * W
         intra = torch.matmul(A, vc)
         cross = torch.matmul(qc, S) * torch.exp(G).unsqueeze(-1)
-        outs.append((intra + cross).to(out_dtype))
+        _oc = intra + cross
+        if out_dtype == torch.float16:
+            _oc = _oc.clamp(-60000.0, 60000.0)
+        outs.append(_oc.to(out_dtype))
         glast = G[:, :, -1]
         scale = torch.exp((glast.unsqueeze(-1) - G).clamp(max=0.0))
         k_scaled = kc * scale.unsqueeze(-1)
@@ -295,6 +298,8 @@ def _chunk_delta_rule(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
         Bm = Bm + torch.diag_embed(diag)
         out_c = (torch.matmul(qc, S) * torch.exp(G).unsqueeze(-1)
                  + torch.matmul(Bm, U))
+        if out_dtype == torch.float16:
+            out_c = out_c.clamp(-60000.0, 60000.0)
         outs.append(out_c.to(out_dtype))
         glast = G[:, :, -1]
         scale = torch.exp((glast.unsqueeze(-1) - G).clamp(max=0.0))
