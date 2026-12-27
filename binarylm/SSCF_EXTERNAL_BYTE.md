@@ -546,6 +546,20 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
       ground-truth training at lr6e-8 degraded calib from step50 onward.
       Only the 30-minute pure self-distillation OpenThoughts step75 checkpoint
       improved train-calib and held-out wiki validation.
+    - **Second 30-minute round from v62 (not promoted; kept v62)**: downloaded
+      fresh OpenThoughts-114k shard 1 (1536 decontaminated conversations,
+      43,928,292 train bytes + 32KB val, 0 overlap anchors) and built 256 direct
+      2049-byte seq2048 training rows with real 40-channel retrieval features.
+      Ran 1800-second pure self-distillation restarts from v62: online-teacher
+      lr1e-7 (`r2_mid`) and lr3e-7 (`r2_hi`), plus cached frozen-v62-teacher
+      logits (`--frozen-teacher-logits`) at lr1e-7 (`ft_lo`) and lr3e-7
+      (`ft_hi`). Best `ft_lo` step25 reached base **1.2456372** (worse than v62
+      1.2456249) / true **1.2445211** (only 0.0000019 better, within noise),
+      then degraded to base 1.2460017 / true 1.2446415 at step1350; `r2_mid`
+      best step25 base 1.2456375 / true 1.2445213; `r2_hi` best base 1.2456717
+      / true 1.2445250. No checkpoint strictly improved base, so none was
+      promoted; v62 remains the single current best checkpoint. The trainer now
+      also supports cached frozen-teacher logits via `--frozen-teacher-logits`.
   - **v61 retrieval-active seq2048 fine-tune + retrieval-channel dropout
     (historical; superseded by v62)**:
     - Root cause found for the repeated early plateau and train-calib

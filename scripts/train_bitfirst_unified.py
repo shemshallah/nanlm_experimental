@@ -723,6 +723,8 @@ def main():
                     help="student-teacher self-distillation weight (teacher = same model clean view under no_grad)")
     ap.add_argument("--label-weight", type=float, default=1.0,
                     help="ground-truth conditional-bit BCE weight (self-distill-only uses 0)")
+    ap.add_argument("--frozen-teacher-logits", default="",
+                    help="optional .npy [N,seq,8] cached clean teacher logits aligned to pool rows")
     ap.add_argument("--save-final", action="store_true",
                     help="unconditionally save final weights at end of stage2 (for staged runs)")
     ap.add_argument("--save-branch-best", action="store_true",
@@ -1079,6 +1081,12 @@ def main():
         ])
         print("EXTRA_VAL", json.dumps({
             "path": str(a.extra_val_file), "offset": _ev_off}), flush=True)
+    frozen_teacher_logits = None
+    if str(a.frozen_teacher_logits).strip():
+        _ft = np.load(a.frozen_teacher_logits).astype(np.float32)
+        frozen_teacher_logits = torch.from_numpy(_ft).to(device)
+        print("FROZEN_TEACHER_LOGITS", json.dumps({
+            "path": str(a.frozen_teacher_logits), "shape": list(_ft.shape)}), flush=True)
     extra_val_feats = None
     if extra_val_bytes is not None and str(a.extra_val_feats).strip():
         extra_val_feats = torch.from_numpy(
@@ -1463,11 +1471,15 @@ def main():
                 retr_batch = None
                 retr_mask = None
                 retr_batch_clean = None
+                frozen_teacher_targets = None
                 if pool_feats_cpu is not None and a.retrieval_pool_frac > 0:
                     n_pool = max(1, int(round(a.batch * float(a.retrieval_pool_frac))))
                     n_pool = min(n_pool, a.batch)
                     n_local = a.batch - n_pool
                     idx = rng_pool.integers(0, pool_bytes.shape[0], size=n_pool)
+                    if frozen_teacher_logits is not None and n_pool == a.batch:
+                        frozen_teacher_targets = frozen_teacher_logits[
+                            torch.from_numpy(idx).to(device)]
                     pool_rows = np.ascontiguousarray(pool_bytes[idx])
                     if n_local > 0:
                         local_rows = sample_raw_rows(n_local)
@@ -1519,16 +1531,19 @@ def main():
                 else:
                     self_distill_val = 0.0
                     if float(a.self_distill_weight) > 0.0:
-                        was_training_t = train_model.training
-                        train_model.eval()
-                        with torch.no_grad(), torch.amp.autocast(
-                                device_type="cuda", dtype=amp_dtype,
-                                enabled=amp_enabled):
-                            t_logits = train_model.forward_components(
-                                inp, tgt, retr_logits=retr_batch_clean,
-                                retr_mask=retr_mask, return_aux=False)
-                            t_prob = torch.sigmoid(t_logits.float())
-                        train_model.train(was_training_t)
+                        if frozen_teacher_targets is not None:
+                            t_prob = torch.sigmoid(frozen_teacher_targets.float())
+                        else:
+                            was_training_t = train_model.training
+                            train_model.eval()
+                            with torch.no_grad(), torch.amp.autocast(
+                                    device_type="cuda", dtype=amp_dtype,
+                                    enabled=amp_enabled):
+                                t_logits = train_model.forward_components(
+                                    inp, tgt, retr_logits=retr_batch_clean,
+                                    retr_mask=retr_mask, return_aux=False)
+                                t_prob = torch.sigmoid(t_logits.float())
+                            train_model.train(was_training_t)
                     with torch.amp.autocast(device_type="cuda", dtype=amp_dtype,
                                             enabled=amp_enabled):
                         logits, aux = train_model.forward_components(
