@@ -560,6 +560,25 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
       / true 1.2445250. No checkpoint strictly improved base, so none was
       promoted; v62 remains the single current best checkpoint. The trainer now
       also supports cached frozen-teacher logits via `--frozen-teacher-logits`.
+    - **300M zero-impact capacity-expansion prototype (not promoted; kept v62)**:
+      expanded v62 dense branch SwiGLU width `1792 -> 7521` using
+      `scripts/upgrade_branch_mlp_width.py` (`K=5729`), adding **158,395,392**
+      params for **299,994,627 total** (`long_branch` 249,859,877); exact
+      parity verified (base 1.24562478 / true 1.24452186 in local grid).  Built
+      256 direct 2049-byte retrieval-active rows (204 wiki + 52 general_mix;
+      query spans masked) and trained 30 min on 2xT4 with batch1 seq2048:
+      all-param lr1e-7 degraded (best step50 base 1.245632? logged true
+      1.244563, final 1.246657 true); train-only-new-MLP-slices lr3e-7
+      (`e300_new`, 158,395,392 trainable new entries) improved base to
+      **1.24560535** at step750 and held-out span base **1.10346079** / true
+      **1.10319853** (vs v62 1.10352802 / 1.10327268), but train-calib true at
+      lr0.02 worsened to **1.24453580**; step150 true-best was base 1.24562025
+      / true 1.24452198.  Interpolating expanded init with step150 at alpha
+      0.25 gave base 1.24562371 / true at inherited lr0.025 **1.24452305**
+      (tied with v62 to float precision; lr0.02 1.24452162 vs v62 1.24452186)
+      and held-out base 1.10352194 / true 1.10326648.  No strict true
+      improvement under the inherited postprocess; capacity expansion did not
+      move materially toward 1.0 and was not promoted.  v62 remains best.
   - **v61 retrieval-active seq2048 fine-tune + retrieval-channel dropout
     (historical; superseded by v62)**:
     - Root cause found for the repeated early plateau and train-calib
