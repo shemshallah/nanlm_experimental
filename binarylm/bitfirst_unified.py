@@ -488,6 +488,52 @@ class ConditionalBitHead(nn.Module):
 # ---------------------------------------------------------------------------
 # Primary bit-first core
 # ---------------------------------------------------------------------------
+class LoRALinear(nn.Module):
+    """Zero-impact low-rank adapter around an existing frozen nn.Linear."""
+    def __init__(self, base: nn.Linear, rank: int = 8, alpha: float = 1.0):
+        super().__init__()
+        self.in_features = int(base.in_features)
+        self.out_features = int(base.out_features)
+        self.weight = base.weight
+        self.bias = base.bias
+        self.weight.requires_grad_(False)
+        if self.bias is not None:
+            self.bias.requires_grad_(False)
+        self.rank = int(rank)
+        self.scale = float(alpha) / max(1, int(rank))
+        self.lora_A = nn.Parameter(torch.empty(self.rank, self.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(self.out_features, self.rank))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = F.linear(x, self.weight, self.bias)
+        delta = F.linear(F.linear(x, self.lora_A), self.lora_B) * self.scale
+        return out + delta.to(out.dtype)
+
+
+def inject_lora_linear_modules(model: nn.Module, rank: int, alpha: float = 1.0,
+                               target_prefixes: Sequence[str] = ()) -> tuple:
+    """Replace matching nn.Linear submodules with frozen-base LoRALinear wrappers."""
+    if int(rank) <= 0:
+        return 0, 0
+    prefixes = tuple(str(x) for x in target_prefixes if str(x))
+    wrapped = 0; new_params = 0
+    def rec(module: nn.Module, prefix: str):
+        nonlocal wrapped, new_params
+        for name, child in list(module.named_children()):
+            full = f"{prefix}.{name}" if prefix else name
+            if isinstance(child, nn.Linear):
+                ok_prefix = (not prefixes) or any(full.startswith(pref) for pref in prefixes)
+                if ok_prefix and min(child.in_features, child.out_features) >= 32:
+                    new_child = LoRALinear(child, rank=int(rank), alpha=float(alpha))
+                    setattr(module, name, new_child)
+                    wrapped += 1; new_params += int(rank) * (new_child.in_features + new_child.out_features)
+                    continue
+            rec(child, full)
+    rec(model, "")
+    return wrapped, new_params
+
+
 class BitFirstCore(nn.Module):
     def __init__(self, d_model: int = 1024, n_layers: int = 3,
                  n_heads: int = 8, head_dim: int = 64,
@@ -2172,7 +2218,10 @@ class BitFirstUnifiedLM(nn.Module):
                  long_branch_dilation_retr_film: bool = False,
                  long_branch_inblock_dilation: bool = False,
                  fusion_hidden_dilation: bool = False,
-                 long_branch_core_inject: bool = False):
+                 long_branch_core_inject: bool = False,
+                 lora_rank: int = 0,
+                 lora_alpha: float = 1.0,
+                 lora_targets: str = "long_branch.blocks,long_branch.long_blocks,bit_core.blocks,fusion"):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -2237,6 +2286,9 @@ class BitFirstUnifiedLM(nn.Module):
             long_branch_inblock_dilation=bool(long_branch_inblock_dilation),
             fusion_hidden_dilation=bool(fusion_hidden_dilation),
             long_branch_core_inject=bool(long_branch_core_inject),
+            lora_rank=int(lora_rank),
+            lora_alpha=float(lora_alpha),
+            lora_targets=str(lora_targets),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -2330,6 +2382,11 @@ class BitFirstUnifiedLM(nn.Module):
             rich_head_hid=int(fusion_rich_head_hid),
             rich_channels=int(fusion_rich_channels),
             hidden_dilation=bool(fusion_hidden_dilation))
+        if int(lora_rank) > 0:
+            _targets = tuple(x.strip() for x in str(lora_targets).split(",") if x.strip())
+            n_wrapped, n_lora = inject_lora_linear_modules(
+                self, int(lora_rank), float(lora_alpha), _targets)
+            print(f"LORA_INJECTED wrapped={n_wrapped} params={n_lora}", flush=True)
 
     def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
                         input_bits: torch.Tensor, target_bits: torch.Tensor,
@@ -2785,6 +2842,9 @@ def load_unified_checkpoint(path, device="cpu",
         long_branch_inblock_dilation=bool(cfg.get("long_branch_inblock_dilation", False)),
         fusion_hidden_dilation=bool(cfg.get("fusion_hidden_dilation", False)),
         long_branch_core_inject=bool(cfg.get("long_branch_core_inject", False)),
+        lora_rank=int(cfg.get("lora_rank", 0)),
+        lora_alpha=float(cfg.get("lora_alpha", 1.0)),
+        lora_targets=str(cfg.get("lora_targets", "long_branch.blocks,long_branch.long_blocks,bit_core.blocks,fusion")),
     )
     weights = dict(payload["weights"])
     if model.fusion.hash_mem is None:

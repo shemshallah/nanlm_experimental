@@ -720,6 +720,8 @@ def main():
                     help="freeze all old weights and train only the expanded R-channel slices in fusion/branch/deep head")
     ap.add_argument("--train-prefixes", default="",
                     help="freeze all params except names starting with any comma-separated prefix")
+    ap.add_argument("--train-lora-only", action="store_true",
+                    help="freeze all base params and train only LoRA A/B adapter parameters")
     ap.add_argument("--rich-base-channels", type=int, default=40)
     ap.add_argument("--cache-residual-base-logits", action="store_true",
                     help="precompute frozen base logits for retrieval pool before residual training")
@@ -941,6 +943,12 @@ def main():
             "prefixes": prefs,
             "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
             "names": [n for n, p in model.named_parameters() if p.requires_grad]}), flush=True)
+    if a.train_lora_only:
+        for name, p in model.named_parameters():
+            p.requires_grad_(("lora_A" in name) or ("lora_B" in name))
+        print("TRAIN_LORA_ONLY", json.dumps({
+            "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
+            "names": [n for n, p in model.named_parameters() if p.requires_grad][:12]}), flush=True)
     if a.train_new_branch_mlp_only:
         old_h = int(a.branch_mlp_old_hidden)
         for p in model.parameters():
