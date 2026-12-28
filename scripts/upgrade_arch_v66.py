@@ -38,7 +38,7 @@ def main():
  if a.core_dilation_residual:
   cc=dict(cfg.get('core_config') or {}); cc['core_dilation_residual']=True; cc['core_dilation_mode']=str(a.core_dilation_mode); cfg['core_config']=cc
  if a.core_dilation_seed is not None:
-  import torch; torch.manual_seed(int(a.core_dilation_seed))
+  torch.manual_seed(int(a.core_dilation_seed))
  sig=inspect.signature(BitFirstUnifiedLM.__init__).parameters
  kwargs={k:cfg[k] for k in sig if k!='self' and k in cfg}
  for k in list(kwargs):
