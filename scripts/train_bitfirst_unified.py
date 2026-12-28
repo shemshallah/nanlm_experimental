@@ -1366,6 +1366,7 @@ def main():
     # Stage 2: normal corpus bits with cached causal retrieval channels
     t_stage2 = time.monotonic()
     rng_pool = np.random.default_rng(int(a.seed) + 303)
+    nonfinite_skips = 0
     for s2_step in range(int(a.steps)):
         lr = set_corpus_lr(opt, s2_step, int(a.steps), float(a.lr),
                            float(a.min_lr), int(a.warmup),
@@ -1374,6 +1375,7 @@ def main():
         opt.zero_grad(set_to_none=True)
         accum = max(1, int(a.grad_accum))
         accum_bce = 0.0; accum_core = 0.0; accum_ortho = 0.0
+        step_nonfinite = False
         kind = "normal"
         for micro in range(accum):
             do_branch_lm = bool(a.train_long_branch_lm_only)
@@ -1561,10 +1563,23 @@ def main():
                         loss = loss + float(a.self_distill_weight) * distill
                         self_distill_val = float(distill.item())
                     ortho_val = float(aux["ortho_loss"].item())
-            scaler.scale(loss / accum).backward()
-            accum_bce += float(bce.item())
-            accum_core += float(core_bce.item())
-            accum_ortho += float(ortho_val)
+            if not torch.isfinite(loss):
+                step_nonfinite = True
+            else:
+                scaler.scale(loss / accum).backward()
+                accum_bce += float(bce.item())
+                accum_core += float(core_bce.item())
+                accum_ortho += float(ortho_val)
+        if step_nonfinite:
+            opt.zero_grad(set_to_none=True)
+            if scaler.is_enabled():
+                scaler.update()
+            global_step += 1
+            if nonfinite_skips < 5 or nonfinite_skips % 100 == 0:
+                print("SKIP_NONFINITE_LOSS", json.dumps({
+                    "stage2_step": s2_step + 1, "global_step": global_step}), flush=True)
+            nonfinite_skips += 1
+            continue
         bce = torch.tensor(accum_bce / accum)
         core_bce = torch.tensor(accum_core / accum)
         ortho_val = accum_ortho / accum
@@ -1575,6 +1590,17 @@ def main():
         if scaler.is_enabled():
             scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
+        if not torch.isfinite(gn):
+            opt.zero_grad(set_to_none=True)
+            if scaler.is_enabled():
+                scaler.update()
+            global_step += 1
+            if nonfinite_skips < 5 or nonfinite_skips % 100 == 0:
+                print("SKIP_NONFINITE_GRAD", json.dumps({
+                    "stage2_step": s2_step + 1, "global_step": global_step,
+                    "grad_norm": str(gn)}), flush=True)
+            nonfinite_skips += 1
+            continue
         scaler.step(opt)
         scaler.update()
         if rich_masks:
