@@ -14,10 +14,10 @@ dependency, no vendored third-party architecture.
 (v59), 1.245740 (v58), 1.245798 (v57), 1.246256 (v56), 1.253794 (v55),
 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030
 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and
-1.450559 (early).  Raw fused base is **1.245180**; causal Bayesian-only fused
-base is **1.245151**.
+1.450559 (early).  Raw fused base is **1.245153**; causal Bayesian-only fused
+base is **1.245125**.
 
-This is still an honest blocker for sub-1.0: gap **+0.244412 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244405 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
