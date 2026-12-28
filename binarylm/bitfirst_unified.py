@@ -499,7 +499,8 @@ class BitFirstCore(nn.Module):
                  use_frontier: bool = True,
                  long_mem_buckets: int = 0, long_mem_dim: int = 8,
                  long_mem_offsets: Tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64),
-                 long_mem_views: int = 8):
+                 long_mem_views: int = 8,
+                 core_dilation_residual: bool = False):
         super().__init__()
         self.refine_passes = max(1, int(refine_passes))
         self.long_mem_buckets = int(long_mem_buckets)
@@ -520,6 +521,7 @@ class BitFirstCore(nn.Module):
             long_mem_dim=int(long_mem_dim),
             long_mem_offsets=tuple(int(x) for x in long_mem_offsets),
             long_mem_views=int(long_mem_views),
+            core_dilation_residual=bool(core_dilation_residual),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -553,6 +555,8 @@ class BitFirstCore(nn.Module):
             self.long_mem_alpha = None
         self.norm_out = nn.LayerNorm(d)
         self.bit_head = ConditionalBitHead(d, hid=head_hid)
+        self.core_dilation = (MultiScaleDilatedResidual(d)
+                              if bool(core_dilation_residual) else None)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
         x0 = self.bit_encoder(input_bits.float())
@@ -568,7 +572,10 @@ class BitFirstCore(nn.Module):
             lf = F.dropout(self.long_mem_proj(self.long_mem(input_bits)), p=0.3,
                            training=self.training)
             x = x + self.long_mem_alpha * lf
-        return self.norm_out(x + x0)
+        h = self.norm_out(x + x0)
+        if self.core_dilation is not None:
+            h = h + self.core_dilation(h)
+        return h
 
     def forward_hidden_bits(self, input_bits: torch.Tensor,
                             target_bits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -858,11 +865,14 @@ class FreshByTeLM(nn.Module):
 class MultiScaleDilatedResidual(nn.Module):
     """Zero-impact multi-scale causal depthwise-dilated + window residual."""
     def __init__(self, dim: int, dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64),
-                 windows: Tuple[int, ...] = ()):
+                 windows: Tuple[int, ...] = (), mlp_hidden: int = 0,
+                 film_context_dim: int = 0):
         super().__init__()
         self.dim = int(dim)
         self.dilations = tuple(int(d) for d in dilations)
         self.windows = tuple(int(w) for w in windows)
+        self.mlp_hidden = int(mlp_hidden)
+        self.film_context_dim = int(film_context_dim)
         self.norm = nn.LayerNorm(int(dim))
         self.convs = nn.ModuleList([
             nn.Conv1d(int(dim), int(dim), 3, groups=int(dim), dilation=d, bias=True)
@@ -873,18 +883,35 @@ class MultiScaleDilatedResidual(nn.Module):
             self.win_gates = nn.Parameter(torch.zeros(len(self.windows), int(dim)))
         else:
             self.win_gates = None
+        if self.mlp_hidden > 0:
+            self.mlp = SwiGLUMLP(int(dim), int(mlp_hidden))
+            self.mlp_out = nn.Linear(int(dim), int(dim), bias=False)
+            nn.init.zeros_(self.mlp_out.weight)
+        else:
+            self.mlp = None
+            self.mlp_out = None
+        if self.film_context_dim > 0:
+            self.film = nn.Linear(int(film_context_dim), len(self.dilations), bias=True)
+            nn.init.zeros_(self.film.weight)
+            nn.init.zeros_(self.film.bias)
+        else:
+            self.film = None
         self.out_proj = nn.Linear(int(dim), int(dim), bias=False)
         nn.init.zeros_(self.out_proj.weight)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, context: Optional[torch.Tensor] = None) -> torch.Tensor:
         T = x.shape[1]
         xn = self.norm(x)
         xt = xn.transpose(1, 2)
         acc = 0.0
+        mod = self.film(context) if (self.film is not None and context is not None) else None
         for i, (d, conv) in enumerate(zip(self.dilations, self.convs)):
             pad = 2 * int(d)
             y = conv(F.pad(xt, (pad, 0)))[..., :T].transpose(1, 2)
-            g = torch.sigmoid(self.gates[i]).view(1, 1, -1)
+            gl = self.gates[i].view(1, 1, -1)
+            if mod is not None:
+                gl = gl + mod[:, :, i:i + 1].to(gl.dtype)
+            g = torch.sigmoid(gl)
             acc = acc + g * F.silu(y)
         if self.windows:
             xf = xn.float()
@@ -902,6 +929,8 @@ class MultiScaleDilatedResidual(nn.Module):
                     avg = shifted / denom
                 g = torch.sigmoid(self.win_gates[wi]).view(1, 1, -1)
                 acc = acc + g * avg.to(x.dtype)
+        if self.mlp_out is not None:
+            acc = acc + self.mlp_out(self.mlp(acc))
         return self.out_proj(acc)
 
 
@@ -1002,6 +1031,9 @@ class DenseLongContextBranch(nn.Module):
                  per_bit_gate: bool = False,
                  dilation_residual_layers: int = 0,
                  dilation_residual_windows: Tuple[int, ...] = (),
+                 dilation_residual_mlp_hidden: int = 0,
+                 dilation_retr_film: bool = False,
+                 inblock_dilation: bool = False,
                  core_inject: bool = False,
                  core_inject_dim: int = 0):
         super().__init__()
@@ -1024,6 +1056,9 @@ class DenseLongContextBranch(nn.Module):
             per_bit_gate=bool(per_bit_gate),
             dilation_residual_layers=int(dilation_residual_layers),
             dilation_residual_windows=tuple(int(w) for w in dilation_residual_windows),
+            dilation_residual_mlp_hidden=int(dilation_residual_mlp_hidden),
+            dilation_retr_film=bool(dilation_retr_film),
+            inblock_dilation=bool(inblock_dilation),
             core_inject=bool(core_inject),
             core_inject_dim=int(core_inject_dim))
         self.bit_encoder = nn.Sequential(
@@ -1103,9 +1138,15 @@ class DenseLongContextBranch(nn.Module):
             self.res_bias_bits = None
         if self.mode == "logits" and int(dilation_residual_layers) > 0:
             self.dilation_residual = MultiScaleDilatedResidual(
-                int(dim), windows=tuple(int(w) for w in dilation_residual_windows))
+                int(dim), windows=tuple(int(w) for w in dilation_residual_windows),
+                mlp_hidden=int(dilation_residual_mlp_hidden),
+                film_context_dim=(int(dim) if bool(dilation_retr_film) else 0))
         else:
             self.dilation_residual = None
+        if self.mode == "logits" and bool(inblock_dilation):
+            self.inblock_dilation = MultiScaleDilatedResidual(int(dim))
+        else:
+            self.inblock_dilation = None
         if bool(core_inject) and int(core_inject_dim) > 0:
             self.core_inject_proj = nn.Linear(int(core_inject_dim), int(dim), bias=False)
             nn.init.zeros_(self.core_inject_proj.weight)
@@ -1159,12 +1200,16 @@ class DenseLongContextBranch(nn.Module):
             if retr_emb is not None:
                 x = x + self.retr_gates[i] * retr_emb
             x = blk(x)
+            if self.inblock_dilation is not None:
+                x = x + self.inblock_dilation(x)
         for j, blk in enumerate(self.long_blocks):
             if retr_emb is not None:
                 x = x + self.retr_gates[n_base + j] * retr_emb
             x = blk(x)
+            if self.inblock_dilation is not None:
+                x = x + self.inblock_dilation(x)
         if self.dilation_residual is not None:
-            x = x + self.dilation_residual(x)
+            x = x + self.dilation_residual(x, context=retr_emb)
         return self.norm_out(x)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
@@ -1294,7 +1339,8 @@ class SymbioticFusionHead(nn.Module):
                  deep_hid: int = 0,
                  deep_extra_layers: int = 0,
                  rich_head_hid: int = 0,
-                 rich_channels: int = 0):
+                 rich_channels: int = 0,
+                 hidden_dilation: bool = False):
         super().__init__()
         self.long_dim = int(long_dim)
         self.deep_hid = int(deep_hid)
@@ -1356,7 +1402,8 @@ class SymbioticFusionHead(nn.Module):
             temporal_ultra_windows=list(int(x) for x in temporal_ultra_windows),
             long_dim=int(long_dim), deep_hid=int(deep_hid),
             rich_head_hid=int(rich_head_hid),
-            rich_channels=int(rich_channels))
+            rich_channels=int(rich_channels),
+            hidden_dilation=bool(hidden_dilation))
         self.register_buffer("retrieval_mask",
                              torch.tensor(rmask, dtype=torch.float32),
                              persistent=False)
@@ -1611,6 +1658,8 @@ class SymbioticFusionHead(nn.Module):
             self.rich_out_w = None
             self.rich_out_b = None
             self.rich_alpha = None
+        self.hidden_dilation = (MultiScaleDilatedResidual(h)
+                                if bool(hidden_dilation) else None)
         self.out_w = nn.Parameter(torch.randn(8, h) * (h ** -0.5))
         self.out_b = nn.Parameter(torch.zeros(8))
         self.core_scale = nn.Parameter(torch.ones(8))
@@ -1832,6 +1881,8 @@ class SymbioticFusionHead(nn.Module):
         u = pc + pn + pb
         if self.long_proj is not None and long_hidden is not None:
             u = u + self.long_proj(long_hidden).to(u.dtype)
+        if self.hidden_dilation is not None:
+            u = u + self.hidden_dilation(u)
         if hash_feat is not None and self.fusion_hash_enabled:
             u = u + self.alpha_hash * hash_feat.to(u.dtype)
         temp_ctx = (self._temporal_features(
@@ -2101,6 +2152,10 @@ class BitFirstUnifiedLM(nn.Module):
                  long_branch_per_bit_gate: bool = False,
                  long_branch_dilation_residual_layers: int = 0,
                  long_branch_dilation_residual_windows: Tuple[int, ...] = (),
+                 long_branch_dilation_residual_mlp_hidden: int = 0,
+                 long_branch_dilation_retr_film: bool = False,
+                 long_branch_inblock_dilation: bool = False,
+                 fusion_hidden_dilation: bool = False,
                  long_branch_core_inject: bool = False):
         super().__init__()
         core_config = dict(core_config or {})
@@ -2160,6 +2215,11 @@ class BitFirstUnifiedLM(nn.Module):
             long_branch_dilation_residual_layers=int(long_branch_dilation_residual_layers),
             long_branch_dilation_residual_windows=tuple(
                 int(w) for w in long_branch_dilation_residual_windows),
+            long_branch_dilation_residual_mlp_hidden=int(
+                long_branch_dilation_residual_mlp_hidden),
+            long_branch_dilation_retr_film=bool(long_branch_dilation_retr_film),
+            long_branch_inblock_dilation=bool(long_branch_inblock_dilation),
+            fusion_hidden_dilation=bool(fusion_hidden_dilation),
             long_branch_core_inject=bool(long_branch_core_inject),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
@@ -2200,6 +2260,10 @@ class BitFirstUnifiedLM(nn.Module):
                 dilation_residual_layers=int(long_branch_dilation_residual_layers),
                 dilation_residual_windows=tuple(
                     int(w) for w in long_branch_dilation_residual_windows),
+                dilation_residual_mlp_hidden=int(
+                    long_branch_dilation_residual_mlp_hidden),
+                dilation_retr_film=bool(long_branch_dilation_retr_film),
+                inblock_dilation=bool(long_branch_inblock_dilation),
                 core_inject=bool(long_branch_core_inject),
                 core_inject_dim=int(self.bit_core.config["d_model"]))
         else:
@@ -2248,7 +2312,8 @@ class BitFirstUnifiedLM(nn.Module):
             deep_hid=int(fusion_deep_hid),
             deep_extra_layers=int(fusion_deep_extra_layers),
             rich_head_hid=int(fusion_rich_head_hid),
-            rich_channels=int(fusion_rich_channels))
+            rich_channels=int(fusion_rich_channels),
+            hidden_dilation=bool(fusion_hidden_dilation))
 
     def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
                         input_bits: torch.Tensor, target_bits: torch.Tensor,
@@ -2698,6 +2763,11 @@ def load_unified_checkpoint(path, device="cpu",
             cfg.get("long_branch_dilation_residual_layers", 0)),
         long_branch_dilation_residual_windows=tuple(
             int(w) for w in cfg.get("long_branch_dilation_residual_windows", ())),
+        long_branch_dilation_residual_mlp_hidden=int(
+            cfg.get("long_branch_dilation_residual_mlp_hidden", 0)),
+        long_branch_dilation_retr_film=bool(cfg.get("long_branch_dilation_retr_film", False)),
+        long_branch_inblock_dilation=bool(cfg.get("long_branch_inblock_dilation", False)),
+        fusion_hidden_dilation=bool(cfg.get("fusion_hidden_dilation", False)),
         long_branch_core_inject=bool(cfg.get("long_branch_core_inject", False)),
     )
     weights = dict(payload["weights"])
