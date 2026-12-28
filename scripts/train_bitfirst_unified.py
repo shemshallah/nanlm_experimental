@@ -1572,8 +1572,21 @@ def main():
                 accum_ortho += float(ortho_val)
         if step_nonfinite:
             opt.zero_grad(set_to_none=True)
-            if scaler.is_enabled():
-                scaler.update()
+            try: del loss
+            except Exception: pass
+            try: del logits
+            except Exception: pass
+            try: del aux
+            except Exception: pass
+            try: del bce
+            except Exception: pass
+            try: del core_bce
+            except Exception: pass
+            try: del t_prob
+            except Exception: pass
+            try: del frozen_teacher_targets
+            except Exception: pass
+            torch.cuda.empty_cache()
             global_step += 1
             if nonfinite_skips < 5 or nonfinite_skips % 100 == 0:
                 print("SKIP_NONFINITE_LOSS", json.dumps({
@@ -1591,9 +1604,26 @@ def main():
             scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(clip_params, float(a.grad_clip))
         if not torch.isfinite(gn):
-            opt.zero_grad(set_to_none=True)
             if scaler.is_enabled():
+                # Consume the recorded inf/nan check and skip the optimizer step.
+                scaler.step(opt)
                 scaler.update()
+            opt.zero_grad(set_to_none=True)
+            try: del loss
+            except Exception: pass
+            try: del logits
+            except Exception: pass
+            try: del aux
+            except Exception: pass
+            try: del bce
+            except Exception: pass
+            try: del core_bce
+            except Exception: pass
+            try: del t_prob
+            except Exception: pass
+            try: del frozen_teacher_targets
+            except Exception: pass
+            torch.cuda.empty_cache()
             global_step += 1
             if nonfinite_skips < 5 or nonfinite_skips % 100 == 0:
                 print("SKIP_NONFINITE_GRAD", json.dumps({

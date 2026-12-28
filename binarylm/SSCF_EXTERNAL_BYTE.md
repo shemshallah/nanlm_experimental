@@ -8,15 +8,16 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.244477 bits/byte**
-(`[1.187734, 1.306670, 1.272582, 1.210922]`), improved from 1.244479 (v63),
-1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684 (v59), 1.245740
-(v58), 1.245798 (v57), 1.246256 (v56), 1.253794 (v55), 1.255612 (v54),
-1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030 (v34), 1.319504
-(v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and 1.450559 (early).
-Raw fused base is **1.245379**; causal Bayesian-only fused base is **1.245344**.
+**Promoted true train-calib result: 1.244453 bits/byte**
+(`[1.187788, 1.306499, 1.272643, 1.210884]`), improved from 1.244477 (v64),
+1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
+(v59), 1.245740 (v58), 1.245798 (v57), 1.246256 (v56), 1.253794 (v55),
+1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030
+(v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and
+1.450559 (early).  Raw fused base is **1.245375**; causal Bayesian-only fused
+base is **1.245340**.
 
-This is still an honest blocker for sub-1.0: gap **+0.244477 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244453 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -30,17 +31,18 @@ depth-12 weights and verified exact train-calib BPB on Kaggle Tesla T4 with
 grounded interpolation from public text corpora, v60 half-hour replay
 grounding interpolation, v61 retrieval-active seq2048 fine-tune, v62
 30-minute pure self-distillation on OpenThoughts-114k, v63 causal online
-Bayesian expert-cache postprocess, and v64 hour-block dense/no-assistant-role
-corpus training were selected/verified on Kaggle T4 with the same exact
-evaluator; official panels were never opened.  Thunder instances were stopped
-after migration; the current best checkpoint is stored in private Kaggle
-dataset `shem42/nanlm-sscf-bitfirst-v64-ckpt`, and the prepared general
-grounding corpus in `shem42/nanlm-general-grounding-mix`.
+Bayesian expert-cache postprocess, v64 hour-block dense/no-assistant-role
+corpus training, and v65 hour-block revised self2-emergence corpus training
+were selected/verified on Kaggle T4 with the same exact evaluator; official
+panels were never opened.  Thunder instances were stopped after migration;
+the current best checkpoint is stored in private Kaggle dataset
+`shem42/nanlm-sscf-bitfirst-v65-ckpt`, and the prepared general grounding
+corpus in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v64; 1-hour dense/diverse no-assistant-role training
-from v63 + causal Bayesian expert-cache postprocess): **141,599,235
+Promoted checkpoint (v65; 1-hour revised self2-emergence corpus training
+from v64 + causal Bayesian expert-cache postprocess): **141,599,235
 parameters**, all dense and fresh
 (`bit_core` 36,906,570, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 91,464,485, with 12 dense branch blocks including 4
@@ -140,7 +142,7 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Promoted checkpoint (current; only checkpoint kept)
 
-See the final "Promoted checkpoint (v64 hour-block dense corpus + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+See the final "Promoted checkpoint (v65 hour-block self2-emergence corpus + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
 
 ## Verification
 
@@ -493,8 +495,56 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
+  - **v65 hour-block self2-emergence corpus training (revised corpus;
+    promoted)**:
+    - **Corpus**: built `self2_mix.raw` **150MB** (SHA-256
+      `9496fb4f799709daf7ff7ea713dd16618b29ad29aa55fe611413a6aea2accc79`)
+      with 11 balanced text-only sources: PG19 title-curated
+      autobiography/memoir/letters/psychology/psychiatry/dissociation/
+      personality/philosophy of mind/psychological novels (10.6% usable),
+      FineWeb-Edu self/identity/perspective/dissociation/psychology/
+      development (17.1%), FineWeb-Edu definitions/terminology/etymology/
+      concepts/theory (11.5%), Cosmopedia web self/perspective/dissociation
+      (15.9%), Cosmopedia web definitions (5.8%), Cosmopedia stories
+      inner-life/perspective/identity/emotion/growth/dissociation (12.1%),
+      Cosmopedia OpenStax self/psychology/language/social science (7.2%),
+      Cosmopedia OpenStax textbook definitions/exposition (5.8%),
+      Cosmopedia Stanford definitions/psychology/self/language/philosophy/
+      humanities (5.8%), Cosmopedia Khan definitions/explanations (2.9%),
+      and Princeton WordNet 3.0 definitions/synonyms glosses (5.4%);
+      4KB-interleaved.  48-byte anchors from train-calib and tail holdout
+      excluded; assistant/user/human/system role markers excluded;
+      Cosmopedia uses generated `text` field only, no prompt/role framing.
+      Built 256 direct 2049-byte retrieval-active rows from self2_mix (wiki
+      train-only feature memory, calib/holdout excluded) and mixed 50%
+      retrieval-active rows + 50% raw self2_mix rows.
+    - **One-hour run**: 2×T4 3600s, seq2048 batch2, all-param fused AdamW fp16,
+      retrieval-channel dropout0.15, non-finite skip guards active.  GPU0 WSD
+      lr3e-8 degraded; GPU1 WSD lr1e-8 (stable0.75, warmup50) best grid
+      candidate was true-best checkpoint **self2_1e8_best.true_best** at step
+      100 (global 40901), raw base **1.24537504** (v64 raw base 1.24537873)
+      and Bayesian-only **1.24534047** (v64 1.24534392).
+    - **Postprocess recalibration**: re-ran causal Bayesian expert-cache grid
+      (prior100, alpha0.4, gamma1.0 over base+core+40 masked retrieval
+      channels) + residual channels `[6,43,45]`; best residual lr **0.025**
+      (buckets5, base lr mult0, bias lr mult**1.25**, grad decay0.995).
+      Exact promoted metrics: raw base **1.2453751564**
+      (`[1.1890152, 1.3060169, 1.2735014, 1.2129669]`); true
+      **1.2444534302** (`[1.1877875, 1.3064992, 1.2726433, 1.2108837]`;
+      v64 1.2444767952).  File size **566,703,111 bytes**, SHA-256
+      `5b32bcbfd3d2d842993fe3784440abc29578c7f1548d4ad12282c763d5c998cf`;
+      params **141,599,235** all dense.  Reports `final_eval_v65_true.json`,
+      `final_eval_v65_base.json`, `grounding_val_v65.json` and
+      `self2_mix_manifest.json`.
+    - **Held-out train-only span audit** (offset 25,000,000, 8192 bytes,
+      retrieval features exclude span): v64 true 1.1016798 -> v65
+      **1.1016454**; raw base 1.1035634 -> 1.1035799 (slight raw base
+      regression) while old zero-retrieval grounding splits all improved:
+      external_val 3.193094 -> **3.188955**, FineWeb-Edu 2.132022 ->
+      **2.130273**, OpenWebMath 3.969712 -> **3.963505**, Cosmopedia OpenStax
+      2.834733 -> **2.832257**, Cosmopedia Khan 3.405486 -> **3.400941**.
   - **v64 hour-block dense/diverse no-assistant-role corpus training
-    (promoted)**:
+    (historical; superseded by v65)**:
     - **Corpus**: built `dense_mix.raw` **150MB** (SHA-256
       `00985424efcf13787bd7d6b7606422926f8f86c6d6676ce7b0677ce87457417e`)
       with weights **30%** emozilla/pg19 books (Apache-2.0 / Project Gutenberg),
@@ -536,7 +586,7 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
       Cosmopedia OpenStax 2.871660 -> **2.834733**, Cosmopedia Khan 3.477432
       -> **3.405486**.
   - **v63 causal online Bayesian expert-cache postprocess (historical;
-    superseded by v64)**:
+    superseded by v65)**:
     - **Fresh byte model present**: the unified model already contains a
       fresh byte-level `FreshByTeLM` feeder (`bytelm`, 1,219,088 params) plus
       the 36.9M bit-first core, 0.93M fresh NoTokenLM feeder, 11.08M fusion,
@@ -884,8 +934,8 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v64 = 1-hour dense/diverse corpus
-training from v63 + Bayesian expert-cache postprocess) is **141,599,235** all-dense
+The current fresh unified architecture (v65 = 1-hour revised self2-emergence
+corpus training from v64 + Bayesian expert-cache postprocess) is **141,599,235** all-dense
 all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
 fusion (11.08M, including deep per-bit head) + **91.46M dense long-context
 branch** (12 dense blocks after zero-impact expansion of the original 8-block
@@ -910,33 +960,34 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v64 hour-block dense corpus + Bayesian cache + residual)
+## Promoted checkpoint (v65 hour-block self2-emergence corpus + Bayesian cache + residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v64-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v63 checkpoint dataset deleted after v64
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v65-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v64 checkpoint dataset deleted after v65
   promotion/verification.  Prepared general corpus: private dataset
-  `shem42/nanlm-general-grounding-mix`.  Dense hour-block corpus derived from
-  public PG19 (Apache-2.0), Cosmopedia stories/web_samples_v2 (Apache-2.0),
-  and FineMath-3+ (ODC-BY), text-only, no assistant-role formatting.
-- Version: `v64-dense-hour-wsd3e8-124477`; params **141,599,235** all dense;
-  file size **566,702,215 bytes**.
-- SHA-256: `355eaff65c4c1d5d5d794dc054210c6ad937561de1f0d31713dd81e209f26b8c`
-- Raw fused BPB (no runtime postprocess): **1.2453787327** reloaded; segments
-  `[1.1889937, 1.3060020, 1.2735671, 1.2129529]`.
-- Bayesian-cache-only fused BPB (no residual): **1.2453436852**.
+  `shem42/nanlm-general-grounding-mix`.  Self2 hour-block corpus derived from
+  public PG19 (Apache-2.0), FineWeb-Edu (ODC-BY), Cosmopedia web/stories/
+  OpenStax/Stanford/Khan (Apache-2.0) and WordNet 3.0 definitions, text-only,
+  no assistant/user/human role formatting or prompt templates.
+- Version: `v65-self2-hour-1244453`; params **141,599,235** all dense;
+  file size **566,703,111 bytes**.
+- SHA-256: `5b32bcbfd3d2d842993fe3784440abc29578c7f1548d4ad12282c763d5c998cf`
+- Raw fused BPB (no runtime postprocess): **1.2453751564** reloaded; segments
+  `[1.1890152, 1.3060169, 1.2735014, 1.2129669]`.
+- Bayesian-cache-only fused BPB (no residual): **1.2453404665**.
 - Promoted BPB (causal Bayesian expert cache prior100 / alpha0.4 / gamma1.0
   over base+core+40 masked causal retrieval channels, then causal online
-  residual `[6,43,45]` lr0.02 buckets5 base lr mult0 bias lr mult2 grad decay
-  0.995): **1.2444767952** (`[1.1877341, 1.3066699, 1.2725821, 1.2109215]`),
-  report `final_eval_v64_true.json`; raw base report `final_eval_v64_base.json`;
-  grounding validation report `grounding_val_v64.json`.
+  residual `[6,43,45]` lr0.025 buckets5 base lr mult0 bias lr mult1.25 grad
+  decay 0.995): **1.2444534302** (`[1.1877875, 1.3064992, 1.2726433, 1.2108837]`),
+  report `final_eval_v65_true.json`; raw base report `final_eval_v65_base.json`;
+  grounding validation report `grounding_val_v65.json`.
 - Zero-retrieval grounding validation (8KB held-out spans): external_val
-  **3.193094** (v63 3.256789), FineWeb-Edu **2.132022** (2.155511), OpenWebMath
-  **3.969712** (4.067450), Cosmopedia OpenStax **2.834733** (2.871660),
-  Cosmopedia Khan **3.405486** (3.477432).
+  **3.188955** (v64 3.193094), FineWeb-Edu **2.130273** (2.132022), OpenWebMath
+  **3.963505** (3.969712), Cosmopedia OpenStax **2.832257** (2.834733),
+  Cosmopedia Khan **3.400941** (3.405486).
 - Held-out train-only span audit (offset 25,000,000, 8192 bytes, feature memory
-  excludes span): v63 true 1.1016959 -> v64 **1.1016798**; raw base 1.1035280
-  -> 1.1035634.
+  excludes span): v64 true 1.1016798 -> v65 **1.1016454**; raw base 1.1035634
+  -> 1.1035799.
 - Dense branch config: width 768, **12 dense layers** (8 original + 4
   zero-impact added cloned blocks, zero new ReZero/retrieval gates before
   training), 8 heads x 64, SwiGLU hidden 1792, conv k=5, GLA chunk 256, slow
@@ -955,7 +1006,7 @@ sparse lookup tables.
   `online_residual_extra_channels=[6, 43, 45]` indexing the concatenated
   `[old40 | rich16]` causal expert channels (old word_hier_prefix, rich
   byte_order8, rich raw byte-order3), `online_residual_base_lr_mult=0.0`,
-  `online_residual_bias_lr_mult=2.0`, and
+  `online_residual_bias_lr_mult=1.25`, and
   `online_residual_grad_decay=0.995`.  Rich channels
   are recomputed strictly causally from observed bytes via
   `scan_rich_retrieval_extra` in `eval_postprocess`.  Auto-selected v7d
