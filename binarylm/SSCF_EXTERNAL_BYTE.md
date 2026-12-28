@@ -8,16 +8,16 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.244405 bits/byte**
-(`[1.187911, 1.306617, 1.271985, 1.211106]`), improved from 1.244412 (v66),
-1.244453 (v65), 1.244477 (v64), 1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
+**Promoted true train-calib result: 1.244402 bits/byte**
+(`[1.187888, 1.306556, 1.271926, 1.211239]`), improved from 1.244405 (v67),
+1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
 (v59), 1.245740 (v58), 1.245798 (v57), 1.246256 (v56), 1.253794 (v55),
 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030
 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and
-1.450559 (early).  Raw fused base is **1.245153**; causal Bayesian-only fused
-base is **1.245125**.
+1.450559 (early).  Raw fused base is **1.245140**; causal Bayesian-only fused
+base is **1.245112**.
 
-This is still an honest blocker for sub-1.0: gap **+0.244405 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244402 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -33,17 +33,20 @@ grounding interpolation, v61 retrieval-active seq2048 fine-tune, v62
 30-minute pure self-distillation on OpenThoughts-114k, v63 causal online
 Bayesian expert-cache postprocess, v64 hour-block dense/no-assistant-role
 corpus training, v65 hour-block revised self2-emergence corpus training, and
-v66 zero-impact multi-scale dilated causal residual architecture upgrade and
-v67 zero-impact core-side multi-scale dilation residual architecture upgrade
-were selected/verified with the same exact evaluator; official panels were
-never opened.  The current best checkpoint is stored in private Kaggle
-dataset `shem42/nanlm-sscf-bitfirst-v67-ckpt`, and the prepared general
-grounding corpus in `shem42/nanlm-general-grounding-mix`.
+v66 zero-impact multi-scale dilated causal residual architecture upgrade,
+v67 zero-impact core-side multi-scale dilation residual architecture upgrade,
+and v68 weight-space merge of complementary v67 core-dilation replay adapters
+(continual-learning retention/adaptation step) were selected/verified with the
+same exact evaluator; official panels were never opened.  The current best
+checkpoint is stored in private Kaggle dataset
+`shem42/nanlm-sscf-bitfirst-v68-ckpt`, and the prepared general grounding
+corpus in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v67; zero-impact core-side multi-scale dilation residual
-architecture upgrade from v66 + causal Bayesian expert-cache postprocess):
+Promoted checkpoint (v68; v67 core-side multi-scale dilation residual
+architecture plus merged complementary continual replay adapters + causal
+Bayesian expert-cache postprocess):
 **143,303,939 parameters**, all dense and fresh
 (`bit_core` 37,993,034, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 92,082,725, with 12 dense branch blocks and
@@ -143,7 +146,7 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Promoted checkpoint (current; only checkpoint kept)
 
-See the final "Promoted checkpoint (v67 core-dilation architecture upgrade + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+See the final "Promoted checkpoint (v68 merged core-dilation continual replay adapters + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
 
 ## Verification
 
@@ -496,8 +499,49 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
+  - **v68 continual-learning merged core-dilation replay adapters (promoted)**:
+    - **Problem addressed**: continued single-direction updates on the 1.086M
+      U5 core-dilation parameters showed a calibration/holdout tradeoff
+      (U5-only lr1e-6 improved held-out raw but degraded calib true after
+      step20; lr1e-7 step40 `cl_ua` improved both only marginally).  Full-model
+      low-lr replay, LoRA-only (lr3e-4/1e-4/1e-5), boundary anchor distillation
+      at lr1e-6, and aggressive L2-SP were tested on the A6000 and all
+      degraded calib, heldout, or both; no dense/pretrained weights used.
+    - **Recipe**: two 20-step zero-impact adapters trained from frozen v67
+      on `bit_core.core_dilation.*` only (lr1e-6, warmup10, AdamW,
+      aux_core_weight0.5, retrieval pool0.5, self2 corpus + retrieval pool):
+      self2-heavy replay (`extra_train_frac 0.5`) and wiki-heavy replay
+      (`extra_train_frac 0.0`).  Their weight-space deltas were merged into
+      v67 as `0.42*self2_delta + 0.30*wiki_delta` by
+      `scripts/merge_continual_u5.py`; every non-`core_dilation` weight is
+      bit-identical to v67 (18 tensors changed, 0 nonfinite).  Runtime
+      postprocess unchanged from v67.
+    - **Exact promoted metrics**: true train-calib **1.2444024086**
+      (`[1.1878883, 1.3065562, 1.2719260, 1.2112387]`; v67 1.2444047928);
+      raw fused base **1.2451398373** (`[1.1889434, 1.3060374, 1.2724583,
+      1.2131200]`; v67 1.2451534271); Bayesian-only **1.2451122999** (v67
+      1.2451252937).  Params **143,303,939** all dense; file size
+      **573,534,391 bytes**; SHA-256
+      `8ee77872084686ac2737e0bde2af899a3ab694cceecaf75076ace2c8d5e150eb`.
+      Reports `final_eval_v68_true.json`, `final_eval_v68_base.json`,
+      `grounding_val_v68.json`.
+    - **Held-out train-only span audit** (offset 25,000,000, 8192 bytes):
+      raw base 1.10352564 -> **1.10351980**; true 1.10154343 -> **1.10151434**.
+    - **Zero-retrieval grounding validation** all improved vs v67:
+      external_val 3.165506 -> **3.156973**, FineWeb-Edu 2.120010 ->
+      **2.115906**, OpenWebMath 3.928766 -> **3.916336**, Cosmopedia OpenStax
+      2.816670 -> **2.811286**, Cosmopedia Khan 3.378038 -> **3.370159**.
+    - **New-corpus retention probe**: raw zero-retrieval BPB on held-out self2
+      span (last 8KB, not selected for training) improved 2.651643 -> **2.645984**,
+      showing new-corpus learning retained alongside old-wiki/grounding gains.
+    - **Sequential follow-up probes (not promoted)**: fresh 20-step adapters
+      trained from v68 on new seeds improved calib true at small coefficients
+      but regressed held-out raw (e.g. block-2 blend 0.2*self2 + 0.1*wiki:
+      calib true 1.2444011, heldout true 1.1015129, heldout raw 1.1035302;
+      ALL4 gate failed); low-lr lr1e-7 continuation from v68 improved calib
+      but degraded held-out raw.  Kept v68 as the single best checkpoint.
   - **v67 core-side multi-scale dilation residual architecture upgrade
-    (promoted)**:
+    (historical; superseded by v68)**:
     - **Zero-impact architecture module**: added `MultiScaleDilatedResidual`
       on `bit_core` hidden before `bit_head` (dim1024, depthwise Conv1d k=3
       dilations `1,2,4,8,16,32,64`, sigmoid channel gates, zero-init linear
@@ -1023,40 +1067,44 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v67 core-dilation architecture upgrade + Bayesian cache + residual)
+## Promoted checkpoint (v68 merged core-dilation continual replay adapters + Bayesian cache + residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v67-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v66 checkpoint dataset deleted after v67
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v68-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v67 checkpoint dataset deleted after v68
   promotion/verification.  Prepared general corpus: private dataset
   `shem42/nanlm-general-grounding-mix`; persistent self2 corpus/retrieval-pool
   dataset: `shem42/nanlm-sscf-bitfirst-self2-corpus`.
-- Version: `v67-core-dilation-step20-1244405`; params **143,303,939** all dense;
-  file size **573,532,663 bytes**.
-- SHA-256: `0170c77dca4b3d951445bc8cd5427d161c6ab9a676bcb7c8da7aa3c75e0afcc5`
-- Raw fused BPB (no runtime postprocess): **1.2451534271** reloaded; segments
-  `[1.1889842, 1.3061001, 1.2725370, 1.2129918]`.
-- Bayesian-cache-only fused BPB (no residual): **1.2451252937**.
+- Version: `v68-merged-u5-self2-wiki-1244402`; params **143,303,939** all dense;
+  file size **573,534,391 bytes**; SHA-256
+  `8ee77872084686ac2737e0bde2af899a3ab694cceecaf75076ace2c8d5e150eb`.
+- Raw fused BPB (no runtime postprocess): **1.2451398373** reloaded; segments
+  `[1.1889434, 1.3060374, 1.2724583, 1.2131200]` (v67 1.2451534271).
+- Bayesian-cache-only fused BPB (no residual): **1.2451122999**
+  (v67 1.2451252937).
 - Promoted BPB (causal Bayesian expert cache prior100 / alpha0.4 / gamma1.0
   over base+core+40 masked causal retrieval channels, then causal online
   residual `[6,43,45]` lr0.025 buckets5 base lr mult0 bias lr mult1.25 grad
-  decay 0.995): **1.2444047928** (`[1.1879107, 1.3066173, 1.2719851, 1.2111061]`),
-  report `final_eval_v67_true.json`; raw base report `final_eval_v67_base.json`;
-  grounding validation report `grounding_val_v67.json`.
+  decay 0.995): **1.2444024086**
+  (`[1.1878883, 1.3065562, 1.2719260, 1.2112387]`; v67 1.2444047928),
+  report `final_eval_v68_true.json`; raw base report `final_eval_v68_base.json`;
+  grounding validation report `grounding_val_v68.json`.
 - Zero-retrieval grounding validation (8KB held-out spans): external_val
-  **3.165507** (v66 3.179009), FineWeb-Edu **2.120011** (2.126395), OpenWebMath
-  **3.928765** (3.948062), Cosmopedia OpenStax **2.816670** (2.825541),
-  Cosmopedia Khan **3.378039** (3.390818).
+  **3.156973** (v67 3.165506), FineWeb-Edu **2.115906** (2.120010), OpenWebMath
+  **3.916336** (3.928766), Cosmopedia OpenStax **2.811286** (2.816670),
+  Cosmopedia Khan **3.370159** (3.378038).
 - Held-out train-only span audit (offset 25,000,000, 8192 bytes, feature memory
-  excludes span): v66 true 1.1016109 -> v67 **1.1015434**; raw base 1.1035643
-  -> 1.1035258.
-- Architecture upgrade: `MultiScaleDilatedResidual` on `bit_core` hidden before
-  `bit_head` (dim 1024, depthwise Conv1d k=3 dilations `1,2,4,8,16,32,64`,
-  sigmoid per-channel gates, zero-init linear output projection; 1,086,464 new
-  params); exact v66 parity at init.  Trained new params only at lr1e-6 seed0
-  AdamW on self2 corpus + retrieval pool; early-stop step20 selected before
-  overfit.  Earlier lr1e-6 step100/step200 checkpoints improved holdout but
-  degraded calib; step40+ of the curve degrade; logits-only mode weaker on
-  holdout; fusion hidden dilation, retrieval film, dilation MLP and inblock
-  dilation upgrades did not beat v66.
+  excludes span): v67 true 1.10154343 -> v68 **1.10151434**; raw base
+  1.10352564 -> **1.10351980**.
+- New-corpus retention probe (held-out self2 raw zero-retrieval span):
+  v67 2.651643 -> v68 **2.645984**.
+- Continual-learning merge: two zero-impact `bit_core.core_dilation.*` adapters
+  were trained from frozen v67 (20 steps, lr1e-6, warmup10, AdamW,
+  aux_core_weight0.5, self2 corpus + pool): self2-heavy replay
+  (`extra_train_frac 0.5`) and wiki-heavy replay (`extra_train_frac 0.0`).
+  `scripts/merge_continual_u5.py` merged their deltas into v67 as
+  `0.42*self2_delta + 0.30*wiki_delta`; all other weights are bit-identical to
+  v67; zero nonfinite tensors.  The earlier U5 core-side multi-scale dilation
+  residual module (dim 1024, depthwise Conv1d k=3 dilations 1..64, sigmoid
+  gates, zero-init output projection; 1,086,464 params) remains as in v67.
 - Backups: **pruned per instruction** — only the single current best checkpoint
   is kept in the promoted Kaggle dataset.
