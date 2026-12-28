@@ -17,7 +17,7 @@ dependency, no vendored third-party architecture.
 1.450559 (early).  Raw fused base is **1.245375**; causal Bayesian-only fused
 base is **1.245340**.
 
-This is still an honest blocker for sub-1.0: gap **+0.244453 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244412 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
