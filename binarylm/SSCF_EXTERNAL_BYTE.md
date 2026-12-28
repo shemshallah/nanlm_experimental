@@ -8,16 +8,16 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.244402 bits/byte**
-(`[1.187888, 1.306556, 1.271926, 1.211239]`), improved from 1.244405 (v67),
-1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
+**Promoted true train-calib result: 1.244401 bits/byte**
+(`[1.187879, 1.306546, 1.271911, 1.211269]`), improved from 1.244402 (v68),
+1.244405 (v67), 1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
 (v59), 1.245740 (v58), 1.245798 (v57), 1.246256 (v56), 1.253794 (v55),
 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030
 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and
-1.450559 (early).  Raw fused base is **1.245140**; causal Bayesian-only fused
-base is **1.245112**.
+1.450559 (early).  Raw fused base is **1.245136**; causal Bayesian-only fused
+base is **1.245108**.
 
-This is still an honest blocker for sub-1.0: gap **+0.244402 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244401 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -35,18 +35,19 @@ Bayesian expert-cache postprocess, v64 hour-block dense/no-assistant-role
 corpus training, v65 hour-block revised self2-emergence corpus training, and
 v66 zero-impact multi-scale dilated causal residual architecture upgrade,
 v67 zero-impact core-side multi-scale dilation residual architecture upgrade,
-and v68 weight-space merge of complementary v67 core-dilation replay adapters
-(continual-learning retention/adaptation step) were selected/verified with the
-same exact evaluator; official panels were never opened.  The current best
-checkpoint is stored in private Kaggle dataset
-`shem42/nanlm-sscf-bitfirst-v68-ckpt`, and the prepared general grounding
+v68 weight-space merge of complementary v67 core-dilation replay adapters,
+and v69 fresh-definitions+L2-SP continual block checkpoint soup (with a real
+decontaminated continual-learning audit block suite) were selected/verified
+with the same exact evaluator; official panels were never opened.  The current
+best checkpoint is stored in private Kaggle dataset
+`shem42/nanlm-sscf-bitfirst-v69-ckpt`, and the prepared general grounding
 corpus in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v68; v67 core-side multi-scale dilation residual
-architecture plus merged complementary continual replay adapters + causal
-Bayesian expert-cache postprocess):
+Promoted checkpoint (v69; v68 merged core-side dilation architecture plus
+fresh public definitions/exposition continual block + L2-SP checkpoint soup +
+causal Bayesian expert-cache postprocess):
 **143,303,939 parameters**, all dense and fresh
 (`bit_core` 37,993,034, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 92,082,725, with 12 dense branch blocks and
@@ -146,7 +147,7 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Promoted checkpoint (current; only checkpoint kept)
 
-See the final "Promoted checkpoint (v68 merged core-dilation continual replay adapters + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+See the final "Promoted checkpoint (v69 fresh-definitions L2-SP continual block soup + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
 
 ## Verification
 
@@ -499,7 +500,57 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
-  - **v68 continual-learning merged core-dilation replay adapters (promoted)**:
+  - **v69 fresh-definitions L2-SP continual block + checkpoint soup (promoted)**:
+    - **Continual-learning audit v1 added**: `scripts/build_cl_audit.py` builds 23
+      fixed 8192-byte zero-retrieval blocks: 15 old grounding blocks and 12
+      fresh public definition/text blocks (`new_wordnet_defs`,
+      `new_cosmo_defs_text`, `new_fineweb_edu_text`; 4 blocks each).  Every
+      block is role-marker filtered and checked for 48-byte anchor overlap
+      against wiki train-calib, 2MB wiki tail holdout, and self2 training
+      corpus (plus audit anchors for training-corpus exclusion).  Old
+      cosmo_khan blocks were dropped as anchor-overlapping self2; manifest
+      `cl_audit_manifest.json`, blocks `cl_audit_blocks_v1.npz`, evaluator
+      `scripts/eval_cl_audit.py`.
+    - **Fresh public training corpus**: `cl_train_defs_v1.raw` 5,377,140 bytes
+      (SHA-256 `6ae4f6a4a3e0400717e71f82db0e55c920ef0ec1470a551714bd9b1967938591`),
+      1441 docs from Cosmopedia `openstax/stanford/khanacademy/web_samples_v2/
+      stories` text fields and FineWeb-Edu `sample-10BT`, 48-byte-anchor
+      decontaminated against calib/tail/self2/reserved audit blocks; builder
+      `scripts/build_cl_train_corpus.py`.
+    - **Training recipe**: from frozen v68, `bit_core.core_dilation.*` only,
+      200-step diagnostic block lr1e-6 warmup10 AdamW, aux_core_weight0.5,
+      **L2-SP anchor_l2_weight50**, seed3001, retrieval pool0.5 self2 +
+      extra_train_frac0.5 fresh defs / wiki replay, eval every20.  Individual
+      checkpoints showed a tiny calib/holdout tradeoff; weight-space soup
+      **0.4*step20 (global 41141) + 0.6*step120 (global 41241)** on the 18
+      core_dilation tensors gave strict all-four improvement.  Anchor-distill
+      weights 0.25/0.5/1.0, pure self2, and bit_head+core_dilation variants
+      were screened and rejected (calib or heldout regression).
+    - **Exact promoted metrics**: true train-calib **1.2444012165**
+      (`[1.1878793, 1.3065455, 1.2719110, 1.2112689]`; v68 1.2444024086);
+      raw fused base **1.2451355457** (`[1.1889293, 1.3060257, 1.2724377,
+      1.2131493]`; v68 1.2451398373); Bayesian-only **1.2451082468** (v68
+      1.2451122999).  Params **143,303,939** all dense; file size
+      **573,535,799 bytes**; SHA-256
+      `ba8ef99af2aaaceb6a253d2e78493bb1a70ff5b00bdd8edf4ab21e00fe003126`.
+      Reports `final_eval_v69_true.json`, `final_eval_v69_base.json`,
+      `grounding_val_v69.json`, `audit_v69prov.json`.
+    - **Held-out train-only span audit**: raw 1.10351980 -> **1.10351765**;
+      true 1.10151434 -> **1.10150647**.
+    - **Zero-retrieval grounding validation all improved vs v68**:
+      external_val 3.156973 -> **3.154595**, FineWeb-Edu 2.115906 ->
+      **2.114794**, OpenWebMath 3.916336 -> **3.912869**, Cosmopedia OpenStax
+      2.811286 -> **2.809805**, Cosmopedia Khan 3.370159 -> **3.367987**.
+    - **Continual-learning audit all tasks improved vs v68**: all 7 task means
+      (4 old + 3 new) lower; mean block BPB delta **-0.001905**; new-task gains
+      WordNet +0.002383, Cosmopedia defs/text +0.001898, FineWeb-Edu text
+      +0.001246; old grounding tasks also improved by -0.0013 to -0.0029
+      (no forgetting on this audit).  Sequential checkpoints / soups were
+      screened with the audit and official metrics; only strict all-four
+      winners promoted.
+    - **Code dataset**: scripts for audit build/eval, fresh corpus builder,
+      U5 weight merge/soup, LoRA/continual options synced.
+  - **v68 continual-learning merged core-dilation replay adapters (historical; superseded by v69)**:
     - **Problem addressed**: continued single-direction updates on the 1.086M
       U5 core-dilation parameters showed a calibration/holdout tradeoff
       (U5-only lr1e-6 improved held-out raw but degraded calib true after
@@ -1067,44 +1118,47 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v68 merged core-dilation continual replay adapters + Bayesian cache + residual)
+## Promoted checkpoint (v69 fresh-definitions L2-SP continual block soup + Bayesian cache + residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v68-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v67 checkpoint dataset deleted after v68
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v69-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v68 checkpoint dataset deleted after v69
   promotion/verification.  Prepared general corpus: private dataset
   `shem42/nanlm-general-grounding-mix`; persistent self2 corpus/retrieval-pool
-  dataset: `shem42/nanlm-sscf-bitfirst-self2-corpus`.
-- Version: `v68-merged-u5-self2-wiki-1244402`; params **143,303,939** all dense;
-  file size **573,534,391 bytes**; SHA-256
-  `8ee77872084686ac2737e0bde2af899a3ab694cceecaf75076ace2c8d5e150eb`.
-- Raw fused BPB (no runtime postprocess): **1.2451398373** reloaded; segments
-  `[1.1889434, 1.3060374, 1.2724583, 1.2131200]` (v67 1.2451534271).
-- Bayesian-cache-only fused BPB (no residual): **1.2451122999**
-  (v67 1.2451252937).
+  dataset: `shem42/nanlm-sscf-bitfirst-self2-corpus`; audit/corpus manifests
+  and reserved blocks included in the v69 checkpoint dataset.
+- Version: `v69-defs-l2-soup-1244401`; params **143,303,939** all dense;
+  file size **573,535,799 bytes**; SHA-256
+  `ba8ef99af2aaaceb6a253d2e78493bb1a70ff5b00bdd8edf4ab21e00fe003126`.
+- Raw fused BPB (no runtime postprocess): **1.2451355457** reloaded; segments
+  `[1.1889293, 1.3060257, 1.2724377, 1.2131493]` (v68 1.2451398373).
+- Bayesian-cache-only fused BPB (no residual): **1.2451082468**
+  (v68 1.2451122999).
 - Promoted BPB (causal Bayesian expert cache prior100 / alpha0.4 / gamma1.0
   over base+core+40 masked causal retrieval channels, then causal online
   residual `[6,43,45]` lr0.025 buckets5 base lr mult0 bias lr mult1.25 grad
-  decay 0.995): **1.2444024086**
-  (`[1.1878883, 1.3065562, 1.2719260, 1.2112387]`; v67 1.2444047928),
-  report `final_eval_v68_true.json`; raw base report `final_eval_v68_base.json`;
-  grounding validation report `grounding_val_v68.json`.
+  decay 0.995): **1.2444012165**
+  (`[1.1878793, 1.3065455, 1.2719110, 1.2112689]`; v68 1.2444024086),
+  report `final_eval_v69_true.json`; raw base report `final_eval_v69_base.json`;
+  grounding validation report `grounding_val_v69.json`; audit `audit_v69prov.json`.
 - Zero-retrieval grounding validation (8KB held-out spans): external_val
-  **3.156973** (v67 3.165506), FineWeb-Edu **2.115906** (2.120010), OpenWebMath
-  **3.916336** (3.928766), Cosmopedia OpenStax **2.811286** (2.816670),
-  Cosmopedia Khan **3.370159** (3.378038).
+  **3.154595** (v68 3.156973), FineWeb-Edu **2.114794** (2.115906), OpenWebMath
+  **3.912869** (3.916336), Cosmopedia OpenStax **2.809805** (2.811286),
+  Cosmopedia Khan **3.367987** (3.370159).
 - Held-out train-only span audit (offset 25,000,000, 8192 bytes, feature memory
-  excludes span): v67 true 1.10154343 -> v68 **1.10151434**; raw base
-  1.10352564 -> **1.10351980**.
-- New-corpus retention probe (held-out self2 raw zero-retrieval span):
-  v67 2.651643 -> v68 **2.645984**.
-- Continual-learning merge: two zero-impact `bit_core.core_dilation.*` adapters
-  were trained from frozen v67 (20 steps, lr1e-6, warmup10, AdamW,
-  aux_core_weight0.5, self2 corpus + pool): self2-heavy replay
-  (`extra_train_frac 0.5`) and wiki-heavy replay (`extra_train_frac 0.0`).
-  `scripts/merge_continual_u5.py` merged their deltas into v67 as
-  `0.42*self2_delta + 0.30*wiki_delta`; all other weights are bit-identical to
-  v67; zero nonfinite tensors.  The earlier U5 core-side multi-scale dilation
-  residual module (dim 1024, depthwise Conv1d k=3 dilations 1..64, sigmoid
-  gates, zero-init output projection; 1,086,464 params) remains as in v67.
+  excludes span): v68 true 1.10151434 -> v69 **1.10150647**; raw base
+  1.10351980 -> **1.10351765**.
+- Continual-learning audit `cl_audit_v1` (23 zero-retrieval blocks: 15 old
+  grounding + 12 fresh WordNet/Cosmopedia/FineWeb-Edu definition/text blocks;
+  48-byte-anchor decontaminated): every task mean improved vs v68; mean block
+  delta **-0.001905 BPB**; new-task gains +0.00125 to +0.00238; old-task
+  deltas -0.00129 to -0.00285 (no forgetting measured).
+- Continual-learning method: from v68, one 200-step `bit_core.core_dilation.*`
+  block on `cl_train_defs_v1.raw` (5.38MB fresh public definitions/exposition;
+  text-only, role-filtered, 48-byte-anchor decontaminated against calib/tail/
+  self2/audit) with self2 pool + wiki replay, lr1e-6, aux_core_weight0.5,
+  L2-SP `anchor_l2_weight50`, seed3001.  Promoted weights are the checkpoint
+  soup `0.4*step20 (41141) + 0.6*step120 (41241)` on core_dilation only; all
+  other weights bit-identical to v68; zero nonfinite tensors.  The earlier
+  U5 core-side multi-scale dilation residual module remains as in v67/v68.
 - Backups: **pruned per instruction** — only the single current best checkpoint
   is kept in the promoted Kaggle dataset.
