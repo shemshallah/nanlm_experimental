@@ -710,6 +710,8 @@ def main():
                     help="freeze everything and train only fusion.rich_* rich-expert residual head")
     ap.add_argument("--train-rich-access-only", action="store_true",
                     help="freeze all old weights and train only the expanded R-channel slices in fusion/branch/deep head")
+    ap.add_argument("--train-prefixes", default="",
+                    help="freeze all params except names starting with any comma-separated prefix")
     ap.add_argument("--rich-base-channels", type=int, default=40)
     ap.add_argument("--cache-residual-base-logits", action="store_true",
                     help="precompute frozen base logits for retrieval pool before residual training")
@@ -923,6 +925,14 @@ def main():
             flush=True)
     rich_masks = None
     rich_anchors = None
+    if str(a.train_prefixes).strip():
+        prefs = [x.strip() for x in str(a.train_prefixes).split(',') if x.strip()]
+        for name, p in model.named_parameters():
+            p.requires_grad_(any(name.startswith(pref) for pref in prefs))
+        print("TRAIN_PREFIXES", json.dumps({
+            "prefixes": prefs,
+            "trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
+            "names": [n for n, p in model.named_parameters() if p.requires_grad]}), flush=True)
     if a.train_new_branch_mlp_only:
         old_h = int(a.branch_mlp_old_hidden)
         for p in model.parameters():

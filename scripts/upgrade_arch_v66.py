@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+import argparse,inspect,json,sys
+from pathlib import Path
+import torch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from binarylm.bitfirst_unified import BitFirstUnifiedLM,param_count,param_breakdown,save_unified_checkpoint
+
+def main():
+ ap=argparse.ArgumentParser()
+ ap.add_argument('--src',required=True); ap.add_argument('--out',required=True)
+ ap.add_argument('--per-bit-gate',action='store_true')
+ ap.add_argument('--dilation-residual-layers',type=int,default=0)
+ ap.add_argument('--core-inject',action='store_true')
+ ap.add_argument('--retr-lags',type=int,default=0)
+ a=ap.parse_args()
+ payload=torch.load(a.src,map_location='cpu',weights_only=False)
+ cfg=dict(payload['config'])
+ if a.per_bit_gate: cfg['long_branch_per_bit_gate']=True
+ if a.dilation_residual_layers>0: cfg['long_branch_dilation_residual_layers']=int(a.dilation_residual_layers)
+ if a.core_inject: cfg['long_branch_core_inject']=True
+ if a.retr_lags>0:
+  old_lags=max(1,int(cfg.get('long_branch_retrieval_hist_lags',1)))
+  cfg['long_branch_retrieval_hist_lags']=max(old_lags,int(a.retr_lags))
+ sig=inspect.signature(BitFirstUnifiedLM.__init__).parameters
+ kwargs={k:cfg[k] for k in sig if k!='self' and k in cfg}
+ for k in list(kwargs):
+  if isinstance(kwargs[k],list) and ('dilations' in k or 'windows' in k or 'offsets' in k): kwargs[k]=tuple(int(x) for x in kwargs[k])
+  if isinstance(kwargs[k],list) and k=='retrieval_channel_mask': kwargs[k]=tuple(float(x) for x in kwargs[k])
+ model=BitFirstUnifiedLM(**kwargs)
+ src_sd=dict(payload['weights']); tgt_sd=model.state_dict(); new_sd={}; new_keys=[]
+ for k,tens in tgt_sd.items():
+  if k in src_sd and tuple(src_sd[k].shape)==tuple(tens.shape):
+   new_sd[k]=src_sd[k].clone()
+  else:
+   # fresh parameters: keep constructor init; enforce zero-impact where needed
+   v=tens.clone()
+   if k=='long_branch.res_gate_bits' or k=='long_branch.res_bias_bits' or k=='long_branch.core_inject_proj.weight' or k.startswith('long_branch.retr_lag_proj.'):
+    v.zero_()
+   elif k.startswith('long_branch.dilation_residual.'):
+    if k.endswith('out_proj.weight'): v.zero_()
+   new_sd[k]=v; new_keys.append(k)
+ res=model.load_state_dict(new_sd,strict=False)
+ if res.missing_keys or res.unexpected_keys: raise RuntimeError(f'{res}')
+ meta=dict(payload.get('meta') or {})
+ meta['arch_v66_upgrade']={'source':a.src,'per_bit_gate':bool(a.per_bit_gate),'dilation_residual_layers':int(a.dilation_residual_layers),'core_inject':bool(a.core_inject),'retr_lags':int(a.retr_lags),'new_keys':new_keys,'identity_init':True}
+ params=param_count(model); meta['params']=params; meta['param_breakdown']=param_breakdown(model); meta['model_config']=dict(model.config); meta['eval_units']='bits_per_byte'
+ save_unified_checkpoint(a.out,model,meta)
+ print('ARCH_V66_UPGRADE',json.dumps({'out':a.out,'params':params,'breakdown':param_breakdown(model),'new_keys':new_keys}),flush=True)
+if __name__=='__main__': main()

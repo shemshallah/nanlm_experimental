@@ -855,6 +855,33 @@ class FreshByTeLM(nn.Module):
 # ---------------------------------------------------------------------------
 # Dense long-context neural branch (fresh, zero-impact integration)
 # ---------------------------------------------------------------------------
+class MultiScaleDilatedResidual(nn.Module):
+    """Zero-impact multi-scale causal depthwise-dilated residual over bytes."""
+    def __init__(self, dim: int, dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)):
+        super().__init__()
+        self.dim = int(dim)
+        self.dilations = tuple(int(d) for d in dilations)
+        self.norm = nn.LayerNorm(int(dim))
+        self.convs = nn.ModuleList([
+            nn.Conv1d(int(dim), int(dim), 3, groups=int(dim), dilation=d, bias=True)
+            for d in self.dilations
+        ])
+        self.gates = nn.Parameter(torch.zeros(len(self.dilations), int(dim)))
+        self.out_proj = nn.Linear(int(dim), int(dim), bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        T = x.shape[1]
+        xt = self.norm(x).transpose(1, 2)
+        acc = 0.0
+        for i, (d, conv) in enumerate(zip(self.dilations, self.convs)):
+            pad = 2 * int(d)
+            y = conv(F.pad(xt, (pad, 0)))[..., :T].transpose(1, 2)
+            g = torch.sigmoid(self.gates[i]).view(1, 1, -1)
+            acc = acc + g * F.silu(y)
+        return self.out_proj(acc)
+
+
 class DenseLongBlock(nn.Module):
     """Speed-optimized dense causal block: conv + GLA + SwiGLU, no frontier."""
 
@@ -948,7 +975,11 @@ class DenseLongContextBranch(nn.Module):
                  retrieval_inject: bool = False,
                  retrieval_channels: int = 0,
                  retrieval_channel_mask: Optional[Tuple[float, ...]] = None,
-                 retrieval_hist_lags: int = 1):
+                 retrieval_hist_lags: int = 1,
+                 per_bit_gate: bool = False,
+                 dilation_residual_layers: int = 0,
+                 core_inject: bool = False,
+                 core_inject_dim: int = 0):
         super().__init__()
         if mode not in ("hidden", "logits"):
             raise ValueError(f"unknown dense long-branch mode: {mode}")
@@ -965,7 +996,11 @@ class DenseLongContextBranch(nn.Module):
             long_ctx_decay_bias=float(long_ctx_decay_bias),
             retrieval_inject=bool(retrieval_inject),
             retrieval_channels=int(retrieval_channels),
-            retrieval_hist_lags=max(1, int(retrieval_hist_lags)))
+            retrieval_hist_lags=max(1, int(retrieval_hist_lags)),
+            per_bit_gate=bool(per_bit_gate),
+            dilation_residual_layers=int(dilation_residual_layers),
+            core_inject=bool(core_inject),
+            core_inject_dim=int(core_inject_dim))
         self.bit_encoder = nn.Sequential(
             nn.Linear(8, int(dim)), nn.GELU(),
             nn.Linear(int(dim), int(dim)), nn.LayerNorm(int(dim)),
@@ -1035,6 +1070,21 @@ class DenseLongContextBranch(nn.Module):
             self.bit_head = None
             self.res_gate = None
             self.out_alpha = nn.Parameter(torch.ones(1))
+        if self.mode == "logits" and bool(per_bit_gate):
+            self.res_gate_bits = nn.Parameter(torch.zeros(8))
+            self.res_bias_bits = nn.Parameter(torch.zeros(8))
+        else:
+            self.res_gate_bits = None
+            self.res_bias_bits = None
+        if self.mode == "logits" and int(dilation_residual_layers) > 0:
+            self.dilation_residual = MultiScaleDilatedResidual(int(dim))
+        else:
+            self.dilation_residual = None
+        if bool(core_inject) and int(core_inject_dim) > 0:
+            self.core_inject_proj = nn.Linear(int(core_inject_dim), int(dim), bias=False)
+            nn.init.zeros_(self.core_inject_proj.weight)
+        else:
+            self.core_inject_proj = None
 
     def _masked_retrieval(self, retr_logits: Optional[torch.Tensor],
                           retr_mask: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
@@ -1052,8 +1102,11 @@ class DenseLongContextBranch(nn.Module):
 
     def encode_hidden(self, input_bits: torch.Tensor,
                       retr_logits: Optional[torch.Tensor] = None,
-                      retr_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+                      retr_mask: Optional[torch.Tensor] = None,
+                      side_hidden: Optional[torch.Tensor] = None) -> torch.Tensor:
         x = self.bit_encoder(input_bits.float())
+        if side_hidden is not None and self.core_inject_proj is not None:
+            x = x + self.core_inject_proj(side_hidden.float()).to(x.dtype)
         retr_emb = None
         r = self._masked_retrieval(retr_logits, retr_mask)
         if r is not None:
@@ -1084,6 +1137,8 @@ class DenseLongContextBranch(nn.Module):
             if retr_emb is not None:
                 x = x + self.retr_gates[n_base + j] * retr_emb
             x = blk(x)
+        if self.dilation_residual is not None:
+            x = x + self.dilation_residual(x)
         return self.norm_out(x)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
@@ -1106,36 +1161,47 @@ class DenseLongContextBranch(nn.Module):
                     for b in range(8)]
         return self.out_alpha * self.bit_head(h, target_bits, side=side)
 
+    def _apply_res_gate(self, logits: torch.Tensor) -> torch.Tensor:
+        if self.res_gate_bits is not None:
+            out = logits * (self.res_gate + self.res_gate_bits).view(1, 1, 8)
+            if self.res_bias_bits is not None:
+                out = out + self.res_bias_bits.view(1, 1, 8)
+            return out
+        return self.res_gate * logits
+
     def forward_logits(self, input_bits: torch.Tensor,
                        target_bits: Optional[torch.Tensor] = None,
                        retr_logits: Optional[torch.Tensor] = None,
-                       retr_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+                       retr_mask: Optional[torch.Tensor] = None,
+                       side_hidden: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.mode != "logits":
             raise RuntimeError("forward_logits called on hidden branch")
         if target_bits is None:
             raise ValueError("logit branch requires target_bits for prefix conditioning")
-        h = self.encode_hidden(input_bits, retr_logits, retr_mask)
+        h = self.encode_hidden(input_bits, retr_logits, retr_mask, side_hidden=side_hidden)
         return self.logits_from_hidden(
             h, target_bits, retr_logits=retr_logits, retr_mask=retr_mask)
 
     def forward(self, input_bits: torch.Tensor,
                 target_bits: Optional[torch.Tensor] = None,
                 retr_logits: Optional[torch.Tensor] = None,
-                retr_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+                retr_mask: Optional[torch.Tensor] = None,
+                side_hidden: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.mode == "logits":
-            return self.res_gate * self.forward_logits(
-                input_bits, target_bits, retr_logits, retr_mask)
+            return self._apply_res_gate(self.forward_logits(
+                input_bits, target_bits, retr_logits, retr_mask, side_hidden=side_hidden))
         return self.encode_bits(input_bits)
 
     def forward_with_hidden(self, input_bits: torch.Tensor,
                             target_bits: torch.Tensor,
                             retr_logits: Optional[torch.Tensor] = None,
-                            retr_mask: Optional[torch.Tensor] = None):
+                            retr_mask: Optional[torch.Tensor] = None,
+                            side_hidden: Optional[torch.Tensor] = None):
         if self.mode != "logits":
             raise RuntimeError("forward_with_hidden called on hidden branch")
-        h = self.encode_hidden(input_bits, retr_logits, retr_mask)
-        return (self.res_gate * self.logits_from_hidden(
-            h, target_bits, retr_logits=retr_logits, retr_mask=retr_mask), h)
+        h = self.encode_hidden(input_bits, retr_logits, retr_mask, side_hidden=side_hidden)
+        return (self._apply_res_gate(self.logits_from_hidden(
+            h, target_bits, retr_logits=retr_logits, retr_mask=retr_mask)), h)
 
 
 # ---------------------------------------------------------------------------
@@ -2005,7 +2071,10 @@ class BitFirstUnifiedLM(nn.Module):
                  long_branch_long_ctx_decay_bias: float = -6.5,
                  long_branch_retrieval_inject: bool = False,
                  long_branch_fuse_hidden: bool = False,
-                 long_branch_retrieval_hist_lags: int = 1):
+                 long_branch_retrieval_hist_lags: int = 1,
+                 long_branch_per_bit_gate: bool = False,
+                 long_branch_dilation_residual_layers: int = 0,
+                 long_branch_core_inject: bool = False):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -2060,6 +2129,9 @@ class BitFirstUnifiedLM(nn.Module):
             long_branch_retrieval_inject=bool(long_branch_retrieval_inject),
             long_branch_fuse_hidden=bool(long_branch_fuse_hidden),
             long_branch_retrieval_hist_lags=max(1, int(long_branch_retrieval_hist_lags)),
+            long_branch_per_bit_gate=bool(long_branch_per_bit_gate),
+            long_branch_dilation_residual_layers=int(long_branch_dilation_residual_layers),
+            long_branch_core_inject=bool(long_branch_core_inject),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -2094,7 +2166,11 @@ class BitFirstUnifiedLM(nn.Module):
                 retrieval_inject=bool(long_branch_retrieval_inject),
                 retrieval_channels=int(n_retrieval_channels),
                 retrieval_channel_mask=retrieval_channel_mask,
-                retrieval_hist_lags=int(long_branch_retrieval_hist_lags))
+                retrieval_hist_lags=int(long_branch_retrieval_hist_lags),
+                per_bit_gate=bool(long_branch_per_bit_gate),
+                dilation_residual_layers=int(long_branch_dilation_residual_layers),
+                core_inject=bool(long_branch_core_inject),
+                core_inject_dim=int(self.bit_core.config["d_model"]))
         else:
             self.long_branch = None
         fusion_long_dim = (int(long_branch_dim)
@@ -2204,6 +2280,20 @@ class BitFirstUnifiedLM(nn.Module):
             branch_logits = None
             long_hidden = None
             if branch_mode == "logits":
+                side_hidden = None
+                if getattr(self.long_branch, "core_inject_proj", None) is not None:
+                    h_core, core_logits = self.bit_core.forward_hidden_bits(
+                        input_bits, target_bits)
+                    side_hidden = h_core
+                    branch_logits, long_hidden = self.long_branch.forward_with_hidden(
+                        input_bits, target_bits,
+                        retr_logits=retr_logits, retr_mask=retr_mask,
+                        side_hidden=side_hidden)
+                    final_logits, aux = self._fuse_from_core(
+                        h_core, core_logits, input_bits, target_bits,
+                        retr_logits, retr_mask, long_hidden=long_hidden)
+                    final_logits = final_logits + branch_logits
+                    return (final_logits, aux) if return_aux else final_logits
                 if self.fusion.long_proj is not None:
                     branch_logits, long_hidden = self.long_branch.forward_with_hidden(
                         input_bits, target_bits,
@@ -2572,6 +2662,10 @@ def load_unified_checkpoint(path, device="cpu",
             cfg.get("long_branch_fuse_hidden", False)),
         long_branch_retrieval_hist_lags=int(
             cfg.get("long_branch_retrieval_hist_lags", 1)),
+        long_branch_per_bit_gate=bool(cfg.get("long_branch_per_bit_gate", False)),
+        long_branch_dilation_residual_layers=int(
+            cfg.get("long_branch_dilation_residual_layers", 0)),
+        long_branch_core_inject=bool(cfg.get("long_branch_core_inject", False)),
     )
     weights = dict(payload["weights"])
     if model.fusion.hash_mem is None:
