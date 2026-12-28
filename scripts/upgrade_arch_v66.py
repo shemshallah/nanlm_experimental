@@ -11,6 +11,7 @@ def main():
  ap.add_argument('--src',required=True); ap.add_argument('--out',required=True)
  ap.add_argument('--per-bit-gate',action='store_true')
  ap.add_argument('--dilation-residual-layers',type=int,default=0)
+ ap.add_argument('--dilation-residual-windows',default='')
  ap.add_argument('--core-inject',action='store_true')
  ap.add_argument('--retr-lags',type=int,default=0)
  a=ap.parse_args()
@@ -18,6 +19,7 @@ def main():
  cfg=dict(payload['config'])
  if a.per_bit_gate: cfg['long_branch_per_bit_gate']=True
  if a.dilation_residual_layers>0: cfg['long_branch_dilation_residual_layers']=int(a.dilation_residual_layers)
+ if str(a.dilation_residual_windows).strip(): cfg['long_branch_dilation_residual_windows']=[int(x) for x in str(a.dilation_residual_windows).split(',') if x.strip()]
  if a.core_inject: cfg['long_branch_core_inject']=True
  if a.retr_lags>0:
   old_lags=max(1,int(cfg.get('long_branch_retrieval_hist_lags',1)))
@@ -43,7 +45,7 @@ def main():
  res=model.load_state_dict(new_sd,strict=False)
  if res.missing_keys or res.unexpected_keys: raise RuntimeError(f'{res}')
  meta=dict(payload.get('meta') or {})
- meta['arch_v66_upgrade']={'source':a.src,'per_bit_gate':bool(a.per_bit_gate),'dilation_residual_layers':int(a.dilation_residual_layers),'core_inject':bool(a.core_inject),'retr_lags':int(a.retr_lags),'new_keys':new_keys,'identity_init':True}
+ meta['arch_v66_upgrade']={'source':a.src,'per_bit_gate':bool(a.per_bit_gate),'dilation_residual_layers':int(a.dilation_residual_layers),'dilation_residual_windows':[int(x) for x in str(a.dilation_residual_windows).split(',') if x.strip()],'core_inject':bool(a.core_inject),'retr_lags':int(a.retr_lags),'new_keys':new_keys,'identity_init':True}
  params=param_count(model); meta['params']=params; meta['param_breakdown']=param_breakdown(model); meta['model_config']=dict(model.config); meta['eval_units']='bits_per_byte'
  save_unified_checkpoint(a.out,model,meta)
  print('ARCH_V66_UPGRADE',json.dumps({'out':a.out,'params':params,'breakdown':param_breakdown(model),'new_keys':new_keys}),flush=True)

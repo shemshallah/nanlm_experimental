@@ -8,9 +8,9 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.244453 bits/byte**
-(`[1.187788, 1.306499, 1.272643, 1.210884]`), improved from 1.244477 (v64),
-1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
+**Promoted true train-calib result: 1.244412 bits/byte**
+(`[1.187926, 1.306691, 1.272092, 1.210938]`), improved from 1.244453 (v65),
+1.244477 (v64), 1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
 (v59), 1.245740 (v58), 1.245798 (v57), 1.246256 (v56), 1.253794 (v55),
 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030
 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and
@@ -32,21 +32,22 @@ grounded interpolation from public text corpora, v60 half-hour replay
 grounding interpolation, v61 retrieval-active seq2048 fine-tune, v62
 30-minute pure self-distillation on OpenThoughts-114k, v63 causal online
 Bayesian expert-cache postprocess, v64 hour-block dense/no-assistant-role
-corpus training, and v65 hour-block revised self2-emergence corpus training
-were selected/verified on Kaggle T4 with the same exact evaluator; official
-panels were never opened.  Thunder instances were stopped after migration;
-the current best checkpoint is stored in private Kaggle dataset
-`shem42/nanlm-sscf-bitfirst-v65-ckpt`, and the prepared general grounding
+corpus training, v65 hour-block revised self2-emergence corpus training, and
+v66 zero-impact multi-scale dilated causal residual architecture upgrade were
+selected/verified on Kaggle T4 with the same exact evaluator; official panels
+were never opened.  Thunder instances were stopped after migration; the
+current best checkpoint is stored in private Kaggle dataset
+`shem42/nanlm-sscf-bitfirst-v66-ckpt`, and the prepared general grounding
 corpus in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v65; 1-hour revised self2-emergence corpus training
-from v64 + causal Bayesian expert-cache postprocess): **141,599,235
-parameters**, all dense and fresh
+Promoted checkpoint (v66; zero-impact multi-scale dilated causal residual
+architecture upgrade from v65 + causal Bayesian expert-cache postprocess):
+**142,217,475 parameters**, all dense and fresh
 (`bit_core` 36,906,570, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
-11,078,001, `long_branch` 91,464,485, with 12 dense branch blocks including 4
-zero-impact added blocks).  All 190.4M sparse hashed-context table parameters
+11,078,001, `long_branch` 92,082,725, with 12 dense branch blocks and the new
+618,240-param multi-scale dilation residual).  All 190.4M sparse hashed-context table parameters
 were pruned after ablation showed they were harmful.
 
 - **Unified bytes -> bits path**: raw bytes enter only through
@@ -142,7 +143,7 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Promoted checkpoint (current; only checkpoint kept)
 
-See the final "Promoted checkpoint (v65 hour-block self2-emergence corpus + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+See the final "Promoted checkpoint (v66 dilation-residual architecture upgrade + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
 
 ## Verification
 
@@ -495,8 +496,40 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
+  - **v66 multi-scale dilated causal residual architecture upgrade
+    (promoted)**:
+    - **Zero-impact architecture module**: added `MultiScaleDilatedResidual`
+      on `long_branch` hidden before `norm_out`: causal depthwise Conv1d
+      kernel 3 over dilations `1,2,4,8,16,32,64`, sigmoid per-dilation channel
+      gates, sum, zero-initialized linear output projection; **618,240** new
+      params, exact v65 parity at init (`RESUME_BASELINE` raw base
+      `1.2453751564`).  Also added optional causal window-pooling variant
+      (`windows 8,32,128,512`) and tested in parallel; it improved over v65
+      but was slightly weaker than pure B.
+    - **Quota-limited screening block**: new params only (backbone frozen from
+      v65), AdamW lr1e-6, self2 corpus + retrieval pool, seq2048 batch2 fp16.
+      True-best checkpoint step200 (global 41101) selected.  This was a
+      quota-limited 2026-12-28 test block rather than a full 1-hour block.
+      Earlier screen of four zero-impact upgrades rejected per-bit branch
+      gates (lr1e-4 diverged, lr1e-6 neutral/worse), core→branch injection
+      (lost at lr1e-5/1e-6), and retrieval lags3 (diverged at lr1e-6).
+    - **Exact promoted metrics**: raw base **1.2451801300**
+      (`[1.1890268, 1.3061843, 1.2726818, 1.2128276]`); Bayesian-only
+      **1.2451510429**; true **1.2444115877**
+      (`[1.1879256, 1.3066913, 1.2720919, 1.2109380]`; v65
+      1.2444534302).  File size **569,181,919 bytes**, SHA-256
+      `7cbe9fdbb430a3c219748dcaa0584a9b045bbd38d4b9c365c57e772c732c69f9`;
+      params **142,217,475** all dense.  Reports `final_eval_v66_true.json`,
+      `final_eval_v66_base.json`, `grounding_val_v66.json`,
+      `self2_mix_manifest.json`.
+    - **Held-out span audit** (offset 25,000,000, 8192 bytes, features exclude
+      span): v65 true 1.1016454 -> v66 **1.1016109**; raw base 1.1035798 ->
+      1.1035643.  Old zero-retrieval grounding splits all improved:
+      external_val 3.188955 -> **3.179009**, FineWeb-Edu 2.130273 ->
+      **2.126395**, OpenWebMath 3.963505 -> **3.948062**, Cosmopedia OpenStax
+      2.832257 -> **2.825541**, Cosmopedia Khan 3.400941 -> **3.390818**.
   - **v65 hour-block self2-emergence corpus training (revised corpus;
-    promoted)**:
+    historical; superseded by v66)**:
     - **Corpus**: built `self2_mix.raw` **150MB** (SHA-256
       `9496fb4f799709daf7ff7ea713dd16618b29ad29aa55fe611413a6aea2accc79`)
       with 11 balanced text-only sources: PG19 title-curated
@@ -934,8 +967,9 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v65 = 1-hour revised self2-emergence
-corpus training from v64 + Bayesian expert-cache postprocess) is **141,599,235** all-dense
+The current fresh unified architecture (v66 = v65 + zero-impact multi-scale
+dilated causal residual architecture upgrade + Bayesian expert-cache
+postprocess) is **142,217,475** all-dense
 all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
 fusion (11.08M, including deep per-bit head) + **91.46M dense long-context
 branch** (12 dense blocks after zero-impact expansion of the original 8-block
@@ -960,56 +994,51 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v65 hour-block self2-emergence corpus + Bayesian cache + residual)
+## Promoted checkpoint (v66 dilation-residual architecture upgrade + Bayesian cache + residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v65-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v64 checkpoint dataset deleted after v65
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v66-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v65 checkpoint dataset deleted after v66
   promotion/verification.  Prepared general corpus: private dataset
-  `shem42/nanlm-general-grounding-mix`.  Self2 hour-block corpus derived from
-  public PG19 (Apache-2.0), FineWeb-Edu (ODC-BY), Cosmopedia web/stories/
-  OpenStax/Stanford/Khan (Apache-2.0) and WordNet 3.0 definitions, text-only,
-  no assistant/user/human role formatting or prompt templates.
-- Version: `v65-self2-hour-1244453`; params **141,599,235** all dense;
-  file size **566,703,111 bytes**.
-- SHA-256: `5b32bcbfd3d2d842993fe3784440abc29578c7f1548d4ad12282c763d5c998cf`
-- Raw fused BPB (no runtime postprocess): **1.2453751564** reloaded; segments
-  `[1.1890152, 1.3060169, 1.2735014, 1.2129669]`.
-- Bayesian-cache-only fused BPB (no residual): **1.2453404665**.
+  `shem42/nanlm-general-grounding-mix`; persistent self2 corpus/retrieval-pool
+  dataset: `shem42/nanlm-sscf-bitfirst-self2-corpus`.
+- Version: `v66-dilation-residual-1244412`; params **142,217,475** all dense;
+  file size **569,181,919 bytes**.
+- SHA-256: `7cbe9fdbb430a3c219748dcaa0584a9b045bbd38d4b9c365c57e772c732c69f9`
+- Raw fused BPB (no runtime postprocess): **1.2451801300** reloaded; segments
+  `[1.1890268, 1.3061843, 1.2726818, 1.2128276]`.
+- Bayesian-cache-only fused BPB (no residual): **1.2451510429**.
 - Promoted BPB (causal Bayesian expert cache prior100 / alpha0.4 / gamma1.0
   over base+core+40 masked causal retrieval channels, then causal online
   residual `[6,43,45]` lr0.025 buckets5 base lr mult0 bias lr mult1.25 grad
-  decay 0.995): **1.2444534302** (`[1.1877875, 1.3064992, 1.2726433, 1.2108837]`),
-  report `final_eval_v65_true.json`; raw base report `final_eval_v65_base.json`;
-  grounding validation report `grounding_val_v65.json`.
+  decay 0.995): **1.2444115877** (`[1.1879256, 1.3066913, 1.2720919, 1.2109380]`),
+  report `final_eval_v66_true.json`; raw base report `final_eval_v66_base.json`;
+  grounding validation report `grounding_val_v66.json`.
 - Zero-retrieval grounding validation (8KB held-out spans): external_val
-  **3.188955** (v64 3.193094), FineWeb-Edu **2.130273** (2.132022), OpenWebMath
-  **3.963505** (3.969712), Cosmopedia OpenStax **2.832257** (2.834733),
-  Cosmopedia Khan **3.400941** (3.405486).
+  **3.179009** (v65 3.188955), FineWeb-Edu **2.126395** (2.130273), OpenWebMath
+  **3.948062** (3.963505), Cosmopedia OpenStax **2.825541** (2.832257),
+  Cosmopedia Khan **3.390818** (3.400941).
 - Held-out train-only span audit (offset 25,000,000, 8192 bytes, feature memory
-  excludes span): v64 true 1.1016798 -> v65 **1.1016454**; raw base 1.1035634
-  -> 1.1035799.
-- Dense branch config: width 768, **12 dense layers** (8 original + 4
-  zero-impact added cloned blocks, zero new ReZero/retrieval gates before
-  training), 8 heads x 64, SwiGLU hidden 1792, conv k=5, GLA chunk 256, slow
-  LongContextBlock (GLA bias -6.5, MLP hidden 384), conditional-bit head hid
-  256, dropout 0.15, retrieval side/history injection, fusion hidden
-  conditioning, logit-residual gate 0.060; deep per-bit fusion head hid 1024
-  (3,078,829 params, zero-output init).  Rich causal retrieval expert stack
-  (PPM backoff, long/multi match, extended contexts, 10 online mixers)
-  implemented in `binarylm/bitfirst_unified.py`.
+  excludes span): v65 true 1.1016454 -> v66 **1.1016109**; raw base 1.1035798
+  -> 1.1035643.
+- Architecture upgrade: `MultiScaleDilatedResidual` over `long_branch` hidden:
+  causal depthwise Conv1d k=3 at dilations `1,2,4,8,16,32,64`, sigmoid
+  per-channel gates, sum, zero-init linear output projection; 618,240 new
+  params; exact v65 parity at init.  Trained new params only at lr1e-6 AdamW
+  (backbone frozen from v65) on self2 corpus + retrieval pool; true-best
+  step200 (global 41101) selected in quota-limited screening block.  Parallel
+  variant with extra causal window-pooling (8/32/128/512) was slightly weaker;
+  per-bit branch gate, core→branch injection and retrieval-lag upgrades were
+  rejected in screening.
+- Dense branch config: width 768, **12 dense layers**, 8 heads x 64, SwiGLU
+  hidden 1792, conv k=5, GLA chunk 256, slow LongContextBlock (GLA bias -6.5,
+  MLP hidden 384), multi-scale dilation residual, conditional-bit head hid 256,
+  dropout 0.15, retrieval side/history injection, fusion hidden conditioning,
+  logit-residual gate 0.061; deep per-bit fusion head hid 1024.
 - Backups: **pruned per instruction** — only the single current best
-  checkpoint is kept in the promoted Kaggle dataset; experiment checkpoint
-  datasets and old snapshots were removed.
+  checkpoint is kept in the promoted Kaggle dataset.
 - `eval_postprocess` checkpoint meta stores `online_residual=True`,
   `online_residual_lr=0.025`, `online_residual_buckets=5`,
-  `online_residual_rich_ppm=False`,
-  `online_residual_extra_channels=[6, 43, 45]` indexing the concatenated
-  `[old40 | rich16]` causal expert channels (old word_hier_prefix, rich
-  byte_order8, rich raw byte-order3), `online_residual_base_lr_mult=0.0`,
+  `online_residual_extra_channels=[6, 43, 45]`,
+  `online_residual_base_lr_mult=0.0`,
   `online_residual_bias_lr_mult=1.25`, and
-  `online_residual_grad_decay=0.995`.  Rich channels
-  are recomputed strictly causally from observed bytes via
-  `scan_rich_retrieval_extra` in `eval_postprocess`.  Auto-selected v7d
-  calibration cache is `/home/ubuntu/work/retr_calib_v7d.npz` (or mounted
-  Kaggle pool dataset `retr_calib_v7d.npz`); if absent the evaluator rebuilds
-  exact v7d features via `binarylm.bitfirst_unified.build_v7d_features`.
+  `online_residual_grad_decay=0.995`.

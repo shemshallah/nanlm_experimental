@@ -856,29 +856,52 @@ class FreshByTeLM(nn.Module):
 # Dense long-context neural branch (fresh, zero-impact integration)
 # ---------------------------------------------------------------------------
 class MultiScaleDilatedResidual(nn.Module):
-    """Zero-impact multi-scale causal depthwise-dilated residual over bytes."""
-    def __init__(self, dim: int, dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)):
+    """Zero-impact multi-scale causal depthwise-dilated + window residual."""
+    def __init__(self, dim: int, dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64),
+                 windows: Tuple[int, ...] = ()):
         super().__init__()
         self.dim = int(dim)
         self.dilations = tuple(int(d) for d in dilations)
+        self.windows = tuple(int(w) for w in windows)
         self.norm = nn.LayerNorm(int(dim))
         self.convs = nn.ModuleList([
             nn.Conv1d(int(dim), int(dim), 3, groups=int(dim), dilation=d, bias=True)
             for d in self.dilations
         ])
         self.gates = nn.Parameter(torch.zeros(len(self.dilations), int(dim)))
+        if self.windows:
+            self.win_gates = nn.Parameter(torch.zeros(len(self.windows), int(dim)))
+        else:
+            self.win_gates = None
         self.out_proj = nn.Linear(int(dim), int(dim), bias=False)
         nn.init.zeros_(self.out_proj.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         T = x.shape[1]
-        xt = self.norm(x).transpose(1, 2)
+        xn = self.norm(x)
+        xt = xn.transpose(1, 2)
         acc = 0.0
         for i, (d, conv) in enumerate(zip(self.dilations, self.convs)):
             pad = 2 * int(d)
             y = conv(F.pad(xt, (pad, 0)))[..., :T].transpose(1, 2)
             g = torch.sigmoid(self.gates[i]).view(1, 1, -1)
             acc = acc + g * F.silu(y)
+        if self.windows:
+            xf = xn.float()
+            cs = torch.cumsum(xf, dim=1)
+            pos = torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, T, 1)
+            for wi, w in enumerate(self.windows):
+                if w <= 0 or w > T:
+                    avg = cs / pos
+                else:
+                    prev = cs[:, :-w, :]
+                    shifted = cs.clone()
+                    shifted[:, :w, :] = 0.0
+                    shifted[:, w:, :] = shifted[:, w:, :] - prev
+                    denom = pos.clamp(max=float(w))
+                    avg = shifted / denom
+                g = torch.sigmoid(self.win_gates[wi]).view(1, 1, -1)
+                acc = acc + g * avg.to(x.dtype)
         return self.out_proj(acc)
 
 
@@ -978,6 +1001,7 @@ class DenseLongContextBranch(nn.Module):
                  retrieval_hist_lags: int = 1,
                  per_bit_gate: bool = False,
                  dilation_residual_layers: int = 0,
+                 dilation_residual_windows: Tuple[int, ...] = (),
                  core_inject: bool = False,
                  core_inject_dim: int = 0):
         super().__init__()
@@ -999,6 +1023,7 @@ class DenseLongContextBranch(nn.Module):
             retrieval_hist_lags=max(1, int(retrieval_hist_lags)),
             per_bit_gate=bool(per_bit_gate),
             dilation_residual_layers=int(dilation_residual_layers),
+            dilation_residual_windows=tuple(int(w) for w in dilation_residual_windows),
             core_inject=bool(core_inject),
             core_inject_dim=int(core_inject_dim))
         self.bit_encoder = nn.Sequential(
@@ -1077,7 +1102,8 @@ class DenseLongContextBranch(nn.Module):
             self.res_gate_bits = None
             self.res_bias_bits = None
         if self.mode == "logits" and int(dilation_residual_layers) > 0:
-            self.dilation_residual = MultiScaleDilatedResidual(int(dim))
+            self.dilation_residual = MultiScaleDilatedResidual(
+                int(dim), windows=tuple(int(w) for w in dilation_residual_windows))
         else:
             self.dilation_residual = None
         if bool(core_inject) and int(core_inject_dim) > 0:
@@ -2074,6 +2100,7 @@ class BitFirstUnifiedLM(nn.Module):
                  long_branch_retrieval_hist_lags: int = 1,
                  long_branch_per_bit_gate: bool = False,
                  long_branch_dilation_residual_layers: int = 0,
+                 long_branch_dilation_residual_windows: Tuple[int, ...] = (),
                  long_branch_core_inject: bool = False):
         super().__init__()
         core_config = dict(core_config or {})
@@ -2131,6 +2158,8 @@ class BitFirstUnifiedLM(nn.Module):
             long_branch_retrieval_hist_lags=max(1, int(long_branch_retrieval_hist_lags)),
             long_branch_per_bit_gate=bool(long_branch_per_bit_gate),
             long_branch_dilation_residual_layers=int(long_branch_dilation_residual_layers),
+            long_branch_dilation_residual_windows=tuple(
+                int(w) for w in long_branch_dilation_residual_windows),
             long_branch_core_inject=bool(long_branch_core_inject),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
@@ -2169,6 +2198,8 @@ class BitFirstUnifiedLM(nn.Module):
                 retrieval_hist_lags=int(long_branch_retrieval_hist_lags),
                 per_bit_gate=bool(long_branch_per_bit_gate),
                 dilation_residual_layers=int(long_branch_dilation_residual_layers),
+                dilation_residual_windows=tuple(
+                    int(w) for w in long_branch_dilation_residual_windows),
                 core_inject=bool(long_branch_core_inject),
                 core_inject_dim=int(self.bit_core.config["d_model"]))
         else:
@@ -2665,6 +2696,8 @@ def load_unified_checkpoint(path, device="cpu",
         long_branch_per_bit_gate=bool(cfg.get("long_branch_per_bit_gate", False)),
         long_branch_dilation_residual_layers=int(
             cfg.get("long_branch_dilation_residual_layers", 0)),
+        long_branch_dilation_residual_windows=tuple(
+            int(w) for w in cfg.get("long_branch_dilation_residual_windows", ())),
         long_branch_core_inject=bool(cfg.get("long_branch_core_inject", False)),
     )
     weights = dict(payload["weights"])
