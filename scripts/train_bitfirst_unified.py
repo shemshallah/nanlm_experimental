@@ -665,6 +665,14 @@ def main():
                     help="optional extra train-only raw byte corpus mixed into raw training batches")
     ap.add_argument("--extra-train-frac", type=float, default=1.0,
                     help="fraction of raw training rows drawn from --extra-train-corpus")
+    ap.add_argument("--replay-corpus", default="",
+                    help="optional old replay corpus path mixed into local raw rows")
+    ap.add_argument("--replay-frac", type=float, default=0.0,
+                    help="fraction of local raw rows drawn from --replay-corpus")
+    ap.add_argument("--anchor-distill-weight", type=float, default=0.0,
+                    help="frozen starting-model soft-target BCE distillation weight")
+    ap.add_argument("--anchor-l2-weight", type=float, default=0.0,
+                    help="L2-SP penalty weight toward starting checkpoint trainable params")
     ap.add_argument("--extra-val-file", default="",
                     help="optional raw byte file for extra held-out validation BPB logging")
     ap.add_argument("--extra-val-offset", type=int, default=0,
@@ -1024,6 +1032,25 @@ def main():
             "trainable_entries": int(sum(int(m.sum().item())
                                          for m in rich_masks.values())),
             "param_names": [n for n in name_masks]}), flush=True)
+    anchor_model = None
+    anchor_l2_params = []
+    if float(a.anchor_distill_weight) > 0.0 or float(a.anchor_l2_weight) > 0.0:
+        import copy
+        if float(a.anchor_distill_weight) > 0.0:
+            anchor_model = copy.deepcopy(model)
+            anchor_model.to(device)
+            anchor_model.eval()
+            for _p in anchor_model.parameters():
+                _p.requires_grad_(False)
+            print("ANCHOR_TEACHER_READY", json.dumps({
+                "weight": float(a.anchor_distill_weight)}), flush=True)
+        if float(a.anchor_l2_weight) > 0.0:
+            anchor_l2_params = [(name, p.detach().clone())
+                                for name, p in model.named_parameters() if p.requires_grad]
+            print("ANCHOR_L2_READY", json.dumps({
+                "weight": float(a.anchor_l2_weight),
+                "tensors": len(anchor_l2_params),
+                "params": int(sum(t.numel() for _, t in anchor_l2_params))}), flush=True)
     n_params = param_count(model)
     breakdown = param_breakdown(model)
     print("MODEL", json.dumps({"config": model.config, "params": n_params,
@@ -1079,6 +1106,16 @@ def main():
         print("EXTRA_TRAIN_CORPUS", json.dumps({
             "path": str(a.extra_train_corpus), "bytes": int(extra_corpus.length),
             "frac": float(a.extra_train_frac), "seq": int(a.seq)}), flush=True)
+    replay_corpus = None
+    if str(a.replay_corpus).strip() and float(a.replay_frac) > 0.0:
+        replay_corpus = ExtraCorpusSampler(a.replay_corpus, a.seq, int(a.seed) + 777)
+        print("REPLAY_CORPUS", json.dumps({
+            "path": str(a.replay_corpus), "bytes": int(replay_corpus.length),
+            "frac": float(a.replay_frac), "seq": int(a.seq)}), flush=True)
+    if float(a.replay_frac) > 0.0:
+        _p_ex = (float(a.extra_train_frac) if extra_corpus is not None else 0.0)
+        if _p_ex + float(a.replay_frac) > 1.0001:
+            raise ValueError("extra_train_frac + replay_frac must be <= 1.0")
     extra_val_bytes = None
     if str(a.extra_val_file).strip():
         _ev_raw = np.memmap(a.extra_val_file, mode="r", dtype=np.uint8)
@@ -1108,23 +1145,41 @@ def main():
     rng_extra_mix = np.random.default_rng(int(a.seed) + 424242)
     def sample_raw_rows(n: int) -> np.ndarray:
         n = int(n)
-        if extra_corpus is None or float(a.extra_train_frac) <= 0.0:
+        if extra_corpus is None and replay_corpus is None:
             return corpus.sample_rows(n)
-        frac = max(0.0, min(1.0, float(a.extra_train_frac)))
-        if frac >= 1.0:
-            return extra_corpus.sample_rows(n)
-        # Stochastic rounding makes expected extra-corpus fraction exact even
-        # for micro-batches of 1 local row.
-        exp_ex = n * frac
-        n_ex = int(np.floor(exp_ex))
-        if rng_extra_mix.random() < (exp_ex - n_ex):
-            n_ex += 1
-        if n_ex >= n:
-            return extra_corpus.sample_rows(n)
-        if n_ex <= 0:
-            return corpus.sample_rows(n)
-        return np.concatenate([extra_corpus.sample_rows(n_ex),
-                               corpus.sample_rows(n - n_ex)], axis=0)
+        p_ex = max(0.0, min(1.0, float(a.extra_train_frac))) if extra_corpus is not None else 0.0
+        p_rp = max(0.0, min(1.0, float(a.replay_frac))) if replay_corpus is not None else 0.0
+        if p_ex + p_rp > 1.0:
+            total = p_ex + p_rp
+            p_ex /= total; p_rp /= total
+        p_wk = max(0.0, 1.0 - p_ex - p_rp)
+        probs = [p_ex, p_rp, p_wk]
+        if p_rp <= 0.0:
+            # preserve legacy stochastic rounding path
+            frac = p_ex
+            if frac <= 0.0:
+                return corpus.sample_rows(n)
+            if frac >= 1.0:
+                return extra_corpus.sample_rows(n)
+            exp_ex = n * frac
+            n_ex = int(np.floor(exp_ex))
+            if rng_extra_mix.random() < (exp_ex - n_ex):
+                n_ex += 1
+            if n_ex >= n:
+                return extra_corpus.sample_rows(n)
+            if n_ex <= 0:
+                return corpus.sample_rows(n)
+            return np.concatenate([extra_corpus.sample_rows(n_ex),
+                                   corpus.sample_rows(n - n_ex)], axis=0)
+        picks = rng_extra_mix.choice(3, size=n, p=probs)
+        parts = []
+        for idx, src in enumerate((extra_corpus, replay_corpus, corpus)):
+            if src is None:
+                continue
+            cnt = int((picks == idx).sum())
+            if cnt > 0:
+                parts.append(src.sample_rows(cnt))
+        return np.concatenate(parts, axis=0)
     # Frontier retrieval cache: large multi-channel precomputed training pool.
     pool_bytes = pool_feats_cpu = None
     if a.retrieval_pool_frac > 0 and a.retrieval_pool:
@@ -1572,6 +1627,25 @@ def main():
                             logits.float(), t_prob)
                         loss = loss + float(a.self_distill_weight) * distill
                         self_distill_val = float(distill.item())
+                    if anchor_model is not None:
+                        with torch.no_grad(), torch.amp.autocast(
+                                device_type="cuda", dtype=amp_dtype,
+                                enabled=amp_enabled):
+                            a_logits = anchor_model.forward_components(
+                                inp, tgt, retr_logits=retr_batch_clean,
+                                retr_mask=retr_mask, return_aux=False)
+                            a_prob = torch.sigmoid(a_logits.float())
+                        ad = F.binary_cross_entropy_with_logits(
+                            logits.float(), a_prob)
+                        loss = loss + float(a.anchor_distill_weight) * ad
+                    if anchor_l2_params:
+                        _l2 = logits.new_zeros(())
+                        _amap = {n: p for n, p in model.named_parameters() if p.requires_grad}
+                        for _n, _a in anchor_l2_params:
+                            _p = _amap.get(_n)
+                            if _p is not None:
+                                _l2 = _l2 + ((_p.float() - _a.float()) ** 2).sum()
+                        loss = loss + float(a.anchor_l2_weight) * _l2
                     ortho_val = float(aux["ortho_loss"].item())
             if not torch.isfinite(loss):
                 step_nonfinite = True
