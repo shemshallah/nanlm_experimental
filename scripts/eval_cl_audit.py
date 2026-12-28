@@ -90,10 +90,17 @@ def main():
                 np.load(a.holdout_feats).astype(np.float32)).to(device)
 
     results = {}
-    for path in a.checkpoint:
+    base_pp = None
+    for ci, path in enumerate(a.checkpoint):
         name = Path(path).stem
         model, meta = load_unified_checkpoint(path, device=device)
         model.eval()
+        if isinstance(meta, dict) and (meta.get("eval_postprocess") or {}):
+            if base_pp is None:
+                base_pp = meta.get("eval_postprocess")
+        elif base_pp is not None:
+            meta = dict(meta or {})
+            meta["eval_postprocess"] = base_pp
         rec = {
             "path": str(path),
             "step": (meta or {}).get("step"),
