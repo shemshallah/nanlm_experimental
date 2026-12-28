@@ -1597,6 +1597,10 @@ def main():
             if _res_ep.get("online_residual", False):
                 _true_bpb, _true_seg = evaluate_train_calib_bpb(
                     model, calib, device=device, retr_logits=calib_logits,
+                    online_bayes=bool(_res_ep.get("online_bayes", False)),
+                    bayes_prior_full=float(_res_ep.get("bayes_prior_full", 10.0)),
+                    bayes_alpha=float(_res_ep.get("bayes_alpha", 0.25)),
+                    bayes_gamma=float(_res_ep.get("bayes_gamma", 0.999)),
                     online_residual=True,
                     online_residual_lr=float(_res_ep.get("online_residual_lr", 0.02)),
                     online_residual_buckets=int(_res_ep.get("online_residual_buckets", 5)),

@@ -58,10 +58,13 @@ def main():
     ap.add_argument("--retrieval-ctx-alphas", default="1.0,2.0")
     ap.add_argument("--retrieval-wb-beta", type=float, default=0.02)
     ap.add_argument("--no-retrieval", action="store_true")
-    ap.add_argument("--online-bayes", action="store_true")
-    ap.add_argument("--bayes-prior-full", type=float, default=10.0)
-    ap.add_argument("--bayes-alpha", type=float, default=0.25)
-    ap.add_argument("--bayes-gamma", type=float, default=0.999)
+    ap.add_argument("--online-bayes", dest="online_bayes",
+                    action="store_true", default=None)
+    ap.add_argument("--no-online-bayes", dest="online_bayes",
+                    action="store_false")
+    ap.add_argument("--bayes-prior-full", type=float, default=None)
+    ap.add_argument("--bayes-alpha", type=float, default=None)
+    ap.add_argument("--bayes-gamma", type=float, default=None)
     ap.add_argument("--online-residual", dest="online_residual",
                     action="store_true", default=None)
     ap.add_argument("--no-online-residual", dest="online_residual",
@@ -87,6 +90,14 @@ def main():
     ep = meta.get("eval_postprocess") if isinstance(meta, dict) else None
     if not isinstance(ep, dict):
         ep = {}
+    if a.online_bayes is None:
+        a.online_bayes = bool(ep.get("online_bayes", False))
+    if a.bayes_prior_full is None:
+        a.bayes_prior_full = float(ep.get("bayes_prior_full", 10.0))
+    if a.bayes_alpha is None:
+        a.bayes_alpha = float(ep.get("bayes_alpha", 0.25))
+    if a.bayes_gamma is None:
+        a.bayes_gamma = float(ep.get("bayes_gamma", 0.999))
     if a.online_residual is None:
         a.online_residual = bool(ep.get("online_residual", False))
     if a.online_residual_lr is None:
@@ -195,6 +206,9 @@ def main():
         "train_calib_bpb": bpb,
         "train_calib_segments": segs,
         "online_bayes": bool(a.online_bayes),
+        "bayes_prior_full": float(a.bayes_prior_full),
+        "bayes_alpha": float(a.bayes_alpha),
+        "bayes_gamma": float(a.bayes_gamma),
         "online_residual": bool(a.online_residual),
         "online_residual_lr": float(a.online_residual_lr),
         "online_residual_buckets": int(a.online_residual_buckets),

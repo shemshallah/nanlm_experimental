@@ -8,15 +8,16 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.244523 bits/byte**
-(`[1.187500, 1.306614, 1.273229, 1.210749]`), improved from 1.244576 (v61),
-1.245682 (v60), 1.245684 (v59), 1.245740 (v58), 1.245798 (v57), 1.246256
-(v56), 1.253794 (v55), 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42
-fusion line), 1.318030 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644
-(v14), 1.421032 (v8) and 1.450559 (early).  Base fused BPB also improved to
-**1.245625** from 1.245659 (v61).
+**Promoted true train-calib result: 1.244479 bits/byte**
+(`[1.187325, 1.306550, 1.273300, 1.210740]`), improved from 1.244523 (v62),
+1.244576 (v61), 1.245682 (v60), 1.245684 (v59), 1.245740 (v58), 1.245798
+(v57), 1.246256 (v56), 1.253794 (v55), 1.255612 (v54), 1.256596 (v53),
+1.257882 (v53/v42 fusion line), 1.318030 (v34), 1.319504 (v32), 1.347408
+(v20), 1.366644 (v14), 1.421032 (v8) and 1.450559 (early).  Raw fused base
+without runtime postprocess is **1.245625**; causal Bayesian-only fused base
+is **1.245582**.
 
-This is still an honest blocker for sub-1.0: gap **+0.244523 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244479 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -28,18 +29,18 @@ GradScaler for memory); v57 retuned the causal online residual on the v56
 depth-12 weights and verified exact train-calib BPB on Kaggle Tesla T4 with
 `scripts/eval_bitfirst_unified.py`; v58 low-LR long-sequence fine-tune, v59
 grounded interpolation from public text corpora, v60 half-hour replay
-grounding interpolation, v61 retrieval-active seq2048 fine-tune, and v62
-30-minute pure self-distillation on OpenThoughts-114k were selected/verified
-on Kaggle T4 with the same exact evaluator; official panels were never opened.
-Thunder instances were stopped after migration; the current best checkpoint is
-stored in private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v62-ckpt`, and the
-prepared general grounding corpus in `shem42/nanlm-general-grounding-mix`.
+grounding interpolation, v61 retrieval-active seq2048 fine-tune, v62
+30-minute pure self-distillation on OpenThoughts-114k, and v63 causal online
+Bayesian expert-cache postprocess were selected/verified on Kaggle T4 with the
+same exact evaluator; official panels were never opened.  Thunder instances
+were stopped after migration; the current best checkpoint is stored in private
+Kaggle dataset `shem42/nanlm-sscf-bitfirst-v63-ckpt`, and the prepared general
+grounding corpus in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v62; 30-minute pure self-distillation of v61 on
-OpenThoughts-114k self-reflection reasoning inputs, selected step75):
-**141,599,235 parameters**, all dense and fresh
+Promoted checkpoint (v63; v62 weights + causal online Bayesian expert-cache
+and residual postprocess): **141,599,235 parameters**, all dense and fresh
 (`bit_core` 36,906,570, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 91,464,485, with 12 dense branch blocks including 4
 zero-impact added blocks).  All 190.4M sparse hashed-context table parameters
@@ -138,7 +139,7 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Promoted checkpoint (current; only checkpoint kept)
 
-See the final "Promoted checkpoint (v62 pure self-distillation on OpenThoughts-114k + causal residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+See the final "Promoted checkpoint (v63 causal Bayesian expert cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
 
 ## Verification
 
@@ -491,8 +492,47 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
+  - **v63 causal online Bayesian expert-cache postprocess (promoted;
+    weights unchanged from v62)**:
+    - **Fresh byte model present**: the unified model already contains a
+      fresh byte-level `FreshByTeLM` feeder (`bytelm`, 1,219,088 params) plus
+      the 36.9M bit-first core, 0.93M fresh NoTokenLM feeder, 11.08M fusion,
+      and 91.46M dense byte-stream long branch; no external pretrained byte
+      model or weights are used.
+    - **Bayesian cache/mixture**: added a strictly causal prequential Bayesian
+      probability-space expert cache (`causal_bayesian_probability_mix`) over
+      the 42 experts = fused base logits + bit-core logits + the 40 masked
+      causal retrieve-v7d channels, with prior full weight **100.0**, mixture
+      sharpening **alpha 0.4**, and cumulative posterior decay **gamma 1.0**
+      (effective 0.999999 clamp), followed by the existing causal online
+      residual over channels `[6,43,45]` (lr 0.025, buckets 5, base lr mult 0,
+      bias lr mult 2, grad decay 0.995).  Evaluator now auto-loads online
+      Bayes settings from checkpoint `eval_postprocess` meta; no new weights
+      or params were added.
+    - **Promoted v63 metrics**: weights identical to v62 (**141,599,235**
+      params; file size **566,702,855 bytes**, SHA-256
+      `c8ad62f813a7e75dcf962aa3825288ad29f5d3b1f3029548d6b2e68865d16a85`).
+      Raw fused base (no runtime postprocess) **1.2456248999**; Bayesian-only
+      fused base **1.2455823421**; promoted true with Bayesian cache + residual
+      **1.2444789410** (v62 1.2445230484;
+      segments `[1.1873252, 1.3065499, 1.2733002, 1.2107403]`).  Reports
+      `final_eval_v63_true.json`, `final_eval_v63_base.json`,
+      `grounding_val_v63.json`.
+    - **Held-out train-only span audit** (offset 25,000,000, 8192 bytes,
+      retrieval features exclude the span): v62 true at lr0.025 1.1033559 ->
+      v63 **1.1016959** (base with Bayes 1.1024444 vs raw 1.1035280); both
+      improve strongly, confirming the Bayesian cache generalises beyond
+      train-calib.  Raw weights are unchanged from v62, so raw zero-retrieval
+      old grounding splits remain externally_val 3.256789, FineWeb-Edu
+      2.155511, OpenWebMath 4.067450, Cosmopedia OpenStax 2.871660,
+      Cosmopedia Khan 3.477432.
+    - **300M expansion probe in same round (not promoted)**: zero-impact
+      width expansion to **299,994,627** params (below) and 30-min training
+      did not improve train-calib true (best new-slice base1.24560535 / true
+      1.24453580; interpolation tied true 1.24452305), so expansion was
+      discarded; Bayesian cache was the only strict improvement.
   - **v62 30-minute pure self-distillation on OpenThoughts-114k
-    (promoted; self-training dataset)**:
+    (historical; superseded by v63)**:
     - **Dataset**: `open-thoughts/OpenThoughts-114k` shard 0
       (Apache-2.0; `https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k`);
       first 1,536 conversations extracted as raw text (system + role-labelled
@@ -801,8 +841,8 @@ NOT the fresh unified model:
 - They used a Bayesian tier router over multiple external neural views and
   fusion experts; evaluation panels/segments were fixed known streams.
 
-The current fresh unified architecture (v62 = 30-minute pure self-distillation
-of v61 on OpenThoughts-114k reasoning inputs) is **141,599,235** all-dense
+The current fresh unified architecture (v63 = v62 weights + causal online
+Bayesian expert-cache postprocess) is **141,599,235** all-dense
 all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
 fusion (11.08M, including deep per-bit head) + **91.46M dense long-context
 branch** (12 dense blocks after zero-impact expansion of the original 8-block
@@ -827,40 +867,31 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v62 pure self-distillation on OpenThoughts-114k + causal residual)
+## Promoted checkpoint (v63 causal Bayesian expert cache + residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v62-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v61 checkpoint dataset deleted after v62
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v63-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v62 checkpoint dataset deleted after v63
   promotion/verification.  Prepared general corpus: private dataset
-  `shem42/nanlm-general-grounding-mix`.  New self-training corpus:
-  `open-thoughts/OpenThoughts-114k` shard 0 (Apache-2.0; 1536 decontaminated
-  conversations, 52,047,953 train bytes + 32KB val).  Thunder snapshot
-  preserved on Thunder storage.
-- Version: `v62-open-thoughts-self-distill-1244523`; params **141,599,235**
-  all dense (`bit_core` 36,906,570 + `notokenlm` 931,091 + `bytelm` 1,219,088 +
-  `fusion` 11,078,001 + `long_branch` 91,464,485): pure self-distillation of
-  v61 at stage2 step75 (global 38801), no ground-truth label loss, teacher =
-  clean same-model view, student = 0.15 retrieval-channel dropout; file size
-  **566,702,535 bytes**.
-- SHA-256: `4e69267109eb7203e9e1a37c33cd7b98a74a8aea52153304d714180aefda3681`
-- Base fused BPB (no residual): **1.2456248999** reloaded; segments
+  `shem42/nanlm-general-grounding-mix`.  Self-training corpus:
+  `open-thoughts/OpenThoughts-114k` shard 0 (Apache-2.0).
+- Version: `v63-bayesian-cache-1244789`; params **141,599,235** all dense,
+  weights byte-identical to v62; file size **566,702,855 bytes**.
+- SHA-256: `c8ad62f813a7e75dcf962aa3825288ad29f5d3b1f3029548d6b2e68865d16a85`
+- Raw fused BPB (no runtime postprocess): **1.2456248999** reloaded; segments
   `[1.1888417, 1.3057569, 1.2747620, 1.2131391]`.
-- Promoted BPB (with inherited causal online residual over selected causal
-  channels `[6, 43, 45]`, lr 0.025, buckets 5, frozen base coefficient, bias
-  lr x2, decaying AdaGrad 0.995): **1.2445230484**
-  (`[1.1875000, 1.3066139, 1.2732294, 1.2107487]`), report
-  `final_eval_v62_true.json`; base report `final_eval_v62_base.json`;
-  external grounding validation report `grounding_val_v62.json`.
-- Grounding validation (8KB held-out spans; zero retrieval features):
-  external_val **3.256789** (v61 3.258875), FineWeb-Edu 2.155511 (2.156397),
-  OpenWebMath 4.067450 (4.070538), Cosmopedia OpenStax 2.871660 (2.872972),
-  Cosmopedia Khan 3.477432 (3.479418).  New self-training splits: OpenThoughts
-  val zero 2.686780 / wiki-memory retrieval features **1.907273**; Self-Instruct
-  val zero 3.561984 / retrieval **2.500970**.  Official panels were never
-  opened.
-- Held-out train-only span audit (offset 25,000,000, 8192 bytes, retrieval
-  features exclude the span): v61 base 1.1035458 / true 1.1033032 -> v62 base
-  **1.1035280** / true **1.1032727**.
+- Bayesian-cache-only fused BPB (no residual): **1.2455823421**.
+- Promoted BPB (causal Bayesian expert cache prior100 / alpha0.4 / gamma1.0
+  over base+core+40 masked causal retrieval channels, then causal online
+  residual `[6,43,45]` lr0.025 buckets5 base lr mult0 bias lr mult2 grad decay
+  0.995): **1.2444789410** (`[1.1873252, 1.3065499, 1.2733002, 1.2107403]`),
+  report `final_eval_v63_true.json`; raw base report `final_eval_v63_base.json`;
+  grounding validation report `grounding_val_v63.json`.
+- Held-out train-only span audit (offset 25,000,000, 8192 bytes, feature
+  memory excludes span): v62 true 1.1033559 -> v63 **1.1016959**; Bayesian
+  base 1.1024444 vs raw 1.1035280.
+- Fresh byte-level model components remain unchanged (`bytelm` 1,219,088
+  params, bit_core 36,906,570, notokenlm 931,091, fusion 11,078,001,
+  long_branch 91,464,485); no external pretrained weights.
 - Dense branch config: width 768, **12 dense layers** (8 original + 4
   zero-impact added cloned blocks, zero new ReZero/retrieval gates before
   training), 8 heads x 64, SwiGLU hidden 1792, conv k=5, GLA chunk 256, slow
