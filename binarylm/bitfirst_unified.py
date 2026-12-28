@@ -500,7 +500,8 @@ class BitFirstCore(nn.Module):
                  long_mem_buckets: int = 0, long_mem_dim: int = 8,
                  long_mem_offsets: Tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64),
                  long_mem_views: int = 8,
-                 core_dilation_residual: bool = False):
+                 core_dilation_residual: bool = False,
+                 core_dilation_mode: str = "post"):
         super().__init__()
         self.refine_passes = max(1, int(refine_passes))
         self.long_mem_buckets = int(long_mem_buckets)
@@ -522,6 +523,7 @@ class BitFirstCore(nn.Module):
             long_mem_offsets=tuple(int(x) for x in long_mem_offsets),
             long_mem_views=int(long_mem_views),
             core_dilation_residual=bool(core_dilation_residual),
+            core_dilation_mode=str(core_dilation_mode),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -555,6 +557,7 @@ class BitFirstCore(nn.Module):
             self.long_mem_alpha = None
         self.norm_out = nn.LayerNorm(d)
         self.bit_head = ConditionalBitHead(d, hid=head_hid)
+        self.core_dilation_mode = str(core_dilation_mode)
         self.core_dilation = (MultiScaleDilatedResidual(d)
                               if bool(core_dilation_residual) else None)
 
@@ -574,17 +577,30 @@ class BitFirstCore(nn.Module):
             x = x + self.long_mem_alpha * lf
         h = self.norm_out(x + x0)
         if self.core_dilation is not None:
-            h = h + self.core_dilation(h)
+            if self.core_dilation_mode == "post":
+                h = h + self.core_dilation(h)
+            elif self.core_dilation_mode == "pre_norm":
+                h = self.norm_out(x + x0 + self.core_dilation(h))
+            elif self.core_dilation_mode == "logits_only":
+                pass
+            else:
+                raise ValueError(f"unknown core_dilation_mode {self.core_dilation_mode}")
+        return h
+
+    def _core_logits_hidden(self, h: torch.Tensor) -> torch.Tensor:
+        if self.core_dilation is not None and self.core_dilation_mode == "logits_only":
+            return h + self.core_dilation(h)
         return h
 
     def forward_hidden_bits(self, input_bits: torch.Tensor,
                             target_bits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         h = self.encode_bits(input_bits)
-        return h, self.bit_head(h, target_bits)
+        return h, self.bit_head(self._core_logits_hidden(h), target_bits)
 
     def forward_bits(self, input_bits: torch.Tensor,
                      target_bits: torch.Tensor) -> torch.Tensor:
-        return self.bit_head(self.encode_bits(input_bits), target_bits)
+        h = self.encode_bits(input_bits)
+        return self.bit_head(self._core_logits_hidden(h), target_bits)
 
 
 # ---------------------------------------------------------------------------

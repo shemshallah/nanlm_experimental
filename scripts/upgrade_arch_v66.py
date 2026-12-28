@@ -17,6 +17,8 @@ def main():
  ap.add_argument('--inblock-dilation',action='store_true')
  ap.add_argument('--dilation-mlp-hidden',type=int,default=0)
  ap.add_argument('--core-dilation-residual',action='store_true')
+ ap.add_argument('--core-dilation-mode',default='post',choices=('post','pre_norm','logits_only'))
+ ap.add_argument('--core-dilation-seed',type=int,default=None)
  ap.add_argument('--dilation-retr-film',action='store_true')
  ap.add_argument('--fusion-hidden-dilation',action='store_true')
  a=ap.parse_args()
@@ -34,7 +36,9 @@ def main():
  if a.dilation_retr_film: cfg['long_branch_dilation_retr_film']=True
  if a.fusion_hidden_dilation: cfg['fusion_hidden_dilation']=True
  if a.core_dilation_residual:
-  cc=dict(cfg.get('core_config') or {}); cc['core_dilation_residual']=True; cfg['core_config']=cc
+  cc=dict(cfg.get('core_config') or {}); cc['core_dilation_residual']=True; cc['core_dilation_mode']=str(a.core_dilation_mode); cfg['core_config']=cc
+ if a.core_dilation_seed is not None:
+  import torch; torch.manual_seed(int(a.core_dilation_seed))
  sig=inspect.signature(BitFirstUnifiedLM.__init__).parameters
  kwargs={k:cfg[k] for k in sig if k!='self' and k in cfg}
  for k in list(kwargs):
@@ -58,7 +62,7 @@ def main():
  res=model.load_state_dict(new_sd,strict=False)
  if res.missing_keys or res.unexpected_keys: raise RuntimeError(f'{res}')
  meta=dict(payload.get('meta') or {})
- meta['arch_v66_upgrade']={'source':a.src,'per_bit_gate':bool(a.per_bit_gate),'dilation_residual_layers':int(a.dilation_residual_layers),'dilation_residual_windows':[int(x) for x in str(a.dilation_residual_windows).split(',') if x.strip()],'core_inject':bool(a.core_inject),'retr_lags':int(a.retr_lags),'inblock_dilation':bool(a.inblock_dilation),'dilation_mlp_hidden':int(a.dilation_mlp_hidden),'core_dilation_residual':bool(a.core_dilation_residual),'dilation_retr_film':bool(a.dilation_retr_film),'fusion_hidden_dilation':bool(a.fusion_hidden_dilation),'new_keys':new_keys,'identity_init':True}
+ meta['arch_v66_upgrade']={'source':a.src,'per_bit_gate':bool(a.per_bit_gate),'dilation_residual_layers':int(a.dilation_residual_layers),'dilation_residual_windows':[int(x) for x in str(a.dilation_residual_windows).split(',') if x.strip()],'core_inject':bool(a.core_inject),'retr_lags':int(a.retr_lags),'inblock_dilation':bool(a.inblock_dilation),'dilation_mlp_hidden':int(a.dilation_mlp_hidden),'core_dilation_residual':bool(a.core_dilation_residual),'core_dilation_mode':str(a.core_dilation_mode),'dilation_retr_film':bool(a.dilation_retr_film),'fusion_hidden_dilation':bool(a.fusion_hidden_dilation),'new_keys':new_keys,'identity_init':True}
  params=param_count(model); meta['params']=params; meta['param_breakdown']=param_breakdown(model); meta['model_config']=dict(model.config); meta['eval_units']='bits_per_byte'
  save_unified_checkpoint(a.out,model,meta)
  print('ARCH_V66_UPGRADE',json.dumps({'out':a.out,'params':params,'breakdown':param_breakdown(model),'new_keys':new_keys}),flush=True)
