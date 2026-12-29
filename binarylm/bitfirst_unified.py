@@ -2327,7 +2327,9 @@ class ActiveDefinitionMemory(nn.Module):
                 shifted[:, w:, :] = shifted[:, w:, :] - cs[:, :-w, :]
                 ma = shifted / pos.clamp(max=float(w))
             q = q + self.superpos_gates[gi] * ma
-        return F.normalize(q, dim=-1, eps=1e-6)
+        if bool((self.superpos_gates != 0).any()):
+            q = F.normalize(q, dim=-1, eps=1e-6)
+        return q
 
     def _read_impl(self, h_core: torch.Tensor, target_bits: torch.Tensor,
                    want_state: bool = False):
@@ -2382,7 +2384,7 @@ class ActiveDefinitionMemory(nn.Module):
                 B, e - s, self.value_dim)
             ubit = byte_logits_to_conditional_bit_logits(
                 ubyte, target_bits[:, s:e])
-            bit = (1.0 - u.unsqueeze(-1)) * bit + u.unsqueeze(-1) * ubit
+            bit = bit + u.unsqueeze(-1) * (ubit - bit)
             trust_logit = (self.trust_proj(hc).squeeze(-1)
                            + topv[:, :, 0].float() * self.sim_scale
                            + self.sim_bias)
