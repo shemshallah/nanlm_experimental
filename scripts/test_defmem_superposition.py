@@ -261,6 +261,8 @@ def main():
             if len(pick) >= 8:
                 break
         if pick and int((dm.slot_used > 0).sum().item()) > 0:
+            cu_before = (int((dm.concept_used > 0).sum().item())
+                         if getattr(dm, "concept_capacity", 0) > 0 else 0)
             before = float(np.mean([line_bpb(model, ln, dev) for ln in pick]))
             for ln in pick:
                 arr = np.frombuffer(ln, dtype=np.uint8).copy()
@@ -277,11 +279,16 @@ def main():
                     dm.write_entries(h, tgt, target_strength=4.0, eta=1.0,
                                      protect=True, policy="reject")
             after = float(np.mean([line_bpb(model, ln, dev) for ln in pick]))
+            cu_after = (int((dm.concept_used > 0).sum().item())
+                        if getattr(dm, "concept_capacity", 0) > 0 else 0)
             rec["active_write_test"] = {
                 "n_lines": len(pick), "entries": total,
                 "bpb_before": before, "bpb_after": after,
                 "gain": before - after,
                 "used_slots_after": int((dm.slot_used > 0).sum().item()),
+                "concepts_used_before": cu_before,
+                "concepts_used_after": cu_after,
+                "protected_slots_after": int((dm.slot_protected > 0).sum().item()),
             }
         out[Path(ckpt).stem] = rec
         print("DEFMEM_TEST", Path(ckpt).stem, json.dumps(rec), flush=True)
