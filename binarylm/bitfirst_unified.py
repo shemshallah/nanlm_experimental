@@ -2437,47 +2437,6 @@ class ActiveDefinitionMemory(nn.Module):
         return best
 
     @torch.no_grad()
-    def write_full_definition(self, h_core: torch.Tensor, targets: torch.Tensor,
-                              policy: str = "reject", max_concepts=None):
-        """Create enough contiguous-concept chunks to cover every byte position."""
-        if self.concepts <= 0:
-            return [], 0
-        h = h_core.reshape(-1, self.query_dim)
-        y = targets.reshape(-1).long()
-        T = min(int(h.shape[0]), int(y.shape[0]))
-        if T <= 0:
-            return [], 0
-        h = h[:T]
-        y = y[:T]
-        P = int(self.members)
-        n_chunks = (T + P - 1) // P
-        if max_concepts is not None:
-            n_chunks = min(n_chunks, int(max_concepts))
-        free = (self.concept_used <= 0).nonzero(as_tuple=False).view(-1)
-        avail = int(free.numel())
-        if avail <= 0:
-            return [], 0
-        if policy == "reject" and avail < n_chunks:
-            return [], 0
-        n_chunks = min(n_chunks, avail)
-        ids = free[:n_chunks]
-        q = self.encode_keys(h)  # [T,K]
-        keys_pad = torch.zeros((n_chunks, P, self.key_dim),
-                               device=h.device, dtype=torch.float32)
-        tgt_pad = torch.full((n_chunks, P), -1.0,
-                             device=h.device, dtype=torch.float32)
-        used_n = 0
-        for ci in range(n_chunks):
-            lo = ci * P
-            hi = min(T, lo + P)
-            n = hi - lo
-            keys_pad[ci, :n] = q[lo:hi]
-            tgt_pad[ci, :n] = y[lo:hi].float()
-            used_n += n
-        self.write_concepts_batch(keys_pad, tgt_pad, concept_ids=ids)
-        return ids.cpu().tolist(), int(used_n)
-
-    @torch.no_grad()
     def write_definition_sequence(self, h_core: torch.Tensor, targets: torch.Tensor,
                                   protect: bool = True,
                                   target_strength: float = 4.0,
@@ -2800,6 +2759,47 @@ class ActiveConceptLexicon(nn.Module):
         self.concept_keys.data[ids] = ck.to(self.concept_keys.dtype)
         self.concept_used.data[ids] = 1.0
         return int(B), ids.cpu().tolist()
+
+    @torch.no_grad()
+    def write_full_definition(self, h_core: torch.Tensor, targets: torch.Tensor,
+                              policy: str = "reject", max_concepts=None):
+        """Create enough contiguous-concept chunks to cover every byte position."""
+        if self.concepts <= 0:
+            return [], 0
+        h = h_core.reshape(-1, self.query_dim)
+        y = targets.reshape(-1).long()
+        T = min(int(h.shape[0]), int(y.shape[0]))
+        if T <= 0:
+            return [], 0
+        h = h[:T]
+        y = y[:T]
+        P = int(self.members)
+        n_chunks = (T + P - 1) // P
+        if max_concepts is not None:
+            n_chunks = min(n_chunks, int(max_concepts))
+        free = (self.concept_used <= 0).nonzero(as_tuple=False).view(-1)
+        avail = int(free.numel())
+        if avail <= 0:
+            return [], 0
+        if policy == "reject" and avail < n_chunks:
+            return [], 0
+        n_chunks = min(n_chunks, avail)
+        ids = free[:n_chunks]
+        q = self.encode_keys(h)  # [T,K]
+        keys_pad = torch.zeros((n_chunks, P, self.key_dim),
+                               device=h.device, dtype=torch.float32)
+        tgt_pad = torch.full((n_chunks, P), -1.0,
+                             device=h.device, dtype=torch.float32)
+        used_n = 0
+        for ci in range(n_chunks):
+            lo = ci * P
+            hi = min(T, lo + P)
+            n = hi - lo
+            keys_pad[ci, :n] = q[lo:hi]
+            tgt_pad[ci, :n] = y[lo:hi].float()
+            used_n += n
+        self.write_concepts_batch(keys_pad, tgt_pad, concept_ids=ids)
+        return ids.cpu().tolist(), int(used_n)
 
     @torch.no_grad()
     def write_definition_sequence(self, h_core: torch.Tensor, targets: torch.Tensor,
