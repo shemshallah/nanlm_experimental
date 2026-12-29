@@ -38,6 +38,8 @@ def line_bpb(model, line: bytes, dev):
 @torch.no_grad()
 def analyze_states(model, lines, dev, dm):
     confs, ents, unks, cols, early, late, tops = [], [], [], [], [], [], []
+    cconfs, cents, cunks, ccols, ctops = [], [], [], [], []
+    has_concept = False
     for line in lines:
         arr = np.frombuffer(line, dtype=np.uint8).copy()
         t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
@@ -51,6 +53,15 @@ def analyze_states(model, lines, dev, dm):
         unk = st["unknown_mass"][0].float().cpu()
         col = st["collapsed"][0].float().cpu()
         top = st["top_slot"][0].cpu()
+        if "concept_confidence" in st:
+            has_concept = True
+            cconfs.append(float(st["concept_confidence"][0].float().mean()))
+            cents.append(float(st["concept_entropy"][0].float().mean()))
+            cunks.append(float(st["concept_unknown_mass"][0].float().mean()))
+            ccols.append(float(st["concept_collapsed"][0].float().mean()))
+            ctop = st["top_concept"][0].cpu()
+            if L > 1:
+                ctops.append(float((ctop[1:] == ctop[:-1]).float().mean()))
         L = int(conf.shape[0])
         if L <= 0:
             continue
@@ -63,7 +74,7 @@ def analyze_states(model, lines, dev, dm):
         late.append(float(conf[-q:].mean()))
         if L > 1:
             tops.append(float((top[1:] == top[:-1]).float().mean()))
-    return {
+    out = {
         "n_lines": len(confs),
         "mean_confidence": float(np.mean(confs)),
         "mean_entropy": float(np.mean(ents)),
@@ -73,6 +84,15 @@ def analyze_states(model, lines, dev, dm):
         "late_confidence": float(np.mean(late)),
         "top_slot_consistency": float(np.mean(tops)) if tops else 0.0,
     }
+    if has_concept:
+        out.update({
+            "concept_confidence": float(np.mean(cconfs)),
+            "concept_entropy": float(np.mean(cents)),
+            "concept_unknown_mass": float(np.mean(cunks)),
+            "concept_collapsed_fraction": float(np.mean(ccols)),
+            "top_concept_consistency": float(np.mean(ctops)) if ctops else 0.0,
+        })
+    return out
 
 
 def find_stored_lines(meta, corpus_lines, memory_attr="definition_memory"):
@@ -138,6 +158,12 @@ def main():
             "superpos_gates": [float(x) for x in dm.superpos_gates.detach().cpu().tolist()],
             "unknown_mix": float(dm.unknown_mix.detach().cpu().item()),
         }
+        if getattr(dm, "concept_capacity", 0) > 0:
+            rec["concept_capacity"] = int(dm.concept_capacity)
+            rec["concepts_used"] = int((dm.concept_used > 0).sum().item())
+            rec["concept_gate"] = [float(x) for x in dm.concept_gate.detach().cpu().tolist()]
+            rec["novelty_conf_scale"] = float(dm.novelty_conf_scale.detach().cpu().item())
+            rec["novelty_sim_scale"] = float(dm.novelty_sim_scale.detach().cpu().item())
         # recall evaluation
         gate_save = dm.read_gate.data.clone()
         slow_gate_save = dm_slow.read_gate.data.clone() if (dm_slow is not None and dm_slow is not dm) else None
@@ -185,8 +211,12 @@ def main():
                 inp = bits[:, :-1].contiguous()
                 tgt = torch.from_numpy(arr[1:].astype(np.int64))[None].to(dev)
                 h = model.bit_core.encode_bits(inp)
-                dm.write_entries(h, tgt, target_strength=4.0, eta=1.0,
-                                 protect=True)
+                if getattr(dm, "concept_capacity", 0) > 0:
+                    dm.write_definition_sequence(
+                        h, tgt, protect=True, target_strength=4.0, eta=1.0)
+                else:
+                    dm.write_entries(h, tgt, target_strength=4.0, eta=1.0,
+                                     protect=True)
             after = float(np.mean([line_bpb(model, ln, dev) for ln in pick]))
             rec["active_write_test"] = {
                 "n_lines": len(pick), "entries": total,
