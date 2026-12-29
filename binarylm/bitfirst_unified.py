@@ -2246,6 +2246,8 @@ class ActiveDefinitionMemory(nn.Module):
         nn.init.zeros_(self.unknown_proj.bias)
         self.unknown_mix = nn.Parameter(torch.zeros(1))
         self.unknown_value = nn.Parameter(torch.zeros(self.value_dim))
+        self.novelty_conf_scale = nn.Parameter(torch.zeros(1))
+        self.novelty_sim_scale = nn.Parameter(torch.zeros(1))
         self.register_buffer("collapse_threshold", torch.tensor(0.5))
         self.register_buffer("slot_used", torch.zeros(self.slots))
         self.register_buffer("slot_writes", torch.zeros(self.slots))
@@ -2453,7 +2455,10 @@ class ActiveDefinitionMemory(nn.Module):
             bit = byte_logits_to_conditional_bit_logits(bl, target_bits[:, s:e])
             u_raw = u_scale
             u_scale_raw = u_raw + (u_raw.clamp(min=0.0, max=1.0) - u_raw).detach()
-            u = (u_scale_raw * torch.sigmoid(self.unknown_proj(hc).squeeze(-1)))
+            nov_feat = (self.novelty_conf_scale * (w.max(dim=-1).values - 0.25)
+                        + self.novelty_sim_scale * (topv[:, :, 0].float() - 0.5))
+            u = (u_scale_raw * torch.sigmoid(
+                self.unknown_proj(hc).squeeze(-1) + nov_feat))
             ubyte = self.unknown_value.view(1, 1, self.value_dim).expand(
                 B, e - s, self.value_dim)
             ubit = byte_logits_to_conditional_bit_logits(
@@ -3340,7 +3345,8 @@ def load_unified_checkpoint(path, device="cpu",
     allowed_defmem_new = ("definition_memory.superpos_", "definition_memory.unknown_",
                           "definition_memory.slot_protected",
                           "definition_memory.collapse_threshold",
-                          "definition_memory2.")
+                          "definition_memory2.",
+                          "definition_memory.novelty_", "definition_memory2.novelty_")
     if unexpected or any(k not in allowed_missing
                          and not k.endswith(allowed_suffixes)
                          and not any(s in k for s in allowed_infixes)

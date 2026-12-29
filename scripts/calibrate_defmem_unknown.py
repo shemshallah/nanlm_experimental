@@ -90,7 +90,8 @@ def main():
         p.requires_grad_(False)
     opt_params = []
     for n, p in dm.named_parameters():
-        if n in ("unknown_proj.weight", "unknown_proj.bias"):
+        if n in ("unknown_proj.weight", "unknown_proj.bias",
+                 "novelty_conf_scale", "novelty_sim_scale"):
             p.requires_grad_(True)
             opt_params.append((n, p))
     print("CALIB_PARAMS", [(n, tuple(p.shape)) for n, p in opt_params], flush=True)
