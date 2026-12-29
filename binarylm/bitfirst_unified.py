@@ -2219,6 +2219,11 @@ class ActiveDefinitionMemory(nn.Module):
         self.values = nn.Parameter(torch.zeros(self.slots, self.value_dim))
         self.read_gate = nn.Parameter(torch.zeros(8))
         self.log_temp = nn.Parameter(torch.tensor(math.log(8.0)))
+        self.trust_proj = nn.Linear(self.query_dim, 1, bias=True)
+        nn.init.zeros_(self.trust_proj.weight)
+        nn.init.zeros_(self.trust_proj.bias)
+        self.sim_scale = nn.Parameter(torch.zeros(1))
+        self.sim_bias = nn.Parameter(torch.zeros(1))
         self.register_buffer("slot_used", torch.zeros(self.slots))
         self.register_buffer("slot_writes", torch.zeros(self.slots))
 
@@ -2309,7 +2314,12 @@ class ActiveDefinitionMemory(nn.Module):
             selected = vals[topi]
             bl = (w.unsqueeze(-1) * selected).sum(dim=-2)
             bit = byte_logits_to_conditional_bit_logits(bl, target_bits[:, s:e])
-            outs.append(bit * gate.to(bit.dtype))
+            hc = h_core[:, s:e].float()
+            trust_logit = (self.trust_proj(hc).squeeze(-1)
+                           + topv[:, :, 0].float() * self.sim_scale
+                           + self.sim_bias)
+            trust = torch.sigmoid(trust_logit).unsqueeze(-1)
+            outs.append(bit * (gate * trust).to(bit.dtype))
         return torch.cat(outs, dim=1).to(h_core.dtype)
 
 
