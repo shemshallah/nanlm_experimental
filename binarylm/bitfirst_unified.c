@@ -3786,7 +3786,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             auto rmask_t = torch::tensor(model.cfg.fusion.retrieval_channel_mask,
                                          torch::TensorOptions().dtype(torch::kFloat32).device(dev));
             for (int ch = 0; ch < R; ++ch) {
-                auto v = retr.slice(3, ch, ch + 1).squeeze(3).to(torch::kFloat32) *
+                auto v = retr.select(2, ch).to(torch::kFloat32) *
                          rm.to(torch::kFloat32).unsqueeze(-1) * rmask_t.select(0, ch);
                 experts.push_back(v);
             }
@@ -3832,7 +3832,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 for (int idx : extra) {
                     if (idx < 0 || idx >= comb.size(2))
                         throw std::runtime_error("extra residual channel out of range");
-                    sel.push_back(comb.slice(3, idx, idx + 1).squeeze(3)); // [1,T,8]
+                    sel.push_back(comb.select(2, idx)); // [1,T,8]
                 }
                 // build [1,T,C,8]
                 auto rsel = torch::stack(sel, 2).to(torch::kCPU, torch::kFloat32).contiguous();
