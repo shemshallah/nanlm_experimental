@@ -36,8 +36,7 @@ def line_bpb(model, line: bytes, dev):
 
 
 @torch.no_grad()
-def analyze_states(model, lines, dev):
-    dm = model.definition_memory
+def analyze_states(model, lines, dev, dm):
     confs, ents, unks, cols, early, late, tops = [], [], [], [], [], [], []
     for line in lines:
         arr = np.frombuffer(line, dtype=np.uint8).copy()
@@ -94,6 +93,7 @@ def main():
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--prose-blocks", default="")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--memory-attr", default="definition_memory2")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     dev = a.device
@@ -109,7 +109,8 @@ def main():
     for ckpt in a.checkpoint:
         model, meta = load_unified_checkpoint(ckpt, device=dev)
         model.eval()
-        dm = model.definition_memory
+        dm = getattr(model, a.memory_attr, None) or model.definition_memory
+        dm_slow = getattr(model, "definition_memory", None)
         stored, stored_shas = find_stored_lines(meta, all_lines)
         if not stored:
             rng2 = random.Random(7)
@@ -120,6 +121,7 @@ def main():
         unseen = rr.sample(rest, min(len(stored), len(rest)))
         rec = {
             "params": int(sum(p.numel() for p in model.parameters())),
+            "active_memory": a.memory_attr if dm is not None else "none",
             "slots": int(dm.slots),
             "used_slots": int((dm.slot_used > 0).sum().item()),
             "protected_slots": int((dm.slot_protected > 0).sum().item()),
@@ -129,6 +131,7 @@ def main():
         }
         # recall evaluation
         gate_save = dm.read_gate.data.clone()
+        slow_gate_save = dm_slow.read_gate.data.clone() if (dm_slow is not None and dm_slow is not dm) else None
         sets = {"stored_lines": stored, "unseen_wordnet_lines": unseen}
         if prose_lines:
             sets["prose_lines"] = prose_lines[:min(32, len(prose_lines))]
@@ -136,15 +139,22 @@ def main():
         for name, lines in sets.items():
             active = float(np.mean([line_bpb(model, ln, dev) for ln in lines]))
             dm.read_gate.data.zero_()
-            disabled = float(np.mean([line_bpb(model, ln, dev) for ln in lines]))
+            fast_off = float(np.mean([line_bpb(model, ln, dev) for ln in lines]))
+            if slow_gate_save is not None:
+                dm_slow.read_gate.data.zero_()
+            all_off = float(np.mean([line_bpb(model, ln, dev) for ln in lines]))
             dm.read_gate.data.copy_(gate_save)
-            recall[name] = {"active": active, "disabled": disabled,
-                            "gain": disabled - active}
+            if slow_gate_save is not None:
+                dm_slow.read_gate.data.copy_(slow_gate_save)
+            recall[name] = {"active": active, "fast_disabled": fast_off,
+                            "all_disabled": all_off,
+                            "fast_gain": fast_off - active,
+                            "total_gain": all_off - active}
         rec["recall"] = recall
         # superposition / collapse diagnostics
         states = {}
         for name, lines in sets.items():
-            states[name] = analyze_states(model, lines, dev)
+            states[name] = analyze_states(model, lines, dev, dm)
         rec["states"] = states
         # active write test on a few unseen lines
         free = int(dm.slots - (dm.slot_used > 0).sum().item())

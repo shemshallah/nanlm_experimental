@@ -2490,7 +2490,12 @@ class BitFirstUnifiedLM(nn.Module):
                  definition_memory_key_dim: int = 128,
                  definition_memory_topk: int = 8,
                  definition_memory_value_dim: int = 256,
-                 definition_memory_chunk: int = 256):
+                 definition_memory_chunk: int = 256,
+                 definition_memory2_slots: int = 0,
+                 definition_memory2_key_dim: int = 128,
+                 definition_memory2_topk: int = 8,
+                 definition_memory2_value_dim: int = 256,
+                 definition_memory2_chunk: int = 256):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -2563,6 +2568,11 @@ class BitFirstUnifiedLM(nn.Module):
             definition_memory_topk=int(definition_memory_topk),
             definition_memory_value_dim=int(definition_memory_value_dim),
             definition_memory_chunk=int(definition_memory_chunk),
+            definition_memory2_slots=int(definition_memory2_slots),
+            definition_memory2_key_dim=int(definition_memory2_key_dim),
+            definition_memory2_topk=int(definition_memory2_topk),
+            definition_memory2_value_dim=int(definition_memory2_value_dim),
+            definition_memory2_chunk=int(definition_memory2_chunk),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -2670,6 +2680,15 @@ class BitFirstUnifiedLM(nn.Module):
                 value_dim=int(definition_memory_value_dim),
                 chunk=int(definition_memory_chunk))
             if int(definition_memory_slots) > 0 else None)
+        self.definition_memory2 = (
+            ActiveDefinitionMemory(
+                query_dim=int(self.bit_core.config["d_model"]),
+                slots=int(definition_memory2_slots),
+                key_dim=int(definition_memory2_key_dim),
+                topk=int(definition_memory2_topk),
+                value_dim=int(definition_memory2_value_dim),
+                chunk=int(definition_memory2_chunk))
+            if int(definition_memory2_slots) > 0 else None)
 
     def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
                         input_bits: torch.Tensor, target_bits: torch.Tensor,
@@ -2693,6 +2712,9 @@ class BitFirstUnifiedLM(nn.Module):
             long_hidden=long_hidden)
         if self.definition_memory is not None:
             final_logits = final_logits + self.definition_memory.read(
+                h_core, target_bits)
+        if self.definition_memory2 is not None:
+            final_logits = final_logits + self.definition_memory2.read(
                 h_core, target_bits)
         return final_logits, {
             "core_logits": core_logits,
@@ -2837,7 +2859,7 @@ def param_count(model: nn.Module) -> int:
 def param_breakdown(model: nn.Module) -> dict:
     out = {"total": param_count(model)}
     for name in ("bit_core", "notokenlm", "bytelm", "fusion", "long_branch",
-                 "definition_memory"):
+                 "definition_memory", "definition_memory2"):
         mod = getattr(model, name, None)
         if mod is not None:
             out[name] = int(sum(p.numel() for p in mod.parameters()))
@@ -3121,6 +3143,11 @@ def load_unified_checkpoint(path, device="cpu",
         definition_memory_topk=int(cfg.get("definition_memory_topk", 8)),
         definition_memory_value_dim=int(cfg.get("definition_memory_value_dim", 256)),
         definition_memory_chunk=int(cfg.get("definition_memory_chunk", 256)),
+        definition_memory2_slots=int(cfg.get("definition_memory2_slots", 0)),
+        definition_memory2_key_dim=int(cfg.get("definition_memory2_key_dim", 128)),
+        definition_memory2_topk=int(cfg.get("definition_memory2_topk", 8)),
+        definition_memory2_value_dim=int(cfg.get("definition_memory2_value_dim", 256)),
+        definition_memory2_chunk=int(cfg.get("definition_memory2_chunk", 256)),
         long_branch_retrieval_hist_lags=int(
             cfg.get("long_branch_retrieval_hist_lags", 1)),
         long_branch_per_bit_gate=bool(cfg.get("long_branch_per_bit_gate", False)),
@@ -3185,7 +3212,8 @@ def load_unified_checkpoint(path, device="cpu",
     allowed_infixes = (".delta_mem.", ".norm_delta.")
     allowed_defmem_new = ("definition_memory.superpos_", "definition_memory.unknown_",
                           "definition_memory.slot_protected",
-                          "definition_memory.collapse_threshold")
+                          "definition_memory.collapse_threshold",
+                          "definition_memory2.")
     if unexpected or any(k not in allowed_missing
                          and not k.endswith(allowed_suffixes)
                          and not any(s in k for s in allowed_infixes)

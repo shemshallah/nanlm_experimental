@@ -31,7 +31,7 @@ from binarylm.bitfirst_unified import (  # noqa: E402
 
 def active_error_write(model, data: np.ndarray, device, seq: int, max_chunks: int,
                        top_per_chunk: int, target_strength: float, eta: float,
-                       seed: int = 0):
+                       seed: int = 0, memory_attr: str = "definition_memory"):
     rng = np.random.default_rng(int(seed))
     n = len(data)
     max_start = n - (seq + 1)
@@ -40,7 +40,7 @@ def active_error_write(model, data: np.ndarray, device, seq: int, max_chunks: in
     starts = np.linspace(0, max_start - 1, num=min(int(max_chunks), max_start),
                          dtype=np.int64)
     rng.shuffle(starts)
-    dm = model.definition_memory
+    dm = getattr(model, memory_attr)
     wrote = 0
     for si, off in enumerate(starts):
         row = torch.from_numpy(
@@ -68,12 +68,13 @@ def active_error_write(model, data: np.ndarray, device, seq: int, max_chunks: in
 
 def store_lines_write(model, data: np.ndarray, device, n_lines: int,
                       min_len: int, max_len: int, target_strength: float,
-                      eta: float, seed: int = 0, protect: bool = False):
+                      eta: float, seed: int = 0, protect: bool = False,
+                      memory_attr: str = "definition_memory"):
     # Split into non-empty lines from the WordNet corpus.
     lines = [ln for ln in bytes(data).split(b"\n") if min_len <= len(ln) <= max_len]
     rng = np.random.default_rng(int(seed))
     order = rng.permutation(len(lines))
-    dm = model.definition_memory
+    dm = getattr(model, memory_attr)
     wrote = 0
     stored = []
     for oi in order:
@@ -114,31 +115,35 @@ def main():
     ap.add_argument("--target-strength", type=float, default=4.0)
     ap.add_argument("--eta", type=float, default=1.0)
     ap.add_argument("--protect-lines", action="store_true")
+    ap.add_argument("--memory-attr", default="definition_memory2")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     device = a.device
     model, meta = load_unified_checkpoint(a.checkpoint, device=device)
     model.eval()
-    if model.definition_memory is None:
-        raise RuntimeError("checkpoint has no definition_memory; run upgrade_defmem_v69.py first")
+    if getattr(model, a.memory_attr, None) is None:
+        raise RuntimeError(f"checkpoint has no {a.memory_attr} module")
     data = np.memmap(a.corpus, mode="r", dtype=np.uint8)
     report = {"checkpoint": a.checkpoint, "corpus": a.corpus, "modes": {}}
     if a.mode in ("error_gated", "both"):
         w = active_error_write(
             model, data, device, a.seq, a.max_chunks, a.top_per_chunk,
-            a.target_strength, a.eta, seed=int(a.seed) + 11)
+            a.target_strength, a.eta, seed=int(a.seed) + 11,
+            memory_attr=a.memory_attr)
         report["modes"]["error_gated"] = {
             "wrote": int(w),
-            "used": int((model.definition_memory.slot_used > 0).sum().item()),
+            "used": int((getattr(model, a.memory_attr).slot_used > 0).sum().item()),
+            "memory_attr": a.memory_attr,
         }
     if a.mode in ("store_lines", "both"):
         w, stored = store_lines_write(
             model, data, device, a.n_lines, a.min_len, a.max_len,
             a.target_strength, a.eta, seed=int(a.seed) + 29,
-            protect=bool(a.protect_lines))
+            protect=bool(a.protect_lines), memory_attr=a.memory_attr)
         report["modes"]["store_lines"] = {
             "wrote": int(w),
-            "used": int((model.definition_memory.slot_used > 0).sum().item()),
+            "used": int((getattr(model, a.memory_attr).slot_used > 0).sum().item()),
+            "memory_attr": a.memory_attr,
             "lines": stored,
         }
     meta = dict(meta or {})
@@ -148,10 +153,11 @@ def main():
     meta["params"] = param_count(model)
     meta["param_breakdown"] = param_breakdown(model)
     save_unified_checkpoint(a.out, model, meta)
+    dm = getattr(model, a.memory_attr)
     print("DEFMEM_WRITE_DONE", json.dumps({
         "out": a.out,
-        "used": int((model.definition_memory.slot_used > 0).sum().item()),
-        "writes": int(model.definition_memory.slot_writes.sum().item()),
+        "used": int((dm.slot_used > 0).sum().item()),
+        "writes": int(dm.slot_writes.sum().item()),
         "report": report,
     }), flush=True)
 

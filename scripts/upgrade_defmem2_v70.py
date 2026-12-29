@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-impact expansion of v70 ActiveDefinitionMemory to more slots.
-
-Preserves the original v70 slot prefix and all original weights, zero-inits
-the new superposition/unknown/protection parameters, and leaves new slots free
-for active definition writes.
-"""
+"""Add a second fast ActiveDefinitionMemory bank to v70 (slow bank frozen)."""
 from __future__ import annotations
 
 import argparse
@@ -28,7 +23,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--slots", type=int, default=16384)
+    ap.add_argument("--slots", type=int, default=8192)
     ap.add_argument("--key-dim", type=int, default=128)
     ap.add_argument("--topk", type=int, default=8)
     ap.add_argument("--value-dim", type=int, default=256)
@@ -37,12 +32,11 @@ def main():
     a = ap.parse_args()
     payload = torch.load(a.src, map_location="cpu", weights_only=False)
     cfg = dict(payload["config"])
-    old_slots = int(cfg.get("definition_memory_slots", 0))
-    cfg["definition_memory_slots"] = int(a.slots)
-    cfg["definition_memory_key_dim"] = int(a.key_dim)
-    cfg["definition_memory_topk"] = int(a.topk)
-    cfg["definition_memory_value_dim"] = int(a.value_dim)
-    cfg["definition_memory_chunk"] = int(a.chunk)
+    cfg["definition_memory2_slots"] = int(a.slots)
+    cfg["definition_memory2_key_dim"] = int(a.key_dim)
+    cfg["definition_memory2_topk"] = int(a.topk)
+    cfg["definition_memory2_value_dim"] = int(a.value_dim)
+    cfg["definition_memory2_chunk"] = int(a.chunk)
     torch.manual_seed(int(a.seed))
     sig = inspect.signature(BitFirstUnifiedLM.__init__).parameters
     kwargs = {k: cfg[k] for k in sig if k != "self" and k in cfg}
@@ -56,26 +50,23 @@ def main():
     src_sd = dict(payload["weights"])
     tgt_sd = model.state_dict()
     new_sd = {}
-    copied = []
-    expanded = []
     new_keys = []
     for k, tens in tgt_sd.items():
         if k in src_sd and tuple(src_sd[k].shape) == tuple(tens.shape):
             new_sd[k] = src_sd[k].clone()
-            copied.append(k)
-        elif (k in src_sd and k.startswith("definition_memory.")
-              and src_sd[k].ndim >= 1 and tuple(src_sd[k].shape[1:]) == tuple(tens.shape[1:])
-              and src_sd[k].shape[0] <= tens.shape[0]):
-            v = tens.clone()
-            n0 = int(src_sd[k].shape[0])
-            v[:n0] = src_sd[k].to(v.dtype)
-            new_sd[k] = v
-            expanded.append((k, n0, int(tens.shape[0])))
         else:
             v = tens.clone()
-            if k.endswith(("superpos_gates", "unknown_mix", "unknown_value",
-                           "slot_protected")) or ".unknown_proj." in k:
+            if k.endswith(("read_gate", "unknown_mix", "unknown_value",
+                           "slot_used", "slot_writes", "slot_protected",
+                           "superpos_gates", "sim_scale", "sim_bias")) \
+                    or ".unknown_proj." in k or ".trust_proj." in k:
                 v.zero_()
+            if k == "definition_memory2.query_proj.weight":
+                qk = "definition_memory.query_proj.weight"
+                if qk in src_sd and tuple(src_sd[qk].shape) == tuple(v.shape):
+                    v.copy_(src_sd[qk])
+            if k == "definition_memory2.log_temp":
+                v.fill_(2.07944154168)  # log(8)
             new_sd[k] = v
             new_keys.append(k)
     res = model.load_state_dict(new_sd, strict=False)
@@ -84,11 +75,14 @@ def main():
     meta = dict(payload.get("meta") or {})
     meta["defmem2_upgrade"] = {
         "source": str(a.src),
-        "old_slots": old_slots,
-        "new_slots": int(a.slots),
-        "expanded": expanded,
+        "fast_slots": int(a.slots),
+        "key_dim": int(a.key_dim),
+        "topk": int(a.topk),
+        "value_dim": int(a.value_dim),
+        "chunk": int(a.chunk),
+        "seed": int(a.seed),
+        "slow_bank_frozen_for_upgrade": True,
         "new_keys": new_keys,
-        "identity_init": True,
     }
     params = param_count(model)
     meta["params"] = params
@@ -97,7 +91,7 @@ def main():
     save_unified_checkpoint(a.out, model, meta)
     print("DEFMEM2_UPGRADE", json.dumps({
         "out": a.out, "params": params, "breakdown": param_breakdown(model),
-        "expanded": expanded, "new_keys": len(new_keys),
+        "new_keys": len(new_keys),
     }), flush=True)
 
 
