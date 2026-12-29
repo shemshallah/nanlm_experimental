@@ -1484,3 +1484,38 @@ sparse lookup tables.
   with frozen base weights, saves optimizer state, and resumes in C++.
 - Cached v74 official eval remains within ~1.4e-5 BPB of the Python reference;
   short-sequence parity is exact and the v74 checkpoint itself was not modified.
+
+### v74 C++ zero-impact expansion: 30-minute WordNet tuning probe (not promoted)
+
+- Expanded full v74 (486,639,438 params) with 6 zero-init hidden-1024 residual
+  blocks plus shared zero-init readout: **499,255,126 params** (500M cap;
+  744,874 headroom). Initial logits are bit-identical to v74.
+- WordNet 3.0 prepared with C++ `prepare-wordnet`: `wordnet_train.raw`
+  11,411,303 bytes (116,543 docs), `wordnet_val.raw` 512 lines / 48,745 bytes.
+  Training excluded the 2MB tail holdout (9,411,047 allowed offsets); official
+  calib spans and panels were not used.
+- Run: A6000, `seq=256`, `batch=4`, `lr=1e-4`, weight decay 0.01, dropout
+  active, 1800.0 seconds -> **9,198 steps** (~0.196 s/step), 12,615,688
+  trainable expansion params with frozen base. Final raw checkpoint
+  2,150,536,689 bytes, SHA-256
+  `f2142504e516f4695f688b8fb6bb2a1c5aa073b78bb099b74885351fe722b4b4`.
+- WordNet val BPB (1024-byte held-out slice): baseline **3.1428132**;
+  step500 2.4011439; step1500 2.2951318; step3000 2.1722811;
+  step4500 2.1405887; step5000 2.1347655; step6000 2.1494559;
+  step7500 2.110131; step9000 **2.104395** (best); final step9198
+  **2.1064811**.
+- Freeform generation (same prompts, `temperature=0.8`, `seed=7401`,
+  48 new bytes; before -> after):
+  - `The meaning of `: `the group 's strings : The Inner War , is not we` ->
+    `the group of sorority traditions was sent to awa`
+  - `In the quiet morning, a small library `: `resulted in a railway traffic
+    station and no cap` -> `with six goods registries with power; and no ava`
+  - `A definition is a statement that `: `would confoliate the voting for the
+    transmitter` -> `will see consumption; the signs of toxin: no ava`
+  - `Once upon a time, `: `with the goal of ends with its predecessor makin` ->
+    `the crisis gave her style of music at a row of a`
+  - Greedy `The meaning of `: repeated `first five days of` before ->
+    repeated `complex of the` after.
+- Native `v74-generate` greedy output matched the Python reference exactly on
+  the tiny v74 fixture. The expansion probe is not promoted; v74 remains
+  current best and was left untouched.
