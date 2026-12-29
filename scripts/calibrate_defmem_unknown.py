@@ -90,7 +90,7 @@ def main():
         p.requires_grad_(False)
     opt_params = []
     for n, p in dm.named_parameters():
-        if "unknown_proj" in n:
+        if n in ("unknown_proj.weight", "unknown_proj.bias"):
             p.requires_grad_(True)
             opt_params.append((n, p))
     print("CALIB_PARAMS", [(n, tuple(p.shape)) for n, p in opt_params], flush=True)
@@ -99,7 +99,7 @@ def main():
     params_list = [p for _, p in opt_params]
     opt = torch.optim.Adam(params_list, lr=float(a.lr))
 
-    def eval_line(line, target):
+    def eval_line(line):
         arr = np.frombuffer(line, dtype=np.uint8).copy()
         t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
         bits = bytes_to_bits_torch(t)
@@ -109,22 +109,20 @@ def main():
             h = model.bit_core.encode_bits(inp)
             _, st = dm.read_state(h, tgt)
         u = st["unknown_mass"].float()
-        if "concept_unknown_mass" in st:
-            u = 0.5 * (u + st["concept_unknown_mass"].float())
         return u, (~torch.isfinite(u)).any().item()
 
     def stats():
         out = {}
         for name, lines in known_sets + novel_sets:
-            vals = []
-            for ln in lines:
-                u, _ = eval_line(ln, 0.0)
-                vals.append(float(u.mean().item()))
+            vals = [float(eval_line(ln)[0].mean().item()) for ln in lines]
             out[name] = float(np.mean(vals))
         return out
 
     before = stats()
     print("UNKNOWN_STATS_BEFORE", json.dumps(before), flush=True)
+    scale = float(dm.unknown_mix.clamp(0.0, 1.0).detach().item())
+    target_novel = 0.8 * scale
+    print("UNKNOWN_SCALE_TARGET", scale, target_novel, flush=True)
     for step in range(int(a.steps)):
         known_b = [ln for _, lines in known_sets for ln in lines]
         novel_b = [ln for _, lines in novel_sets for ln in lines]
@@ -133,45 +131,25 @@ def main():
         known_b = known_b[:8]
         novel_b = novel_b[:8]
         losses = []
-        # Known low unknown.
-        for ln in known_b:
-            arr = np.frombuffer(ln, dtype=np.uint8).copy()
-            t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
-            bits = bytes_to_bits_torch(t)
-            inp = bits[:, :-1].contiguous()
-            tgt = bits[:, 1:].contiguous()
-            with torch.no_grad():
-                h = model.bit_core.encode_bits(inp)
-            _, st = dm.read_state(h, tgt, detach_state=False)
-            u = st["unknown_mass"].float()
-            if "concept_unknown_mass" in st:
-                u = 0.5 * (u + st["concept_unknown_mass"].float())
-            losses.append(F.binary_cross_entropy(
-                u.clamp(1e-5, 1.0 - 1e-5),
-                torch.zeros_like(u), reduction="mean"))
-        # Novel high unknown.
-        for ln in novel_b:
-            arr = np.frombuffer(ln, dtype=np.uint8).copy()
-            t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
-            bits = bytes_to_bits_torch(t)
-            inp = bits[:, :-1].contiguous()
-            tgt = bits[:, 1:].contiguous()
-            with torch.no_grad():
-                h = model.bit_core.encode_bits(inp)
-            _, st = dm.read_state(h, tgt, detach_state=False)
-            u = st["unknown_mass"].float()
-            if "concept_unknown_mass" in st:
-                u = 0.5 * (u + st["concept_unknown_mass"].float())
-            losses.append(F.binary_cross_entropy(
-                u.clamp(1e-5, 1.0 - 1e-5),
-                torch.ones_like(u), reduction="mean"))
+        for target_val, batch in ((0.0, known_b), (target_novel, novel_b)):
+            for ln in batch:
+                arr = np.frombuffer(ln, dtype=np.uint8).copy()
+                t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
+                bits = bytes_to_bits_torch(t)
+                inp = bits[:, :-1].contiguous()
+                tgt = bits[:, 1:].contiguous()
+                with torch.no_grad():
+                    h = model.bit_core.encode_bits(inp)
+                _, st = dm.read_state(h, tgt, detach_state=False)
+                u = st["unknown_mass"].float()
+                losses.append(((u - float(target_val)) ** 2).mean())
         loss = torch.stack(losses).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params_list, 1.0)
         opt.step()
         if step % 20 == 0 or step == int(a.steps) - 1:
-            print("STEP", step, "loss", round(float(loss.item()), 4), flush=True)
+            print("STEP", step, "loss", round(float(loss.item()), 6), flush=True)
     model.eval()
     after = stats()
     print("UNKNOWN_STATS_AFTER", json.dumps(after), flush=True)
