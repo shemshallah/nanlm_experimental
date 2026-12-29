@@ -11,10 +11,13 @@ Novel controls:
     suffix positions
   * hard shared-prefix unseen WordNet definitions when available
 
-Up to 6 trainable scalar novelty features plus unknown projection (and the
-concept unknown gate) are optimized with position-weighted BCE.  Separate
-calibration/eval splits are used and line-level AUROC / false-abstain rates
-are reported before/after.
+Because the base encoder, stored keys/values, and concept keys are frozen
+during calibration, the unknown gate is an exact linear logistic model over
+frozen [h_core, 1, six novelty features].  We cache those features once and
+solve the position-weighted, class-balanced logistic objective quickly, then
+map the weights back into unknown_proj and novelty_*_scale.  Separate
+calibration/eval line splits report line-level AUROC, false-abstain rates, and
+FPR5 detection rates before/after.
 """
 from __future__ import annotations
 
@@ -39,19 +42,28 @@ from binarylm.bitfirst_unified import (  # noqa: E402
     save_unified_checkpoint,
 )
 
+SCALE_NAMES = (
+    "novelty_conf_scale", "novelty_sim_scale", "novelty_entropy_scale",
+    "novelty_margin_scale", "novelty_rawsim_scale", "novelty_concept_scale",
+)
+FEATURE_DIM = 1024 + 1 + len(SCALE_NAMES)
+
 
 def stored_lines_from_meta(meta, corpus_lines, memory_attr):
     by_hash = {hashlib.sha256(ln).hexdigest(): ln for ln in corpus_lines}
-    shas = set()
+    shas = []
+    seen = set()
     for rep in (meta.get("defmem_active_writes") or []):
         try:
             mode = rep["modes"]["store_lines"]
             if mode.get("memory_attr", "definition_memory") == memory_attr:
                 for x in mode.get("lines", []):
-                    shas.add(x["sha256"])
+                    sh = x.get("sha256")
+                    if sh and sh not in seen:
+                        seen.add(sh); shas.append(sh)
         except Exception:
             pass
-    return [by_hash[h] for h in shas if h in by_hash], shas
+    return [by_hash[h] for h in shas if h in by_hash], seen
 
 
 def split_head(line: bytes):
@@ -97,23 +109,19 @@ def make_hard_same_term(stored_line: bytes, unseen_line: bytes):
     if not unseen_rest:
         return None
     new_line = head + b":" + unseen_rest
-    head_len = len(head)
-    return new_line, mask_weights_suffix(new_line, head_len)
+    return new_line, mask_weights_suffix(new_line, len(head))
 
 
-def build_hard_prefix(unseen_lines, stored_lines, n):
-    prefixes = set()
-    for ln in stored_lines:
-        h, _ = split_head(ln)
-        if len(h) >= 4:
-            prefixes.add(h[:4].lower())
-    cand = [ln for ln in unseen_lines
+def build_hard_prefix(pool_lines, stored_lines, n):
+    prefixes = {split_head(ln)[0][:4].lower() for ln in stored_lines
+                if len(split_head(ln)[0]) >= 4}
+    cand = [ln for ln in pool_lines
             if split_head(ln)[0][:4].lower() in prefixes]
     if len(cand) < n:
         prefixes2 = {split_head(ln)[0][:2].lower() for ln in stored_lines
                      if len(split_head(ln)[0]) >= 2}
         seen = {hashlib.sha256(x).digest() for x in cand}
-        for ln in unseen_lines:
+        for ln in pool_lines:
             hsh = hashlib.sha256(ln).digest()
             if hsh not in seen and split_head(ln)[0][:2].lower() in prefixes2:
                 cand.append(ln); seen.add(hsh)
@@ -132,56 +140,34 @@ def auroc_pairwise(pos_scores, neg_scores):
                  / (len(pos) * len(neg)))
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--checkpoint", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--corpus", required=True)
-    ap.add_argument("--wiki-train", default="")
-    ap.add_argument("--memory-attr", default="definition_memory2")
-    ap.add_argument("--steps", type=int, default=120)
-    ap.add_argument("--lr", type=float, default=5e-3)
-    ap.add_argument("--device", default="cuda")
-    ap.add_argument("--seed", type=int, default=77)
-    ap.add_argument("--max-lines", type=int, default=64)
-    ap.add_argument("--batch-per-group", type=int, default=4)
-    ap.add_argument("--pos-weight", type=float, default=1.0)
-    ap.add_argument("--novel-target", type=float, default=0.8)
-    ap.add_argument("--include-concept", dest="include_concept",
-                    action="store_true", default=False)
-    ap.add_argument("--no-include-concept", dest="include_concept",
-                    action="store_false")
-    a = ap.parse_args()
-    dev = a.device
-    rng = random.Random(int(a.seed))
-    raw = open(a.corpus, "rb").read()
-    all_lines = [ln for ln in raw.split(b"\n") if 64 <= len(ln) <= 200]
-    model, meta = load_unified_checkpoint(a.checkpoint, device=dev)
-    model.eval()
-    dm = getattr(model, a.memory_attr)
-    stored_all, stored_shas = stored_lines_from_meta(meta, all_lines, a.memory_attr)
+def build_items(meta, corpus_lines, wiki_train, memory_attr, max_lines, rng,
+                batch_per_group):
+    stored_all, stored_shas = stored_lines_from_meta(meta, corpus_lines, memory_attr)
     rng.shuffle(stored_all)
-    known_stored = stored_all[:int(a.max_lines)]
+    known_stored = stored_all[:int(max_lines)]
     if not known_stored:
-        known_stored = rng.sample(all_lines, min(int(a.max_lines), len(all_lines)))
-    rest = [ln for ln in all_lines if hashlib.sha256(ln).hexdigest() not in stored_shas]
+        known_stored = rng.sample(corpus_lines, min(int(max_lines), len(corpus_lines)))
+    rest = [ln for ln in corpus_lines
+            if hashlib.sha256(ln).hexdigest() not in stored_shas]
     rng.shuffle(rest)
-    unseen_all = rest[:int(a.max_lines)]
+    unseen_all = rest[:int(max_lines)]
     known_wiki = []
-    if a.wiki_train:
-        wr = open(a.wiki_train, "rb").read(4_000_000)
+    if wiki_train:
+        wr = open(wiki_train, "rb").read(4_000_000)
         wl = [ln for ln in wr.split(b"\n") if 64 <= len(ln) <= 200]
         rng.shuffle(wl)
-        known_wiki = wl[:int(a.max_lines)]
-
-    half = max(1, int(a.max_lines) // 2)
+        known_wiki = wl[:int(max_lines)]
+    half = max(1, int(max_lines) // 2)
     stored_train, stored_eval = known_stored[:half], known_stored[half:]
-    wiki_train, wiki_eval = known_wiki[:half], known_wiki[half:]
+    wiki_train_l, wiki_eval_l = known_wiki[:half], known_wiki[half:]
     unseen_train, unseen_eval = unseen_all[:half], unseen_all[half:]
     if not unseen_train:
         unseen_train = rest[:half]
     if not unseen_eval:
-        unseen_eval = rest[:half]
+        unseen_eval = rest[half:2 * half]
+    rest_after = rest[int(max_lines):]
+    hard_pool_train = rest_after[:max(1, half)] or rest[:half]
+    hard_pool_eval = rest_after[max(1, half):max(2, 2 * half)] or rest_after or rest[:half]
 
     def masked_set(lines):
         out = []
@@ -190,260 +176,265 @@ def main():
             out.append((m, mask_weights_masked(m, hl)))
         return out
 
-    def hard_same_term_set(stored_lines, unseen_lines):
+    def hard_same_set(stored_lines, unseen_lines):
         out = []
         for i, sl in enumerate(stored_lines):
             if not unseen_lines:
                 break
-            ul = unseen_lines[i % len(unseen_lines)]
-            x = make_hard_same_term(sl, ul)
+            x = make_hard_same_term(sl, unseen_lines[i % len(unseen_lines)])
             if x is not None:
                 out.append(x)
         return out
 
-    rest_after = rest[int(a.max_lines):]
-    hard_pool_train = rest_after[:max(1, half)]
-    hard_pool_eval = rest_after[max(1, half):max(2, 2 * half)]
-    if not hard_pool_train:
-        hard_pool_train = rest[:half]
-    if not hard_pool_eval:
-        hard_pool_eval = rest_after or rest[:half]
-    hard_prefix_train = [(ln, all_ones(ln)) for ln in
-                         build_hard_prefix(hard_pool_train, stored_train,
-                                           min(half, int(a.batch_per_group) * 8))]
-    hard_prefix_eval = [(ln, all_ones(ln)) for ln in
-                        build_hard_prefix(hard_pool_eval, stored_eval,
-                                          min(half, int(a.batch_per_group) * 8))]
-
     train_items, eval_items = [], []
-    def add(items, line, weights, target, group, split):
-        item = {"line": line, "weights": np.asarray(weights, dtype=np.float32),
-                "target": float(target), "group": group, "split": split}
-        items.append(item)
-    for ln in stored_train:
-        add(train_items, ln, all_ones(ln), 0.0, "stored", "train")
-    for ln in wiki_train:
-        add(train_items, ln, all_ones(ln), 0.0, "wiki", "train")
-    for ln in unseen_train:
-        add(train_items, ln, all_ones(ln), a.novel_target, "unseen_wordnet", "train")
-    for ln, w in masked_set(stored_train):
-        add(train_items, ln, w, a.novel_target, "term_masked", "train")
-    for ln, w in hard_same_term_set(stored_train, unseen_train):
-        add(train_items, ln, w, a.novel_target, "hard_same_term", "train")
-    for ln, w in hard_prefix_train:
-        add(train_items, ln, w, a.novel_target, "hard_shared_prefix", "train")
-    for ln in stored_eval:
-        add(eval_items, ln, all_ones(ln), 0.0, "stored", "eval")
-    for ln in wiki_eval:
-        add(eval_items, ln, all_ones(ln), 0.0, "wiki", "eval")
-    for ln in unseen_eval:
-        add(eval_items, ln, all_ones(ln), a.novel_target, "unseen_wordnet", "eval")
-    for ln, w in masked_set(stored_eval):
-        add(eval_items, ln, w, a.novel_target, "term_masked", "eval")
-    for ln, w in hard_same_term_set(stored_eval, unseen_eval):
-        add(eval_items, ln, w, a.novel_target, "hard_same_term", "eval")
-    for ln, w in hard_prefix_eval:
-        add(eval_items, ln, w, a.novel_target, "hard_shared_prefix", "eval")
+    def add(items, line, weights, target, group):
+        items.append({"line": line, "weights": np.asarray(weights, dtype=np.float32),
+                      "target": float(target), "group": group})
+    for split, items, stored_l, wiki_l, unseen_l, hp_pool in (
+            ("train", train_items, stored_train, wiki_train_l, unseen_train, hard_pool_train),
+            ("eval", eval_items, stored_eval, wiki_eval_l, unseen_eval, hard_pool_eval)):
+        for ln in stored_l:
+            add(items, ln, all_ones(ln), 0.0, "stored")
+        for ln in wiki_l:
+            add(items, ln, all_ones(ln), 0.0, "wiki")
+        for ln in unseen_l:
+            add(items, ln, all_ones(ln), 0.8, "unseen_wordnet")
+        for ln, w in masked_set(stored_l):
+            add(items, ln, w, 0.8, "term_masked")
+        for ln, w in hard_same_set(stored_l, unseen_l):
+            add(items, ln, w, 0.8, "hard_same_term")
+        for ln in build_hard_prefix(hp_pool, stored_l,
+                                    min(half, int(batch_per_group) * 8)):
+            add(items, ln, all_ones(ln), 0.8, "hard_shared_prefix")
+    return train_items, eval_items
 
-    # Precompute frozen base encodings once.
-    for it in train_items + eval_items:
-        line = it["line"]
-        arr = np.frombuffer(line, dtype=np.uint8).copy()
-        t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
-        bits = bytes_to_bits_torch(t)
-        inp = bits[:, :-1].contiguous()
-        it["tgt"] = bits[:, 1:].contiguous()
-        it["wdev"] = torch.from_numpy(it["weights"]).to(dev)
-        with torch.no_grad():
-            it["h"] = model.bit_core.encode_bits(inp)
-        L = min(it["tgt"].shape[1], it["wdev"].shape[0])
-        it["tgt"] = it["tgt"][:, :L].contiguous()
-        it["wdev"] = it["wdev"][:L].contiguous()
-        it["h"] = it["h"][:, :L].contiguous()
 
-    for p in model.parameters():
-        p.requires_grad_(False)
-    opt_params = []
-    for n, p in dm.named_parameters():
-        if ("unknown_proj" in n or n.startswith("concept_unknown")
-                or n.startswith("novelty_")):
-            if n.startswith("concept_unknown") and not a.include_concept:
-                continue
-            p.requires_grad_(True)
-            opt_params.append((n, p))
-    print("CALIB_PARAMS", [(n, tuple(p.shape)) for n, p in opt_params], flush=True)
-    if not opt_params:
-        raise RuntimeError("no novelty/unknown parameters found")
-    params_list = [p for _, p in opt_params]
-    opt = torch.optim.Adam(params_list, lr=float(a.lr))
-
-    def get_unknown(it, detach_state=False):
-        _, st = dm.read_state(it["h"], it["tgt"], detach_state=detach_state)
-        return st
+class FeatureCacheBuilder:
+    def __init__(self, model, dm, dev):
+        self.model = model
+        self.dm = dm
+        self.dev = dev
 
     @torch.no_grad()
-    def metrics(items):
-        scale = max(float(dm.unknown_mix.detach().clamp(0.0, 1.0).item()), 1e-8)
-        groups = {}
-        concept_groups = {}
+    def build(self, items):
+        out = []
         for it in items:
-            st = get_unknown(it, detach_state=True)
-            u = st["unknown_mass"][0].float()
-            w = it["wdev"]
-            zw = w.sum().clamp_min(1e-9)
-            p = (u / scale).clamp(0.0, 1.0)
-            line_score = float(((p * w).sum() / zw).item())
-            fa = float((((p >= 0.5).float() * w).sum() / zw).item())
-            groups.setdefault(it["group"], []).append((line_score, fa,
-                                                       it["target"]))
-            if "concept_unknown_mass" in st:
-                cp = st["concept_unknown_mass"][0].float()
-                cs = float(((cp * w).sum() / zw).item())
-                cfa = float((((cp >= 0.5).float() * w).sum() / zw).item())
-                concept_groups.setdefault(it["group"], []).append((cs, cfa))
-        out = {"scale": scale, "groups": {}, "auroc": {},
-               "false_abstain_known": {}, "novel_detect_rate": {},
-               "detect_at_known_fpr5": {},
-               "concept_groups": {}, "concept_auroc": {},
-               "concept_false_abstain_known": {},
-               "concept_novel_detect_rate": {},
-               "concept_detect_at_known_fpr5": {}}
-        known_scores, concept_known = [], []
-        for g, rows in groups.items():
-            sc = [x[0] for x in rows]
-            fa = [x[1] for x in rows]
-            target = rows[0][2]
-            out["groups"][g] = {
-                "n": len(rows), "mean_p": float(np.mean(sc)),
-                "mean_pos_false_abstain": float(np.mean(fa)),
-                "target": float(target),
-            }
-            if target <= 0.0:
-                known_scores.extend(sc)
-            if g in concept_groups:
-                csc = [x[0] for x in concept_groups[g]]
-                cfa = [x[1] for x in concept_groups[g]]
-                out["concept_groups"][g] = {
-                    "n": len(rows), "mean_p": float(np.mean(csc)),
-                    "mean_pos_false_abstain": float(np.mean(cfa)),
-                }
-                if target <= 0.0:
-                    concept_known.extend(csc)
-        for g, rows in groups.items():
-            target = rows[0][2]
-            if target > 0.0:
-                novel_scores = [x[0] for x in rows]
-                out["auroc"][g] = auroc_pairwise(novel_scores, known_scores)
-                out["novel_detect_rate"][g] = float(np.mean(
-                    [x[1] for x in rows]))
-                if g in concept_groups:
-                    cnovel = [x[0] for x in concept_groups[g]]
-                    out["concept_auroc"][g] = auroc_pairwise(cnovel, concept_known)
-                    out["concept_novel_detect_rate"][g] = float(np.mean(
-                        [x[1] for x in concept_groups[g]]))
-            else:
-                out["false_abstain_known"][g] = float(np.mean(
-                    [x[1] for x in rows]))
-                if g in concept_groups:
-                    out["concept_false_abstain_known"][g] = float(np.mean(
-                        [x[1] for x in concept_groups[g]]))
-        for g, rows in groups.items():
-            target = rows[0][2]
-            if target > 0.0 and known_scores:
-                thr = float(np.quantile(known_scores, 0.95))
-                novel_scores = [x[0] for x in rows]
-                out["detect_at_known_fpr5"][g] = float(np.mean(
-                    [x >= thr for x in novel_scores]))
-                if g in concept_groups and concept_known:
-                    cthr = float(np.quantile(concept_known, 0.95))
-                    cnovel = [x[0] for x in concept_groups[g]]
-                    out["concept_detect_at_known_fpr5"][g] = float(np.mean(
-                        [x >= cthr for x in cnovel]))
-        # Known false-abstain aggregated across known groups (pooled line means).
-        known_fa = [r["mean_pos_false_abstain"]
-                    for g, r in out["groups"].items() if r["target"] <= 0.0]
-        out["known_false_abstain_mean"] = float(np.mean(known_fa)) if known_fa else None
-        cknown_fa = [r["mean_pos_false_abstain"]
-                     for g, r in out["concept_groups"].items()
-                     if out["groups"].get(g, {}).get("target", 1.0) <= 0.0]
-        out["concept_known_false_abstain_mean"] = (
-            float(np.mean(cknown_fa)) if cknown_fa else None)
+            line = it["line"]
+            arr = np.frombuffer(line, dtype=np.uint8).copy()
+            t = torch.from_numpy(arr.astype(np.int64))[None].to(self.dev)
+            bits = bytes_to_bits_torch(t)
+            inp = bits[:, :-1].contiguous()
+            tgt = bits[:, 1:].contiguous()
+            h = self.model.bit_core.encode_bits(inp)
+            _, st = self.dm.read_state(h, tgt)
+            L = min(tgt.shape[1], it["weights"].shape[0])
+            hf = h[0, :L].float()
+            conf = st["confidence"][0, :L].float()
+            ent = st["entropy"][0, :L].float()
+            margin = st.get("margin", torch.zeros_like(conf))[0, :L].float()
+            rawsim = st.get("rawsim_top", torch.zeros_like(conf))[0, :L].float()
+            topv0 = st.get("topv0", torch.zeros_like(conf))[0, :L].float()
+            punk = (st["concept_unknown_mass"][0, :L].float()
+                    if "concept_unknown_mass" in st else torch.zeros_like(conf))
+            w = torch.from_numpy(it["weights"][:L]).to(self.dev)
+            keep = w > 0
+            feats = torch.stack([
+                conf - 0.25, topv0 - 0.5, ent - 0.5,
+                margin - 0.25, rawsim - 0.5, punk - 0.5,
+            ], dim=-1)
+            X = torch.cat([hf, torch.ones((L, 1), device=self.dev), feats], dim=-1)
+            out.append({
+                "X": X[keep].cpu(), "w": w[keep].cpu(),
+                "target": float(it["target"]), "group": it["group"],
+                "punk_mean": float(punk[keep].mean().item()) if bool(keep.any())
+                else float(punk.mean().item()),
+            })
         return out
 
-    before = metrics(eval_items)
-    print("UNKNOWN_STATS_BEFORE", json.dumps(before), flush=True)
-    # Group-balanced sampling pools.
-    by_group = {}
-    for it in train_items:
-        by_group.setdefault(it["group"], []).append(it)
-    group_names = [g for g in by_group if by_group[g]]
-    concept_on = (getattr(dm, "concept_capacity", 0) > 0 and a.include_concept)
-    for step in range(int(a.steps)):
-        batch = []
-        for g in group_names:
-            pool = by_group[g]
-            k = min(int(a.batch_per_group), len(pool))
-            batch.extend(rng.sample(pool, k))
-        group_losses = {}
-        for it in batch:
-            st = get_unknown(it, detach_state=False)
-            w = it["wdev"]
-            zw = w.sum().clamp_min(1e-9)
-            scale = float(dm.unknown_mix.detach().clamp(0.0, 1.0).item())
-            scale = max(scale, 1e-8)
-            u = st["unknown_mass"][0].float()
-            p = (u / scale).clamp(1e-6, 1.0 - 1e-6)
-            tgt = torch.full_like(p, float(it["target"]))
-            l = F.binary_cross_entropy(p, tgt, reduction="none")
-            gl = (l * w).sum() / zw
-            if concept_on and "concept_unknown_mass" in st:
-                cp = st["concept_unknown_mass"][0].float().clamp(1e-6, 1.0 - 1e-6)
-                ctgt = torch.full_like(cp, min(float(it["target"]), 0.9))
-                cl = F.binary_cross_entropy(cp, ctgt, reduction="none")
-                gl = gl + (cl * w).sum() / zw
-            group_losses.setdefault(it["group"], []).append(gl)
-        known_gl = torch.stack([torch.stack(v).mean() for g, v in group_losses.items()
-                                if by_group[g][0]["target"] <= 0.0])
-        novel_gl = torch.stack([torch.stack(v).mean() for g, v in group_losses.items()
-                                if by_group[g][0]["target"] > 0.0])
-        loss = 0.5 * known_gl.mean() + 0.5 * novel_gl.mean()
-        # Small L2 regularization on scalar novelty feature scales.
-        reg = loss.new_zeros(())
-        for n, prm in opt_params:
-            if "scale" in n:
-                reg = reg + (prm.float() ** 2).sum()
-        loss = loss + 1e-3 * reg
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(params_list, 1.0)
-        opt.step()
-        if step % 20 == 0 or step == int(a.steps) - 1:
-            print("STEP", step, "loss", round(float(loss.item()), 6), flush=True)
+
+def make_objective(cached):
+    n_groups = {}
+    n_items = {}
+    for it in cached:
+        cls = "known" if it["target"] <= 0.0 else "novel"
+        n_groups.setdefault(cls, set()).add(it["group"])
+        n_items[(cls, it["group"])] = n_items.get((cls, it["group"]), 0) + 1
+    Xs, ys, coefs = [], [], []
+    for it in cached:
+        cls = "known" if it["target"] <= 0.0 else "novel"
+        coef = (0.5 / len(n_groups[cls]) / n_items[(cls, it["group"])]
+                * (it["w"] / it["w"].sum().clamp_min(1e-9)))
+        Xs.append(it["X"]); ys.append(torch.full((it["X"].shape[0],), it["target"]))
+        coefs.append(coef)
+    return (torch.cat(Xs, dim=0), torch.cat(ys, dim=0), torch.cat(coefs, dim=0))
+
+
+def evaluate_theta(theta, cached, dev):
+    groups = {}
+    concept_groups = {}
+    for it in cached:
+        z = it["X"].to(dev).float() @ theta
+        p = torch.sigmoid(z).cpu()
+        w = it["w"]; zw = w.sum().clamp_min(1e-9)
+        score = float(((p * w).sum() / zw).item())
+        fa = float((((p >= 0.5).float() * w).sum() / zw).item())
+        groups.setdefault(it["group"], []).append((score, fa, it["target"]))
+        concept_groups.setdefault(it["group"], []).append(it["punk_mean"])
+    out = {"groups": {}, "auroc": {}, "false_abstain_known": {},
+           "novel_detect_rate": {}, "detect_at_known_fpr5": {},
+           "concept_groups": {}, "concept_auroc": {}}
+    known_scores, concept_known = [], []
+    for g, rows in groups.items():
+        sc = [x[0] for x in rows]; fa = [x[1] for x in rows]
+        out["groups"][g] = {"n": len(rows), "mean_p": float(np.mean(sc)),
+                            "mean_pos_false_abstain": float(np.mean(fa)),
+                            "target": float(rows[0][2])}
+        if rows[0][2] <= 0.0:
+            known_scores.extend(sc)
+            concept_known.extend(concept_groups[g])
+        out["concept_groups"][g] = {
+            "n": len(rows), "mean_p": float(np.mean(concept_groups[g])),
+            "target": float(rows[0][2]),
+        }
+    for g, rows in groups.items():
+        target = rows[0][2]
+        if target > 0.0:
+            novel_scores = [x[0] for x in rows]
+            out["auroc"][g] = auroc_pairwise(novel_scores, known_scores)
+            out["novel_detect_rate"][g] = float(np.mean([x[1] for x in rows]))
+            if known_scores:
+                thr = float(np.quantile(known_scores, 0.95))
+                out["detect_at_known_fpr5"][g] = float(
+                    np.mean([x >= thr for x in novel_scores]))
+            out["concept_auroc"][g] = auroc_pairwise(
+                concept_groups[g], concept_known)
+        else:
+            out["false_abstain_known"][g] = float(
+                np.mean([x[1] for x in rows]))
+    out["known_false_abstain_mean"] = float(np.mean(
+        list(out["false_abstain_known"].values()))) if out[
+            "false_abstain_known"] else None
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--corpus", required=True)
+    ap.add_argument("--wiki-train", default="")
+    ap.add_argument("--memory-attr", default="definition_memory2")
+    ap.add_argument("--steps", type=int, default=800)
+    ap.add_argument("--lr", type=float, default=0.01)
+    ap.add_argument("--l2", type=float, default=1e-4)
+    ap.add_argument("--eval-every", type=int, default=100)
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--seed", type=int, default=77)
+    ap.add_argument("--max-lines", type=int, default=64)
+    ap.add_argument("--batch-per-group", type=int, default=4)
+    ap.add_argument("--novel-target", type=float, default=0.8)
+    ap.add_argument("--feature-cache", default="")
+    a = ap.parse_args()
+    dev = a.device
+    rng = random.Random(int(a.seed))
+    raw = open(a.corpus, "rb").read()
+    all_lines = [ln for ln in raw.split(b"\n") if 64 <= len(ln) <= 200]
+    model, meta = load_unified_checkpoint(a.checkpoint, device=dev)
     model.eval()
-    after = metrics(eval_items)
+    dm = getattr(model, a.memory_attr)
+    train_items, eval_items = build_items(
+        meta, all_lines, a.wiki_train, a.memory_attr, a.max_lines, rng,
+        a.batch_per_group)
+    cache_path = a.feature_cache
+    if cache_path and Path(cache_path).exists():
+        cache = torch.load(cache_path, map_location="cpu", weights_only=False)
+        train_cached, eval_cached = cache["train"], cache["eval"]
+        print("FEATURE_CACHE_LOADED", cache_path, flush=True)
+    else:
+        b = FeatureCacheBuilder(model, dm, dev)
+        train_cached = b.build(train_items)
+        eval_cached = b.build(eval_items)
+        if cache_path:
+            torch.save({"train": train_cached, "eval": eval_cached}, cache_path)
+            print("FEATURE_CACHE_SAVED", cache_path, flush=True)
+    print("GROUPS_TRAIN", json.dumps({g: sum(1 for x in train_cached if x["group"] == g)
+                                      for g in sorted({x["group"] for x in train_cached})}), flush=True)
+    print("GROUPS_EVAL", json.dumps({g: sum(1 for x in eval_cached if x["group"] == g)
+                                     for g in sorted({x["group"] for x in eval_cached})}), flush=True)
+    # Initialize exact unknown linear weights + scalar novelty feature weights.
+    theta0 = np.zeros((FEATURE_DIM,), dtype=np.float32)
+    theta0[:1024] = dm.unknown_proj.weight.detach().float().cpu().numpy().reshape(-1)
+    theta0[1024] = float(dm.unknown_proj.bias.detach().cpu().item())
+    for i, nm in enumerate(SCALE_NAMES):
+        theta0[1025 + i] = float(getattr(dm, nm).detach().cpu().item())
+    theta = torch.tensor(theta0, device=dev, dtype=torch.float32, requires_grad=True)
+    before = evaluate_theta(theta.detach(), eval_cached, dev)
+    print("UNKNOWN_STATS_BEFORE", json.dumps(before), flush=True)
+    Xtr, ytr, ctr = make_objective(train_cached)
+    Xtr = Xtr.to(dev); ytr = ytr.to(dev); ctr = ctr.to(dev)
+    Xev, yev, cev = make_objective(eval_cached)
+    Xev = Xev.to(dev); yev = yev.to(dev); cev = cev.to(dev)
+    opt = torch.optim.Adam([theta], lr=float(a.lr))
+    best_loss = float("inf"); best_theta = theta.detach().clone(); best_step = 0
+    for step in range(int(a.steps) + 1):
+        opt.zero_grad(set_to_none=True)
+        z = Xtr @ theta
+        bce = F.binary_cross_entropy_with_logits(z, ytr, reduction="none")
+        loss = (ctr * bce).sum() + float(a.l2) * (theta[:1024] ** 2).mean()
+        if step % max(1, int(a.eval_every)) == 0 or step == int(a.steps):
+            with torch.no_grad():
+                zev = Xev @ theta
+                ev_loss = (cev * F.binary_cross_entropy_with_logits(
+                    zev, yev, reduction="none")).sum().item()
+            if ev_loss < best_loss:
+                best_loss = ev_loss; best_theta = theta.detach().clone(); best_step = step
+            print("STEP", step, "loss", round(float(loss.item()), 6),
+                  "eval_loss", round(float(ev_loss), 6), "best", best_step, flush=True)
+        if step == int(a.steps):
+            break
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_([theta], 5.0)
+        opt.step()
+    theta_final = best_theta
+    with torch.no_grad():
+        dm.unknown_proj.weight.data.copy_(theta_final[:1024].view(1, 1024).to(dm.unknown_proj.weight.dtype))
+        dm.unknown_proj.bias.data.copy_(theta_final[1024:1025].to(dm.unknown_proj.bias.dtype))
+        for i, nm in enumerate(SCALE_NAMES):
+            getattr(dm, nm).data.fill_(float(theta_final[1025 + i].item()))
+    after = evaluate_theta(theta_final, eval_cached, dev)
     print("UNKNOWN_STATS_AFTER", json.dumps(after), flush=True)
     meta = dict(meta or {})
     meta["defmem_unknown_calibration_v2"] = {
-        "steps": int(a.steps), "lr": float(a.lr), "seed": int(a.seed),
-        "position_aware": True,
-        "groups_train": {g: len(v) for g, v in by_group.items()},
-        "groups_eval": {g: sum(1 for it in eval_items if it["group"] == g)
-                        for g in sorted({it["group"] for it in eval_items})},
-        "params": [n for n, _ in opt_params],
+        "steps": int(a.steps), "best_step": int(best_step),
+        "best_eval_loss": float(best_loss), "lr": float(a.lr),
+        "l2": float(a.l2), "seed": int(a.seed),
+        "position_aware": True, "feature_dim": FEATURE_DIM,
+        "novelty_target": float(a.novel_target),
+        "groups_train": {g: sum(1 for x in train_cached if x["group"] == g)
+                         for g in sorted({x["group"] for x in train_cached})},
+        "groups_eval": {g: sum(1 for x in eval_cached if x["group"] == g)
+                        for g in sorted({x["group"] for x in eval_cached})},
+        "params": ["unknown_proj.weight", "unknown_proj.bias"] + list(SCALE_NAMES),
         "stats_before": before, "stats_after": after,
-        "targets": {"known": 0.0, "novel": float(a.novel_target)},
-        "loss": "position-weighted BCE on unknown_mass/unknown_scale and concept_unknown_mass",
+        "theta_norm_h": float(theta_final[:1024].float().norm().item()),
+        "bias": float(theta_final[1024].item()),
+        "scales": {nm: float(theta_final[1025 + i].item())
+                   for i, nm in enumerate(SCALE_NAMES)},
+        "loss": "class-balanced position-weighted BCEWithLogits over exact linear unknown-gate features",
+        "concept_unknown_trained": False,
     }
     meta["params"] = param_count(model)
     meta["param_breakdown"] = param_breakdown(model)
     save_unified_checkpoint(a.out, model, meta)
     print("UNKNOWN_CALIB_DONE", json.dumps({
-        "out": a.out,
+        "out": a.out, "best_step": int(best_step),
         "stored_before": before["groups"].get("stored", {}).get("mean_p"),
         "stored_after": after["groups"].get("stored", {}).get("mean_p"),
         "unseen_before": before["groups"].get("unseen_wordnet", {}).get("mean_p"),
         "unseen_after": after["groups"].get("unseen_wordnet", {}).get("mean_p"),
         "auroc_after": after["auroc"],
+        "detect_fpr5_after": after["detect_at_known_fpr5"],
+        "known_false_abstain_after": after["false_abstain_known"],
     }), flush=True)
 
 

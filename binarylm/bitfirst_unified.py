@@ -2505,6 +2505,9 @@ class ActiveDefinitionMemory(nn.Module):
                     'confidence': h_core.new_zeros((B, T)),
                     'unknown_mass': h_core.new_zeros((B, T)),
                     'entropy': h_core.new_zeros((B, T)),
+                    'margin': h_core.new_zeros((B, T)),
+                    'rawsim_top': h_core.new_zeros((B, T)),
+                    'topv0': h_core.new_zeros((B, T)),
                     'top_slot': torch.zeros((B, T), dtype=torch.long,
                                             device=h_core.device),
                     'collapsed': torch.zeros((B, T), dtype=torch.bool,
@@ -2521,6 +2524,7 @@ class ActiveDefinitionMemory(nn.Module):
         chunk = max(1, int(self.chunk))
         outs = []
         st_conf, st_unk, st_ent, st_top, st_col = [], [], [], [], []
+        st_margin, st_rawsim, st_topv0 = [], [], []
         st_cconf, st_cunk, st_cent, st_ctop, st_ccol = [], [], [], [], []
         gate = self.read_gate.view(1, 1, 8).float()
         u_scale = self.unknown_mix
@@ -2617,6 +2621,10 @@ class ActiveDefinitionMemory(nn.Module):
                 st_conf.append(conf.detach() if detach_state else conf)
                 st_unk.append(u.detach() if detach_state else u)
                 st_ent.append(ent.detach() if detach_state else ent)
+                st_margin.append(margin.detach() if detach_state else margin)
+                st_rawsim.append(rawsim_top.detach() if detach_state else rawsim_top)
+                st_topv0.append(topv[:, :, 0].float().detach()
+                                if detach_state else topv[:, :, 0].float())
                 st_top.append(topi[:, :, 0].detach())
                 st_col.append((conf >= thresh).detach())
         residual = torch.cat(outs, dim=1).to(h_core.dtype)
@@ -2625,6 +2633,9 @@ class ActiveDefinitionMemory(nn.Module):
                 'confidence': torch.cat(st_conf, dim=1),
                 'unknown_mass': torch.cat(st_unk, dim=1),
                 'entropy': torch.cat(st_ent, dim=1),
+                'margin': torch.cat(st_margin, dim=1),
+                'rawsim_top': torch.cat(st_rawsim, dim=1),
+                'topv0': torch.cat(st_topv0, dim=1),
                 'top_slot': torch.cat(st_top, dim=1),
                 'collapsed': torch.cat(st_col, dim=1),
             }
