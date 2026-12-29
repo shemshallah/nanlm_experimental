@@ -2399,7 +2399,7 @@ class ActiveDefinitionMemory(nn.Module):
         return q
 
     def _read_impl(self, h_core: torch.Tensor, target_bits: torch.Tensor,
-                   want_state: bool = False):
+                   want_state: bool = False, detach_state: bool = True):
         B, T, _ = h_core.shape
         zero = h_core.new_zeros((B, T, 8))
         if self.slots <= 0:
@@ -2493,9 +2493,9 @@ class ActiveDefinitionMemory(nn.Module):
                 if want_state:
                     cent = -(pcat.clamp_min(1e-12) * pcat.clamp_min(1e-12).log()
                              ).sum(dim=-1) / math.log(float(C + 1))
-                    st_cconf.append(cconf.detach())
-                    st_cunk.append(punk.detach())
-                    st_cent.append(cent.detach())
+                    st_cconf.append(cconf.detach() if detach_state else cconf)
+                    st_cunk.append(punk.detach() if detach_state else punk)
+                    st_cent.append(cent.detach() if detach_state else cent)
                     st_ctop.append(pknown.argmax(dim=-1).detach())
                     st_ccol.append((cconf >= thresh).detach())
             outs.append(res)
@@ -2503,9 +2503,9 @@ class ActiveDefinitionMemory(nn.Module):
                 conf = w.max(dim=-1).values
                 ent = -(w.clamp_min(1e-12) * w.clamp_min(1e-12).log()
                         ).sum(dim=-1) / math.log(float(k_eff))
-                st_conf.append(conf.detach())
-                st_unk.append(u.detach())
-                st_ent.append(ent.detach())
+                st_conf.append(conf.detach() if detach_state else conf)
+                st_unk.append(u.detach() if detach_state else u)
+                st_ent.append(ent.detach() if detach_state else ent)
                 st_top.append(topi[:, :, 0].detach())
                 st_col.append((conf >= thresh).detach())
         residual = torch.cat(outs, dim=1).to(h_core.dtype)
@@ -2532,9 +2532,11 @@ class ActiveDefinitionMemory(nn.Module):
         """Return gated conditional-bit residual read from top-k memory slots."""
         return self._read_impl(h_core, target_bits, want_state=False)
 
-    def read_state(self, h_core: torch.Tensor, target_bits: torch.Tensor):
+    def read_state(self, h_core: torch.Tensor, target_bits: torch.Tensor,
+                   detach_state: bool = True):
         """Return residual and semantic-superposition/collapse diagnostics."""
-        return self._read_impl(h_core, target_bits, want_state=True)
+        return self._read_impl(h_core, target_bits, want_state=True,
+                               detach_state=detach_state)
 
 
 class BitFirstUnifiedLM(nn.Module):

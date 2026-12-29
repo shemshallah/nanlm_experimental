@@ -142,7 +142,7 @@ def main():
             tgt = bits[:, 1:].contiguous()
             with torch.no_grad():
                 h = model.bit_core.encode_bits(inp)
-            _, st = dm.read_state(h, tgt)
+            _, st = dm.read_state(h, tgt, detach_state=False)
             u = st["unknown_mass"].float()
             if "concept_unknown_mass" in st:
                 u = 0.5 * (u + st["concept_unknown_mass"].float())
@@ -158,7 +158,7 @@ def main():
             tgt = bits[:, 1:].contiguous()
             with torch.no_grad():
                 h = model.bit_core.encode_bits(inp)
-            _, st = dm.read_state(h, tgt)
+            _, st = dm.read_state(h, tgt, detach_state=False)
             u = st["unknown_mass"].float()
             if "concept_unknown_mass" in st:
                 u = 0.5 * (u + st["concept_unknown_mass"].float())
