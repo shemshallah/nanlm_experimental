@@ -8,16 +8,16 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.244313 bits/byte**
-(`[1.187689, 1.306493, 1.271771, 1.211299]`), improved from 1.244379 (v70),
-1.244401 (v69), 1.244402 (v68), 1.244405 (v67), 1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
+**Promoted true train-calib result: 1.244303 bits/byte**
+(`[1.187694, 1.306503, 1.271720, 1.211295]`), improved from 1.244313 (v71),
+1.244379 (v70), 1.244401 (v69), 1.244402 (v68), 1.244405 (v67), 1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
 (v59), 1.245740 (v58), 1.245798 (v57), 1.246256 (v56), 1.253794 (v55),
 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030
 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and
-1.450559 (early).  Raw fused base is **1.245079**; causal Bayesian-only fused
-base is **1.245049**.
+1.450559 (early).  Raw fused base is **1.245069**; causal Bayesian-only fused
+base is **1.245038**.
 
-This is still an honest blocker for sub-1.0: gap **+0.244313 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244303 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -39,22 +39,23 @@ v68 weight-space merge of complementary v67 core-dilation replay adapters,
 v69 fresh-definitions+L2-SP continual block checkpoint soup (with a real
 decontaminated continual-learning audit block suite), v70
 ActiveDefinitionMemory persistent key-value definition store trained on
-decontaminated WordNet 3.0 definitions with active writes, and v71 hierarchical
+decontaminated WordNet 3.0 definitions with active writes, v71 hierarchical
 dual-memory/fast-superposition upgrade (multi-scale query superposition,
 protected exact-definition slots, unknown/novelty fallback and collapse
-diagnostics) were selected/verified with the same exact evaluator; official
-panels were never opened.  The current best checkpoint is stored in private
-Kaggle dataset `shem42/nanlm-sscf-bitfirst-v71-ckpt`, and the prepared general
-grounding corpus in `shem42/nanlm-general-grounding-mix`.
+diagnostics), and v72 definition-level concept super-slots + novelty
+calibration (with dense core adapter tested and rejected) were selected/verified
+with the same exact evaluator; official panels were never opened.  The current
+best checkpoint is stored in private Kaggle dataset
+`shem42/nanlm-sscf-bitfirst-v72-ckpt`, and the prepared general grounding corpus
+in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v71; v70 base plus hierarchical slow+fast
-ActiveDefinitionMemory with multi-scale query superposition, protected exact
-definition slots, unknown/novelty fallback and causal Bayesian expert-cache
+Promoted checkpoint (v72; v71 base plus concept super-slot two-stage read and
+novelty-calibrated unknown projection + causal Bayesian expert-cache
 postprocess):
-**149,862,181 parameters** (143,303,939 base + slow bank 3,279,121 + fast bank
-3,279,121; both banks stored in the same checkpoint), all dense and fresh
+**149,929,783 parameters** (143,303,939 base + slow bank 3,279,123 + fast bank
+3,346,721; both banks stored in the same checkpoint), all dense and fresh
 (`bit_core` 37,993,034, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 92,082,725, with 12 dense branch blocks and
 1,086,464 new core-side dilation params).  All 190.4M sparse hashed-context table parameters
@@ -153,7 +154,7 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Promoted checkpoint (current; only checkpoint kept)
 
-See the final "Promoted checkpoint (v71 dual memory with semantic superposition and unknown fallback + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+See the final "Promoted checkpoint (v72 concept super-slots, novelty calibration, and dual memory + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
 
 ## Verification
 
@@ -506,8 +507,68 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
+  - **v72 concept super-slots + novelty calibration (promoted)**:
+    - **Step 1 definition-level super-slots**: v72_concept upgrade reconstructs
+      64 stored WordNet definition lines as 512-capacity concept groups inside
+      the fast bank: pooled member keys (`concept_keys`), member-slot sequences,
+      and a two-stage read (query→concept posterior via `concept_keys`, then
+      concept-weighted member-slot byte value read).  Trained the new concept
+      path (66,572 params: `concept_keys`, `concept_gate`, `concept_log_temp`,
+      `concept_trust_proj`, `concept_sim_scale/bias`) on
+      `defs_mix_train.raw` (WordNet + fresh Cosmopedia/FineWeb-Edu definitions)
+      + self2 pool + wiki replay; selected step100 (global 41221).  v71 base,
+      slow-bank, and fast-bank regular read tensors remain bit-identical.
+    - **Step 2 novelty/abstention calibration**: added learned confidence and
+      max-similarity novelty features (`novelty_conf_scale`, `novelty_sim_scale`)
+      to the unknown fallback gate and calibrated unknown projection with known
+      stored/wiki lines vs term-masked and unseen WordNet lines; test unknown
+      mass separated (stored 0.0367 vs unseen 0.0413; earlier calibration stats
+      recorded in meta `defmem_unknown_calibration`).
+    - **Step 3 active learning loop**: active-write and protected-slot loop
+      verified on an expanded fast bank (6 new protected definitions + error
+      contexts; active-write test on 6 new unseen definitions improved BPB by
+      **0.016052**); writes that
+      displaced core memory were screened and rejected for promotion to protect
+      v71 official/heldout retention.
+    - **Step 4 dense capacity**: added zero-impact 8.4M
+      `MultiScaleDilatedResidual` core adapter (`bit_core.dense_adapter`,
+      total 158.4M with dense) and trained from concept-best on
+      WordNet+defs+replay with two replay/anchor schedules; early checkpoints
+      improved heldout but degraded official calib true/raw (e.g. step20
+      true +18e-6) so the dense adapter was rejected and not included.
+    - **Exact promoted metrics**: true train-calib **1.2443029881**
+      (`[1.1876943, 1.3065026, 1.2717204, 1.2112951]`; v71 1.2443127632);
+      raw fused base **1.2450686693** (v71 1.2450792789);
+      Bayesian-only **1.2450380325** (v71 1.2450487614).  Params
+      **149,929,783**; file size **600,338,407 bytes**; SHA-256
+      `b9bcfb561a7b925a2358a393e127c4fb96d87614eddae8f5034a51cc6420f5d3`.
+      Reports `final_eval_v72_true.json`, `final_eval_v72_base.json`,
+      `grounding_val_v72.json`, `audit_v72prov.json`,
+      `defmem_superposition_test.json`.
+    - **Held-out span audit**: raw 1.10339713 -> **1.1033808**; true
+      1.10143828 -> **1.10142517**.
+    - **Grounding all improved vs v71**: external_val 3.152426 -> **3.151897**,
+      FineWeb-Edu 2.113848 -> **2.113413**, OpenWebMath 3.910045 -> **3.909673**,
+      Cosmopedia OpenStax 2.808066 -> **2.807673**, Cosmopedia Khan 3.365605 ->
+      **3.365167**.
+    - **Continual-learning audit all 7 tasks improved vs v71**: mean block
+      delta **-0.000343 BPB**; calib raw -1.06e-5, true -9.78e-6, holdout raw
+      -1.63e-5, true -1.31e-5; old grounding deltas -0.00027 to -0.00053 (no
+      forgetting).  Stored-line recall total gain **0.016708**
+      (fast-bank gain 0.015290), unseen
+      WordNet gain 0.003163;
+      slot collapse fraction stored 0.0931
+      vs unseen 0.0080;
+      confidence stored 0.2725
+      vs unseen 0.1663;
+      early→late stored confidence 0.2600→0.2921.
+      Concept posterior confidence normalized over top-4 concepts
+      0.2615 stored vs
+      0.2608
+      unseen; concept-level hard collapse threshold 0.5 was not reached on the
+      probe sample (slot-level collapse is active).
   - **v71 hierarchical dual ActiveDefinitionMemory + semantic superposition /
-    unknown fallback (promoted)**:
+    unknown fallback (historical; superseded by v72)**:
     - **Architecture**: kept v70 slow bank bit-identically frozen and added a
       second fast `ActiveDefinitionMemory` bank (8192 slots, key_dim128, topk8,
       value_dim256; query_proj copied from v70 and frozen).  Enhanced read adds
@@ -1234,50 +1295,51 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v71 dual memory with semantic superposition and unknown fallback + Bayesian cache + residual)
+## Promoted checkpoint (v72 concept super-slots, novelty calibration, and dual memory + Bayesian cache + residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v71-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v70 checkpoint dataset deleted after v71
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v72-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v71 checkpoint dataset deleted after v72
   promotion/verification.  Persistent self2 corpus/retrieval-pool dataset:
   `shem42/nanlm-sscf-bitfirst-self2-corpus`; general grounding corpus:
-  `shem42/nanlm-general-grounding-mix`; WordNet/audit manifests and blocks in
-  the v71 checkpoint dataset.
-- Version: `v71-dual-defmem-superposition-1244313`; params **149,862,181** all
-  dense (base 143,303,939 + slow bank 3,279,121 + fast bank 3,279,121); file
-  size **600,018,791 bytes**; SHA-256
-  `fad860788ed91bd632dfcae3c1312c9f2de41715b0cca2da8277a8fa80944464`.
-- Raw fused BPB (no runtime postprocess): **1.2450792789** reloaded; segments
-  `[1.1887726, 1.3059591, 1.2723675, 1.2132183]` (v70 1.2451208830).
-- Bayesian-cache-only fused BPB (no residual): **1.2450487614**
-  (v70 1.2450926304).
+  `shem42/nanlm-general-grounding-mix`.
+- Version: `v72-concept-superpositions-1244303`; params **149,929,783** all
+  dense (base 143,303,939 + slow bank 3,279,123 + fast bank 3,346,721); file
+  size **600,338,407 bytes**; SHA-256
+  `b9bcfb561a7b925a2358a393e127c4fb96d87614eddae8f5034a51cc6420f5d3`.
+- Raw fused BPB (no runtime postprocess): **1.2450686693** reloaded; segments
+  `[1.1887770, 1.3059727, 1.2723135, 1.2132115]` (v71 1.2450792789).
+- Bayesian-cache-only fused BPB (no residual): **1.2450380325**
+  (v71 1.2450487614).
 - Promoted BPB (causal Bayesian expert cache prior100 / alpha0.4 / gamma1.0
   over base+core+40 masked causal retrieval channels, then causal online
   residual `[6,43,45]` lr0.025 buckets5 base lr mult0 bias lr mult1.25 grad
-  decay 0.995): **1.2443127632**
-  (`[1.1876891, 1.3064926, 1.2717706, 1.2112986]`; v70 1.2443790436),
-  report `final_eval_v71_true.json`; raw base report `final_eval_v71_base.json`;
-  grounding report `grounding_val_v71.json`; audit `audit_v71prov.json`;
-  superposition test `defmem_superposition_test.json`.
+  decay 0.995): **1.2443029881**
+  (`[1.1876943, 1.3065026, 1.2717204, 1.2112951]`; v71 1.2443127632), report
+  `final_eval_v72_true.json`; raw base report `final_eval_v72_base.json`;
+  grounding `grounding_val_v72.json`; audit `audit_v72prov.json`;
+  superposition/concept tests `defmem_superposition_test.json`.
 - Zero-retrieval grounding validation (8KB held-out spans): external_val
-  **3.152426** (v70 3.153315), FineWeb-Edu **2.113848**, OpenWebMath
-  **3.910045**, Cosmopedia OpenStax **2.808066**, Cosmopedia Khan **3.365605**
-  (all improved vs v70).
+  **3.151897** (v71 3.152426), FineWeb-Edu **2.113413**, OpenWebMath
+  **3.909673**, Cosmopedia OpenStax **2.807673**, Cosmopedia Khan **3.365167**
+  (all improved vs v71).
 - Held-out train-only span audit (offset 25,000,000, 8192 bytes, feature memory
-  excludes span): v70 true 1.10148406 -> v71 **1.10143828**; raw base
-  1.10347390 -> **1.10339713**.
-- Continual-learning audit `cl_audit_v1`: all 7 task means improved vs v70,
-  mean block delta **-0.001286 BPB**; new_wordnet_defs gain **+0.003763**;
-  old grounding tasks improved -0.00042 to -0.00105.
-- Dual ActiveDefinitionMemory: v70 slow bank bit-identical (8192 slots, 4502
-  stored); fast bank 8192 slots with 7,644 used / 6,108 protected exact
-  WordNet definition-line slots (1,536 error-gated contexts + 64 complete
-  lines).  Multi-scale causal query superposition windows `[8,32,128]`,
-  per-position trust gate, unknown/novelty fallback slot (`unknown_mix`
-  0.09738 trained positive), and collapse diagnostics.  Stored-line recall
-  total gain **+0.016036 BPB** (fast-bank +0.014784); unseen WordNet total gain
-  **+0.003186**; active-write gain **+0.015792** on 6 novel lines.  Stored-line
-  mean confidence 0.2736 vs unseen 0.1663; early→late confidence 0.2585→0.2990;
-  collapsed fraction 0.0907 vs 0.0080; unknown mass active ~0.0408.
-- Base and slow-bank v70 weights all bit-identical; zero nonfinite tensors.
+  excludes span): v71 true 1.10143828 -> v72 **1.10142517**; raw base
+  1.10339713 -> **1.10338080**.
+- Continual-learning audit `cl_audit_v1`: all 7 task means improved vs v71,
+  mean block delta **-0.000343 BPB**; old grounding tasks improved -0.00027 to
+  -0.00053 (no forgetting).
+- Concept super-slot architecture: v71 slow bank bit-identical; v71 fast-bank
+  regular read tensors bit-identical; fast bank concept_capacity 512 with 64
+  reconstructed WordNet definition concepts (pooled member keys + member-slot
+  sequences), trained two-stage concept read path (66,572 concept params,
+  nonzero concept gate), calibrated novelty/unknown projection features.
+  Stored-line recall total gain **0.017934 BPB**; active-write test **+0.016052
+  BPB** on 6 new definitions; unseen WordNet gain **+0.003163**; slot collapse
+  fraction stored 0.0931 vs unseen 0.0080; confidence stored 0.2725 vs unseen
+  0.1663; early→late confidence 0.2600→0.2921.  Concept posterior confidence
+  (top-4 normalized) 0.2615 stored vs 0.2608 unseen; concept-level hard collapse
+  threshold was not reached on probe sample.
+- Dense core adapter (8.4M params) and extra concept-write promotion trials were
+  built/trained/tested and rejected due official calib regression; not included.
 - Backups: **pruned per instruction** — only the single current best checkpoint
   is kept in the promoted Kaggle dataset.
