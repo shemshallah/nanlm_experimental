@@ -27,6 +27,8 @@
 //        write-lexicon
 
 #include <torch/torch.h>
+#include <torch/csrc/jit/serialization/import_read.h>
+#include <caffe2/serialize/inline_container.h>
 #include <ATen/autocast_mode.h>
 #include <ATen/ops/conv1d.h>
 #include <ATen/ops/layer_norm.h>
@@ -1982,6 +1984,1880 @@ static int selftest(torch::Device dev, bool use_cuda_build) {
     return 0;
 }
 
+// ============================================================================
+// v74 compatibility adapter: exact native C++ port of the promoted
+// BitFirstUnifiedLM (sscf-bitfirst-unified-v5), direct .pt checkpoint loading
+// through LibTorch's archive reader, cached retrieval-input eval and the v74
+// Bayesian/online-residual postprocess.
+// ============================================================================
+extern "C" {
+typedef unsigned char bfc_z_byte;
+typedef unsigned int bfc_z_uint;
+typedef unsigned long bfc_z_ulong;
+typedef void* bfc_z_voidpf;
+typedef struct bfc_z_stream_s {
+    bfc_z_byte* next_in; bfc_z_uint avail_in; bfc_z_ulong total_in;
+    bfc_z_byte* next_out; bfc_z_uint avail_out; bfc_z_ulong total_out;
+    const char* msg; void* state;
+    bfc_z_voidpf (*zalloc)(bfc_z_voidpf, bfc_z_uint, bfc_z_uint);
+    void (*zfree)(bfc_z_voidpf, bfc_z_voidpf); bfc_z_voidpf opaque;
+    int data_type; bfc_z_ulong adler; bfc_z_ulong reserved;
+} bfc_z_stream;
+int inflateInit2_(bfc_z_stream*, int, const char*, int);
+int inflate(bfc_z_stream*, int);
+int inflateEnd(bfc_z_stream*);
+}
+namespace v74 {
+
+using c10::IValue;
+
+static uint16_t rd16(const vector<uint8_t>& b, size_t o) {
+    return (uint16_t)b[o] | ((uint16_t)b[o + 1] << 8);
+}
+static uint32_t rd32(const vector<uint8_t>& b, size_t o) {
+    return (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) |
+           ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24);
+}
+struct ZipEntry { string name; uint16_t method = 0; uint32_t csize = 0, usize = 0, loff = 0; };
+static vector<ZipEntry> list_zip(const string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("cannot open zip " + path);
+    size_t sz = (size_t)f.tellg(); f.seekg(0);
+    vector<uint8_t> b(sz);
+    if (sz) f.read((char*)b.data(), (std::streamsize)sz);
+    if (b.size() < 22) throw std::runtime_error("zip too small");
+    size_t eocd = SIZE_MAX;
+    size_t start = b.size() >= 22 ? b.size() - 22 : 0;
+    for (size_t i = start; ; --i) {
+        if (rd32(b, i) == 0x06054b50u) { eocd = i; break; }
+        if (i == 0) break;
+    }
+    if (eocd == SIZE_MAX) throw std::runtime_error("zip EOCD not found");
+    uint16_t count = rd16(b, eocd + 10);
+    uint32_t cd_off = rd32(b, eocd + 16);
+    vector<ZipEntry> out;
+    size_t p = cd_off;
+    for (uint16_t i = 0; i < count; ++i) {
+        if (p + 46 > b.size() || rd32(b, p) != 0x02014b50u)
+            throw std::runtime_error("bad zip central directory");
+        ZipEntry e;
+        e.method = rd16(b, p + 10);
+        e.csize = rd32(b, p + 20);
+        e.usize = rd32(b, p + 24);
+        uint16_t nlen = rd16(b, p + 28), elen = rd16(b, p + 30), clen = rd16(b, p + 32);
+        e.loff = rd32(b, p + 42);
+        e.name.assign((const char*)b.data() + p + 46, nlen);
+        out.push_back(e);
+        p += 46 + nlen + elen + clen;
+    }
+    return out;
+}
+static vector<uint8_t> read_zip_entry(const string& path, const ZipEntry& e) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("cannot open zip " + path);
+    size_t sz = (size_t)f.tellg(); f.seekg(0);
+    vector<uint8_t> b(sz);
+    if (sz) f.read((char*)b.data(), (std::streamsize)sz);
+    size_t l = e.loff;
+    if (l + 30 > b.size() || rd32(b, l) != 0x04034b50u)
+        throw std::runtime_error("bad zip local header");
+    uint16_t nlen = rd16(b, l + 26), elen = rd16(b, l + 28);
+    size_t off = l + 30 + nlen + elen;
+    if (off + e.csize > b.size()) throw std::runtime_error("zip entry truncated");
+    vector<uint8_t> out(e.usize);
+    if (e.method == 0) {
+        if (e.csize != e.usize) throw std::runtime_error("zip store size mismatch");
+        std::memcpy(out.data(), b.data() + off, e.csize);
+    } else if (e.method == 8) {
+        if (e.usize == 0) return out;
+        bfc_z_stream zs{};
+        zs.next_in = (bfc_z_byte*)(b.data() + off);
+        zs.avail_in = e.csize;
+        zs.next_out = (bfc_z_byte*)out.data();
+        zs.avail_out = e.usize;
+        int rc = inflateInit2_(&zs, -15, "1.2.11", (int)sizeof(bfc_z_stream));
+        if (rc != 0) throw std::runtime_error("zlib inflateInit failed");
+        rc = inflate(&zs, 0);
+        while (rc == 0 && zs.avail_out > 0) rc = inflate(&zs, 0);
+        inflateEnd(&zs);
+        if (rc != 1 || zs.total_out != e.usize)
+            throw std::runtime_error("zlib inflate failed");
+    } else {
+        throw std::runtime_error("unsupported zip compression method");
+    }
+    return out;
+}
+struct NpyData { vector<int64_t> shape; string descr; vector<uint8_t> data; };
+static NpyData parse_npy(const vector<uint8_t>& raw) {
+    if (raw.size() < 10 || raw[0] != 0x93 || raw[1] != 'N' || raw[2] != 'U' ||
+        raw[3] != 'M' || raw[4] != 'P' || raw[5] != 'Y')
+        throw std::runtime_error("bad npy magic");
+    int major = raw[6];
+    size_t hlen = 0, hstart = 10;
+    if (major == 1) { hlen = rd16(raw, 8); hstart = 10; }
+    else if (major == 2 || major == 3) { hlen = rd32(raw, 8); hstart = 12; }
+    else throw std::runtime_error("unsupported npy version");
+    if (hstart + hlen > raw.size()) throw std::runtime_error("npy header truncated");
+    string header((const char*)raw.data() + hstart, hlen);
+    auto dpos = header.find("'descr'");
+    if (dpos == string::npos) throw std::runtime_error("npy descr missing");
+    auto colon = header.find(':', dpos);
+    auto q1 = header.find('\'', colon + 1);
+    auto q2 = header.find('\'', q1 + 1);
+    if (q1 == string::npos || q2 == string::npos) throw std::runtime_error("npy descr bad");
+    NpyData out;
+    out.descr = header.substr(q1 + 1, q2 - q1 - 1);
+    if (header.find("'fortran_order': True") != string::npos)
+        throw std::runtime_error("fortran npy unsupported");
+    auto spos = header.find("'shape'");
+    auto lp = header.find('(', spos);
+    auto rp = header.find(')', lp);
+    if (lp == string::npos || rp == string::npos) throw std::runtime_error("npy shape bad");
+    string sh = header.substr(lp + 1, rp - lp - 1);
+    for (char& c : sh) if (c == ',') c = ' ';
+    std::istringstream iss(sh);
+    int64_t d = 0;
+    while (iss >> d) out.shape.push_back(d);
+    size_t data_off = hstart + hlen;
+    out.data.assign(raw.begin() + data_off, raw.end());
+    return out;
+}
+static Tensor npz_load_tensor(const string& npz_path, const string& key, torch::Device dev) {
+    auto entries = list_zip(npz_path);
+    string want = key + ".npy";
+    for (auto& e : entries) {
+        if (e.name == want) {
+            auto raw = read_zip_entry(npz_path, e);
+            auto arr = parse_npy(raw);
+            auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+            int64_t numel = 1;
+            for (auto d : arr.shape) numel *= d;
+            size_t need = 0;
+            if (arr.descr.find("f4") != string::npos) {
+                need = (size_t)numel * 4;
+                if (arr.data.size() < need) throw std::runtime_error("npy f4 size");
+                auto t = torch::from_blob(arr.data.data(), arr.shape, opts).clone();
+                return t.to(dev, torch::kFloat32);
+            } else if (arr.descr.find("f8") != string::npos) {
+                need = (size_t)numel * 8;
+                if (arr.data.size() < need) throw std::runtime_error("npy f8 size");
+                auto t = torch::from_blob(arr.data.data(), arr.shape,
+                                          opts.dtype(torch::kFloat64)).clone();
+                return t.to(dev, torch::kFloat32);
+            } else if (arr.descr.find("u1") != string::npos || arr.descr.find("|b1") != string::npos) {
+                need = (size_t)numel;
+                if (arr.data.size() < need) throw std::runtime_error("npy u1 size");
+                auto t = torch::from_blob(arr.data.data(), arr.shape,
+                                          opts.dtype(torch::kUInt8)).clone();
+                return t.to(dev, torch::kUInt8);
+            } else if (arr.descr.find("i4") != string::npos) {
+                need = (size_t)numel * 4;
+                if (arr.data.size() < need) throw std::runtime_error("npy i4 size");
+                auto t = torch::from_blob(arr.data.data(), arr.shape,
+                                          opts.dtype(torch::kInt32)).clone();
+                return t.to(dev, torch::kInt32);
+            } else if (arr.descr.find("i8") != string::npos) {
+                need = (size_t)numel * 8;
+                if (arr.data.size() < need) throw std::runtime_error("npy i8 size");
+                auto t = torch::from_blob(arr.data.data(), arr.shape,
+                                          opts.dtype(torch::kInt64)).clone();
+                return t.to(dev, torch::kInt64);
+            }
+            throw std::runtime_error("unsupported npy dtype " + arr.descr);
+        }
+    }
+    throw std::runtime_error("npz key not found: " + key);
+}
+
+static bool idict_has(const IValue& d, const string& key) {
+    if (!d.isGenericDict()) return false;
+    for (const auto& kv : d.toGenericDict()) {
+        if (kv.key().isString() && string(kv.key().toStringRef()) == key) return true;
+    }
+    return false;
+}
+static IValue idict_get(const IValue& d, const string& key, bool required = true) {
+    if (d.isGenericDict()) {
+        for (const auto& kv : d.toGenericDict()) {
+            if (kv.key().isString() && string(kv.key().toStringRef()) == key)
+                return kv.value();
+        }
+    }
+    if (required) throw std::runtime_error("missing checkpoint key: " + key);
+    return IValue();
+}
+static int64_t ival_int(const IValue& v) {
+    if (v.isInt()) return v.toInt();
+    if (v.isDouble()) return (int64_t)std::llround(v.toDouble());
+    if (v.isBool()) return v.toBool() ? 1 : 0;
+    throw std::runtime_error("expected numeric checkpoint value");
+}
+static double ival_double(const IValue& v) {
+    if (v.isDouble()) return v.toDouble();
+    if (v.isInt()) return (double)v.toInt();
+    if (v.isBool()) return v.toBool() ? 1.0 : 0.0;
+    throw std::runtime_error("expected numeric checkpoint value");
+}
+static bool ival_bool(const IValue& v) {
+    if (v.isBool()) return v.toBool();
+    if (v.isInt()) return v.toInt() != 0;
+    if (v.isDouble()) return v.toDouble() != 0.0;
+    throw std::runtime_error("expected bool checkpoint value");
+}
+static string ival_str(const IValue& v) {
+    if (v.isString()) return string(v.toStringRef());
+    throw std::runtime_error("expected string checkpoint value");
+}
+static vector<int64_t> ival_int_list(const IValue& v) {
+    vector<int64_t> out;
+    if (!v.isList()) throw std::runtime_error("expected list checkpoint value");
+    for (const auto& e : v.toList()) out.push_back(ival_int(e));
+    return out;
+}
+static vector<float> ival_float_list(const IValue& v) {
+    vector<float> out;
+    if (!v.isList()) throw std::runtime_error("expected float list checkpoint value");
+    for (const auto& e : v.toList()) out.push_back((float)ival_double(e));
+    return out;
+}
+static int64_t cfg_i(const IValue& d, const string& k, int64_t def) {
+    if (!idict_has(d, k)) return def;
+    return ival_int(idict_get(d, k));
+}
+static double cfg_f(const IValue& d, const string& k, double def) {
+    if (!idict_has(d, k)) return def;
+    return ival_double(idict_get(d, k));
+}
+static bool cfg_b(const IValue& d, const string& k, bool def) {
+    if (!idict_has(d, k)) return def;
+    return ival_bool(idict_get(d, k));
+}
+static string cfg_s(const IValue& d, const string& k, const string& def) {
+    if (!idict_has(d, k)) return def;
+    return ival_str(idict_get(d, k));
+}
+static vector<int> cfg_il(const IValue& d, const string& k, vector<int> def = {}) {
+    if (!idict_has(d, k)) return def;
+    auto v = ival_int_list(idict_get(d, k));
+    vector<int> out; out.reserve(v.size());
+    for (auto x : v) out.push_back((int)x);
+    return out;
+}
+static vector<float> cfg_fl(const IValue& d, const string& k, vector<float> def = {}) {
+    if (!idict_has(d, k)) return def;
+    return ival_float_list(idict_get(d, k));
+}
+
+struct CoreCfg {
+    int d_model = 1024, n_layers = 3, n_heads = 8, head_dim = 64;
+    int mlp_hidden = 2048, conv_kernel = 5, head_hid = 256, chunk = 256;
+    bool use_frontier = false, core_dilation_residual = false;
+    string core_dilation_mode = "post";
+};
+struct NtCfg {
+    int d_model = 256, n_layers = 1, n_heads = 2, head_dim = 16;
+    int mlp_hidden = 512, conv_kernel = 5, chunk = 256;
+    vector<int> patch_sizes;
+    bool use_frontier = false;
+};
+struct BtCfg {
+    int d_model = 256, n_layers = 1, n_heads = 2, head_dim = 16;
+    int mlp_hidden = 512, conv_kernel = 3, patch_size = 8, chunk = 256;
+    vector<int> dilations;
+    bool use_frontier = false;
+};
+struct FusionCfg {
+    int hid = 128, n_retrieval_channels = 40;
+    int wide_hid = 0;
+    int temporal_dim = 0, temporal_layers = 0, temporal_kernel = 3;
+    vector<int> temporal_dilations, temporal_long_dilations;
+    int temporal_long_layers = 0;
+    int temporal_wide_dim = 0, temporal_wide_layers = 0, temporal_wide_kernel = 3;
+    vector<int> temporal_wide_dilations, temporal_wide_long_dilations;
+    int temporal_wide_long_layers = 0;
+    int temporal_ultra_dim = 0, temporal_ultra_layers = 0, temporal_ultra_kernel = 3;
+    vector<int> temporal_ultra_dilations, temporal_ultra_windows;
+    int deep_hid = 0, deep_extra_layers = 0;
+    int rich_head_hid = 0, rich_channels = 0;
+    int long_dim = 0;
+    bool hidden_dilation = false;
+    bool use_bayes_fusion = true;
+    bool fusion_hash_enabled = false, include_hash_memory = false;
+    vector<float> retrieval_channel_mask;
+    vector<int> core_extra_arith_dummy;
+};
+struct LongCfg {
+    int dim = 768, n_layers = 12, n_heads = 8, head_dim = 64;
+    int mlp_hidden = 1792, conv_kernel = 5, chunk = 256;
+    int head_hid = 256;
+    double dropout = 0.0;
+    int long_ctx_layers = 0, long_ctx_mlp_hidden = 384;
+    double long_ctx_decay_bias = -6.5;
+    bool retrieval_inject = false;
+    int retrieval_channels = 40, retrieval_hist_lags = 1;
+    bool per_bit_gate = false;
+    int dilation_residual_layers = 0;
+    vector<int> dilation_residual_windows;
+    int dilation_residual_mlp_hidden = 0;
+    bool dilation_retr_film = false, inblock_dilation = false, core_inject = false;
+    int core_inject_dim = 0;
+    string mode = "logits";
+    vector<float> retrieval_channel_mask;
+};
+struct DefMemCfg {
+    int slots = 0, key_dim = 128, topk = 8, value_dim = 256, chunk = 256;
+    int concept_capacity = 0;
+};
+struct LexCfg {
+    int concepts = 0, members = 24, key_dim = 48, top_concepts = 32, top_members = 8, chunk = 64;
+};
+struct Config {
+    CoreCfg core;
+    NtCfg nt;
+    BtCfg bt;
+    FusionCfg fusion;
+    LongCfg lb;
+    DefMemCfg dm1, dm2;
+    LexCfg lex;
+    int n_retrieval_channels = 40;
+    int64_t declared_params = 0;
+};
+
+static Config parse_config(const IValue& root) {
+    Config c;
+    auto cc = idict_get(root, "core_config");
+    c.core.d_model = (int)cfg_i(cc, "d_model", 1024);
+    c.core.n_layers = (int)cfg_i(cc, "n_layers", 3);
+    c.core.n_heads = (int)cfg_i(cc, "n_heads", 8);
+    c.core.head_dim = (int)cfg_i(cc, "head_dim", 64);
+    c.core.mlp_hidden = (int)cfg_i(cc, "mlp_hidden", 2048);
+    c.core.conv_kernel = (int)cfg_i(cc, "conv_kernel", 5);
+    c.core.head_hid = (int)cfg_i(cc, "head_hid", 256);
+    c.core.chunk = (int)cfg_i(cc, "chunk", 256);
+    c.core.use_frontier = cfg_b(cc, "use_frontier", false);
+    c.core.core_dilation_residual = cfg_b(cc, "core_dilation_residual", false);
+    c.core.core_dilation_mode = cfg_s(cc, "core_dilation_mode", "post");
+    if (cfg_i(cc, "hash_buckets", 0) > 0 || cfg_i(cc, "long_mem_buckets", 0) > 0)
+        throw std::runtime_error("v74 adapter: hashed core memory is not active in promoted checkpoint");
+    if (c.core.use_frontier)
+        throw std::runtime_error("v74 adapter: frontier core modules are inactive in promoted checkpoint");
+    auto nc = idict_get(root, "notokenlm_config");
+    c.nt.d_model = (int)cfg_i(nc, "d_model", 256);
+    c.nt.n_layers = (int)cfg_i(nc, "n_layers", 1);
+    c.nt.n_heads = (int)cfg_i(nc, "n_heads", 2);
+    c.nt.head_dim = (int)cfg_i(nc, "head_dim", 16);
+    c.nt.mlp_hidden = (int)cfg_i(nc, "mlp_hidden", 512);
+    c.nt.conv_kernel = (int)cfg_i(nc, "conv_kernel", 5);
+    c.nt.chunk = (int)cfg_i(nc, "chunk", 256);
+    c.nt.patch_sizes = cfg_il(nc, "patch_sizes", {4, 16});
+    c.nt.use_frontier = cfg_b(nc, "use_frontier", false);
+    if (cfg_i(nc, "hash_buckets", 0) > 0)
+        throw std::runtime_error("v74 adapter: hashed notokenlm memory is not active in promoted checkpoint");
+    if (c.nt.use_frontier)
+        throw std::runtime_error("v74 adapter: notokenlm frontier modules are inactive in promoted checkpoint");
+    auto bc = idict_get(root, "bytelm_config");
+    c.bt.d_model = (int)cfg_i(bc, "d_model", 256);
+    c.bt.n_layers = (int)cfg_i(bc, "n_layers", 1);
+    c.bt.n_heads = (int)cfg_i(bc, "n_heads", 2);
+    c.bt.head_dim = (int)cfg_i(bc, "head_dim", 16);
+    c.bt.mlp_hidden = (int)cfg_i(bc, "mlp_hidden", 512);
+    c.bt.conv_kernel = (int)cfg_i(bc, "conv_kernel", 3);
+    c.bt.patch_size = (int)cfg_i(bc, "patch_size", 8);
+    c.bt.chunk = (int)cfg_i(bc, "chunk", 256);
+    c.bt.dilations = cfg_il(bc, "dilations", {1, 2, 4, 8});
+    c.bt.use_frontier = cfg_b(bc, "use_frontier", false);
+    if (cfg_i(bc, "hash_buckets", 0) > 0)
+        throw std::runtime_error("v74 adapter: hashed bytelm memory is not active in promoted checkpoint");
+    if (c.bt.use_frontier)
+        throw std::runtime_error("v74 adapter: bytelm frontier modules are inactive in promoted checkpoint");
+    c.n_retrieval_channels = (int)cfg_i(root, "n_retrieval_channels", 40);
+    auto& f = c.fusion;
+    f.hid = (int)cfg_i(root, "fusion_hid", 128);
+    f.n_retrieval_channels = c.n_retrieval_channels;
+    f.wide_hid = (int)cfg_i(root, "fusion_wide_hid", 0);
+    f.temporal_dim = (int)cfg_i(root, "fusion_temporal_dim", 0);
+    f.temporal_layers = (int)cfg_i(root, "fusion_temporal_layers", 2);
+    f.temporal_dilations = cfg_il(root, "fusion_temporal_dilations", {1,2,4,8,16,32});
+    f.temporal_kernel = (int)cfg_i(root, "fusion_temporal_kernel", 3);
+    f.temporal_long_dilations = cfg_il(root, "fusion_temporal_long_dilations", {});
+    f.temporal_long_layers = (int)cfg_i(root, "fusion_temporal_long_layers", 0);
+    f.temporal_wide_dim = (int)cfg_i(root, "fusion_temporal_wide_dim", 0);
+    f.temporal_wide_layers = (int)cfg_i(root, "fusion_temporal_wide_layers", 2);
+    f.temporal_wide_dilations = cfg_il(root, "fusion_temporal_wide_dilations", {1,2,4,8,16,32});
+    f.temporal_wide_long_dilations = cfg_il(root, "fusion_temporal_wide_long_dilations", {});
+    f.temporal_wide_long_layers = (int)cfg_i(root, "fusion_temporal_wide_long_layers", 0);
+    f.temporal_wide_kernel = (int)cfg_i(root, "fusion_temporal_wide_kernel", 3);
+    f.temporal_ultra_dim = (int)cfg_i(root, "fusion_temporal_ultra_dim", 0);
+    f.temporal_ultra_layers = (int)cfg_i(root, "fusion_temporal_ultra_layers", 2);
+    f.temporal_ultra_dilations = cfg_il(root, "fusion_temporal_ultra_dilations", {1,4,16,64,256,1024,2048,4096});
+    f.temporal_ultra_kernel = (int)cfg_i(root, "fusion_temporal_ultra_kernel", 3);
+    f.temporal_ultra_windows = cfg_il(root, "fusion_temporal_ultra_windows", {64,256,1024,4096});
+    f.deep_hid = (int)cfg_i(root, "fusion_deep_hid", 0);
+    f.deep_extra_layers = (int)cfg_i(root, "fusion_deep_extra_layers", 0);
+    f.rich_head_hid = (int)cfg_i(root, "fusion_rich_head_hid", 0);
+    f.rich_channels = (int)cfg_i(root, "fusion_rich_channels", 0);
+    f.hidden_dilation = cfg_b(root, "fusion_hidden_dilation", false);
+    f.use_bayes_fusion = cfg_b(root, "use_bayes_fusion", true);
+    f.fusion_hash_enabled = cfg_b(root, "fusion_hash_enabled", false);
+    f.include_hash_memory = cfg_b(root, "include_hash_memory", false);
+    f.retrieval_channel_mask = cfg_fl(root, "retrieval_channel_mask", vector<float>(c.n_retrieval_channels, 1.0f));
+    if ((int)f.retrieval_channel_mask.size() != c.n_retrieval_channels)
+        throw std::runtime_error("v74 retrieval mask length mismatch");
+    if (f.fusion_hash_enabled || f.include_hash_memory)
+        throw std::runtime_error("v74 adapter: fusion hash memory is not active in promoted checkpoint");
+    auto& l = c.lb;
+    l.dim = (int)cfg_i(root, "long_branch_dim", 768);
+    l.n_layers = (int)cfg_i(root, "long_branch_layers", 12);
+    l.n_heads = (int)cfg_i(root, "long_branch_heads", 8);
+    l.head_dim = (int)cfg_i(root, "long_branch_head_dim", 64);
+    l.mlp_hidden = (int)cfg_i(root, "long_branch_mlp_hidden", 1792);
+    l.conv_kernel = (int)cfg_i(root, "long_branch_conv_kernel", 5);
+    l.chunk = (int)cfg_i(root, "long_branch_chunk", 256);
+    l.mode = cfg_s(root, "long_branch_mode", "logits");
+    l.head_hid = (int)cfg_i(root, "long_branch_head_hid", 256);
+    l.dropout = cfg_f(root, "long_branch_dropout", 0.0);
+    l.long_ctx_layers = (int)cfg_i(root, "long_branch_long_ctx_layers", 0);
+    l.long_ctx_mlp_hidden = (int)cfg_i(root, "long_branch_long_ctx_mlp_hidden", 384);
+    l.long_ctx_decay_bias = cfg_f(root, "long_branch_long_ctx_decay_bias", -6.5);
+    l.retrieval_inject = cfg_b(root, "long_branch_retrieval_inject", false);
+    l.retrieval_channels = c.n_retrieval_channels;
+    l.retrieval_hist_lags = (int)cfg_i(root, "long_branch_retrieval_hist_lags", 1);
+    l.per_bit_gate = cfg_b(root, "long_branch_per_bit_gate", false);
+    l.dilation_residual_layers = (int)cfg_i(root, "long_branch_dilation_residual_layers", 0);
+    l.dilation_residual_windows = cfg_il(root, "long_branch_dilation_residual_windows", {});
+    l.dilation_residual_mlp_hidden = (int)cfg_i(root, "long_branch_dilation_residual_mlp_hidden", 0);
+    l.dilation_retr_film = cfg_b(root, "long_branch_dilation_retr_film", false);
+    l.inblock_dilation = cfg_b(root, "long_branch_inblock_dilation", false);
+    l.core_inject = cfg_b(root, "long_branch_core_inject", false);
+    l.core_inject_dim = (int)cfg_i(root, "long_branch_core_inject_dim", 0);
+    l.retrieval_channel_mask = f.retrieval_channel_mask;
+    bool lb_fuse_hidden = cfg_b(root, "long_branch_fuse_hidden", false);
+    f.long_dim = (lb_fuse_hidden && l.dim > 0 && l.mode == "logits") ? l.dim : 0;
+    if (l.retrieval_hist_lags > 1)
+        throw std::runtime_error("v74 adapter: retrieval_hist_lags>1 not expected in v74");
+    if (l.mode != "logits" && l.mode != "hidden")
+        throw std::runtime_error("bad long branch mode");
+    if (l.inblock_dilation || l.dilation_retr_film || l.dilation_residual_mlp_hidden > 0 ||
+        !l.dilation_residual_windows.empty())
+        throw std::runtime_error("v74 adapter: unsupported inactive long-branch option");
+    if (l.core_inject || f.hidden_dilation || f.rich_head_hid > 0)
+        throw std::runtime_error("v74 adapter: unsupported inactive fusion option");
+    c.dm1.slots = (int)cfg_i(root, "definition_memory_slots", 0);
+    c.dm1.key_dim = (int)cfg_i(root, "definition_memory_key_dim", 128);
+    c.dm1.topk = (int)cfg_i(root, "definition_memory_topk", 8);
+    c.dm1.value_dim = (int)cfg_i(root, "definition_memory_value_dim", 256);
+    c.dm1.chunk = (int)cfg_i(root, "definition_memory_chunk", 256);
+    c.dm1.concept_capacity = (int)cfg_i(root, "definition_memory_concept_capacity", 0);
+    c.dm2.slots = (int)cfg_i(root, "definition_memory2_slots", 0);
+    c.dm2.key_dim = (int)cfg_i(root, "definition_memory2_key_dim", 128);
+    c.dm2.topk = (int)cfg_i(root, "definition_memory2_topk", 8);
+    c.dm2.value_dim = (int)cfg_i(root, "definition_memory2_value_dim", 256);
+    c.dm2.chunk = (int)cfg_i(root, "definition_memory2_chunk", 256);
+    c.dm2.concept_capacity = (int)cfg_i(root, "definition_memory2_concept_capacity", 0);
+    c.lex.concepts = (int)cfg_i(root, "definition_lexicon_concepts", 0);
+    c.lex.members = (int)cfg_i(root, "definition_lexicon_members", 24);
+    c.lex.key_dim = (int)cfg_i(root, "definition_lexicon_key_dim", 48);
+    c.lex.top_concepts = (int)cfg_i(root, "definition_lexicon_top_concepts", 32);
+    c.lex.top_members = (int)cfg_i(root, "definition_lexicon_top_members", 8);
+    c.lex.chunk = (int)cfg_i(root, "definition_lexicon_chunk", 64);
+    return c;
+}
+
+struct Checkpoint {
+    Config cfg;
+    std::map<string, Tensor> W;
+    string format;
+    int64_t declared_params = 0;
+};
+
+static Checkpoint load_checkpoint_pt(const string& path, torch::Device dev) {
+    caffe2::serialize::PyTorchStreamReader reader(path);
+    auto iv = torch::jit::readArchiveAndTensors(
+        "", "data", "data/", std::nullopt, std::nullopt,
+        torch::Device(torch::kCPU), reader);
+    if (!iv.isGenericDict()) throw std::runtime_error("v74 checkpoint root is not a dict");
+    Checkpoint ck;
+    ck.format = ival_str(idict_get(iv, "format"));
+    if (ck.format != "sscf-bitfirst-unified-v5")
+        throw std::runtime_error("unexpected v74 checkpoint format: " + ck.format);
+    ck.cfg = parse_config(idict_get(iv, "config"));
+    auto wid = idict_get(iv, "weights");
+    if (!wid.isGenericDict()) throw std::runtime_error("v74 weights is not a dict");
+    int64_t total = 0;
+    for (const auto& kv : wid.toGenericDict()) {
+        if (!kv.key().isString() || !kv.value().isTensor())
+            throw std::runtime_error("v74 weights entry malformed");
+        string name = string(kv.key().toStringRef());
+        Tensor t = kv.value().toTensor();
+        if (t.scalar_type() != torch::kFloat32) t = t.to(torch::kFloat32);
+        t = t.detach().contiguous().to(dev);
+        total += t.numel();
+        ck.W[name] = t;
+    }
+    ck.declared_params = total;
+    return ck;
+}
+
+struct V74Model {
+    Config cfg;
+    std::map<string, Tensor> W;
+    torch::Device dev;
+    bool training = false;
+    int64_t declared_params = 0;
+
+    V74Model(Checkpoint&& ck, torch::Device d)
+        : cfg(std::move(ck.cfg)), W(std::move(ck.W)), dev(d),
+          declared_params(ck.declared_params) {}
+
+    const Tensor& t(const string& n) const {
+        auto it = W.find(n);
+        if (it == W.end()) throw std::runtime_error("v74 missing weight: " + n);
+        return it->second;
+    }
+    bool has(const string& n) const { return W.find(n) != W.end(); }
+    Tensor ln(const Tensor& x, const string& p, float eps = 1e-5f) const {
+        return layer_norm_t(x, t(p + ".weight"), t(p + ".bias"), eps);
+    }
+    Tensor lin(const Tensor& x, const string& p) const {
+        return x.matmul(t(p + ".weight").t()) + t(p + ".bias");
+    }
+    Tensor lin_nb(const Tensor& x, const string& p) const {
+        return x.matmul(t(p + ".weight").t());
+    }
+    Tensor drop(const Tensor& x, float p) const {
+        if (training && p > 0.0f) return torch::dropout(x, p, true);
+        return x;
+    }
+
+    Tensor bit_encoder(const Tensor& bits, const string& p) const;
+    Tensor dwconv(const Tensor& x, const string& p, int kernel) const;
+    Tensor dilated_dwconv(const Tensor& x, const string& p, int kernel,
+                          const vector<int>& dils) const;
+    Tensor swiglu(const Tensor& x, const string& p) const;
+    Tensor gla(const Tensor& x, const string& p, int H, int Dh, int chunk) const;
+    Tensor multiscale(const Tensor& x, const string& p, int dim,
+                      const vector<int>& dils, const vector<int>& windows,
+                      int mlp_hidden, int film_dim, const Tensor& context) const;
+    Tensor temporal_block(const Tensor& x, const string& p, int kernel,
+                          const vector<int>& dils) const;
+    Tensor bit_head(const Tensor& h, const string& p, const Tensor& target_bits,
+                    const vector<Tensor>* side = nullptr) const;
+    Tensor patch_scale_forward(const Tensor& x, const string& p, int P,
+                               int H, int Dh, int chunk) const;
+
+    std::pair<Tensor, Tensor> bit_core_forward(const Tensor& input_bits,
+                                               const Tensor& target_bits) const;
+    Tensor nt_forward(const Tensor& input_bits) const;
+    Tensor bt_forward(const Tensor& input_bits) const;
+
+    Tensor temporal_features(const Tensor& retr, const Tensor& core_logits,
+                             const Tensor& target_prefix, const Tensor& mask,
+                             const Tensor& input_bits, const Tensor& u_hidden,
+                             const string& attr, int dim, int layers,
+                             const vector<int>& dils, int long_layers,
+                             const vector<int>& long_dils, int kernel,
+                             const vector<int>& windows, bool wide_feat) const;
+
+    Tensor fusion_forward_projected(const Tensor& pc, const Tensor& pn,
+                                    const Tensor& pb, const Tensor& target_bits,
+                                    const Tensor& core_logits,
+                                    const Tensor& retr_logits,
+                                    const Tensor& retr_mask,
+                                    const Tensor& input_bits,
+                                    const Tensor& long_hidden) const;
+
+    Tensor defmem_read(const Tensor& h_core, const Tensor& target_bits,
+                       const string& p, const DefMemCfg& dc) const;
+    Tensor lex_read(const Tensor& h_core, const Tensor& target_bits) const;
+    std::pair<Tensor, Tensor> long_branch_forward(const Tensor& input_bits,
+                                                  const Tensor& target_bits,
+                                                  const Tensor& retr_logits,
+                                                  const Tensor& retr_mask) const;
+    std::pair<Tensor, Tensor> forward_components(const Tensor& input_bits,
+                                                 const Tensor& target_bits,
+                                                 const Tensor& retr_logits,
+                                                 const Tensor& retr_mask) const;
+    Tensor forward_bits(const Tensor& input_bits, const Tensor& target_bits,
+                        const Tensor& retr_logits = Tensor(),
+                        const Tensor& retr_mask = Tensor()) const {
+        return forward_components(input_bits, target_bits, retr_logits,
+                                  retr_mask).first;
+    }
+};
+
+Tensor V74Model::bit_encoder(const Tensor& bits, const string& p) const {
+    auto x = torch::gelu(lin(bits.to(torch::kFloat32), p + ".0"));
+    x = lin(x, p + ".2");
+    return ln(x, p + ".3");
+}
+
+Tensor V74Model::dwconv(const Tensor& x, const string& p, int kernel) const {
+    int B = x.size(0), T = x.size(1), D = x.size(2);
+    auto xt = x.transpose(1, 2).contiguous();
+    if (kernel > 1) {
+        auto z = torch::zeros({B, D, kernel - 1}, xt.options());
+        xt = torch::cat({z, xt}, 2);
+    }
+    static const int64_t s1[1] = {1}, s0[1] = {0};
+    auto cv = torch::conv1d(xt, t(p + ".conv.weight"), t(p + ".conv.bias"),
+                            at::IntArrayRef(s1, 1), at::IntArrayRef(s0, 1),
+                            at::IntArrayRef(s1, 1), D);
+    auto y = torch::silu(cv.slice(2, 0, T).transpose(1, 2).contiguous());
+    auto vg = lin_nb(x, p + ".proj");
+    auto parts = vg.chunk(2, -1);
+    return (parts[0] + y) * torch::sigmoid(parts[1]);
+}
+
+Tensor V74Model::dilated_dwconv(const Tensor& x, const string& p, int kernel,
+                                const vector<int>& dils) const {
+    int B = x.size(0), T = x.size(1), D = x.size(2);
+    auto xt = x.transpose(1, 2).contiguous();
+    vector<Tensor> outs;
+    static const int64_t s1[1] = {1}, s0[1] = {0};
+    for (int i = 0; i < (int)dils.size(); ++i) {
+        int d = dils[i];
+        auto h = xt;
+        int pad = (kernel - 1) * d;
+        if (pad > 0) {
+            auto z = torch::zeros({B, D, pad}, xt.options());
+            h = torch::cat({z, h}, 2);
+        }
+        int64_t dil = d;
+        auto cv = torch::conv1d(
+            h, t(p + ".convs." + std::to_string(i) + ".weight"),
+            t(p + ".convs." + std::to_string(i) + ".bias"),
+            at::IntArrayRef(s1, 1), at::IntArrayRef(s0, 1),
+            at::IntArrayRef(&dil, 1), D);
+        auto y = torch::silu(cv.slice(2, 0, T)).transpose(1, 2).contiguous();
+        outs.push_back(y);
+    }
+    auto y = torch::cat(outs, -1);
+    auto vg = lin_nb(y, p + ".mix");
+    auto parts = vg.chunk(2, -1);
+    return parts[0] * torch::sigmoid(parts[1]);
+}
+
+Tensor V74Model::swiglu(const Tensor& x, const string& p) const {
+    auto v = lin_nb(x, p + ".w13");
+    auto parts = v.chunk(2, -1);
+    return lin_nb(torch::silu(parts[0]) * parts[1], p + ".w2");
+}
+
+Tensor V74Model::gla(const Tensor& x, const string& p, int H, int Dh, int chunk) const {
+    int B = x.size(0), T = x.size(1);
+    int inner = H * Dh;
+    auto qkv = lin_nb(x, p + ".qkv").reshape({B, T, 3, H, Dh});
+    auto q = qkv.select(2, 0).transpose(1, 2) * (1.0f / std::sqrt((float)Dh));
+    auto k = qkv.select(2, 1).transpose(1, 2);
+    auto v = qkv.select(2, 2).transpose(1, 2);
+    auto raw = lin(x, p + ".decay_proj").transpose(1, 2);
+    auto log_decay = -torch::softplus(raw).clamp_min(5e-5f).clamp_max(8.0f);
+    auto qf = q.to(torch::kFloat32), kf = k.to(torch::kFloat32), vf = v.to(torch::kFloat32);
+    auto gf = log_decay.to(torch::kFloat32);
+    Tensor S = torch::zeros({B, H, Dh, Dh}, qf.options());
+    vector<Tensor> outs;
+    int C = std::max(1, chunk);
+    for (int s = 0; s < T; s += C) {
+        int e = std::min(T, s + C);
+        int L = e - s;
+        auto qc = qf.slice(2, s, e), kc = kf.slice(2, s, e);
+        auto vc = vf.slice(2, s, e), gc = gf.slice(2, s, e);
+        auto G = gc.cumsum(-1);
+        auto diff = G.unsqueeze(-1) - G.unsqueeze(-2);
+        auto ar = torch::arange(L, qf.options().dtype(torch::kLong));
+        auto mask = (ar.unsqueeze(1) >= ar.unsqueeze(0)).to(qf.dtype())
+                        .reshape({1, 1, L, L});
+        auto W = torch::exp(diff.clamp_max(0.0f)) * mask;
+        auto A = torch::matmul(qc, kc.transpose(-1, -2)) * W;
+        auto intra = torch::matmul(A, vc);
+        auto cross = torch::matmul(qc, S) * torch::exp(G).unsqueeze(-1);
+        outs.push_back(intra + cross);
+        auto glast = G.select(2, L - 1);
+        auto scale = torch::exp((glast.unsqueeze(-1) - G).clamp_max(0.0f));
+        auto k_scaled = kc * scale.unsqueeze(-1);
+        S = S * torch::exp(glast).reshape({B, H, 1, 1}) +
+            torch::matmul(k_scaled.transpose(-1, -2), vc);
+    }
+    auto y = torch::cat(outs, 2).transpose(1, 2).contiguous().reshape({B, T, inner});
+    y = y * torch::sigmoid(lin_nb(x, p + ".out_gate"));
+    return lin_nb(y, p + ".out_proj");
+}
+
+Tensor V74Model::multiscale(const Tensor& x, const string& p, int dim,
+                            const vector<int>& dils, const vector<int>& windows,
+                            int mlp_hidden, int film_dim, const Tensor& context) const {
+    int B = x.size(0), T = x.size(1);
+    auto xn = ln(x, p + ".norm");
+    auto xt = xn.transpose(1, 2).contiguous();
+    static const int64_t s1[1] = {1}, s0[1] = {0};
+    Tensor mod;
+    if (film_dim > 0 && context.defined()) mod = lin(context, p + ".film");
+    Tensor acc;
+    bool first = true;
+    for (int i = 0; i < (int)dils.size(); ++i) {
+        int d = dils[i];
+        int pad = 2 * d;
+        auto h = xt;
+        if (pad > 0) {
+            auto z = torch::zeros({B, dim, pad}, xt.options());
+            h = torch::cat({z, h}, 2);
+        }
+        int64_t dil = d;
+        auto cv = torch::conv1d(
+            h, t(p + ".convs." + std::to_string(i) + ".weight"),
+            t(p + ".convs." + std::to_string(i) + ".bias"),
+            at::IntArrayRef(s1, 1), at::IntArrayRef(s0, 1),
+            at::IntArrayRef(&dil, 1), dim);
+        auto y = torch::silu(cv.slice(2, 0, T).transpose(1, 2).contiguous());
+        auto gl = t(p + ".gates").select(0, i).reshape({1, 1, dim});
+        if (mod.defined()) gl = gl + mod.slice(2, i, i + 1);
+        auto term = torch::sigmoid(gl) * y;
+        if (first) { acc = term; first = false; } else acc = acc + term;
+    }
+    if (!windows.empty()) {
+        auto xf = xn.to(torch::kFloat32);
+        auto cs = xf.cumsum(1);
+        auto pos = torch::arange(1, T + 1, xf.options()).reshape({1, T, 1});
+        for (int wi = 0; wi < (int)windows.size(); ++wi) {
+            int w = windows[wi];
+            Tensor avg;
+            if (w <= 0 || w > T) {
+                avg = cs / pos;
+            } else {
+                auto shifted = cs.clone();
+                shifted.slice(1, 0, w).fill_(0.0f);
+                auto prev = cs.slice(1, 0, T - w);
+                shifted.slice(1, w, T).copy_(shifted.slice(1, w, T) - prev);
+                avg = shifted / pos.clamp_max((float)w);
+            }
+            auto g = torch::sigmoid(t(p + ".win_gates").select(0, wi).reshape({1, 1, dim}));
+            acc = acc + g * avg.to(x.dtype());
+        }
+    }
+    if (mlp_hidden > 0) {
+        acc = acc + lin_nb(swiglu(acc, p + ".mlp"), p + ".mlp_out");
+    }
+    return lin_nb(acc, p + ".out_proj");
+}
+
+Tensor V74Model::temporal_block(const Tensor& x, const string& p, int kernel,
+                                const vector<int>& dils) const {
+    auto y = x + t(p + ".alpha_conv") *
+                     dilated_dwconv(ln(x, p + ".norm_conv"), p + ".conv", kernel, dils);
+    return y + t(p + ".alpha_mlp") * swiglu(ln(y, p + ".norm_mlp"), p + ".mlp");
+}
+
+Tensor V74Model::bit_head(const Tensor& h, const string& p, const Tensor& target_bits,
+                          const vector<Tensor>* side) const {
+    int B = h.size(0), T = h.size(1);
+    auto u = lin(h.to(torch::kFloat32), p + ".h_proj");
+    int hid = (int)u.size(2);
+    vector<Tensor> logs;
+    for (int b = 0; b < 8; ++b) {
+        auto prefix = torch::zeros_like(target_bits, h.options().dtype(h.dtype()));
+        if (b > 0) prefix.slice(2, 0, b).copy_(target_bits.slice(2, 0, b).to(h.dtype()));
+        auto z = u + lin_nb(prefix, p + ".prefix_proj") +
+                 t(p + ".bit_pos").select(0, b).reshape({1, 1, hid});
+        if (side) z = z + side->at(b).to(z.dtype());
+        auto feat = torch::gelu(lin(torch::gelu(z), p + ".net.1"));
+        auto lb = (feat * t(p + ".out_w").select(0, b).reshape({1, 1, hid}))
+                      .sum(-1) + t(p + ".out_b").select(0, b);
+        logs.push_back(lb);
+    }
+    return torch::stack(logs, -1);
+}
+
+Tensor V74Model::patch_scale_forward(const Tensor& x, const string& p, int P,
+                                     int H, int Dh, int chunk) const {
+    int B = x.size(0), T = x.size(1), D = x.size(2);
+    int M = T / P;
+    if (M <= 0) return x;
+    vector<int64_t> idxv(M);
+    for (int i = 0; i < M; ++i) idxv[i] = (int64_t)(i * P + P - 1);
+    auto idx = torch::from_blob(idxv.data(), {M},
+                                torch::TensorOptions().dtype(torch::kLong)).clone().to(x.device());
+    auto patch_src = x.index_select(1, idx).slice(1, 0, M);
+    auto patch_ctx = lin(gla(ln(patch_src, p + ".norm"), p + ".mem", H, Dh, chunk),
+                         p + ".out_proj");
+    vector<int64_t> comp_v(T);
+    for (int t = 0; t < T; ++t) comp_v[t] = (int64_t)((t + 1) / P) - 1;
+    auto completed = torch::from_blob(comp_v.data(), {T},
+                                      torch::TensorOptions().dtype(torch::kLong))
+                         .clone().to(x.device());
+    auto valid = completed >= 0;
+    auto avail = completed.clamp(0, std::max(0, M - 1));
+    auto ctx = patch_ctx.index_select(1, avail) *
+               valid.to(x.dtype()).reshape({1, T, 1});
+    return x + t(p + ".alpha") * ctx;
+}
+
+std::pair<Tensor, Tensor> V74Model::bit_core_forward(const Tensor& input_bits,
+                                                     const Tensor& target_bits) const {
+    auto x0 = bit_encoder(input_bits, "bit_core.bit_encoder");
+    auto x = x0;
+    int D = cfg.core.d_model, H = cfg.core.n_heads, Dh = cfg.core.head_dim;
+    for (int l = 0; l < cfg.core.n_layers; ++l) {
+        string p = "bit_core.blocks." + std::to_string(l);
+        auto c = dwconv(ln(x, p + ".norm_conv"), p + ".conv", cfg.core.conv_kernel);
+        x = x + t(p + ".alpha_conv") * c;
+        auto m = gla(ln(x, p + ".norm_mem"), p + ".mem", H, Dh, cfg.core.chunk);
+        x = x + t(p + ".alpha_mem") * m;
+        auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
+        x = x + t(p + ".alpha_mlp") * ml;
+    }
+    auto h = ln(x + x0, "bit_core.norm_out");
+    if (cfg.core.core_dilation_residual) {
+        vector<int> dils = {1, 2, 4, 8, 16, 32, 64};
+        Tensor cd = multiscale(h, "bit_core.core_dilation", D, dils, {}, 0, 0, Tensor());
+        if (cfg.core.core_dilation_mode == "post") h = h + cd;
+        else if (cfg.core.core_dilation_mode == "logits_only") {}
+        else throw std::runtime_error("v74 core_dilation_mode unsupported: " + cfg.core.core_dilation_mode);
+    }
+    auto core_logits = bit_head(h, "bit_core.bit_head", target_bits);
+    return {h, core_logits};
+}
+
+Tensor V74Model::nt_forward(const Tensor& input_bits) const {
+    auto x0 = bit_encoder(input_bits, "notokenlm.bit_encoder");
+    auto x = x0;
+    for (int l = 0; l < cfg.nt.n_layers; ++l) {
+        string p = "notokenlm.local_blocks." + std::to_string(l);
+        auto c = dwconv(ln(x, p + ".norm_conv"), p + ".conv", cfg.nt.conv_kernel);
+        x = x + t(p + ".alpha_conv") * c;
+        auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
+        x = x + t(p + ".alpha_mlp") * ml;
+    }
+    for (int i = 0; i < (int)cfg.nt.patch_sizes.size(); ++i) {
+        string p = "notokenlm.patch_scales." + std::to_string(i);
+        x = patch_scale_forward(x, p, cfg.nt.patch_sizes[i], cfg.nt.n_heads,
+                                cfg.nt.head_dim, cfg.nt.chunk);
+    }
+    return ln(x + x0, "notokenlm.norm_out");
+}
+
+Tensor V74Model::bt_forward(const Tensor& input_bits) const {
+    auto x0 = bit_encoder(input_bits, "bytelm.bit_encoder");
+    auto x = x0;
+    for (int l = 0; l < cfg.bt.n_layers; ++l) {
+        string p = "bytelm.local_blocks." + std::to_string(l);
+        auto c = dilated_dwconv(ln(x, p + ".norm_conv"), p + ".conv",
+                                cfg.bt.conv_kernel, cfg.bt.dilations);
+        x = x + t(p + ".alpha_conv") * c;
+        auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
+        x = x + t(p + ".alpha_mlp") * ml;
+    }
+    x = patch_scale_forward(x, "bytelm.patch_scale", cfg.bt.patch_size,
+                            cfg.bt.n_heads, cfg.bt.head_dim, cfg.bt.chunk);
+    return ln(x + x0, "bytelm.norm_out");
+}
+
+Tensor V74Model::temporal_features(const Tensor& retr, const Tensor& core_logits,
+                                   const Tensor& target_prefix, const Tensor& mask,
+                                   const Tensor& input_bits, const Tensor& u_hidden,
+                                   const string& attr, int dim, int layers,
+                                   const vector<int>& dils, int long_layers,
+                                   const vector<int>& long_dils, int kernel,
+                                   const vector<int>& windows, bool wide_feat) const {
+    int B = retr.size(0), T = retr.size(1), R = retr.size(2);
+    auto dtype = retr.dtype();
+    auto mask_f = mask.to(dtype);
+    vector<Tensor> feats;
+    for (int b = 0; b < 8; ++b) {
+        auto rb = retr.select(3, b) * mask_f.unsqueeze(-1);
+        auto cb = core_logits.select(2, b).unsqueeze(-1).to(dtype);
+        auto p = torch::zeros_like(target_prefix, retr.options().dtype(dtype));
+        if (b > 0) p.slice(2, 0, b).copy_(target_prefix.slice(2, 0, b).to(dtype));
+        auto mean = rb.mean(-1, true);
+        auto var = (rb * rb).mean(-1, true) - mean * mean;
+        auto stdv = var.clamp_min(0.0f).sqrt();
+        auto mx = std::get<0>(rb.max(-1, true));
+        auto mn = std::get<0>(rb.min(-1, true));
+        auto stats = torch::cat({mean, stdv, mx, mn}, -1);
+        vector<Tensor> parts;
+        parts.push_back(rb);
+        if (wide_feat) parts.push_back(torch::sigmoid(rb) * mask_f.unsqueeze(-1));
+        parts.push_back(cb);
+        parts.push_back(mask_f.unsqueeze(-1));
+        parts.push_back(p);
+        parts.push_back(stats);
+        feats.push_back(torch::cat(parts, -1));
+    }
+    auto f = torch::stack(feats, 2).reshape({B, T * 8, -1});
+    string base = "fusion." + attr;
+    auto x = lin(f, base + "_in_proj");
+    auto bit_emb = t(base + "_bit_emb").reshape({1, 8, dim})
+                       .expand({B, T, 8, dim}).reshape({B, T * 8, dim});
+    x = ln(x + bit_emb, base + "_in_norm");
+    auto ip = lin_nb(input_bits.to(x.dtype()), base + "_input_proj");
+    x = x + ip.unsqueeze(2).expand({B, T, 8, dim}).reshape({B, T * 8, dim});
+    if (u_hidden.defined()) {
+        auto up = lin_nb(u_hidden.to(x.dtype()), base + "_u_proj");
+        x = x + up.unsqueeze(2).expand({B, T, 8, dim}).reshape({B, T * 8, dim});
+    }
+    for (int i = 0; i < layers; ++i) {
+        string p = base + "_blocks." + std::to_string(i);
+        x = temporal_block(x, p, kernel, dils);
+    }
+    if (long_layers > 0 && !long_dils.empty()) {
+        for (int i = 0; i < long_layers; ++i) {
+            string p = base + "_long_blocks." + std::to_string(i);
+            x = temporal_block(x, p, kernel, long_dils);
+        }
+    }
+    if (attr == "temp_ultra" && !windows.empty()) {
+        auto xf = x.to(torch::kFloat32);
+        int64_t L = xf.size(1);
+        auto cs = xf.cumsum(1);
+        auto pos = torch::arange(1, L + 1, xf.options()).reshape({1, L, 1});
+        for (int wi = 0; wi < (int)windows.size(); ++wi) {
+            int w = windows[wi];
+            Tensor avg;
+            if (w <= 0 || w > L) {
+                avg = cs / pos;
+            } else {
+                auto shifted = cs.clone();
+                shifted.slice(1, 0, w).fill_(0.0f);
+                auto prev = cs.slice(1, 0, L - w);
+                shifted.slice(1, w, L).copy_(shifted.slice(1, w, L) - prev);
+                avg = shifted / pos.clamp_max((float)w);
+            }
+            x = x + lin_nb(avg.to(x.dtype()), base + "_win_proj." + std::to_string(wi));
+        }
+    }
+    x = ln(x, base + "_out_norm");
+    return x.reshape({B, T, 8, dim});
+}
+
+Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
+                                          const Tensor& pb, const Tensor& target_bits,
+                                          const Tensor& core_logits,
+                                          const Tensor& retr_logits,
+                                          const Tensor& retr_mask,
+                                          const Tensor& input_bits,
+                                          const Tensor& long_hidden) const {
+    int B = pc.size(0), T = pc.size(1);
+    int R = cfg.fusion.n_retrieval_channels;
+    int h = cfg.fusion.hid;
+    auto opts = pc.options();
+    Tensor retr, mask;
+    if (!retr_logits.defined()) {
+        retr = torch::zeros({B, T, R, 8}, opts);
+        mask = torch::zeros({B, T}, opts);
+    } else {
+        retr = retr_logits.to(pc.dtype());
+        if (retr.dim() == 3) retr = retr.unsqueeze(-2).expand({B, T, R, 8});
+        mask = retr_mask.defined() ? retr_mask.to(pc.dtype())
+                                   : torch::ones({B, T}, opts);
+    }
+    auto rmask = torch::tensor(cfg.fusion.retrieval_channel_mask,
+                               torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    retr = retr * rmask.reshape({1, 1, R, 1}).to(retr.dtype());
+    auto u = pc + pn + pb;
+    if (has("fusion.long_proj.weight") && long_hidden.defined())
+        u = u + lin_nb(long_hidden.to(u.dtype()), "fusion.long_proj");
+    Tensor temp_ctx, temp_wide_ctx, temp_ultra_ctx;
+    if (cfg.fusion.temporal_dim > 0)
+        temp_ctx = temporal_features(retr, core_logits, target_bits, mask,
+                                     input_bits, u, "temp", cfg.fusion.temporal_dim,
+                                     cfg.fusion.temporal_layers,
+                                     cfg.fusion.temporal_dilations,
+                                     cfg.fusion.temporal_long_layers,
+                                     cfg.fusion.temporal_long_dilations,
+                                     cfg.fusion.temporal_kernel, {}, false);
+    if (cfg.fusion.temporal_wide_dim > 0)
+        temp_wide_ctx = temporal_features(retr, core_logits, target_bits, mask,
+                                          input_bits, u, "temp_wide",
+                                          cfg.fusion.temporal_wide_dim,
+                                          cfg.fusion.temporal_wide_layers,
+                                          cfg.fusion.temporal_wide_dilations,
+                                          cfg.fusion.temporal_wide_long_layers,
+                                          cfg.fusion.temporal_wide_long_dilations,
+                                          cfg.fusion.temporal_wide_kernel, {}, true);
+    if (cfg.fusion.temporal_ultra_dim > 0)
+        temp_ultra_ctx = temporal_features(retr, core_logits, target_bits, mask,
+                                           input_bits, u, "temp_ultra",
+                                           cfg.fusion.temporal_ultra_dim,
+                                           cfg.fusion.temporal_ultra_layers,
+                                           cfg.fusion.temporal_ultra_dilations,
+                                           0, {}, cfg.fusion.temporal_ultra_kernel,
+                                           cfg.fusion.temporal_ultra_windows, true);
+    Tensor deep_long;
+    if (cfg.fusion.deep_hid > 0 && has("fusion.deep_long_proj.weight")) {
+        if (long_hidden.defined())
+            deep_long = lin_nb(long_hidden.to(u.dtype()), "fusion.deep_long_proj");
+        else
+            deep_long = torch::zeros({B, T, u.size(2)}, u.options());
+    }
+    vector<Tensor> outs;
+    auto uf = u.to(torch::kFloat32);
+    auto coref = core_logits.to(torch::kFloat32);
+    auto maskf = mask.to(torch::kFloat32);
+    auto retrf = retr.to(torch::kFloat32);
+    for (int b = 0; b < 8; ++b) {
+        auto p = torch::zeros_like(target_bits, u.options().dtype(u.dtype()));
+        if (b > 0) p.slice(2, 0, b).copy_(target_bits.slice(2, 0, b).to(u.dtype()));
+        vector<Tensor> scals;
+        scals.push_back(core_logits.select(2, b).to(u.dtype()));
+        scals.push_back(mask.to(u.dtype()));
+        if (R > 0) {
+            auto rb = retr.select(3, b);
+            for (int r = 0; r < R; ++r)
+                scals.push_back(rb.select(2, r).to(u.dtype()) * mask.to(u.dtype()));
+        }
+        auto sc = torch::stack(scals, -1);
+        auto z = u + lin_nb(p, "fusion.prefix_proj") +
+                 t("fusion.bit_pos").select(0, b).reshape({1, 1, h}) +
+                 lin_nb(sc, "fusion.scalar_proj");
+        Tensor ctx_b, ctxw_b, ctxu_b;
+        if (temp_ctx.defined()) {
+            ctx_b = temp_ctx.select(2, b);
+            z = z + lin_nb(ctx_b.to(z.dtype()), "fusion.temp_h_proj." + std::to_string(b));
+        }
+        if (temp_wide_ctx.defined()) {
+            ctxw_b = temp_wide_ctx.select(2, b);
+            z = z + lin_nb(ctxw_b.to(z.dtype()), "fusion.temp_wide_h_proj." + std::to_string(b));
+        }
+        if (temp_ultra_ctx.defined()) {
+            ctxu_b = temp_ultra_ctx.select(2, b);
+            z = z + lin_nb(ctxu_b.to(z.dtype()), "fusion.temp_ultra_h_proj." + std::to_string(b));
+        }
+        auto feat = torch::gelu(lin(torch::gelu(z), "fusion.net.1"));
+        auto delta = (feat * t("fusion.out_w").select(0, b).reshape({1, 1, h}))
+                         .sum(-1) + t("fusion.out_b").select(0, b);
+        if (ctx_b.defined())
+            delta = delta + lin(ctx_b, "fusion.temp_out." + std::to_string(b)).squeeze(-1).to(delta.dtype());
+        if (ctxw_b.defined())
+            delta = delta + lin(ctxw_b, "fusion.temp_wide_out." + std::to_string(b)).squeeze(-1).to(delta.dtype());
+        if (ctxu_b.defined())
+            delta = delta + lin(ctxu_b, "fusion.temp_ultra_out." + std::to_string(b)).squeeze(-1).to(delta.dtype());
+        delta = 4.0f * torch::tanh(delta / 4.0f);
+        if (cfg.fusion.wide_hid > 0) {
+            int wh = cfg.fusion.wide_hid;
+            auto a = torch::gelu(z);
+            auto b1 = torch::gelu(lin(a, "fusion.wide_net.1"));
+            auto b2 = torch::gelu(lin(b1, "fusion.wide_net.3"));
+            auto wd = (b2 * t("fusion.wide_out_w").select(0, b).reshape({1, 1, wh})).sum(-1);
+            wd = 4.0f * torch::tanh(wd / 4.0f);
+            delta = delta + t("fusion.wide_alpha").select(0, b).to(delta.dtype()) *
+                                wd.to(delta.dtype());
+        }
+        auto retr_b = retr.select(3, b).to(u.dtype());
+        auto retr_lin = (t("fusion.retr_linear").select(0, b).reshape({1, 1, R}) *
+                         retr_b * mask.unsqueeze(-1).to(u.dtype())).sum(-1);
+        auto base_b = core_logits.select(2, b).to(u.dtype()) *
+                          t("fusion.core_scale").select(0, b) +
+                      t("fusion.core_bias").select(0, b) + delta + retr_lin;
+        auto apply_attn = [&](const Tensor& ctx, const string& attn_p,
+                              const string& scale_p) {
+            auto scores = lin(ctx, attn_p);
+            auto sc_core = scores.slice(2, 0, 1);
+            auto sc_retr = scores.slice(2, 1, 1 + R);
+            auto cond = (mask.unsqueeze(-1) <= 0.0f).expand_as(sc_retr);
+            sc_retr = torch::where(cond, torch::full_like(sc_retr, -1e4f), sc_retr);
+            auto scat = torch::cat({sc_core, sc_retr}, -1);
+            auto w = torch::softmax(scat.to(torch::kFloat32), -1).to(base_b.dtype());
+            auto experts = torch::cat({core_logits.select(2, b).unsqueeze(-1).to(w.dtype()),
+                                       retr.select(3, b).to(w.dtype())}, -1);
+            auto mix = (w * experts).sum(-1);
+            base_b = base_b + t(scale_p).select(0, b).to(base_b.dtype()) *
+                                  (mix - core_logits.select(2, b).to(base_b.dtype()));
+        };
+        if (ctx_b.defined() && R > 0)
+            apply_attn(ctx_b, "fusion.temp_attn." + std::to_string(b), "fusion.temp_attn_scale");
+        if (ctxw_b.defined() && R > 0)
+            apply_attn(ctxw_b, "fusion.temp_wide_attn." + std::to_string(b), "fusion.temp_wide_attn_scale");
+        if (ctxu_b.defined() && R > 0)
+            apply_attn(ctxu_b, "fusion.temp_ultra_attn." + std::to_string(b), "fusion.temp_ultra_attn_scale");
+        if (cfg.fusion.deep_hid > 0) {
+            int dh = cfg.fusion.deep_hid;
+            vector<Tensor> parts;
+            parts.push_back(z);
+            parts.push_back(retr.select(3, b).to(z.dtype()));
+            parts.push_back(core_logits.select(2, b).unsqueeze(-1).to(z.dtype()));
+            parts.push_back(mask.unsqueeze(-1).to(z.dtype()));
+            parts.push_back(p.to(z.dtype()));
+            if (ctx_b.defined()) parts.push_back(ctx_b.to(z.dtype()));
+            if (ctxw_b.defined()) parts.push_back(ctxw_b.to(z.dtype()));
+            if (ctxu_b.defined()) parts.push_back(ctxu_b.to(z.dtype()));
+            if (has("fusion.deep_long_proj.weight")) parts.push_back(deep_long.to(z.dtype()));
+            auto fd = ln(torch::cat(parts, -1), "fusion.deep_net.0");
+            fd = torch::gelu(lin(fd, "fusion.deep_net.1"));
+            fd = torch::gelu(lin(fd, "fusion.deep_net.3"));
+            fd = torch::gelu(lin(fd, "fusion.deep_net.5"));
+            auto dd = (fd * t("fusion.deep_out_w").select(0, b).to(fd.dtype())
+                                  .reshape({1, 1, dh})).sum(-1) +
+                      t("fusion.deep_out_b").select(0, b).to(fd.dtype());
+            dd = 4.0f * torch::tanh(dd.to(torch::kFloat32) / 4.0f);
+            base_b = base_b + t("fusion.deep_alpha").to(base_b.dtype()) *
+                                  dd.to(base_b.dtype());
+        }
+        if (cfg.fusion.use_bayes_fusion) {
+            auto bw = torch::softmax(t("fusion.bayes_weights").select(0, b).to(torch::kFloat32), 0);
+            auto p_base = torch::sigmoid(base_b.to(torch::kFloat32));
+            auto p_core = torch::sigmoid(core_logits.select(2, b).to(torch::kFloat32));
+            auto mf = mask.to(torch::kFloat32);
+            auto num = bw.select(0, 0) * p_base + bw.select(0, 1) * p_core;
+            auto den = bw.select(0, 0) + bw.select(0, 1) + torch::zeros_like(mf);
+            if (R > 0) {
+                auto pr = torch::sigmoid(retr.select(3, b).to(torch::kFloat32));
+                auto bw2 = bw.slice(0, 2, 2 + R).reshape({1, 1, R});
+                num = num + (pr * mf.unsqueeze(-1) * bw2).sum(-1);
+                den = den + mf * bw.slice(0, 2, 2 + R).sum();
+            }
+            auto pm = (num / den.clamp_min(1e-9f)).clamp(1e-6f, 1.0f - 1e-6f);
+            auto lb = torch::log(pm / (1.0f - pm));
+            base_b = base_b + t("fusion.bayes_alpha").select(0, b).to(torch::kFloat32) *
+                                  (lb - base_b.to(torch::kFloat32));
+        }
+        outs.push_back(base_b);
+    }
+    auto stacked = torch::stack(outs, -1);
+    return stacked * t("fusion.final_scale").reshape({1, 1, 8}).to(stacked.dtype()) +
+           t("fusion.final_bias").reshape({1, 1, 8}).to(stacked.dtype());
+}
+
+Tensor V74Model::defmem_read(const Tensor& h_core, const Tensor& target_bits,
+                             const string& p, const DefMemCfg& dc) const {
+    int B = h_core.size(0), T = h_core.size(1);
+    if (dc.slots <= 0) return torch::zeros({B, T, 8}, h_core.options());
+    auto valid = t(p + ".slot_used") > 0;
+    int k_valid = (int)valid.sum().item<int64_t>();
+    if (k_valid <= 0) return torch::zeros({B, T, 8}, h_core.options());
+    int k_eff = std::min(dc.topk, std::min(dc.slots, k_valid));
+    auto hf = h_core.to(torch::kFloat32);
+    auto q_raw = l2norm(lin_nb(hf, p + ".query_proj"), -1);
+    auto q_all = q_raw;
+    auto sg = t(p + ".superpos_gates");
+    auto cs = q_raw.cumsum(1);
+    auto pos = torch::arange(1, T + 1, q_raw.options()).reshape({1, T, 1});
+    for (int gi = 0; gi < 3; ++gi) {
+        int w = (gi == 0 ? 8 : (gi == 1 ? 32 : 128));
+        Tensor ma;
+        if (T <= w) {
+            ma = cs / pos;
+        } else {
+            auto shifted = cs.clone();
+            shifted.slice(1, 0, w).fill_(0.0f);
+            auto prev = cs.slice(1, 0, T - w);
+            shifted.slice(1, w, T).copy_(shifted.slice(1, w, T) - prev);
+            ma = shifted / pos.clamp_max((float)w);
+        }
+        q_all = q_all + sg.select(0, gi) * ma;
+    }
+    if (sg.abs().sum().item<float>() > 0.0f) q_all = l2norm(q_all, -1);
+    auto keys = l2norm(t(p + ".keys").to(torch::kFloat32), -1);
+    auto vals = t(p + ".values").to(torch::kFloat32);
+    auto temp = torch::exp(t(p + ".log_temp").clamp(-2.0f, 5.0f));
+    auto gate = t(p + ".read_gate").reshape({1, 1, 8}).to(torch::kFloat32);
+    auto u_scale = t(p + ".unknown_mix");
+    int concept_count = dc.concept_capacity > 0
+                            ? (int)(t(p + ".concept_used") > 0).sum().item<int64_t>()
+                            : 0;
+    bool concept_on = dc.concept_capacity > 0 && concept_count > 0;
+    auto cvalid = concept_on ? (t(p + ".concept_used") > 0) : Tensor();
+    auto ck = concept_on ? l2norm(t(p + ".concept_keys").to(torch::kFloat32), -1) : Tensor();
+    auto temp_c = concept_on ? torch::exp(t(p + ".concept_log_temp").clamp(-2.0f, 5.0f)) : Tensor();
+    auto cgate = concept_on ? t(p + ".concept_gate").reshape({1, 1, 8}).to(torch::kFloat32) : Tensor();
+    int C = dc.concept_capacity;
+    vector<Tensor> outs;
+    int chunk = std::max(1, dc.chunk);
+    for (int s = 0; s < T; s += chunk) {
+        int e = std::min(T, s + chunk);
+        int tlen = e - s;
+        auto hc = hf.slice(1, s, e);
+        auto scores = torch::matmul(q_all.slice(1, s, e), keys.t()).to(torch::kFloat32) * temp;
+        if (k_eff < dc.slots) {
+            auto ok = valid.reshape({1, 1, dc.slots});
+            scores = torch::where(ok, scores, torch::full_like(scores, -1e9f));
+        }
+        auto top = scores.topk(k_eff, -1);
+        auto topv = std::get<0>(top);
+        auto topi = std::get<1>(top);
+        auto w = torch::softmax(topv.to(torch::kFloat32), -1);
+        auto selected = vals.index_select(0, topi.reshape({-1}))
+                            .reshape({B, tlen, k_eff, dc.value_dim});
+        auto bl = (w.unsqueeze(-1) * selected).sum(-2);
+        auto bit = byte_logits_to_bit_logits(bl, target_bits.slice(1, s, e));
+        auto conf = std::get<0>(w.max(-1));
+        auto ent = -(w.clamp_min(1e-12f) * w.clamp_min(1e-12f).log()).sum(-1) /
+                   (float)std::log((double)std::max(1, k_eff));
+        Tensor margin;
+        if (k_eff > 1) {
+            auto top2 = std::get<0>(w.topk(2, -1));
+            margin = top2.select(2, 0) - top2.select(2, 1);
+        } else margin = conf;
+        auto rawsim_top = topv.select(2, 0).to(torch::kFloat32) / temp;
+        Tensor pknown, punk;
+        if (concept_on) {
+            auto csco = torch::matmul(q_all.slice(1, s, e), ck.t()).to(torch::kFloat32) * temp_c;
+            csco = torch::where(cvalid.reshape({1, 1, C}), csco,
+                                torch::full_like(csco, -1e9f));
+            auto cu = lin(hc, p + ".concept_unknown_proj").squeeze(-1) +
+                      t(p + ".concept_unknown_logit");
+            auto pcat = torch::softmax(torch::cat({csco, cu.unsqueeze(-1)}, -1), -1);
+            pknown = pcat.slice(2, 0, C);
+            punk = pcat.select(2, C);
+        }
+        auto u_scale_raw = u_scale + (u_scale.clamp(0.0f, 1.0f) - u_scale);
+        auto nov = t(p + ".novelty_conf_scale") * (conf - 0.25f) +
+                   t(p + ".novelty_sim_scale") * (topv.select(2, 0).to(torch::kFloat32) - 0.5f) +
+                   t(p + ".novelty_entropy_scale") * (ent - 0.5f) +
+                   t(p + ".novelty_margin_scale") * (margin - 0.25f) +
+                   t(p + ".novelty_rawsim_scale") * (rawsim_top - 0.5f);
+        if (concept_on) nov = nov + t(p + ".novelty_concept_scale") * (punk - 0.5f);
+        auto u = u_scale_raw * torch::sigmoid(lin(hc, p + ".unknown_proj").squeeze(-1) + nov);
+        auto ubyte = t(p + ".unknown_value").to(torch::kFloat32)
+                         .reshape({1, 1, dc.value_dim})
+                         .expand({B, tlen, dc.value_dim});
+        auto ubit = byte_logits_to_bit_logits(ubyte, target_bits.slice(1, s, e));
+        bit = bit + u.unsqueeze(-1) * (ubit - bit);
+        auto trust_logit = lin(hc, p + ".trust_proj").squeeze(-1) +
+                           topv.select(2, 0).to(torch::kFloat32) * t(p + ".sim_scale") +
+                           t(p + ".sim_bias");
+        auto trust = torch::sigmoid(trust_logit).unsqueeze(-1);
+        auto res = bit * (gate * trust).to(bit.dtype());
+        if (concept_on) {
+            auto cid = t(p + ".slot_concept")
+                           .index_select(0, topi.reshape({-1}))
+                           .reshape({B, tlen, k_eff}).to(torch::kLong);
+            auto validc = (cid >= 0) & (cid < C);
+            auto cid_safe = cid.clamp(0, std::max(0, C - 1));
+            auto pc = pknown.gather(2, cid_safe);
+            auto wc = w * pc * validc.to(w.dtype());
+            auto denom = wc.sum(-1, true).clamp_min(1e-9f);
+            auto wcn = wc / denom;
+            auto blc = (wcn.unsqueeze(-1) * selected).sum(-2);
+            auto bitc = byte_logits_to_bit_logits(blc, target_bits.slice(1, s, e));
+            auto cconf_raw = std::get<0>(pknown.max(-1));
+            auto tc = std::get<0>(pknown.topk(std::min(4, C), -1));
+            auto cconf = tc.select(2, 0) / tc.sum(-1).clamp_min(1e-12f);
+            auto ctrust_logit = lin(hc, p + ".concept_trust_proj").squeeze(-1) +
+                                cconf_raw * t(p + ".concept_sim_scale") +
+                                t(p + ".concept_sim_bias");
+            auto ctrust = torch::sigmoid(ctrust_logit).unsqueeze(-1);
+            auto rc = bitc * (1.0f - punk.unsqueeze(-1)) * (cgate * ctrust).to(bitc.dtype());
+            res = res + rc;
+        }
+        outs.push_back(res);
+    }
+    if (outs.empty()) return torch::zeros({B, T, 8}, h_core.options());
+    return torch::cat(outs, 1).to(h_core.dtype());
+}
+
+Tensor V74Model::lex_read(const Tensor& h_core, const Tensor& target_bits) const {
+    int B = h_core.size(0), T = h_core.size(1);
+    if (cfg.lex.concepts <= 0) return torch::zeros({B, T, 8}, h_core.options());
+    const string p = "definition_lexicon";
+    int C = cfg.lex.concepts, P = cfg.lex.members, K = cfg.lex.key_dim;
+    auto used = t(p + ".concept_used") > 0;
+    int n_used = (int)used.sum().item<int64_t>();
+    if (n_used <= 0) return torch::zeros({B, T, 8}, h_core.options());
+    auto gate = t(p + ".read_gate").reshape({1, 1, 8}).to(torch::kFloat32);
+    if (gate.abs().max().item<float>() == 0.0f)
+        return torch::zeros({B, T, 8}, h_core.options());
+    auto hf = h_core.to(torch::kFloat32);
+    auto q_raw = l2norm(lin_nb(hf, p + ".query_proj"), -1);
+    auto ck = l2norm(t(p + ".concept_keys").to(torch::kFloat32), -1);
+    auto temp_c = torch::exp(t(p + ".log_temp").clamp(-2.0f, 5.0f));
+    auto temp_m = torch::exp(t(p + ".member_log_temp").clamp(-2.0f, 5.0f));
+    int top_c_k = std::min(cfg.lex.top_concepts, std::max(1, n_used));
+    int top_m_k = std::max(1, cfg.lex.top_members);
+    vector<Tensor> outs;
+    int chunk = std::max(1, cfg.lex.chunk);
+    for (int s = 0; s < T; s += chunk) {
+        int e = std::min(T, s + chunk);
+        int tlen = e - s;
+        auto hc = hf.slice(1, s, e);
+        auto q = q_raw.slice(1, s, e);
+        auto cs = torch::matmul(q, ck.t()).to(torch::kFloat32) * temp_c;
+        if (n_used < C)
+            cs = torch::where(used.reshape({1, 1, C}), cs, torch::full_like(cs, -1e9f));
+        auto cu = lin(hc, p + ".concept_unknown_proj").squeeze(-1) +
+                  t(p + ".concept_unknown_logit");
+        auto topc = cs.topk(top_c_k, -1);
+        auto top_cs = std::get<0>(topc);
+        auto top_ci = std::get<1>(topc);
+        auto lse_c = logsumexp_last(cs);
+        auto lda = torch::stack(vector<Tensor>{lse_c, cu}, -1);
+        auto log_denom = logsumexp_last(lda);
+        auto top_pc = torch::exp(top_cs - log_denom.unsqueeze(-1));
+        auto punk = torch::exp(cu - log_denom);
+        auto cconf_raw = top_pc.select(2, 0);
+        auto flat_ti = top_ci.reshape({-1});
+        auto mk = t(p + ".member_keys").index_select(0, flat_ti)
+                      .reshape({B, tlen, top_c_k, P, K}).to(torch::kFloat32);
+        mk = l2norm(mk, -1);
+        auto mv = t(p + ".member_valid").index_select(0, flat_ti)
+                      .reshape({B, tlen, top_c_k, P}) > 0;
+        auto ms = (mk * q.unsqueeze(2).unsqueeze(3)).sum(-1) * temp_m;
+        ms = torch::where(mv, ms, torch::full_like(ms, -1e9f));
+        int flat_n = top_c_k * P;
+        auto flat_scores = ms.reshape({B, tlen, flat_n});
+        int km = std::min(top_m_k, flat_n);
+        auto mtop = flat_scores.topk(km, -1);
+        auto top_ms = std::get<0>(mtop);
+        auto top_idx = std::get<1>(mtop);
+        auto w = torch::softmax(top_ms.to(torch::kFloat32), -1);
+        auto flat_targets = t(p + ".member_targets").index_select(0, flat_ti)
+                                .reshape({B, tlen, top_c_k, P}).to(torch::kFloat32)
+                                .reshape({B, tlen, flat_n});
+        auto flat_valid = mv.reshape({B, tlen, flat_n});
+        auto sel_target = flat_targets.gather(2, top_idx);
+        auto sel_valid = flat_valid.gather(2, top_idx).to(torch::kFloat32);
+        auto sel_k = (top_idx.to(torch::kFloat32) / (float)P).to(torch::kLong);
+        auto sel_pc = top_pc.gather(2, sel_k);
+        auto wc = w * sel_pc * sel_valid;
+        auto denom = wc.sum(-1, true).clamp_min(1e-9f);
+        auto wcn = wc / denom;
+        auto bl = torch::zeros({B, tlen, 256}, hc.options());
+        auto tgt_idx = sel_target.clamp(0, 255).to(torch::kLong);
+        bl.scatter_add_(2, tgt_idx, (wcn * 4.0f).to(bl.dtype()));
+        auto bit = byte_logits_to_bit_logits(bl, target_bits.slice(1, s, e));
+        auto trust_logit = lin(hc, p + ".trust_proj").squeeze(-1) +
+                           cconf_raw * t(p + ".sim_scale") + t(p + ".sim_bias");
+        auto trust = torch::sigmoid(trust_logit).unsqueeze(-1);
+        auto res = bit * (1.0f - punk.unsqueeze(-1)) * (gate * trust).to(bit.dtype());
+        outs.push_back(res);
+    }
+    if (outs.empty()) return torch::zeros({B, T, 8}, h_core.options());
+    return torch::cat(outs, 1).to(h_core.dtype());
+}
+
+std::pair<Tensor, Tensor> V74Model::long_branch_forward(
+    const Tensor& input_bits, const Tensor& target_bits,
+    const Tensor& retr_logits, const Tensor& retr_mask) const {
+    int B = input_bits.size(0), T = input_bits.size(1);
+    int R = cfg.lb.retrieval_channels;
+    int dim = cfg.lb.dim, H = cfg.lb.n_heads, Dh = cfg.lb.head_dim;
+    auto x = bit_encoder(input_bits, "long_branch.bit_encoder");
+    Tensor retr_emb;
+    if (cfg.lb.retrieval_inject && retr_logits.defined()) {
+        auto r = retr_logits.to(torch::kFloat32);
+        if (r.dim() == 3) r = r.unsqueeze(-2).expand({B, T, R, 8});
+        auto rmask = torch::tensor(cfg.lb.retrieval_channel_mask,
+                                   torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        r = r * rmask.reshape({1, 1, R, 1});
+        if (retr_mask.defined()) r = r * retr_mask.to(torch::kFloat32).reshape({B, T, 1, 1});
+        auto zero = torch::zeros_like(r.slice(1, 0, 1));
+        auto r_hist = torch::cat({zero, r.slice(1, 0, T - 1)}, 1);
+        auto r_flat = r_hist.reshape({B, T, R * 8});
+        retr_emb = lin_nb(ln(r_flat, "long_branch.retr_norm"), "long_branch.retr_proj");
+    }
+    for (int i = 0; i < cfg.lb.n_layers; ++i) {
+        if (retr_emb.defined())
+            x = x + t("long_branch.retr_gates").select(0, i) * retr_emb;
+        string p = "long_branch.blocks." + std::to_string(i);
+        auto c = dwconv(ln(x, p + ".norm_conv"), p + ".conv", cfg.lb.conv_kernel);
+        x = x + t(p + ".alpha_conv") * c;
+        auto m = gla(ln(x, p + ".norm_mem"), p + ".mem", H, Dh, cfg.lb.chunk);
+        x = x + t(p + ".alpha_mem") * m;
+        auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
+        x = x + t(p + ".alpha_mlp") * ml;
+    }
+    for (int j = 0; j < cfg.lb.long_ctx_layers; ++j) {
+        if (retr_emb.defined())
+            x = x + t("long_branch.retr_gates").select(0, cfg.lb.n_layers + j) * retr_emb;
+        string p = "long_branch.long_blocks." + std::to_string(j);
+        auto hm = ln(x, p + ".norm_mem");
+        auto m = gla(hm, p + ".mem", H, Dh, cfg.lb.chunk);
+        x = x + t(p + ".alpha_mem") * m;
+        auto hl = ln(x, p + ".norm_mlp");
+        auto ml = swiglu(hl, p + ".mlp");
+        x = x + t(p + ".alpha_mlp") * ml;
+    }
+    if (cfg.lb.dilation_residual_layers > 0) {
+        vector<int> dils = {1, 2, 4, 8, 16, 32, 64};
+        auto dres = multiscale(x, "long_branch.dilation_residual", dim, dils,
+                               cfg.lb.dilation_residual_windows,
+                               cfg.lb.dilation_residual_mlp_hidden, 0, retr_emb);
+        x = x + dres;
+    }
+    auto h = ln(x, "long_branch.norm_out");
+    vector<Tensor> side;
+    bool have_side = false;
+    if (retr_logits.defined() && cfg.lb.retrieval_inject &&
+        has("long_branch.retr_bit_proj.weight")) {
+        auto r = retr_logits.to(torch::kFloat32);
+        if (r.dim() == 3) r = r.unsqueeze(-2).expand({B, T, R, 8});
+        auto rmask = torch::tensor(cfg.lb.retrieval_channel_mask,
+                                   torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        r = r * rmask.reshape({1, 1, R, 1});
+        if (retr_mask.defined()) r = r * retr_mask.to(torch::kFloat32).reshape({B, T, 1, 1});
+        for (int b = 0; b < 8; ++b)
+            side.push_back(lin_nb(r.select(3, b), "long_branch.retr_bit_proj"));
+        have_side = true;
+    }
+    auto bh = bit_head(h, "long_branch.bit_head", target_bits,
+                       have_side ? &side : nullptr);
+    auto logits = t("long_branch.out_alpha") * bh;
+    return {t("long_branch.res_gate") * logits, h};
+}
+
+std::pair<Tensor, Tensor> V74Model::forward_components(
+    const Tensor& input_bits, const Tensor& target_bits,
+    const Tensor& retr_logits, const Tensor& retr_mask) const {
+    auto core = bit_core_forward(input_bits, target_bits);
+    auto h_core = core.first;
+    auto core_logits = core.second;
+    auto h_nt = nt_forward(input_bits);
+    auto h_bt = bt_forward(input_bits);
+    auto pc = lin_nb(h_core, "fusion.core_proj");
+    auto pn = lin_nb(h_nt, "fusion.nt_proj");
+    auto pb = lin_nb(h_bt, "fusion.bt_proj");
+    if (training) {
+        pc = drop(pc, 0.15f);
+        pn = drop(pn, 0.15f);
+        pb = drop(pb, 0.15f);
+    }
+    Tensor long_hidden;
+    Tensor branch_logits;
+    if (cfg.lb.dim > 0) {
+        if (cfg.lb.mode != "logits")
+            throw std::runtime_error("v74 adapter: hidden-mode long branch not ported");
+        auto lbr = long_branch_forward(input_bits, target_bits, retr_logits, retr_mask);
+        branch_logits = lbr.first;
+        long_hidden = lbr.second;
+        if (!has("fusion.long_proj.weight")) long_hidden = Tensor();
+    }
+    auto final_logits = fusion_forward_projected(
+        pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
+        input_bits, long_hidden);
+    final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory", cfg.dm1);
+    final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory2", cfg.dm2);
+    final_logits = final_logits + lex_read(h_core, target_bits);
+    if (branch_logits.defined()) final_logits = final_logits + branch_logits;
+    return {final_logits, core_logits};
+}
+
+static Tensor causal_bayesian_probability_mix(
+    const Tensor& expert_logits, const Tensor& target_bits,
+    const vector<float>& prior_log_weights, float alpha, float gamma,
+    int chunk = 256) {
+    int B = expert_logits.size(0), E = expert_logits.size(1);
+    int T = expert_logits.size(2);
+    auto z = expert_logits.to(torch::kFloat32).clamp(-30.0f, 30.0f);
+    auto y = target_bits.to(torch::kFloat32);
+    int N = T * 8;
+    auto zf = z.reshape({B, E, N});
+    auto yf = y.reshape({B, N});
+    auto logsig = [](const Tensor& x) { return -torch::softplus(-x); };
+    auto ll = logsig(zf) * yf.unsqueeze(1) +
+              logsig(-zf) * (1.0f - yf.unsqueeze(1));
+    int C = chunk;
+    int Np = ((N + C - 1) / C) * C;
+    if (Np > N) {
+        auto pad = torch::zeros({B, E, Np - N}, ll.options());
+        ll = torch::cat({ll, pad}, 2);
+    }
+    int nC = Np / C;
+    ll = ll.reshape({B, E, nC, C});
+    float a = alpha;
+    float gam = (float)std::min(std::max((double)gamma, 1e-4), 0.999999);
+    Tensor r;
+    if (prior_log_weights.empty()) {
+        r = torch::zeros({B, E}, zf.options());
+    } else {
+        auto pr = torch::tensor(prior_log_weights,
+                                torch::TensorOptions().dtype(torch::kFloat32))
+                      .to(zf.device()).reshape({1, E}).expand({B, E});
+        r = pr.clone();
+    }
+    auto k = torch::arange(C, zf.options());
+    double logg = std::log((double)gam);
+    auto gpow = torch::exp(k * (float)logg);
+    auto diff = k.reshape({C, 1}) - k.reshape({1, C}) - 1.0f;
+    auto W = torch::where(diff >= 0, torch::exp(diff.clamp_min(0.0f) * (float)logg),
+                          torch::zeros({}, zf.options()));
+    auto Wt = W.t().contiguous();
+    auto v = torch::exp((C - 1.0f - k) * (float)logg);
+    double gC = std::exp((double)C * logg);
+    vector<Tensor> outs;
+    double ga = (double)gam * (double)a;
+    for (int c = 0; c < nC; ++c) {
+        auto llc = ll.select(2, c);
+        auto weighted = torch::matmul(llc, Wt);
+        outs.push_back(gpow.reshape({1, 1, C}) * r.unsqueeze(-1) +
+                       (float)ga * weighted);
+        auto dot = (llc * v.reshape({1, 1, C})).sum(-1);
+        r = (float)gC * r + (float)ga * dot;
+    }
+    auto raw = torch::cat(outs, -1).slice(2, 0, N);
+    auto w = torch::softmax(raw, 1);
+    auto p = torch::sigmoid(zf);
+    auto pm = (w * p).sum(1).clamp(1e-7f, 1.0f - 1e-7f);
+    auto mix = torch::log(pm / (1.0f - pm));
+    return mix.reshape({B, T, 8}).contiguous();
+}
+
+static int cls5_v74(uint8_t c) {
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') return 0;
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 2;
+    if (c >= '0' && c <= '9') return 3;
+    return 4;
+}
+static vector<float> online_residual_mix_v74(
+    const vector<float>& base_logits, const vector<float>& core_logits,
+    const vector<float>& retr_logits, const vector<int>& retr_mask,
+    const vector<float>& target_bits, int N, int T, int C,
+    double lr, int buckets, int initial_prev_byte, double base_lr_mult,
+    double bias_lr_mult, double grad_decay) {
+    if (N <= 0 || T <= 0 || buckets < 1 || buckets > 8) return {};
+    const int E = 2 + C + 1;
+    vector<float> out((size_t)N * T * 8, 0.0f);
+    for (int row = 0; row < N; ++row) {
+        vector<double> W((size_t)8 * buckets * E, 0.0);
+        vector<double> G((size_t)8 * buckets * E, 1e-6);
+        for (int b = 0; b < 8; ++b)
+            for (int bk = 0; bk < buckets; ++bk)
+                W[((size_t)b * buckets + bk) * E + 0] = 1.0;
+        vector<double> x(E);
+        const float* brow = base_logits.data() + (size_t)row * T * 8;
+        const float* crow = core_logits.data() + (size_t)row * T * 8;
+        const float* rrow = retr_logits.data() + (size_t)row * T * C * 8;
+        const float* yrow = target_bits.data() + (size_t)row * T * 8;
+        int prev_byte = initial_prev_byte & 255;
+        for (int t = 0; t < T; ++t) {
+            int bk = cls5_v74((uint8_t)prev_byte) % buckets;
+            int cur_byte = 0;
+            for (int b = 0; b < 8; ++b) {
+                int e = 0;
+                double bv = (double)brow[(size_t)t * 8 + b];
+                if (!std::isfinite(bv)) bv = 0.0;
+                bv = std::max(-60.0, std::min(60.0, bv));
+                x[e++] = bv;
+                double cv = (double)crow[(size_t)t * 8 + b];
+                if (!std::isfinite(cv)) cv = 0.0;
+                cv = std::max(-60.0, std::min(60.0, cv));
+                x[e++] = cv;
+                for (int c = 0; c < C; ++c, ++e) {
+                    double rv = 0.0;
+                    if (retr_mask.empty() || retr_mask[c]) {
+                        rv = (double)rrow[((size_t)t * C + c) * 8 + b];
+                        if (!std::isfinite(rv)) rv = 0.0;
+                        rv = std::max(-60.0, std::min(60.0, rv));
+                    }
+                    x[e] = rv;
+                }
+                x[e++] = 1.0;
+                size_t si = ((size_t)b * buckets + bk) * E;
+                double* w = &W[si];
+                double* g2 = &G[si];
+                double z = 0.0;
+                for (int ee = 0; ee < E; ++ee) z += w[ee] * x[ee];
+                if (z > 20.0) z = 20.0;
+                if (z < -20.0) z = -20.0;
+                out[((size_t)row * T + t) * 8 + b] = (float)z;
+                double y = (double)yrow[(size_t)t * 8 + b];
+                double p = 1.0 / (1.0 + std::exp(-z));
+                double err = y - p;
+                for (int ee = 0; ee < E; ++ee) {
+                    double xe = x[ee];
+                    g2[ee] = g2[ee] * grad_decay + xe * xe;
+                    double mult = (ee == 0) ? base_lr_mult
+                                : ((ee == E - 1) ? bias_lr_mult : 1.0);
+                    double nw = w[ee] + lr * mult * err * xe /
+                                           std::sqrt(g2[ee] + 1e-5);
+                    if (nw > 12.0) nw = 12.0;
+                    if (nw < -12.0) nw = -12.0;
+                    w[ee] = nw;
+                }
+                int yb = (y > 0.5) ? 1 : 0;
+                cur_byte = (cur_byte << 1) | yb;
+            }
+            prev_byte = cur_byte;
+        }
+    }
+    return out;
+}
+
+static std::pair<double, vector<double>> bpb_v74(const Tensor& logits,
+                                                 const Tensor& tgt) {
+    auto lf = logits.to(torch::kCPU, torch::kFloat32).contiguous();
+    auto yf = tgt.to(torch::kCPU, torch::kFloat32).contiguous();
+    // stable binary cross entropy with logits, summed over bit dim
+    auto zero = torch::zeros_like(lf);
+    auto maxv = torch::maximum(lf, zero);
+    auto bce = maxv - lf * yf + torch::log1p(torch::exp(-lf.abs()));
+    auto per_pos = bce.sum(-1).reshape({-1}) / (float)std::log(2.0);
+    int L = (int)per_pos.size(0) + 1;
+    vector<double> segs;
+    double mean = 0.0;
+    auto vals = per_pos;
+    if (L == 8192) {
+        // prepend fixed 8.0 for byte 0
+        auto first = torch::full({1}, 8.0f, per_pos.options());
+        auto all = torch::cat({first, per_pos}, 0).reshape({4, 2048});
+        mean = all.mean().item<double>();
+        auto sm = all.mean(1).to(torch::kCPU).contiguous();
+        const float* sp = sm.data_ptr<float>();
+        for (int i = 0; i < 4; ++i) segs.push_back((double)sp[i]);
+    } else {
+        double sum = 8.0;
+        const float* vp = per_pos.data_ptr<float>();
+        for (int i = 0; i < (int)per_pos.numel(); ++i) sum += (double)vp[i];
+        mean = sum / (double)L;
+        segs.push_back(mean);
+    }
+    return {mean, segs};
+}
+
+static float max_abs_diff(const Tensor& a, const Tensor& b) {
+    if (a.sizes() != b.sizes())
+        throw std::runtime_error("tensor shape mismatch in parity comparison");
+    return (a.to(torch::kFloat32).to(torch::kCPU) -
+            b.to(torch::kFloat32).to(torch::kCPU)).abs().max().item<float>();
+}
+
+static Tensor bytes_to_bits_v74(const vector<uint8_t>& bytes, int T,
+                                torch::Device dev, vector<float>& out_inp,
+                                vector<float>& out_tgt) {
+    raw_to_bit_pair(bytes, 1, T, out_inp, out_tgt);
+    return float_vec_tensor(out_tgt, 1, T, dev);
+}
+
+static vector<int> cfg_extra_channels(const Args& args) {
+    if (!args.has("online-residual-extra-channels")) return {6, 43, 45};
+    string s = args.get("online-residual-extra-channels", "");
+    vector<int> out;
+    std::stringstream ss(s);
+    string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (tok.empty()) continue;
+        out.push_back(std::stoi(tok));
+    }
+    return out;
+}
+
+static int run_v74_mode(const string& mode, const Args& args, torch::Device dev) {
+    string ckpt = args.get("checkpoint", "");
+    if (ckpt.empty()) throw std::runtime_error("v74 mode requires --checkpoint path.pt");
+    auto ck = load_checkpoint_pt(ckpt, dev);
+    V74Model model(std::move(ck), dev);
+    if (mode == "v74-inspect") {
+        std::cout << "V74_LOADED format=sscf-bitfirst-unified-v5 tensors="
+                  << model.W.size() << " tensor_numel=" << model.declared_params
+                  << " core_layers=" << model.cfg.core.n_layers
+                  << " long_layers=" << model.cfg.lb.n_layers
+                  << " retrieval_channels=" << model.cfg.n_retrieval_channels
+                  << " dm1_slots=" << model.cfg.dm1.slots
+                  << " dm2_slots=" << model.cfg.dm2.slots
+                  << " lex_concepts=" << model.cfg.lex.concepts << "\n";
+        for (auto& kv : model.W) {
+            std::cout << kv.first << " shape=" << kv.second.sizes() << "\n";
+        }
+        return 0;
+    }
+    if (mode == "v74-parity") {
+        string ref = args.get("ref", "");
+        if (ref.empty()) throw std::runtime_error("v74-parity requires --ref ref.npz");
+        auto inp = npz_load_tensor(ref, "inp", dev).unsqueeze(0);
+        auto tgt = npz_load_tensor(ref, "tgt", dev).unsqueeze(0);
+        auto retr = npz_load_tensor(ref, "retr", dev).unsqueeze(0);
+        int T = inp.size(1);
+        auto rm = torch::ones({1, T}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        auto ref_logits = npz_load_tensor(ref, "logits", dev);
+        auto ref_core = npz_load_tensor(ref, "core_logits", dev);
+        auto ref_branch = npz_load_tensor(ref, "branch_logits", dev);
+        auto ref_hc = npz_load_tensor(ref, "hc", dev);
+        auto ref_d1 = npz_load_tensor(ref, "d1", dev);
+        auto ref_d2 = npz_load_tensor(ref, "d2", dev);
+        auto ref_d3 = npz_load_tensor(ref, "d3", dev);
+        model.training = false;
+        torch::NoGradGuard ng;
+        auto core = model.bit_core_forward(inp, tgt);
+        auto hc = core.first;
+        auto core_logits = core.second;
+        auto lbr = model.long_branch_forward(inp, tgt, retr, rm);
+        auto branch_logits = lbr.first;
+        auto d1 = model.defmem_read(hc, tgt, "definition_memory", model.cfg.dm1);
+        auto d2 = model.defmem_read(hc, tgt, "definition_memory2", model.cfg.dm2);
+        auto d3 = model.lex_read(hc, tgt);
+        auto full = model.forward_components(inp, tgt, retr, rm);
+        auto logits = full.first;
+        float e_hc = max_abs_diff(hc, ref_hc);
+        float e_core = max_abs_diff(core_logits, ref_core);
+        float e_branch = max_abs_diff(branch_logits, ref_branch);
+        float e_d1 = max_abs_diff(d1, ref_d1);
+        float e_d2 = max_abs_diff(d2, ref_d2);
+        float e_d3 = max_abs_diff(d3, ref_d3);
+        float e_logits = max_abs_diff(logits, ref_logits);
+        std::cout << std::setprecision(8)
+                  << "V74_PARITY T=" << T
+                  << " hc=" << e_hc << " core_logits=" << e_core
+                  << " branch_logits=" << e_branch
+                  << " d1=" << e_d1 << " d2=" << e_d2 << " d3=" << e_d3
+                  << " logits=" << e_logits << "\n";
+        float maxe = std::max({e_hc, e_core, e_branch, e_d1, e_d2, e_d3, e_logits});
+        if (maxe > 1e-3f) {
+            std::cerr << "V74_PARITY_FAILED max_diff=" << maxe << "\n";
+            return 1;
+        }
+        std::cout << "V74_PARITY_OK\n";
+        return 0;
+    }
+    if (mode == "v74-eval") {
+        model.training = false;
+        torch::NoGradGuard ng;
+        std::cout << std::setprecision(10);
+        if (args.has("raw") && !args.has("calib-cache")) {
+            string rawp = args.get("raw");
+            std::ifstream f(rawp, std::ios::binary | std::ios::ate);
+            if (!f) throw std::runtime_error("cannot open raw " + rawp);
+            int64_t sz = (int64_t)f.tellg();
+            f.seekg(0);
+            int64_t off = args.i("offset", 0);
+            int64_t len = args.i("length", sz - off);
+            len = std::min<int64_t>(len, sz - off);
+            if (len < 2) throw std::runtime_error("raw segment too short");
+            vector<uint8_t> raw((size_t)len);
+            f.seekg((std::streamoff)off);
+            f.read((char*)raw.data(), (std::streamsize)len);
+            int T = (int)len - 1;
+            vector<float> iv, tv;
+            raw_to_bit_pair(raw, 1, T, iv, tv);
+            auto inp = float_vec_tensor(iv, 1, T, dev);
+            auto tgt = float_vec_tensor(tv, 1, T, dev);
+            auto out = model.forward_components(inp, tgt, Tensor(), Tensor());
+            auto bpb = bpb_v74(out.first, tgt);
+            std::cout << "V74_EVAL raw_bpb=" << bpb.first << " bytes=" << len
+                      << " retrieval=none\n";
+            return 0;
+        }
+        string calib_path = args.get("calib-cache", args.get("raw", ""));
+        if (calib_path.empty())
+            throw std::runtime_error("v74-eval requires --calib-cache or --raw");
+        bool have_cache = args.has("calib-cache");
+        vector<uint8_t> raw;
+        Tensor retr, retr_full;
+        if (have_cache) {
+            auto b = npz_load_tensor(calib_path, "bytes", torch::Device(torch::kCPU));
+            b = b.to(torch::kCPU, torch::kUInt8).contiguous();
+            if (b.numel() != 8192)
+                throw std::runtime_error("expected 4x2048 calib cache bytes");
+            const uint8_t* bp = b.data_ptr<uint8_t>();
+            raw.assign(bp, bp + b.numel());
+            auto feats = npz_load_tensor(calib_path, "feats", torch::Device(torch::kCPU));
+            feats = feats.to(torch::kCPU, torch::kFloat32).contiguous();
+            int64_t R = feats.size(2);
+            auto flat = feats.reshape({-1, R, 8});
+            retr = flat.slice(0, 1, flat.size(0)).unsqueeze(0).to(dev, torch::kFloat32).contiguous();
+            retr_full = retr;
+        } else {
+            std::ifstream f(calib_path, std::ios::binary | std::ios::ate);
+            if (!f) throw std::runtime_error("cannot open " + calib_path);
+            int64_t sz = (int64_t)f.tellg(); f.seekg(0);
+            raw.resize((size_t)sz); f.read((char*)raw.data(), (std::streamsize)sz);
+        }
+        int T = (int)raw.size() - 1;
+        vector<float> iv, tv;
+        raw_to_bit_pair(raw, 1, T, iv, tv);
+        auto inp = float_vec_tensor(iv, 1, T, dev);
+        auto tgt = float_vec_tensor(tv, 1, T, dev);
+        Tensor rm = torch::ones({1, T}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        auto full = model.forward_components(inp, tgt, retr, rm);
+        auto base_logits = full.first;
+        auto core_logits = full.second;
+        auto base_bpb = bpb_v74(base_logits, tgt);
+        std::cout << "V74_EVAL base_bpb=" << base_bpb.first;
+        Tensor work_logits = base_logits;
+        bool online_bayes = args.b("online-bayes", true) && !args.has("no-online-bayes");
+        if (online_bayes && retr.defined()) {
+            float prior_full = args.f("bayes-prior-full", 100.0f);
+            float b_alpha = args.f("bayes-alpha", 0.4f);
+            float b_gamma = args.f("bayes-gamma", 1.0f);
+            int R = (int)retr.size(2);
+            vector<Tensor> experts;
+            experts.push_back(base_logits.to(torch::kFloat32));
+            experts.push_back(core_logits.to(torch::kFloat32));
+            auto rmask_t = torch::tensor(model.cfg.fusion.retrieval_channel_mask,
+                                         torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+            for (int ch = 0; ch < R; ++ch) {
+                auto v = retr.slice(3, ch, ch + 1).squeeze(3).to(torch::kFloat32) *
+                         rm.to(torch::kFloat32).unsqueeze(-1) * rmask_t.select(0, ch);
+                experts.push_back(v);
+            }
+            auto E_t = torch::stack(experts, 1);
+            vector<float> prior(E_t.size(1), 0.0f);
+            prior[0] = std::log(std::max(prior_full, 1e-6f));
+            work_logits = causal_bayesian_probability_mix(E_t, tgt, prior, b_alpha, b_gamma);
+            auto bayes_bpb = bpb_v74(work_logits, tgt);
+            std::cout << " bayes_bpb=" << bayes_bpb.first;
+        }
+        bool online_res = args.b("online-residual", true) && !args.has("no-online-residual");
+        if (online_res) {
+            if (!retr.defined())
+                throw std::runtime_error("online residual requires retrieval cache");
+            auto b_cpu = work_logits.to(torch::kCPU, torch::kFloat32).contiguous();
+            auto c_cpu = core_logits.to(torch::kCPU, torch::kFloat32).contiguous();
+            auto y_cpu = tgt.to(torch::kCPU, torch::kFloat32).contiguous();
+            int64_t n_total = b_cpu.numel();
+            const float* bp = b_cpu.data_ptr<float>();
+            const float* cp = c_cpu.data_ptr<float>();
+            const float* yp = y_cpu.data_ptr<float>();
+            vector<float> base_v(bp, bp + n_total), core_v(cp, cp + n_total), y_v(yp, yp + n_total);
+            vector<float> r_v;
+            vector<int> rmask_list;
+            int C = 0;
+            // v74 official extra channels: old40 + rich16 selected [6,43,45]
+            vector<int> extra = cfg_extra_channels(args);
+            bool use_extra = !extra.empty();
+            if (use_extra) {
+                string rich_path = args.get("rich-cache", "");
+                if (rich_path.empty())
+                    throw std::runtime_error("online residual extra channels require --rich-cache retr_calib_v8.npz");
+                auto r8 = npz_load_tensor(rich_path, "feats", torch::Device(torch::kCPU));
+                r8 = r8.to(torch::kCPU, torch::kFloat32).contiguous();
+                int64_t R8 = r8.size(2);
+                if (R8 < 56) throw std::runtime_error("rich cache must have 56 channels");
+                auto flat8 = r8.reshape({-1, R8, 8});
+                auto rich16 = flat8.slice(0, 1, flat8.size(0)).slice(1, 40, 56).unsqueeze(0);
+                auto old40 = retr.to(torch::kCPU, torch::kFloat32).contiguous();
+                auto comb = torch::cat({old40, rich16}, 2); // [1,T,56,8]
+                C = (int)extra.size();
+                vector<Tensor> sel;
+                for (int idx : extra) {
+                    if (idx < 0 || idx >= comb.size(2))
+                        throw std::runtime_error("extra residual channel out of range");
+                    sel.push_back(comb.slice(3, idx, idx + 1).squeeze(3)); // [1,T,8]
+                }
+                // build [1,T,C,8]
+                auto rsel = torch::stack(sel, 2).to(torch::kCPU, torch::kFloat32).contiguous();
+                const float* rp = rsel.data_ptr<float>();
+                r_v.assign(rp, rp + rsel.numel());
+                rmask_list.assign(C, 1);
+            } else {
+                auto old40 = retr.to(torch::kCPU, torch::kFloat32).contiguous();
+                C = (int)old40.size(2);
+                const float* rp = old40.data_ptr<float>();
+                r_v.assign(rp, rp + old40.numel());
+                rmask_list.assign(C, 1);
+            }
+            double lr = args.f("online-residual-lr", 0.025f);
+            int buckets = (int)args.i("online-residual-buckets", 5);
+            double base_lr_mult = args.f("online-residual-base-lr-mult", 0.0f);
+            double bias_lr_mult = args.f("online-residual-bias-lr-mult", 1.25f);
+            double grad_decay = args.f("online-residual-grad-decay", 0.995f);
+            auto mixed = online_residual_mix_v74(
+                base_v, core_v, r_v, rmask_list, y_v, 1, T, C,
+                lr, buckets, (int)raw[0], base_lr_mult, bias_lr_mult, grad_decay);
+            if (mixed.empty()) throw std::runtime_error("online residual mix failed");
+            auto final_t = torch::from_blob(mixed.data(), {1, T, 8},
+                                            torch::TensorOptions().dtype(torch::kFloat32)).clone();
+            auto fin = bpb_v74(final_t, tgt);
+            std::cout << " final_bpb=" << fin.first;
+            std::cout << " segments=";
+            for (size_t i = 0; i < fin.second.size(); ++i)
+                std::cout << (i ? "," : "") << fin.second[i];
+        }
+        std::cout << "\n";
+        return 0;
+    }
+    throw std::runtime_error("unknown v74 mode " + mode);
+}
+
+} // namespace v74
+
 // -------------------------------- main logic ---------------------------------
 static int run_main(int argc, char** argv) {
     Args args = parse_args(argc, argv);
@@ -2007,6 +3883,8 @@ static int run_main(int argc, char** argv) {
     }
     if (mode == "selftest") return selftest(dev, is_cuda);
     try {
+        if (mode.rfind("v74-", 0) == 0)
+            return v74::run_v74_mode(mode, args, dev);
         if (mode == "prepare-wordnet") {
             string dir = args.get("wordnet-dir", "");
             string outtr = args.get("out-train", "");
