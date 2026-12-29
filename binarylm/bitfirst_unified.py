@@ -2661,6 +2661,278 @@ class ActiveDefinitionMemory(nn.Module):
                                detach_state=detach_state)
 
 
+
+class ActiveConceptLexicon(nn.Module):
+    """Compact many-concept definition lexicon with hierarchical retrieval.
+
+    Each concept owns a pooled normalized key plus a fixed small member table
+    (one context key and target-byte id per stored definition position).  The
+    member keys are dense parameters; target bytes are stored as compact
+    buffers so hundreds of thousands of concepts fit inside the dense budget.
+    A read first scores all concept keys, keeps the top concepts, then scores
+    only their member tables, producing conditional-bit logits from the
+    retrieved target bytes.  ``read_gate`` is zero-initialized so an upgrade
+    from an older checkpoint is an exact zero-impact identity until trained.
+    """
+
+    def __init__(self, query_dim: int = 1024, concepts: int = 262144,
+                 members: int = 24, key_dim: int = 48,
+                 top_concepts: int = 32, top_members: int = 8,
+                 chunk: int = 64):
+        super().__init__()
+        self.query_dim = int(query_dim)
+        self.concepts = int(concepts)
+        self.members = int(members)
+        self.key_dim = int(key_dim)
+        self.top_concepts = int(top_concepts)
+        self.top_members = int(top_members)
+        self.chunk = int(chunk)
+        self.config = dict(query_dim=self.query_dim, concepts=self.concepts,
+                           members=self.members, key_dim=self.key_dim,
+                           top_concepts=self.top_concepts,
+                           top_members=self.top_members, chunk=self.chunk)
+        self.query_proj = nn.Linear(self.query_dim, self.key_dim, bias=False)
+        nn.init.normal_(self.query_proj.weight,
+                        std=1.0 / math.sqrt(float(self.query_dim)))
+        # Dense normalized member keys; concept keys are pooled member keys.
+        self.member_keys = nn.Parameter(
+            torch.zeros(self.concepts, self.members, self.key_dim))
+        self.concept_keys = nn.Parameter(
+            torch.zeros(self.concepts, self.key_dim))
+        self.register_buffer("concept_used", torch.zeros(self.concepts))
+        self.register_buffer("member_targets",
+                             torch.full((self.concepts, self.members), -1.0))
+        self.register_buffer("member_valid",
+                             torch.zeros(self.concepts, self.members))
+        self.read_gate = nn.Parameter(torch.zeros(8))
+        self.log_temp = nn.Parameter(torch.tensor(math.log(8.0)))
+        self.member_log_temp = nn.Parameter(torch.tensor(math.log(8.0)))
+        self.trust_proj = nn.Linear(self.query_dim, 1, bias=True)
+        nn.init.zeros_(self.trust_proj.weight)
+        nn.init.zeros_(self.trust_proj.bias)
+        self.sim_scale = nn.Parameter(torch.zeros(1))
+        self.sim_bias = nn.Parameter(torch.zeros(1))
+        self.concept_unknown_logit = nn.Parameter(torch.zeros(1))
+        self.concept_unknown_proj = nn.Linear(self.query_dim, 1, bias=True)
+        nn.init.zeros_(self.concept_unknown_proj.weight)
+        nn.init.zeros_(self.concept_unknown_proj.bias)
+        self.register_buffer("collapse_threshold", torch.tensor(0.5))
+
+    def encode_keys(self, h_core: torch.Tensor) -> torch.Tensor:
+        q = self.query_proj(h_core.float())
+        return F.normalize(q, dim=-1, eps=1e-6)
+
+    def num_used(self) -> int:
+        return int((self.concept_used > 0).sum().item())
+
+    def free_concept_count(self) -> int:
+        return int((self.concept_used <= 0).sum().item())
+
+    @torch.no_grad()
+    def write_concepts_batch(self, keys: torch.Tensor, targets: torch.Tensor,
+                             concept_ids=None):
+        """Write [B,P,K] normalized member keys and [B,P] target bytes."""
+        keys = keys.float()
+        targets = targets.float()
+        if keys.ndim != 3 or keys.shape[1] != self.members or keys.shape[2] != self.key_dim:
+            raise ValueError("keys must be [B,members,key_dim]")
+        if targets.shape != (keys.shape[0], self.members):
+            raise ValueError("targets must be [B,members]")
+        B = int(keys.shape[0])
+        if concept_ids is None:
+            free = (self.concept_used <= 0).nonzero(as_tuple=False).view(-1)
+            if int(free.numel()) < B:
+                raise RuntimeError("not enough free concepts")
+            ids = free[:B]
+        else:
+            ids = torch.as_tensor(concept_ids, device=self.concept_used.device, dtype=torch.long).view(-1)
+            if int(ids.numel()) != B:
+                raise ValueError("concept_ids length mismatch")
+        if bool((self.concept_used[ids] > 0).any()):
+            raise RuntimeError("attempt to overwrite a used concept")
+        kn = F.normalize(keys, dim=-1, eps=1e-6)
+        self.member_keys.data[ids] = kn.to(self.member_keys.dtype)
+        self.member_targets.data[ids] = targets.to(self.member_targets.dtype)
+        self.member_valid.data[ids] = 1.0
+        ck = F.normalize(kn.mean(dim=1), dim=-1, eps=1e-6)
+        self.concept_keys.data[ids] = ck.to(self.concept_keys.dtype)
+        self.concept_used.data[ids] = 1.0
+        return int(B), ids.cpu().tolist()
+
+    @torch.no_grad()
+    def write_definition_sequence(self, h_core: torch.Tensor, targets: torch.Tensor,
+                                  positions=None, concept_id=None,
+                                  policy: str = "reject", **kwargs):
+        """Dynamically create a concept and store up to ``members`` positions."""
+        if self.concepts <= 0:
+            return None, 0
+        h = h_core.reshape(-1, self.query_dim)
+        y = targets.reshape(-1).long()
+        T = min(int(h.shape[0]), int(y.shape[0]))
+        if T <= 0:
+            return None, 0
+        h = h[:T]
+        y = y[:T]
+        if positions is None:
+            if T <= self.members:
+                pos = list(range(T))
+            else:
+                pos = sorted(set(int(x) for x in torch.linspace(
+                    0, T - 1, steps=self.members).round().tolist()))
+                pos = pos[:self.members]
+        else:
+            pos = [int(x) for x in positions if 0 <= int(x) < T][:self.members]
+        if not pos:
+            return None, 0
+        if concept_id is None:
+            free = (self.concept_used <= 0).nonzero(as_tuple=False).view(-1)
+            if int(free.numel()) <= 0:
+                return None, 0
+            cid = int(free[0].item())
+        else:
+            cid = int(concept_id)
+            if bool(self.concept_used[cid] > 0):
+                return None, 0
+        idx = torch.tensor(pos, device=h.device, dtype=torch.long)
+        keys = self.encode_keys(h[idx])  # [n,K]
+        n = int(idx.numel())
+        self.member_keys.data[cid].zero_()
+        self.member_keys.data[cid, :n] = keys.to(self.member_keys.dtype)
+        self.member_targets.data[cid].fill_(-1.0)
+        self.member_targets.data[cid, :n] = y[idx].float().to(self.member_targets.dtype)
+        self.member_valid.data[cid].zero_()
+        self.member_valid.data[cid, :n] = 1.0
+        self.concept_keys.data[cid] = F.normalize(
+            keys.float().mean(0), dim=-1, eps=1e-6).to(self.concept_keys.dtype)
+        self.concept_used.data[cid] = 1.0
+        return cid, n
+
+    def _empty_state(self, B: int, T: int, dev):
+        z = torch.zeros((B, T), device=dev)
+        zb = torch.zeros((B, T), device=dev, dtype=torch.bool)
+        return {
+            'confidence': z.clone(), 'unknown_mass': z.clone(),
+            'entropy': z.clone(), 'concept_confidence': z.clone(),
+            'concept_unknown_mass': z.clone(), 'concept_entropy': z.clone(),
+            'top_concept': torch.zeros((B, T), dtype=torch.long, device=dev),
+            'collapsed': zb.clone(), 'concept_collapsed': zb.clone(),
+        }
+
+    def _read_impl(self, h_core: torch.Tensor, target_bits: torch.Tensor,
+                   want_state: bool = False, detach_state: bool = True):
+        B, T, _ = h_core.shape
+        zero = h_core.new_zeros((B, T, 8))
+        if self.concepts <= 0:
+            return (zero, None) if want_state else zero
+        n_used = self.num_used()
+        if n_used <= 0:
+            if want_state:
+                return zero, self._empty_state(B, T, h_core.device)
+            return zero
+        gate = self.read_gate.view(1, 1, 8).float()
+        if (not self.training) and (not want_state) and bool((gate == 0).all().item()):
+            return zero
+        used = self.concept_used > 0
+        q_raw = F.normalize(self.query_proj(h_core.float()), dim=-1, eps=1e-6)
+        ck = F.normalize(self.concept_keys.float(), dim=-1, eps=1e-6)
+        temp_c = torch.exp(self.log_temp.clamp(-2.0, 5.0))
+        temp_m = torch.exp(self.member_log_temp.clamp(-2.0, 5.0))
+        chunk = max(1, int(self.chunk))
+        top_c_k = min(int(self.top_concepts), max(1, n_used))
+        top_m_k = max(1, int(self.top_members))
+        thresh = self.collapse_threshold.float()
+        outs = []
+        st_conf, st_unk, st_ent, st_top, st_col = [], [], [], [], []
+        st_cconf, st_cunk, st_cent, st_ctop, st_ccol = [], [], [], [], []
+        for s in range(0, T, chunk):
+            e = min(T, s + chunk)
+            t = e - s
+            hc = h_core[:, s:e].float()
+            q = q_raw[:, s:e]
+            cs = torch.matmul(q, ck.t()).float() * temp_c
+            if n_used < self.concepts:
+                cs = cs.masked_fill((~used).view(1, 1, -1), -1e9)
+            cu = self.concept_unknown_proj(hc).squeeze(-1) + self.concept_unknown_logit
+            top_cs, top_ci = torch.topk(cs, k=top_c_k, dim=-1)
+            lse_c = torch.logsumexp(cs, dim=-1)
+            log_denom = torch.logaddexp(lse_c, cu)
+            top_pc = torch.exp(torch.gather(cs, -1, top_ci) - log_denom.unsqueeze(-1))
+            punk = torch.exp(cu - log_denom)
+            cconf_raw = top_pc[:, :, 0]
+            top4 = torch.topk(top_pc, k=min(4, top_c_k), dim=-1).values
+            cconf = top4[:, :, 0] / top4.sum(dim=-1).clamp_min(1e-12)
+            # Gather candidate member keys for the top concepts.
+            mk = self.member_keys[top_ci].float()  # [B,t,Kc,P,K]
+            mk = F.normalize(mk, dim=-1, eps=1e-6)
+            mv = self.member_valid[top_ci] > 0
+            ms = (mk * q[:, :, None, None, :]).sum(dim=-1) * temp_m
+            ms = ms.masked_fill(~mv, -1e9)
+            P = int(self.members)
+            flat_scores = ms.reshape(B, t, top_c_k * P)
+            km = min(top_m_k, top_c_k * P)
+            top_ms, top_idx = torch.topk(flat_scores, k=km, dim=-1)
+            flat_targets = self.member_targets[top_ci].float().reshape(B, t, top_c_k * P)
+            sel_target = torch.gather(flat_targets, 2, top_idx)
+            flat_valid = mv.reshape(B, t, top_c_k * P)
+            sel_valid = torch.gather(flat_valid, 2, top_idx)
+            cand_k = torch.arange(top_c_k, device=h_core.device).view(1, 1, top_c_k, 1)
+            cand_k = cand_k.expand(B, t, top_c_k, P).reshape(B, t, top_c_k * P)
+            sel_k = torch.gather(cand_k, 2, top_idx)
+            sel_pc = torch.gather(top_pc, 2, sel_k)
+            w = torch.softmax(top_ms.float(), dim=-1)
+            wc = w * sel_pc * sel_valid.to(w.dtype)
+            denom = wc.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+            wcn = wc / denom
+            bl = h_core.new_zeros((B, t, 256), dtype=torch.float32)
+            tgt_idx = sel_target.clamp(0, 255).long()
+            bl.scatter_add_(2, tgt_idx, (wcn * 4.0).to(bl.dtype))
+            bit = byte_logits_to_conditional_bit_logits(bl, target_bits[:, s:e])
+            trust_logit = (self.trust_proj(hc).squeeze(-1)
+                           + cconf_raw * self.sim_scale + self.sim_bias)
+            trust = torch.sigmoid(trust_logit).unsqueeze(-1)
+            res = bit * (1.0 - punk.unsqueeze(-1)) * (gate * trust).to(bit.dtype)
+            outs.append(res)
+            if want_state:
+                p_rest = (1.0 - top_pc.sum(dim=-1) - punk).clamp_min(0.0)
+                probs = torch.cat([top_pc, punk.unsqueeze(-1),
+                                   p_rest.unsqueeze(-1)], dim=-1).clamp_min(1e-12)
+                cent = -(probs * probs.log()).sum(dim=-1) / math.log(float(top_c_k + 2))
+                mconf = wcn.max(dim=-1).values
+                st_conf.append(mconf.detach() if detach_state else mconf)
+                st_unk.append(punk.detach() if detach_state else punk)
+                st_ent.append(cent.detach() if detach_state else cent)
+                st_top.append(top_ci[:, :, 0].detach())
+                st_col.append((mconf >= thresh).detach())
+                st_cconf.append(cconf.detach() if detach_state else cconf)
+                st_cunk.append(punk.detach() if detach_state else punk)
+                st_cent.append(cent.detach() if detach_state else cent)
+                st_ctop.append(top_ci[:, :, 0].detach())
+                st_ccol.append((cconf >= thresh).detach())
+        residual = torch.cat(outs, dim=1).to(h_core.dtype)
+        if want_state:
+            st = {
+                'confidence': torch.cat(st_conf, dim=1),
+                'unknown_mass': torch.cat(st_unk, dim=1),
+                'entropy': torch.cat(st_ent, dim=1),
+                'top_concept': torch.cat(st_top, dim=1),
+                'collapsed': torch.cat(st_col, dim=1),
+                'concept_confidence': torch.cat(st_cconf, dim=1),
+                'concept_unknown_mass': torch.cat(st_cunk, dim=1),
+                'concept_entropy': torch.cat(st_cent, dim=1),
+                'concept_top_concept': torch.cat(st_ctop, dim=1),
+                'concept_collapsed': torch.cat(st_ccol, dim=1),
+            }
+            return residual, st
+        return residual
+
+    def read(self, h_core: torch.Tensor, target_bits: torch.Tensor) -> torch.Tensor:
+        return self._read_impl(h_core, target_bits, want_state=False)
+
+    def read_state(self, h_core: torch.Tensor, target_bits: torch.Tensor,
+                   detach_state: bool = True):
+        return self._read_impl(h_core, target_bits, want_state=True,
+                               detach_state=detach_state)
+
 class BitFirstUnifiedLM(nn.Module):
     """One-weight bit-first unified model with fresh NT + bytelm feeders."""
 
@@ -2738,7 +3010,13 @@ class BitFirstUnifiedLM(nn.Module):
                  definition_memory2_value_dim: int = 256,
                  definition_memory2_chunk: int = 256,
                  definition_memory_concept_capacity: int = 0,
-                 definition_memory2_concept_capacity: int = 0):
+                 definition_memory2_concept_capacity: int = 0,
+                 definition_lexicon_concepts: int = 0,
+                 definition_lexicon_members: int = 24,
+                 definition_lexicon_key_dim: int = 48,
+                 definition_lexicon_top_concepts: int = 32,
+                 definition_lexicon_top_members: int = 8,
+                 definition_lexicon_chunk: int = 64):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -2818,6 +3096,12 @@ class BitFirstUnifiedLM(nn.Module):
             definition_memory2_chunk=int(definition_memory2_chunk),
             definition_memory_concept_capacity=int(definition_memory_concept_capacity),
             definition_memory2_concept_capacity=int(definition_memory2_concept_capacity),
+            definition_lexicon_concepts=int(definition_lexicon_concepts),
+            definition_lexicon_members=int(definition_lexicon_members),
+            definition_lexicon_key_dim=int(definition_lexicon_key_dim),
+            definition_lexicon_top_concepts=int(definition_lexicon_top_concepts),
+            definition_lexicon_top_members=int(definition_lexicon_top_members),
+            definition_lexicon_chunk=int(definition_lexicon_chunk),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -2936,6 +3220,16 @@ class BitFirstUnifiedLM(nn.Module):
                 chunk=int(definition_memory2_chunk),
                 concept_capacity=int(definition_memory2_concept_capacity))
             if int(definition_memory2_slots) > 0 else None)
+        self.definition_lexicon = (
+            ActiveConceptLexicon(
+                query_dim=int(self.bit_core.config["d_model"]),
+                concepts=int(definition_lexicon_concepts),
+                members=int(definition_lexicon_members),
+                key_dim=int(definition_lexicon_key_dim),
+                top_concepts=int(definition_lexicon_top_concepts),
+                top_members=int(definition_lexicon_top_members),
+                chunk=int(definition_lexicon_chunk))
+            if int(definition_lexicon_concepts) > 0 else None)
 
     def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
                         input_bits: torch.Tensor, target_bits: torch.Tensor,
@@ -2962,6 +3256,9 @@ class BitFirstUnifiedLM(nn.Module):
                 h_core, target_bits)
         if self.definition_memory2 is not None:
             final_logits = final_logits + self.definition_memory2.read(
+                h_core, target_bits)
+        if self.definition_lexicon is not None:
+            final_logits = final_logits + self.definition_lexicon.read(
                 h_core, target_bits)
         return final_logits, {
             "core_logits": core_logits,
@@ -3106,7 +3403,8 @@ def param_count(model: nn.Module) -> int:
 def param_breakdown(model: nn.Module) -> dict:
     out = {"total": param_count(model)}
     for name in ("bit_core", "notokenlm", "bytelm", "fusion", "long_branch",
-                 "definition_memory", "definition_memory2"):
+                 "definition_memory", "definition_memory2",
+                 "definition_lexicon"):
         mod = getattr(model, name, None)
         if mod is not None:
             out[name] = int(sum(p.numel() for p in mod.parameters()))
@@ -3397,6 +3695,12 @@ def load_unified_checkpoint(path, device="cpu",
         definition_memory2_chunk=int(cfg.get("definition_memory2_chunk", 256)),
         definition_memory_concept_capacity=int(cfg.get("definition_memory_concept_capacity", 0)),
         definition_memory2_concept_capacity=int(cfg.get("definition_memory2_concept_capacity", 0)),
+        definition_lexicon_concepts=int(cfg.get("definition_lexicon_concepts", 0)),
+        definition_lexicon_members=int(cfg.get("definition_lexicon_members", 24)),
+        definition_lexicon_key_dim=int(cfg.get("definition_lexicon_key_dim", 48)),
+        definition_lexicon_top_concepts=int(cfg.get("definition_lexicon_top_concepts", 32)),
+        definition_lexicon_top_members=int(cfg.get("definition_lexicon_top_members", 8)),
+        definition_lexicon_chunk=int(cfg.get("definition_lexicon_chunk", 64)),
         long_branch_retrieval_hist_lags=int(
             cfg.get("long_branch_retrieval_hist_lags", 1)),
         long_branch_per_bit_gate=bool(cfg.get("long_branch_per_bit_gate", False)),
@@ -3463,7 +3767,8 @@ def load_unified_checkpoint(path, device="cpu",
                           "definition_memory.slot_protected",
                           "definition_memory.collapse_threshold",
                           "definition_memory2.",
-                          "definition_memory.novelty_", "definition_memory2.novelty_")
+                          "definition_memory.novelty_", "definition_memory2.novelty_",
+                          "definition_lexicon.")
     if unexpected or any(k not in allowed_missing
                          and not k.endswith(allowed_suffixes)
                          and not any(s in k for s in allowed_infixes)
