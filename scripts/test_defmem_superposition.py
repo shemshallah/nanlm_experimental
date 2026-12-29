@@ -138,21 +138,22 @@ def novelty_auroc(model, known_lines, novel_lines, dev, dm):
 
 def find_stored_lines(meta, corpus_lines, memory_attr="definition_memory"):
     by_hash = {hashlib.sha256(ln).hexdigest(): ln for ln in corpus_lines}
-    shas = set()
-    all_shas = set()
+    shas = []
+    all_shas = []
     for rep in (meta.get("defmem_active_writes") or []):
         try:
             mode = rep["modes"]["store_lines"]
             attr = mode.get("memory_attr", "definition_memory")
             for x in mode["lines"]:
-                all_shas.add(x["sha256"])
-                if attr == memory_attr:
-                    shas.add(x["sha256"])
+                if x["sha256"] not in all_shas:
+                    all_shas.append(x["sha256"])
+                if attr == memory_attr and x["sha256"] not in shas:
+                    shas.append(x["sha256"])
         except Exception:
             pass
     if not shas:
         shas = all_shas
-    return [by_hash[h] for h in shas if h in by_hash], shas
+    return [by_hash[h] for h in shas if h in by_hash], set(shas)
 
 
 def main():
