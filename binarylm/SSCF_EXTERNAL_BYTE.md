@@ -515,33 +515,6 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
-  - **v75 word->sense->definition->metadata hierarchy (implemented/tested;
-    not promoted)**:
-    - **Architecture**: added `SymbioticHierarchy` (`binarylm/bitfirst_unified.py`)
-      with separate word surface/lemma vectors, word->sense pointer buffers,
-      sense vectors + sense->definition-chunk pointers into the existing v74
-      lexicon, and four separate metadata field tables (POS, domain/lexname,
-      relation summary, quality) plus relation-type vectors and an edge graph
-      buffer.  Parallel first pass reads all three levels from the shared core
-      hidden state; a zero-init recurrent refinement loop cross-conditions
-      sense queries with word summary + word-to-sense pointer hints and
-      metadata queries with sense summary + sense-to-metadata gathers.  Each
-      level has its own zero-init residual gate/trust/unknown head; parameter
-      budget **495,190,393 < 500M** (+8,550,955 over v74).
-    - **Zero-impact upgrade**: `upgrade_hierarchy_v74.py` copies all v74
-      tensors exactly and initializes hierarchy gates empty/zero; v74 output
-      parity verified bit-identical before and after population.
-    - **Population + testing**: `build_hierarchy_tensors_v74.py` parses
-      WordNet metadata and populated **32,768 words, 65,536 senses, 241,057
-      definition chunks, 4 metadata field tables (65,536/65,536/64,972/65,536
-      valid entries), 26 relation types, and 86,639 relation edges**.  CPU
-      unit/integration tests (`scripts/test_hierarchy.py`) cover parser/hash,
-      pointer routing, parallel reads, loop dependence, gradients, state
-      diagnostics, zero-impact, and save/load roundtrip; all pass.  A GPU
-      read-path training trial (80-100 steps) improved heldout raw
-      substantially (e.g. 1.1032797 -> 1.1032345) but regressed official
-      train-calib raw/true (up to +4.4e-5/+3.0e-5), so under the strict
-      promotion gate it was stopped/rejected and v74 remains current best.
   - **v74 262k-concept compact definition lexicon (promoted)**:
     - **Massive concept room:** added `ActiveConceptLexicon` with **262,144
       concept slots x 24 member positions** (`key_dim=48`, top_concepts=32,
