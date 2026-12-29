@@ -148,7 +148,7 @@ def main():
     ap.add_argument("--pos-weight", type=float, default=1.0)
     ap.add_argument("--novel-target", type=float, default=0.8)
     ap.add_argument("--include-concept", dest="include_concept",
-                    action="store_true", default=True)
+                    action="store_true", default=False)
     ap.add_argument("--no-include-concept", dest="include_concept",
                     action="store_false")
     a = ap.parse_args()
@@ -303,9 +303,11 @@ def main():
                 concept_groups.setdefault(it["group"], []).append((cs, cfa))
         out = {"scale": scale, "groups": {}, "auroc": {},
                "false_abstain_known": {}, "novel_detect_rate": {},
+               "detect_at_known_fpr5": {},
                "concept_groups": {}, "concept_auroc": {},
                "concept_false_abstain_known": {},
-               "concept_novel_detect_rate": {}}
+               "concept_novel_detect_rate": {},
+               "concept_detect_at_known_fpr5": {}}
         known_scores, concept_known = [], []
         for g, rows in groups.items():
             sc = [x[0] for x in rows]
@@ -345,6 +347,18 @@ def main():
                 if g in concept_groups:
                     out["concept_false_abstain_known"][g] = float(np.mean(
                         [x[1] for x in concept_groups[g]]))
+        for g, rows in groups.items():
+            target = rows[0][2]
+            if target > 0.0 and known_scores:
+                thr = float(np.quantile(known_scores, 0.95))
+                novel_scores = [x[0] for x in rows]
+                out["detect_at_known_fpr5"][g] = float(np.mean(
+                    [x >= thr for x in novel_scores]))
+                if g in concept_groups and concept_known:
+                    cthr = float(np.quantile(concept_known, 0.95))
+                    cnovel = [x[0] for x in concept_groups[g]]
+                    out["concept_detect_at_known_fpr5"][g] = float(np.mean(
+                        [x >= cthr for x in cnovel]))
         # Known false-abstain aggregated across known groups (pooled line means).
         known_fa = [r["mean_pos_false_abstain"]
                     for g, r in out["groups"].items() if r["target"] <= 0.0]
@@ -370,7 +384,7 @@ def main():
             pool = by_group[g]
             k = min(int(a.batch_per_group), len(pool))
             batch.extend(rng.sample(pool, k))
-        losses = []
+        group_losses = {}
         for it in batch:
             st = get_unknown(it, detach_state=False)
             w = it["wdev"]
@@ -381,14 +395,24 @@ def main():
             p = (u / scale).clamp(1e-6, 1.0 - 1e-6)
             tgt = torch.full_like(p, float(it["target"]))
             l = F.binary_cross_entropy(p, tgt, reduction="none")
-            losses.append((l * w).sum() / zw)
+            gl = (l * w).sum() / zw
             if concept_on and "concept_unknown_mass" in st:
                 cp = st["concept_unknown_mass"][0].float().clamp(1e-6, 1.0 - 1e-6)
-                # target concept unknown also tracks known/novel target, capped 0.9
                 ctgt = torch.full_like(cp, min(float(it["target"]), 0.9))
                 cl = F.binary_cross_entropy(cp, ctgt, reduction="none")
-                losses.append((cl * w).sum() / zw)
-        loss = torch.stack(losses).mean()
+                gl = gl + (cl * w).sum() / zw
+            group_losses.setdefault(it["group"], []).append(gl)
+        known_gl = torch.stack([torch.stack(v).mean() for g, v in group_losses.items()
+                                if by_group[g][0]["target"] <= 0.0])
+        novel_gl = torch.stack([torch.stack(v).mean() for g, v in group_losses.items()
+                                if by_group[g][0]["target"] > 0.0])
+        loss = 0.5 * known_gl.mean() + 0.5 * novel_gl.mean()
+        # Small L2 regularization on scalar novelty feature scales.
+        reg = loss.new_zeros(())
+        for n, prm in opt_params:
+            if "scale" in n:
+                reg = reg + (prm.float() ** 2).sum()
+        loss = loss + 1e-3 * reg
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params_list, 1.0)
