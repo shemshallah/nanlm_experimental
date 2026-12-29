@@ -1460,3 +1460,26 @@ sparse lookup tables.
 - Backups: **pruned per instruction** — only the single current best checkpoint
   is kept in the promoted Kaggle dataset.  Our Thunder instance was deleted
   after upload hash verification; unrelated resources untouched.
+
+## C++ v74 adapter parity, writes, and zero-impact expansion
+
+- Single-file engine: `binarylm/bitfirst_unified.c` (C++20/ATen, CPU + CUDA).
+  Loads the v74 `.pt` checkpoint directly (`v74-inspect`), and auto-routes
+  `inspect`/`eval` for `.pt` or C++ v74 raw checkpoints.
+- Added C++ v74 raw checkpoint I/O (`__v74_cfg` codec plus optimizer state)
+  and modes `v74-convert`, `v74-expand`, `v74-write-defmem`,
+  `v74-write-lexicon`, and `v74-train`.
+- Write parity: definition-memory `store_lines` / `error_gated` writes
+  (including concept allocation and `evict_unprotected` least-written EMA
+  policy) and lexicon `write_full_definition` chunked member writes match the
+  Python v74 reference bit-exactly on the tiny v74 fixture.
+- Expansion: zero-impact residual blocks `fusion.deep_expand.*` plus a shared
+  zero-init `fusion.deep_expand_out` readout, inserted in the deep fusion head.
+  `v74-expand` auto-fits within the 500M parameter cap: full v74 starts at
+  486,639,438 params and fits 6 hidden-1024 blocks (2,101,248 params each)
+  plus the 8,200-param readout = **499,255,126 params** (744,874 spare).
+  Initialization is bit-identical to v74 (`v74-parity` logits diff 0 on the
+  fixture); `v74-train --train-scope expand` trains only expansion parameters
+  with frozen base weights, saves optimizer state, and resumes in C++.
+- Cached v74 official eval remains within ~1.4e-5 BPB of the Python reference;
+  short-sequence parity is exact and the v74 checkpoint itself was not modified.

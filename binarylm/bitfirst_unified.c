@@ -30,9 +30,14 @@
 // with -L/usr/lib/x86_64-linux-gnu -Wl,-l:libz.so.1 instead of -lz.
 //
 // Modes: selftest | prepare-self | prepare-wordnet | inspect | train | eval |
-//        write-lexicon | v74-inspect | v74-parity | v74-eval
+//        write-lexicon | v74-inspect | v74-convert | v74-expand | v74-parity |
+//        v74-eval | v74-write-defmem | v74-write-lexicon | v74-train
 // (inspect/eval automatically route to v74-inspect/v74-eval when given a .pt
-// checkpoint via --checkpoint or --resume).
+// checkpoint or a C++ v74 raw checkpoint via --checkpoint or --resume).
+// v74 expansion (fusion.deep_expand.* zero-init residual blocks plus a shared
+// zero-init fusion.deep_expand_out readout) is budget capped at 500,000,000
+// parameters; full v74 (486,639,438 params) fits 6 blocks of hidden 1024
+// (2,101,248 params each + 8,200 readout -> 499,255,126 total, 744,874 spare).
 
 #include <torch/torch.h>
 #include <torch/csrc/jit/serialization/import_read.h>
@@ -256,7 +261,9 @@ struct Args {
 static bool is_bool_kv(const string& k) {
     static const std::set<string> names = {
         "amp", "no-amp", "no-lexicon", "lexicon", "with-text", "no-text",
-        "online-ngram", "online-bayes", "online-mix", "help", "all"
+        "online-ngram", "online-bayes", "online-mix", "help", "all",
+        "shuffle", "no-shuffle", "protect-lines", "dropout", "no-dropout",
+        "fresh-optimizer", "no-online-bayes", "no-online-residual"
     };
     return names.count(k) != 0 || k.rfind("no-", 0) == 0;
 }
@@ -2299,6 +2306,7 @@ struct FusionCfg {
     int temporal_ultra_dim = 0, temporal_ultra_layers = 0, temporal_ultra_kernel = 3;
     vector<int> temporal_ultra_dilations, temporal_ultra_windows;
     int deep_hid = 0, deep_extra_layers = 0;
+    int deep_expand_blocks = 0, deep_expand_hid = 0;
     int rich_head_hid = 0, rich_channels = 0;
     int long_dim = 0;
     bool hidden_dilation = false;
@@ -2415,6 +2423,16 @@ static Config parse_config(const IValue& root) {
     f.temporal_ultra_windows = cfg_il(root, "fusion_temporal_ultra_windows", {64,256,1024,4096});
     f.deep_hid = (int)cfg_i(root, "fusion_deep_hid", 0);
     f.deep_extra_layers = (int)cfg_i(root, "fusion_deep_extra_layers", 0);
+    f.deep_expand_blocks = (int)cfg_i(root, "fusion_deep_expand_blocks", 0);
+    f.deep_expand_hid = (int)cfg_i(root, "fusion_deep_expand_hid",
+                                   f.deep_expand_blocks > 0 ? f.deep_hid : 0);
+    if (f.deep_expand_blocks > 0) {
+        if (f.deep_hid <= 0)
+            throw std::runtime_error("v74 deep expansion requires fusion_deep_hid>0");
+        if (f.deep_expand_hid <= 0) f.deep_expand_hid = f.deep_hid;
+        if (f.deep_expand_hid != f.deep_hid)
+            throw std::runtime_error("v74 deep expansion hidden must equal fusion_deep_hid");
+    }
     f.rich_head_hid = (int)cfg_i(root, "fusion_rich_head_hid", 0);
     f.rich_channels = (int)cfg_i(root, "fusion_rich_channels", 0);
     f.hidden_dilation = cfg_b(root, "fusion_hidden_dilation", false);
@@ -2487,6 +2505,7 @@ static Config parse_config(const IValue& root) {
 struct Checkpoint {
     Config cfg;
     std::map<string, Tensor> W;
+    std::map<string, Tensor> opt;
     string format;
     int64_t declared_params = 0;
 };
@@ -2519,16 +2538,280 @@ static Checkpoint load_checkpoint_pt(const string& path, torch::Device dev) {
     return ck;
 }
 
+struct CfgCodec {
+    vector<int64_t> v;
+    size_t pos = 0;
+    void put_i(int64_t x) { v.push_back(x); }
+    void put_b(bool x) { v.push_back(x ? 1 : 0); }
+    void put_f(float x) { v.push_back(fbits(x)); }
+    void put_d(double x) { put_f((float)x); }
+    void put_vi(const vector<int>& a) {
+        put_i((int64_t)a.size());
+        for (int x : a) put_i(x);
+    }
+    void put_vf(const vector<float>& a) {
+        put_i((int64_t)a.size());
+        for (float x : a) put_f(x);
+    }
+    int64_t get_i() {
+        if (pos >= v.size()) throw std::runtime_error("truncated v74 config codec");
+        return v[pos++];
+    }
+    bool get_b() { return get_i() != 0; }
+    float get_f() { return bitsf(get_i()); }
+    double get_d() { return (double)get_f(); }
+    vector<int> get_vi() {
+        int n = (int)get_i();
+        vector<int> a;
+        a.reserve(std::max(0, n));
+        for (int i = 0; i < n; ++i) a.push_back((int)get_i());
+        return a;
+    }
+    vector<float> get_vf() {
+        int n = (int)get_i();
+        vector<float> a;
+        a.reserve(std::max(0, n));
+        for (int i = 0; i < n; ++i) a.push_back(get_f());
+        return a;
+    }
+};
+
+static vector<int64_t> encode_v74_cfg(const Config& c) {
+    CfgCodec e;
+    e.put_i(7402);
+    e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
+    e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
+    e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
+    e.put_b(c.core.use_frontier); e.put_b(c.core.core_dilation_residual);
+    int cdm = c.core.core_dilation_mode == "post" ? 0 :
+              (c.core.core_dilation_mode == "pre_norm" ? 1 : 2);
+    e.put_i(cdm);
+    e.put_i(c.nt.d_model); e.put_i(c.nt.n_layers); e.put_i(c.nt.n_heads);
+    e.put_i(c.nt.head_dim); e.put_i(c.nt.mlp_hidden); e.put_i(c.nt.conv_kernel);
+    e.put_i(c.nt.chunk); e.put_vi(c.nt.patch_sizes); e.put_b(c.nt.use_frontier);
+    e.put_i(c.bt.d_model); e.put_i(c.bt.n_layers); e.put_i(c.bt.n_heads);
+    e.put_i(c.bt.head_dim); e.put_i(c.bt.mlp_hidden); e.put_i(c.bt.conv_kernel);
+    e.put_i(c.bt.patch_size); e.put_i(c.bt.chunk); e.put_vi(c.bt.dilations);
+    e.put_b(c.bt.use_frontier);
+    const auto& f = c.fusion;
+    e.put_i(f.hid); e.put_i(f.n_retrieval_channels); e.put_i(f.wide_hid);
+    e.put_i(f.temporal_dim); e.put_i(f.temporal_layers);
+    e.put_vi(f.temporal_dilations); e.put_i(f.temporal_kernel);
+    e.put_vi(f.temporal_long_dilations); e.put_i(f.temporal_long_layers);
+    e.put_i(f.temporal_wide_dim); e.put_i(f.temporal_wide_layers);
+    e.put_vi(f.temporal_wide_dilations); e.put_vi(f.temporal_wide_long_dilations);
+    e.put_i(f.temporal_wide_long_layers); e.put_i(f.temporal_wide_kernel);
+    e.put_i(f.temporal_ultra_dim); e.put_i(f.temporal_ultra_layers);
+    e.put_vi(f.temporal_ultra_dilations); e.put_i(f.temporal_ultra_kernel);
+    e.put_vi(f.temporal_ultra_windows);
+    e.put_i(f.deep_hid); e.put_i(f.deep_extra_layers);
+    e.put_i(f.deep_expand_blocks); e.put_i(f.deep_expand_hid);
+    e.put_i(f.rich_head_hid); e.put_i(f.rich_channels); e.put_i(f.long_dim);
+    e.put_b(f.hidden_dilation); e.put_b(f.use_bayes_fusion);
+    e.put_b(f.fusion_hash_enabled); e.put_b(f.include_hash_memory);
+    e.put_vf(f.retrieval_channel_mask);
+    const auto& l = c.lb;
+    e.put_i(l.dim); e.put_i(l.n_layers); e.put_i(l.n_heads); e.put_i(l.head_dim);
+    e.put_i(l.mlp_hidden); e.put_i(l.conv_kernel); e.put_i(l.chunk);
+    e.put_i(l.head_hid); e.put_d(l.dropout);
+    e.put_i(l.long_ctx_layers); e.put_i(l.long_ctx_mlp_hidden);
+    e.put_d(l.long_ctx_decay_bias);
+    e.put_b(l.retrieval_inject); e.put_i(l.retrieval_channels);
+    e.put_i(l.retrieval_hist_lags); e.put_b(l.per_bit_gate);
+    e.put_i(l.dilation_residual_layers); e.put_vi(l.dilation_residual_windows);
+    e.put_i(l.dilation_residual_mlp_hidden); e.put_b(l.dilation_retr_film);
+    e.put_b(l.inblock_dilation); e.put_b(l.core_inject); e.put_i(l.core_inject_dim);
+    e.put_i(l.mode == "logits" ? 0 : 1);
+    e.put_vf(l.retrieval_channel_mask);
+    for (const auto* dm : {&c.dm1, &c.dm2}) {
+        e.put_i(dm->slots); e.put_i(dm->key_dim); e.put_i(dm->topk);
+        e.put_i(dm->value_dim); e.put_i(dm->chunk); e.put_i(dm->concept_capacity);
+    }
+    e.put_i(c.lex.concepts); e.put_i(c.lex.members); e.put_i(c.lex.key_dim);
+    e.put_i(c.lex.top_concepts); e.put_i(c.lex.top_members); e.put_i(c.lex.chunk);
+    e.put_i(c.n_retrieval_channels);
+    return e.v;
+}
+
+static Config decode_v74_cfg(const vector<int64_t>& vec) {
+    CfgCodec d;
+    d.v = vec;
+    int64_t ver = d.get_i();
+    if (ver != 7401 && ver != 7402)
+        throw std::runtime_error("unsupported v74 raw config version");
+    Config c;
+    auto& co = c.core;
+    co.d_model = (int)d.get_i(); co.n_layers = (int)d.get_i();
+    co.n_heads = (int)d.get_i(); co.head_dim = (int)d.get_i();
+    co.mlp_hidden = (int)d.get_i(); co.conv_kernel = (int)d.get_i();
+    co.head_hid = (int)d.get_i(); co.chunk = (int)d.get_i();
+    co.use_frontier = d.get_b(); co.core_dilation_residual = d.get_b();
+    int cdm = (int)d.get_i();
+    co.core_dilation_mode = cdm == 0 ? "post" : (cdm == 1 ? "pre_norm" : "logits_only");
+    auto& nt = c.nt;
+    nt.d_model = (int)d.get_i(); nt.n_layers = (int)d.get_i();
+    nt.n_heads = (int)d.get_i(); nt.head_dim = (int)d.get_i();
+    nt.mlp_hidden = (int)d.get_i(); nt.conv_kernel = (int)d.get_i();
+    nt.chunk = (int)d.get_i(); nt.patch_sizes = d.get_vi();
+    nt.use_frontier = d.get_b();
+    auto& bt = c.bt;
+    bt.d_model = (int)d.get_i(); bt.n_layers = (int)d.get_i();
+    bt.n_heads = (int)d.get_i(); bt.head_dim = (int)d.get_i();
+    bt.mlp_hidden = (int)d.get_i(); bt.conv_kernel = (int)d.get_i();
+    bt.patch_size = (int)d.get_i(); bt.chunk = (int)d.get_i();
+    bt.dilations = d.get_vi(); bt.use_frontier = d.get_b();
+    auto& f = c.fusion;
+    f.hid = (int)d.get_i(); f.n_retrieval_channels = (int)d.get_i();
+    f.wide_hid = (int)d.get_i(); f.temporal_dim = (int)d.get_i();
+    f.temporal_layers = (int)d.get_i(); f.temporal_dilations = d.get_vi();
+    f.temporal_kernel = (int)d.get_i();
+    f.temporal_long_dilations = d.get_vi(); f.temporal_long_layers = (int)d.get_i();
+    f.temporal_wide_dim = (int)d.get_i(); f.temporal_wide_layers = (int)d.get_i();
+    f.temporal_wide_dilations = d.get_vi();
+    f.temporal_wide_long_dilations = d.get_vi();
+    f.temporal_wide_long_layers = (int)d.get_i();
+    f.temporal_wide_kernel = (int)d.get_i();
+    f.temporal_ultra_dim = (int)d.get_i(); f.temporal_ultra_layers = (int)d.get_i();
+    f.temporal_ultra_dilations = d.get_vi();
+    f.temporal_ultra_kernel = (int)d.get_i();
+    f.temporal_ultra_windows = d.get_vi();
+    f.deep_hid = (int)d.get_i(); f.deep_extra_layers = (int)d.get_i();
+    if (ver >= 7402) {
+        f.deep_expand_blocks = (int)d.get_i();
+        f.deep_expand_hid = (int)d.get_i();
+    }
+    f.rich_head_hid = (int)d.get_i(); f.rich_channels = (int)d.get_i();
+    f.long_dim = (int)d.get_i();
+    f.hidden_dilation = d.get_b(); f.use_bayes_fusion = d.get_b();
+    f.fusion_hash_enabled = d.get_b(); f.include_hash_memory = d.get_b();
+    f.retrieval_channel_mask = d.get_vf();
+    auto& l = c.lb;
+    l.dim = (int)d.get_i(); l.n_layers = (int)d.get_i();
+    l.n_heads = (int)d.get_i(); l.head_dim = (int)d.get_i();
+    l.mlp_hidden = (int)d.get_i(); l.conv_kernel = (int)d.get_i();
+    l.chunk = (int)d.get_i(); l.head_hid = (int)d.get_i();
+    l.dropout = d.get_d();
+    l.long_ctx_layers = (int)d.get_i(); l.long_ctx_mlp_hidden = (int)d.get_i();
+    l.long_ctx_decay_bias = d.get_d();
+    l.retrieval_inject = d.get_b(); l.retrieval_channels = (int)d.get_i();
+    l.retrieval_hist_lags = (int)d.get_i(); l.per_bit_gate = d.get_b();
+    l.dilation_residual_layers = (int)d.get_i();
+    l.dilation_residual_windows = d.get_vi();
+    l.dilation_residual_mlp_hidden = (int)d.get_i();
+    l.dilation_retr_film = d.get_b(); l.inblock_dilation = d.get_b();
+    l.core_inject = d.get_b(); l.core_inject_dim = (int)d.get_i();
+    l.mode = d.get_i() == 0 ? "logits" : "hidden";
+    l.retrieval_channel_mask = d.get_vf();
+    for (auto* dm : {&c.dm1, &c.dm2}) {
+        dm->slots = (int)d.get_i(); dm->key_dim = (int)d.get_i();
+        dm->topk = (int)d.get_i(); dm->value_dim = (int)d.get_i();
+        dm->chunk = (int)d.get_i(); dm->concept_capacity = (int)d.get_i();
+    }
+    c.lex.concepts = (int)d.get_i(); c.lex.members = (int)d.get_i();
+    c.lex.key_dim = (int)d.get_i(); c.lex.top_concepts = (int)d.get_i();
+    c.lex.top_members = (int)d.get_i(); c.lex.chunk = (int)d.get_i();
+    c.n_retrieval_channels = (int)d.get_i();
+    return c;
+}
+
+static bool v74_is_buffer_key(const string& n) {
+    static const char* suffixes[] = {
+        ".slot_used", ".slot_writes", ".slot_protected", ".concept_used",
+        ".slot_concept", ".member_targets", ".member_valid", ".collapse_threshold"
+    };
+    for (const char* s : suffixes) {
+        size_t sl = std::strlen(s);
+        if (n.size() >= sl && n.compare(n.size() - sl, sl, s) == 0) return true;
+    }
+    return false;
+}
+static int64_t v74_param_count(const std::map<string, Tensor>& W) {
+    int64_t total = 0;
+    for (auto& kv : W) {
+        if (kv.first.rfind("__", 0) == 0) continue;
+        if (v74_is_buffer_key(kv.first)) continue;
+        total += kv.second.numel();
+    }
+    return total;
+}
+
+static bool raw_file_has_key(const string& path, const string& key) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    char magic[6];
+    f.read(magic, 6);
+    if (!f || std::memcmp(magic, RAW_MAGIC, 6) != 0) return false;
+    uint32_t n = 0;
+    f.read((char*)&n, 4);
+    if (!f) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint16_t nl = 0;
+        f.read((char*)&nl, 2);
+        if (!f) return false;
+        string name(nl, '\0');
+        f.read(&name[0], nl);
+        uint8_t dt = 0, nd = 0;
+        f.read((char*)&dt, 1);
+        f.read((char*)&nd, 1);
+        vector<int64_t> shape(nd);
+        for (int j = 0; j < nd; ++j) f.read((char*)&shape[j], 8);
+        int64_t numel = 1;
+        for (auto d : shape) numel *= d;
+        if (name == key) return true;
+        f.seekg((std::streamoff)(numel * (dt == 1 ? 8 : 4)), std::ios::cur);
+        if (!f) return false;
+    }
+    return false;
+}
+
+static bool file_is_zip(const string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    char m[4] = {0,0,0,0};
+    f.read(m, 4);
+    return f && m[0] == 'P' && m[1] == 'K';
+}
+
+static Checkpoint load_v74_any(const string& path, torch::Device dev) {
+    if (file_is_zip(path)) return load_checkpoint_pt(path, dev);
+    Cfg dummy;
+    std::map<string, Tensor> raw;
+    read_raw_file(path, raw, dummy);
+    auto it = raw.find("__v74_cfg");
+    if (it == raw.end())
+        throw std::runtime_error("raw checkpoint has no __v74_cfg (not a v74 adapter checkpoint)");
+    Checkpoint ck;
+    ck.format = "sscf-bitfirst-unified-v5";
+    auto cv = it->second.to(torch::kCPU, torch::kLong).contiguous();
+    vector<int64_t> cfgv(cv.data_ptr<int64_t>(), cv.data_ptr<int64_t>() + cv.numel());
+    ck.cfg = decode_v74_cfg(cfgv);
+    int64_t total = 0;
+    for (auto& kv : raw) {
+        const string& n = kv.first;
+        if (n == "__v74_cfg") continue;
+        if (n.rfind("__opt_", 0) == 0 || n == "__opt_step") {
+            ck.opt[n] = kv.second.to(dev);
+            continue;
+        }
+        Tensor t = kv.second.to(torch::kFloat32).contiguous().to(dev);
+        total += t.numel();
+        ck.W[n] = t;
+    }
+    ck.declared_params = total;
+    return ck;
+}
+
 struct V74Model {
     Config cfg;
     std::map<string, Tensor> W;
+    std::map<string, Tensor> opt;
     torch::Device dev;
     bool training = false;
     int64_t declared_params = 0;
 
     V74Model(Checkpoint&& ck, torch::Device d)
-        : cfg(std::move(ck.cfg)), W(std::move(ck.W)), dev(d),
-          declared_params(ck.declared_params) {}
+        : cfg(std::move(ck.cfg)), W(std::move(ck.W)), opt(std::move(ck.opt)),
+          dev(d), declared_params(ck.declared_params) {}
 
     const Tensor& t(const string& n) const {
         auto it = W.find(n);
@@ -2566,6 +2849,7 @@ struct V74Model {
     Tensor patch_scale_forward(const Tensor& x, const string& p, int P,
                                int H, int Dh, int chunk) const;
 
+    Tensor bit_core_encode(const Tensor& input_bits) const;
     std::pair<Tensor, Tensor> bit_core_forward(const Tensor& input_bits,
                                                const Tensor& target_bits) const;
     Tensor nt_forward(const Tensor& input_bits) const;
@@ -2590,6 +2874,25 @@ struct V74Model {
     Tensor defmem_read(const Tensor& h_core, const Tensor& target_bits,
                        const string& p, const DefMemCfg& dc) const;
     Tensor lex_read(const Tensor& h_core, const Tensor& target_bits) const;
+
+    int64_t defmem_evict_unprotected_slots(const string& p, const DefMemCfg& dc,
+                                           int64_t count, int64_t max_writes = -1);
+    int64_t defmem_evict_unprotected_concept(const string& p, const DefMemCfg& dc);
+    int64_t defmem_write_entries(const string& p, const DefMemCfg& dc,
+                                 const Tensor& h_core, const Tensor& targets,
+                                 float target_strength = 4.0f, float eta = 1.0f,
+                                 int64_t max_entries = -1, bool protect = false,
+                                 int64_t concept_id = -1,
+                                 const string& policy = "evict_unprotected");
+    std::pair<int64_t, int64_t> defmem_write_definition_sequence(
+        const string& p, const DefMemCfg& dc, const Tensor& h_core,
+        const Tensor& targets, bool protect = true,
+        float target_strength = 4.0f, float eta = 1.0f,
+        int64_t concept_id = -1, const string& policy = "evict_unprotected",
+        bool evict_unprotected_concept = false);
+    std::pair<vector<int64_t>, int64_t> lex_write_full_definition(
+        const Tensor& h_core, const Tensor& targets,
+        const string& policy = "reject", int64_t max_concepts = -1);
     std::pair<Tensor, Tensor> long_branch_forward(const Tensor& input_bits,
                                                   const Tensor& target_bits,
                                                   const Tensor& retr_logits,
@@ -2605,6 +2908,17 @@ struct V74Model {
                                   retr_mask).first;
     }
 };
+
+static void save_v74_raw(const string& path, const V74Model& model,
+                         const AdamW* opt) {
+    std::map<string, Tensor> snap = model.W;
+    auto cfgt = torch::tensor(encode_v74_cfg(model.cfg),
+                              torch::TensorOptions().dtype(torch::kInt64));
+    snap["__v74_cfg"] = cfgt;
+    for (auto& kv : model.opt) snap[kv.first] = kv.second;
+    if (opt) opt->save_to_map(snap);
+    write_raw_file(path, snap);
+}
 
 Tensor V74Model::bit_encoder(const Tensor& bits, const string& p) const {
     auto x = torch::gelu(lin(bits.to(torch::kFloat32), p + ".0"));
@@ -2812,8 +3126,7 @@ Tensor V74Model::patch_scale_forward(const Tensor& x, const string& p, int P,
     return x + t(p + ".alpha") * ctx;
 }
 
-std::pair<Tensor, Tensor> V74Model::bit_core_forward(const Tensor& input_bits,
-                                                     const Tensor& target_bits) const {
+Tensor V74Model::bit_core_encode(const Tensor& input_bits) const {
     auto x0 = bit_encoder(input_bits, "bit_core.bit_encoder");
     auto x = x0;
     int D = cfg.core.d_model, H = cfg.core.n_heads, Dh = cfg.core.head_dim;
@@ -2834,6 +3147,12 @@ std::pair<Tensor, Tensor> V74Model::bit_core_forward(const Tensor& input_bits,
         else if (cfg.core.core_dilation_mode == "logits_only") {}
         else throw std::runtime_error("v74 core_dilation_mode unsupported: " + cfg.core.core_dilation_mode);
     }
+    return h;
+}
+
+std::pair<Tensor, Tensor> V74Model::bit_core_forward(const Tensor& input_bits,
+                                                     const Tensor& target_bits) const {
+    auto h = bit_core_encode(input_bits);
     auto core_logits = bit_head(h, "bit_core.bit_head", target_bits);
     return {h, core_logits};
 }
@@ -3089,6 +3408,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
             apply_attn(ctxw_b, "fusion.temp_wide_attn." + std::to_string(b), "fusion.temp_wide_attn_scale");
         if (ctxu_b.defined() && R > 0)
             apply_attn(ctxu_b, "fusion.temp_ultra_attn." + std::to_string(b), "fusion.temp_ultra_attn_scale");
+        Tensor expand_b;
         if (cfg.fusion.deep_hid > 0) {
             int dh = cfg.fusion.deep_hid;
             vector<Tensor> parts;
@@ -3105,12 +3425,27 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
             fd = torch::gelu(lin(fd, "fusion.deep_net.1"));
             fd = torch::gelu(lin(fd, "fusion.deep_net.3"));
             fd = torch::gelu(lin(fd, "fusion.deep_net.5"));
+            for (int bi = 0; bi < cfg.fusion.deep_expand_blocks; ++bi) {
+                string ep = "fusion.deep_expand." + std::to_string(bi);
+                auto y = ln(fd, ep + ".norm");
+                y = torch::gelu(lin(y, ep + ".fc1"));
+                y = lin(y, ep + ".fc2");
+                fd = fd + y;
+            }
             auto dd = (fd * t("fusion.deep_out_w").select(0, b).to(fd.dtype())
                                   .reshape({1, 1, dh})).sum(-1) +
                       t("fusion.deep_out_b").select(0, b).to(fd.dtype());
             dd = 4.0f * torch::tanh(dd.to(torch::kFloat32) / 4.0f);
             base_b = base_b + t("fusion.deep_alpha").to(base_b.dtype()) *
                                   dd.to(base_b.dtype());
+            if (cfg.fusion.deep_expand_blocks > 0 &&
+                has("fusion.deep_expand_out.weight")) {
+                auto eb = (fd * t("fusion.deep_expand_out.weight")
+                                    .select(0, b).reshape({1, 1, dh})
+                                    .to(fd.dtype())).sum(-1) +
+                          t("fusion.deep_expand_out.bias").select(0, b).to(fd.dtype());
+                expand_b = eb.to(torch::kFloat32);
+            }
         }
         if (cfg.fusion.use_bayes_fusion) {
             auto bw = torch::softmax(t("fusion.bayes_weights").select(0, b).to(torch::kFloat32), 0);
@@ -3130,6 +3465,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
             base_b = base_b + t("fusion.bayes_alpha").select(0, b).to(torch::kFloat32) *
                                   (lb - base_b.to(torch::kFloat32));
         }
+        if (expand_b.defined()) base_b = base_b + expand_b.to(base_b.dtype());
         outs.push_back(base_b);
     }
     auto stacked = torch::stack(outs, -1);
@@ -3342,6 +3678,265 @@ Tensor V74Model::lex_read(const Tensor& h_core, const Tensor& target_bits) const
     }
     if (outs.empty()) return torch::zeros({B, T, 8}, h_core.options());
     return torch::cat(outs, 1).to(h_core.dtype());
+}
+
+static Tensor v74_stable_sort_by_writes(const Tensor& slot_writes,
+                                        const Tensor& order) {
+    auto sw = slot_writes.to(torch::kCPU).to(torch::kFloat64).contiguous();
+    auto eo = order.to(torch::kCPU).to(torch::kLong).contiguous();
+    const double* sp = sw.data_ptr<double>();
+    const int64_t* ep = eo.data_ptr<int64_t>();
+    int64_t n = eo.numel();
+    vector<int64_t> idx(ep, ep + n);
+    std::stable_sort(idx.begin(), idx.end(),
+                     [&](int64_t a, int64_t b) { return sp[a] < sp[b]; });
+    return torch::from_blob(idx.data(), {n},
+                            torch::TensorOptions().dtype(torch::kLong))
+        .clone().to(slot_writes.device());
+}
+
+int64_t V74Model::defmem_evict_unprotected_slots(const string& p, const DefMemCfg& dc,
+                                                 int64_t count, int64_t max_writes) {
+    if (count <= 0 || dc.slots <= 0) return 0;
+    torch::NoGradGuard ng;
+    auto& su = W.at(p + ".slot_used");
+    auto& sw = W.at(p + ".slot_writes");
+    auto& sp = W.at(p + ".slot_protected");
+    auto eligible = ((su > 0) & (sp <= 0)).nonzero().reshape({-1});
+    if (max_writes >= 0 && eligible.numel() > 0) {
+        auto keep = sw.index_select(0, eligible) <= (float)max_writes;
+        eligible = eligible.index_select(0, keep.nonzero().reshape({-1}));
+    }
+    if (eligible.numel() <= 0) return 0;
+    auto sorted = v74_stable_sort_by_writes(sw, eligible);
+    int64_t k = std::min<int64_t>(count, sorted.numel());
+    auto idx = sorted.slice(0, 0, k);
+    W.at(p + ".keys").data().index_fill_(0, idx, 0.0f);
+    W.at(p + ".values").data().index_fill_(0, idx, 0.0f);
+    su.data().index_fill_(0, idx, 0.0f);
+    sw.data().index_fill_(0, idx, 0.0f);
+    sp.data().index_fill_(0, idx, 0.0f);
+    if (dc.concept_capacity > 0 && has(p + ".slot_concept"))
+        W.at(p + ".slot_concept").data().index_fill_(0, idx, -1.0f);
+    return k;
+}
+
+int64_t V74Model::defmem_evict_unprotected_concept(const string& p,
+                                                   const DefMemCfg& dc) {
+    if (dc.concept_capacity <= 0) return -1;
+    torch::NoGradGuard ng;
+    auto cu = W.at(p + ".concept_used").to(torch::kCPU, torch::kFloat32).contiguous();
+    auto sc = W.at(p + ".slot_concept").to(torch::kCPU, torch::kFloat32).contiguous();
+    auto spr = W.at(p + ".slot_protected").to(torch::kCPU, torch::kFloat32).contiguous();
+    auto sw = W.at(p + ".slot_writes").to(torch::kCPU, torch::kFloat32).contiguous();
+    const float* cup = cu.data_ptr<float>();
+    const float* scp = sc.data_ptr<float>();
+    const float* sprp = spr.data_ptr<float>();
+    const float* swp = sw.data_ptr<float>();
+    int64_t C = cu.numel(), S = sc.numel();
+    int64_t best = -1;
+    double best_score = 0.0;
+    for (int64_t cid = 0; cid < C; ++cid) {
+        if (cup[cid] <= 0.0f) continue;
+        bool any = false, prot = false;
+        double score = 0.0;
+        for (int64_t s = 0; s < S; ++s) {
+            if (scp[s] == (float)cid) {
+                any = true;
+                if (sprp[s] > 0.0f) prot = true;
+                score += swp[s];
+            }
+        }
+        if (!any) {
+            W.at(p + ".concept_used").data().index_fill_(
+                0, torch::tensor({cid}, torch::TensorOptions().dtype(torch::kLong)).to(dev), 0.0f);
+            W.at(p + ".concept_keys").data().index_fill_(
+                0, torch::tensor({cid}, torch::TensorOptions().dtype(torch::kLong)).to(dev), 0.0f);
+            return cid;
+        }
+        if (prot) continue;
+        if (best < 0 || score < best_score) { best = cid; best_score = score; }
+    }
+    if (best < 0) return -1;
+    vector<int64_t> idxv;
+    for (int64_t s = 0; s < S; ++s)
+        if (scp[s] == (float)best) idxv.push_back(s);
+    vector<int64_t> cidv = {best};
+    auto idx = torch::from_blob(idxv.data(), {(int64_t)idxv.size()},
+                                torch::TensorOptions().dtype(torch::kLong)).clone().to(dev);
+    auto cidt = torch::from_blob(cidv.data(), {1},
+                                 torch::TensorOptions().dtype(torch::kLong)).clone().to(dev);
+    W.at(p + ".keys").data().index_fill_(0, idx, 0.0f);
+    W.at(p + ".values").data().index_fill_(0, idx, 0.0f);
+    W.at(p + ".slot_used").data().index_fill_(0, idx, 0.0f);
+    W.at(p + ".slot_writes").data().index_fill_(0, idx, 0.0f);
+    W.at(p + ".slot_protected").data().index_fill_(0, idx, 0.0f);
+    W.at(p + ".slot_concept").data().index_fill_(0, idx, -1.0f);
+    W.at(p + ".concept_keys").data().index_fill_(0, cidt, 0.0f);
+    W.at(p + ".concept_used").data().index_fill_(0, cidt, 0.0f);
+    return best;
+}
+
+int64_t V74Model::defmem_write_entries(const string& p, const DefMemCfg& dc,
+                                       const Tensor& h_core, const Tensor& targets,
+                                       float target_strength, float eta,
+                                       int64_t max_entries, bool protect,
+                                       int64_t concept_id, const string& policy) {
+    if (dc.slots <= 0) return 0;
+    torch::NoGradGuard ng;
+    auto h = h_core.reshape({-1, h_core.size(-1)});
+    auto y = targets.reshape({-1}).to(torch::kLong);
+    if (max_entries >= 0 && max_entries < h.size(0)) {
+        h = h.slice(0, 0, max_entries);
+        y = y.slice(0, 0, max_entries);
+    }
+    int64_t n = h.size(0);
+    if (n <= 0) return 0;
+    auto keys = l2norm(lin_nb(h.to(torch::kFloat32), p + ".query_proj"), -1);
+    auto vals = torch::zeros({n, dc.value_dim}, keys.options());
+    auto ycol = y.reshape({-1, 1}).to(keys.device());
+    vals.scatter_(1, ycol, target_strength);
+
+    auto& slot_used = W.at(p + ".slot_used");
+    auto& slot_writes = W.at(p + ".slot_writes");
+    auto& slot_protected = W.at(p + ".slot_protected");
+    auto& slot_keys = W.at(p + ".keys");
+    auto& slot_values = W.at(p + ".values");
+    bool have_concept = dc.concept_capacity > 0 && has(p + ".slot_concept");
+    auto free = (slot_used <= 0).nonzero().reshape({-1});
+    int64_t n_free = std::min<int64_t>(n, free.numel());
+    auto evict_base = ((slot_protected <= 0) & (slot_used > 0)).nonzero().reshape({-1});
+    auto evict_order = evict_base.numel() > 0
+                           ? v74_stable_sort_by_writes(slot_writes, evict_base)
+                           : evict_base;
+    int64_t written = 0;
+    if (n_free > 0) {
+        auto idx = free.slice(0, 0, n_free);
+        slot_keys.data().index_copy_(0, idx, keys.slice(0, 0, n_free).to(slot_keys.scalar_type()));
+        slot_values.data().index_copy_(0, idx, vals.slice(0, 0, n_free).to(slot_values.scalar_type()));
+        slot_used.data().index_fill_(0, idx, 1.0f);
+        slot_writes.data().index_fill_(0, idx, 1.0f);
+        if (protect) slot_protected.data().index_fill_(0, idx, 1.0f);
+        if (have_concept && concept_id >= 0)
+            W.at(p + ".slot_concept").data().index_fill_(0, idx, (float)concept_id);
+        written += n_free;
+    }
+    int64_t rem = n - n_free;
+    if (rem > 0 && policy != "reject" && evict_order.numel() > 0) {
+        auto rk = keys.slice(0, n_free, n);
+        auto rv = vals.slice(0, n_free, n);
+        int64_t used_evict = 0;
+        for (int64_t start = 0; start < rem; start += 128) {
+            int64_t avail = evict_order.numel() - used_evict;
+            if (avail <= 0) break;
+            int64_t k = std::min<int64_t>(128, std::min<int64_t>(rem - start, avail));
+            auto idx = evict_order.slice(0, used_evict, used_evict + k);
+            used_evict += k;
+            auto bk = rk.slice(0, start, start + k);
+            auto bv = rv.slice(0, start, start + k);
+            auto oldk = slot_keys.index_select(0, idx).to(torch::kFloat32);
+            auto newk = l2norm((1.0f - eta) * oldk + eta * bk, -1);
+            slot_keys.data().index_copy_(0, idx, newk.to(slot_keys.scalar_type()));
+            auto oldv = slot_values.index_select(0, idx).to(torch::kFloat32);
+            auto newv = (1.0f - eta) * oldv + eta * bv;
+            slot_values.data().index_copy_(0, idx, newv.to(slot_values.scalar_type()));
+            auto wold = slot_writes.index_select(0, idx).to(torch::kFloat32);
+            slot_writes.data().index_copy_(0, idx, wold + 1.0f);
+            slot_used.data().index_fill_(0, idx, 1.0f);
+            if (protect) slot_protected.data().index_fill_(0, idx, 1.0f);
+            if (have_concept && concept_id >= 0)
+                W.at(p + ".slot_concept").data().index_fill_(0, idx, (float)concept_id);
+            written += k;
+        }
+    }
+    return written;
+}
+
+std::pair<int64_t, int64_t> V74Model::defmem_write_definition_sequence(
+    const string& p, const DefMemCfg& dc, const Tensor& h_core,
+    const Tensor& targets, bool protect, float target_strength, float eta,
+    int64_t concept_id, const string& policy, bool evict_concept) {
+    if (dc.slots <= 0) return {-1, 0};
+    int64_t cid = -1;
+    if (dc.concept_capacity > 0) {
+        cid = concept_id;
+        if (cid < 0) {
+            auto free = (W.at(p + ".concept_used") <= 0).nonzero().reshape({-1});
+            if (free.numel() == 0) {
+                if (evict_concept) cid = defmem_evict_unprotected_concept(p, dc);
+                if (cid < 0) return {-1, 0};
+            } else {
+                cid = free[0].item<int64_t>();
+            }
+        }
+    }
+    int64_t written = defmem_write_entries(p, dc, h_core, targets, target_strength,
+                                           eta, -1, protect,
+                                           dc.concept_capacity > 0 ? cid : -1,
+                                           policy);
+    if (cid >= 0 && written > 0) {
+        auto h = h_core.reshape({-1, h_core.size(-1)});
+        auto keys = l2norm(lin_nb(h.to(torch::kFloat32), p + ".query_proj"), -1);
+        auto k = l2norm(keys.mean(0).unsqueeze(0), -1).squeeze(0);
+        auto cidt = torch::tensor({cid}, torch::TensorOptions().dtype(torch::kLong)).to(dev);
+        W.at(p + ".concept_keys").data().select(0, cid).copy_(
+            k.to(W.at(p + ".concept_keys").scalar_type()));
+        W.at(p + ".concept_used").data().index_fill_(0, cidt, 1.0f);
+    }
+    return {cid, written};
+}
+
+std::pair<vector<int64_t>, int64_t> V74Model::lex_write_full_definition(
+    const Tensor& h_core, const Tensor& targets, const string& policy,
+    int64_t max_concepts) {
+    if (cfg.lex.concepts <= 0) return {{}, 0};
+    torch::NoGradGuard ng;
+    const string p = "definition_lexicon";
+    int64_t P = cfg.lex.members, K = cfg.lex.key_dim;
+    auto h = h_core.reshape({-1, h_core.size(-1)});
+    auto y = targets.reshape({-1}).to(torch::kLong);
+    int64_t T = std::min<int64_t>(h.size(0), y.size(0));
+    if (T <= 0 || P <= 0) return {{}, 0};
+    h = h.slice(0, 0, T);
+    y = y.slice(0, 0, T);
+    int64_t n_chunks = (T + P - 1) / P;
+    if (max_concepts >= 0) n_chunks = std::min(n_chunks, max_concepts);
+    auto& concept_used = W.at(p + ".concept_used");
+    auto free = (concept_used <= 0).nonzero().reshape({-1});
+    int64_t avail = free.numel();
+    if (avail <= 0) return {{}, 0};
+    if (policy == "reject" && avail < n_chunks) return {{}, 0};
+    n_chunks = std::min(n_chunks, avail);
+    if (n_chunks <= 0) return {{}, 0};
+    auto ids = free.slice(0, 0, n_chunks);
+    if ((concept_used.index_select(0, ids) > 0).any().item<bool>())
+        throw std::runtime_error("lexicon write attempted to overwrite a used concept");
+    auto q = l2norm(lin_nb(h.to(torch::kFloat32), p + ".query_proj"), -1);
+    auto keys_pad = torch::zeros({n_chunks, P, K}, q.options());
+    auto tgt_pad = torch::full({n_chunks, P}, -1.0f, q.options());
+    int64_t used_n = 0;
+    for (int64_t ci = 0; ci < n_chunks; ++ci) {
+        int64_t lo = ci * P, hi = std::min<int64_t>(T, lo + P), n = hi - lo;
+        keys_pad.select(0, ci).narrow(0, 0, n).copy_(q.slice(0, lo, hi));
+        tgt_pad.select(0, ci).narrow(0, 0, n).copy_(y.slice(0, lo, hi).to(torch::kFloat32));
+        used_n += n;
+    }
+    auto kn = l2norm(keys_pad, -1);
+    auto valid = (tgt_pad >= 0).to(torch::kFloat32);
+    auto& member_keys = W.at(p + ".member_keys");
+    auto& member_targets = W.at(p + ".member_targets");
+    auto& member_valid = W.at(p + ".member_valid");
+    auto& concept_keys = W.at(p + ".concept_keys");
+    member_keys.data().index_copy_(0, ids, kn.to(member_keys.scalar_type()));
+    member_targets.data().index_copy_(0, ids, tgt_pad.to(member_targets.scalar_type()));
+    member_valid.data().index_copy_(0, ids, valid.to(member_valid.scalar_type()));
+    auto ck = l2norm(kn.mean(1), -1);
+    concept_keys.data().index_copy_(0, ids, ck.to(concept_keys.scalar_type()));
+    concept_used.data().index_fill_(0, ids, 1.0f);
+    auto ids_cpu = ids.to(torch::kCPU).to(torch::kLong).contiguous();
+    const int64_t* ip = ids_cpu.data_ptr<int64_t>();
+    vector<int64_t> out(ip, ip + ids_cpu.numel());
+    return {out, used_n};
 }
 
 std::pair<Tensor, Tensor> V74Model::long_branch_forward(
@@ -3650,23 +4245,514 @@ static vector<int> cfg_extra_channels(const Args& args) {
     return out;
 }
 
+static vector<uint8_t> v74_read_file_bytes(const string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("cannot open " + path);
+    int64_t sz = (int64_t)f.tellg();
+    f.seekg(0);
+    vector<uint8_t> buf((size_t)std::max<int64_t>(0, sz));
+    if (sz > 0) f.read((char*)buf.data(), (std::streamsize)sz);
+    if (!f) throw std::runtime_error("read failed for " + path);
+    return buf;
+}
+
+static vector<vector<uint8_t>> v74_split_lines(const vector<uint8_t>& raw,
+                                               int64_t min_len, int64_t max_len) {
+    vector<vector<uint8_t>> lines;
+    size_t start = 0;
+    for (size_t i = 0; i <= raw.size(); ++i) {
+        if (i == raw.size() || raw[i] == '\n') {
+            int64_t len = (int64_t)(i - start);
+            if (len >= min_len && (max_len <= 0 || len <= max_len))
+                lines.emplace_back(raw.begin() + start, raw.begin() + i);
+            start = i + 1;
+        }
+    }
+    return lines;
+}
+
+static void v74_shuffle_lines(vector<vector<uint8_t>>& lines, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::shuffle(lines.begin(), lines.end(), rng);
+}
+
+static Tensor v74_byte_targets(const vector<uint8_t>& line, torch::Device dev) {
+    int64_t T = (int64_t)line.size() - 1;
+    if (T <= 0) return torch::empty({1, 0}, torch::TensorOptions().dtype(torch::kLong).device(dev));
+    vector<int64_t> tv((size_t)T);
+    for (int64_t i = 0; i < T; ++i) tv[(size_t)i] = (int64_t)line[(size_t)i + 1];
+    return torch::from_blob(tv.data(), {1, T},
+                            torch::TensorOptions().dtype(torch::kLong))
+        .clone().to(dev);
+}
+
+static void v74_make_bit_tensors(const vector<uint8_t>& raw, int64_t off, int64_t T,
+                                 torch::Device dev, Tensor& inp, Tensor& tgt) {
+    if (off < 0 || T <= 0 || off + T + 1 > (int64_t)raw.size())
+        throw std::runtime_error("v74 bit sample out of range");
+    vector<uint8_t> seg(raw.begin() + off, raw.begin() + off + T + 1);
+    vector<float> iv, tv;
+    raw_to_bit_pair(seg, 1, (int)T, iv, tv);
+    inp = float_vec_tensor(iv, 1, (int)T, dev);
+    tgt = float_vec_tensor(tv, 1, (int)T, dev);
+}
+
+static double v74_eval_raw_slice(V74Model& model, const vector<uint8_t>& raw,
+                                 int64_t off, int64_t len, torch::Device dev) {
+    if (len < 2) throw std::runtime_error("v74 eval slice too short");
+    int64_t T = len - 1;
+    Tensor inp, tgt;
+    v74_make_bit_tensors(raw, off, T, dev, inp, tgt);
+    torch::NoGradGuard ng;
+    bool old = model.training;
+    model.training = false;
+    auto out = model.forward_components(inp, tgt, Tensor(), Tensor());
+    auto bpb = bpb_v74(out.first, tgt);
+    model.training = old;
+    return bpb.first;
+}
+
 static int run_v74_mode(const string& mode, const Args& args, torch::Device dev) {
     string ckpt = args.get("checkpoint", "");
-    if (ckpt.empty()) throw std::runtime_error("v74 mode requires --checkpoint path.pt");
-    auto ck = load_checkpoint_pt(ckpt, dev);
+    if (ckpt.empty()) throw std::runtime_error("v74 mode requires --checkpoint path.pt|raw");
+    auto ck = load_v74_any(ckpt, dev);
     V74Model model(std::move(ck), dev);
+    int64_t params = v74_param_count(model.W);
     if (mode == "v74-inspect") {
+        const char* kind = model.opt.count("__opt_step") ? "resumed" : "fresh";
         std::cout << "V74_LOADED format=sscf-bitfirst-unified-v5 tensors="
                   << model.W.size() << " tensor_numel=" << model.declared_params
+                  << " params=" << params
                   << " core_layers=" << model.cfg.core.n_layers
                   << " long_layers=" << model.cfg.lb.n_layers
                   << " retrieval_channels=" << model.cfg.n_retrieval_channels
                   << " dm1_slots=" << model.cfg.dm1.slots
                   << " dm2_slots=" << model.cfg.dm2.slots
-                  << " lex_concepts=" << model.cfg.lex.concepts << "\n";
+                  << " lex_concepts=" << model.cfg.lex.concepts
+                  << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
+                  << " opt_state=" << kind << "\n";
         for (auto& kv : model.W) {
             std::cout << kv.first << " shape=" << kv.second.sizes() << "\n";
         }
+        return 0;
+    }
+    if (mode == "v74-convert") {
+        string out = args.get("out", "");
+        if (out.empty()) throw std::runtime_error("v74-convert requires --out path.raw");
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_CONVERTED params=" << params
+                  << " tensor_numel=" << model.declared_params
+                  << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
+                  << " saved=" << out << " cap=500000000\n";
+        return 0;
+    }
+    if (mode == "v74-expand") {
+        auto& f = model.cfg.fusion;
+        int64_t H = f.deep_hid;
+        if (H <= 0) throw std::runtime_error("v74-expand requires fusion_deep_hid>0");
+        if (params > 500000000LL) throw std::runtime_error("v74 parameter budget exceeded (>500M)");
+        int64_t block_cost = 2 * H * H + 4 * H;
+        int64_t existing = f.deep_expand_blocks;
+        int64_t out_cost = 8 * H + 8;
+        int64_t first_cost = (existing == 0) ? out_cost : 0;
+        int64_t max_new = (params + first_cost <= 500000000LL)
+                              ? (500000000LL - params - first_cost) / block_cost
+                              : 0;
+        int64_t blocks = 0;
+        if (args.has("expand-blocks")) {
+            string s = args.get("expand-blocks", "auto");
+            blocks = (s == "auto") ? (existing + max_new) : std::stoll(s);
+        } else {
+            blocks = existing + std::min<int64_t>(max_new, 6);
+        }
+        if (blocks < existing)
+            throw std::runtime_error("v74-expand cannot shrink existing expansion blocks");
+        if (blocks - existing > max_new)
+            throw std::runtime_error("v74-expand would exceed 500M parameter budget");
+        int64_t seed = args.i("seed", 7401);
+        torch::manual_seed(seed);
+        auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+        float stdv = 1.0f / std::sqrt((float)H);
+        bool add_out = existing == 0 && blocks > 0 &&
+                       !model.has("fusion.deep_expand_out.weight");
+        if (add_out) {
+            model.W["fusion.deep_expand_out.weight"] = torch::zeros({8, H}, opts).to(dev);
+            model.W["fusion.deep_expand_out.bias"] = torch::zeros({8}, opts).to(dev);
+        }
+        for (int64_t bi = existing; bi < blocks; ++bi) {
+            string p = "fusion.deep_expand." + std::to_string(bi);
+            model.W[p + ".norm.weight"] = torch::ones({H}, opts).to(dev);
+            model.W[p + ".norm.bias"] = torch::zeros({H}, opts).to(dev);
+            model.W[p + ".fc1.weight"] =
+                (torch::randn({H, H}, opts) * stdv).to(dev);
+            model.W[p + ".fc1.bias"] = torch::zeros({H}, opts).to(dev);
+            // Zero-init fc2 keeps the expanded logits bit-identical to the source model.
+            model.W[p + ".fc2.weight"] = torch::zeros({H, H}, opts).to(dev);
+            model.W[p + ".fc2.bias"] = torch::zeros({H}, opts).to(dev);
+        }
+        f.deep_expand_blocks = (int)blocks;
+        f.deep_expand_hid = (int)H;
+        int64_t new_params = v74_param_count(model.W);
+        int64_t expected = params + (blocks - existing) * block_cost + (add_out ? out_cost : 0);
+        if (new_params != expected)
+            throw std::runtime_error("v74-expand parameter accounting mismatch");
+        if (new_params > 500000000LL)
+            throw std::runtime_error("v74-expand would exceed 500M parameter budget");
+        string out = args.get("out", "");
+        if (out.empty()) throw std::runtime_error("v74-expand requires --out path.raw");
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_EXPANDED blocks=" << blocks
+                  << " added=" << (blocks - existing)
+                  << " hidden=" << H
+                  << " block_cost=" << block_cost
+                  << " old_params=" << params
+                  << " params=" << new_params
+                  << " budget=500000000 headroom=" << (500000000LL - new_params)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-write-lexicon") {
+        if (model.cfg.lex.concepts <= 0)
+            throw std::runtime_error("v74-write-lexicon: checkpoint has no definition_lexicon");
+        if (args.has("members") && args.i("members", model.cfg.lex.members) != model.cfg.lex.members)
+            throw std::runtime_error("v74-write-lexicon: --members does not match checkpoint");
+        string corpus = args.get("corpus", args.get("raw", ""));
+        if (corpus.empty()) throw std::runtime_error("v74-write-lexicon requires --corpus");
+        string out = args.get("out", "");
+        if (out.empty()) {
+            if (file_is_zip(ckpt)) throw std::runtime_error("v74-write-lexicon requires --out for .pt input");
+            out = ckpt;
+        }
+        auto raw = v74_read_file_bytes(corpus);
+        int64_t min_len = args.i("min-len", model.cfg.lex.members + 1);
+        int64_t max_len = args.i("max-len", 0);
+        auto lines = v74_split_lines(raw, min_len, max_len);
+        if (!args.has("no-shuffle") && args.b("shuffle", true))
+            v74_shuffle_lines(lines, (uint64_t)args.i("seed", 7401));
+        int64_t n_store = std::min<int64_t>(args.i("n-store", 65536), lines.size());
+        string policy = args.get("policy", args.get("write-policy", "reject"));
+        int64_t concepts_written = 0, entries = 0, lines_done = 0, refused = 0;
+        for (int64_t li = 0; li < n_store; ++li) {
+            const auto& ln = lines[(size_t)li];
+            int64_t T = (int64_t)ln.size() - 1;
+            if (T <= 0) continue;
+            Tensor inp, tgt_bits;
+            v74_make_bit_tensors(ln, 0, T, dev, inp, tgt_bits);
+            Tensor h;
+            {
+                torch::NoGradGuard ng;
+                h = model.bit_core_encode(inp);
+            }
+            auto tgtb = v74_byte_targets(ln, dev);
+            auto res = model.lex_write_full_definition(h, tgtb, policy, -1);
+            if (res.first.empty()) {
+                ++refused;
+                if (policy == "reject") break;
+            } else {
+                concepts_written += (int64_t)res.first.size();
+                entries += res.second;
+                ++lines_done;
+            }
+            if ((li + 1) % 1000 == 0) {
+                int64_t used = (model.W.at("definition_lexicon.concept_used") > 0).sum().item<int64_t>();
+                std::cout << "V74_LEXICON_WRITE lines=" << (li + 1)
+                          << " concepts=" << concepts_written
+                          << " entries=" << entries
+                          << " used=" << used << "\n" << std::flush;
+            }
+        }
+        save_v74_raw(out, model, nullptr);
+        int64_t used = (model.W.at("definition_lexicon.concept_used") > 0).sum().item<int64_t>();
+        std::cout << "V74_LEXICON_WRITE_DONE lines=" << lines_done
+                  << " concepts_written=" << concepts_written
+                  << " entries=" << entries
+                  << " used=" << used
+                  << " free=" << (model.cfg.lex.concepts - used)
+                  << " refused=" << refused
+                  << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-write-defmem") {
+        string attr = args.get("memory", args.get("memory-attr", "definition_memory2"));
+        string p;
+        DefMemCfg dc;
+        if (attr == "definition_memory") { p = attr; dc = model.cfg.dm1; }
+        else if (attr == "definition_memory2") { p = attr; dc = model.cfg.dm2; }
+        else throw std::runtime_error("v74-write-defmem: --memory must be definition_memory or definition_memory2");
+        if (dc.slots <= 0) throw std::runtime_error("v74-write-defmem: checkpoint has no " + attr);
+        string corpus = args.get("corpus", args.get("raw", ""));
+        if (corpus.empty()) throw std::runtime_error("v74-write-defmem requires --corpus");
+        string out = args.get("out", "");
+        if (out.empty()) {
+            if (file_is_zip(ckpt)) throw std::runtime_error("v74-write-defmem requires --out for .pt input");
+            out = ckpt;
+        }
+        auto raw = v74_read_file_bytes(corpus);
+        string wmode = args.get("mode", "store_lines");
+        if (wmode != "store_lines" && wmode != "error_gated" && wmode != "both")
+            throw std::runtime_error("v74-write-defmem: --mode must be store_lines|error_gated|both");
+        float target_strength = args.f("target-strength", 4.0f);
+        float eta = args.f("eta", 1.0f);
+        string policy = args.get("write-policy", args.get("policy", "reject"));
+        int64_t seed = args.i("seed", 0);
+        int64_t total_written = 0, stored = 0, failed = 0, chunks = 0;
+        if (wmode == "error_gated" || wmode == "both") {
+            int64_t seq = args.i("seq", 2048);
+            int64_t max_chunks = args.i("max-chunks", 64);
+            int64_t top_k = args.i("top-per-chunk", 64);
+            int64_t max_start = (int64_t)raw.size() - (seq + 1);
+            if (max_start <= 1) throw std::runtime_error("v74-write-defmem: corpus too short for error_gated");
+            int64_t count = std::min<int64_t>(max_chunks, max_start);
+            vector<int64_t> starts;
+            for (int64_t i = 0; i < count; ++i) {
+                double v = (count <= 1) ? 0.0
+                                        : (double)i * (double)(max_start - 1) / (double)(count - 1);
+                starts.push_back((int64_t)v);
+            }
+            std::mt19937_64 rng((uint64_t)seed + 11);
+            std::shuffle(starts.begin(), starts.end(), rng);
+            for (int64_t si = 0; si < (int64_t)starts.size(); ++si) {
+                int64_t off = starts[(size_t)si];
+                Tensor inp, tgt;
+                v74_make_bit_tensors(raw, off, seq, dev, inp, tgt);
+                auto out_full = model.forward_components(inp, tgt, Tensor(), Tensor());
+                auto lf = out_full.first.to(torch::kFloat32);
+                auto yf = tgt.to(torch::kFloat32);
+                auto maxv = torch::maximum(lf, torch::zeros_like(lf));
+                auto bce = maxv - lf * yf + torch::log1p(torch::exp(-lf.abs()));
+                auto loss = bce.mean(-1).reshape({seq});
+                int64_t k = std::min<int64_t>(top_k, seq);
+                auto top = loss.topk(k);
+                auto idx = std::get<1>(top);
+                Tensor hc;
+                {
+                    torch::NoGradGuard ng;
+                    hc = model.bit_core_encode(inp).squeeze(0).index_select(0, idx);
+                }
+                vector<int64_t> yv((size_t)seq);
+                for (int64_t i = 0; i < seq; ++i) yv[(size_t)i] = (int64_t)raw[(size_t)(off + 1 + i)];
+                auto yt = torch::from_blob(yv.data(), {seq},
+                                           torch::TensorOptions().dtype(torch::kLong))
+                              .clone().to(dev).index_select(0, idx);
+                string xpolicy = (policy == "evict_unprotected") ? "evict_unprotected" : "reject";
+                int64_t w = model.defmem_write_entries(p, dc, hc, yt, target_strength,
+                                                       eta, -1, false, -1, xpolicy);
+                total_written += w;
+                ++chunks;
+                if ((si + 1) % 20 == 0)
+                    std::cout << "V74_DEFMEM_ERROR_WRITE chunks=" << (si + 1)
+                              << " wrote=" << total_written << "\n" << std::flush;
+            }
+        }
+        if (wmode == "store_lines" || wmode == "both") {
+            int64_t min_len = args.i("min-len", 64);
+            int64_t max_len = args.i("max-len", 220);
+            int64_t n_lines = args.i("n-lines", 32);
+            bool protect = args.b("protect-lines", false);
+            auto lines = v74_split_lines(raw, min_len, max_len);
+            if (!args.has("no-shuffle") && args.b("shuffle", true))
+                v74_shuffle_lines(lines, (uint64_t)seed);
+            for (const auto& ln : lines) {
+                if (stored >= n_lines) break;
+                int64_t T = (int64_t)ln.size() - 1;
+                if (T <= 0) continue;
+                Tensor inp, tgt_bits;
+                v74_make_bit_tensors(ln, 0, T, dev, inp, tgt_bits);
+                Tensor h;
+                {
+                    torch::NoGradGuard ng;
+                    h = model.bit_core_encode(inp);
+                }
+                auto yt = v74_byte_targets(ln, dev);
+                int64_t w = 0, cid = -1;
+                if (dc.concept_capacity > 0) {
+                    auto r = model.defmem_write_definition_sequence(
+                        p, dc, h, yt, protect, target_strength, eta, -1, policy, false);
+                    cid = r.first;
+                    w = r.second;
+                } else {
+                    w = model.defmem_write_entries(p, dc, h, yt, target_strength,
+                                                   eta, -1, protect, -1, policy);
+                }
+                (void)cid;
+                if (w <= 0) { ++failed; continue; }
+                ++stored;
+                total_written += w;
+            }
+        }
+        save_v74_raw(out, model, nullptr);
+        int64_t slots_used = (model.W.at(p + ".slot_used") > 0).sum().item<int64_t>();
+        int64_t concepts_used = dc.concept_capacity > 0 && model.has(p + ".concept_used")
+                                    ? (model.W.at(p + ".concept_used") > 0).sum().item<int64_t>()
+                                    : 0;
+        std::cout << "V74_DEFMEM_WRITE_DONE memory=" << attr
+                  << " mode=" << wmode
+                  << " stored_lines=" << stored
+                  << " failed_lines=" << failed
+                  << " error_chunks=" << chunks
+                  << " written=" << total_written
+                  << " slots_used=" << slots_used
+                  << " concepts_used=" << concepts_used
+                  << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-train") {
+        string train_path = args.get("raw", args.get("train-raw", ""));
+        if (train_path.empty()) throw std::runtime_error("v74-train requires --raw train.raw");
+        auto train_raw = v74_read_file_bytes(train_path);
+        int64_t seq = args.i("seq", 256);
+        if (seq < 1) throw std::runtime_error("v74-train: --seq must be positive");
+        int64_t n = (int64_t)train_raw.size();
+        int64_t holdout = args.has("holdout-bytes")
+                              ? args.i("holdout-bytes", 2000000)
+                              : (n > 2000000 ? 2000000 : 0);
+        int64_t excl_lo = args.has("exclude-lo")
+                              ? args.i("exclude-lo", 0)
+                              : (n >= 17508192 ? 17500000 : 0);
+        int64_t excl_hi = args.has("exclude-hi")
+                              ? args.i("exclude-hi", 0)
+                              : (n >= 17508192 ? 17508192 : 0);
+        int64_t max_off = n - holdout - seq;
+        if (max_off <= 0) throw std::runtime_error("v74-train: raw too short after holdout");
+        vector<std::pair<int64_t, int64_t>> ranges;
+        int64_t blo = std::max<int64_t>(0, excl_lo - seq);
+        int64_t bhi = std::min<int64_t>(max_off, excl_hi);
+        if (excl_hi > excl_lo && blo < bhi) {
+            if (blo > 0) ranges.push_back({0, blo});
+            if (bhi < max_off) ranges.push_back({bhi, max_off});
+        } else {
+            ranges.push_back({0, max_off});
+        }
+        int64_t range_total = 0;
+        for (auto& r : ranges) range_total += r.second - r.first;
+        if (range_total <= 0) throw std::runtime_error("v74-train: no allowed training offsets");
+        if (params > 500000000LL)
+            throw std::runtime_error("v74-train: parameter budget exceeded (>500M)");
+        string scope = args.get("train-scope", "expand");
+        if (scope != "expand" && scope != "all")
+            throw std::runtime_error("v74-train: --train-scope must be expand|all");
+        if (scope == "expand" && model.cfg.fusion.deep_expand_blocks <= 0)
+            throw std::runtime_error("v74-train: no expansion blocks; run v74-expand or use --train-scope all");
+        int64_t trainable = 0;
+        for (auto& kv : model.W) {
+            const string& k = kv.first;
+            bool is_param = k.rfind("__", 0) != 0 && !v74_is_buffer_key(k);
+            bool tr = is_param &&
+                      (scope == "all" ||
+                       (scope == "expand" &&
+                        (k.rfind("fusion.deep_expand.", 0) == 0 ||
+                         k.rfind("fusion.deep_expand_out.", 0) == 0)));
+            kv.second.requires_grad_(tr);
+            if (tr) trainable += kv.second.numel();
+        }
+        if (trainable <= 0) throw std::runtime_error("v74-train: no trainable parameters selected");
+        float lr = args.f("lr", 1e-4f);
+        float wd = args.f("weight-decay", args.f("wd", 0.0f));
+        float grad_clip = args.f("grad-clip", 1.0f);
+        int64_t steps = args.i("steps", 10);
+        int64_t batch = args.i("batch", 1);
+        int64_t seed = args.i("seed", 7401);
+        int64_t log_every = args.i("log-every", 1);
+        int64_t eval_every = args.i("eval-every", 0);
+        int64_t save_every = args.i("save-every", 0);
+        string out = args.get("out", "");
+        if (out.empty()) {
+            if (file_is_zip(ckpt)) throw std::runtime_error("v74-train requires --out for .pt input");
+            out = ckpt;
+        }
+        string val_path = args.get("val-raw", "");
+        vector<uint8_t> val_raw;
+        int64_t eval_len = 0, eval_off = args.i("eval-offset", 0);
+        if (!val_path.empty()) {
+            val_raw = v74_read_file_bytes(val_path);
+            eval_len = args.i("eval-len", std::min<int64_t>(1024, (int64_t)val_raw.size() - 1));
+            if (eval_off < 0 || eval_off + eval_len > (int64_t)val_raw.size() || eval_len < 2)
+                throw std::runtime_error("v74-train: invalid --val-raw slice");
+        }
+        AdamW opt(lr, wd);
+        if (!args.has("fresh-optimizer") && model.opt.count("__opt_step")) {
+            opt.load_from_map(model.opt, dev);
+            std::cout << "V74_TRAIN_RESUME opt_step=" << opt.step << "\n";
+        }
+        double best_val = 1e9;
+        int64_t best_step = opt.step;
+        auto eval_now = [&](int64_t step) {
+            if (val_raw.empty()) return;
+            double b = v74_eval_raw_slice(model, val_raw, eval_off, eval_len, dev);
+            std::cout << std::setprecision(8) << "V74_TRAIN_EVAL step=" << step
+                      << " val_bpb=" << b << "\n" << std::flush;
+            if (b < best_val) { best_val = b; best_step = step; }
+        };
+        std::cout << "V74_TRAIN_START params=" << params
+                  << " trainable_params=" << trainable
+                  << " scope=" << scope
+                  << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
+                  << " steps=" << steps << " batch=" << batch
+                  << " seq=" << seq << " lr=" << lr
+                  << " offsets=" << range_total << "\n" << std::flush;
+        std::mt19937_64 rng((uint64_t)seed + (uint64_t)opt.step * 1000003ULL);
+        auto sample_offset = [&]() -> int64_t {
+            std::uniform_int_distribution<int64_t> dist(0, range_total - 1);
+            int64_t pick = dist(rng);
+            for (auto& r : ranges) {
+                int64_t len = r.second - r.first;
+                if (pick < len) return r.first + pick;
+                pick -= len;
+            }
+            return ranges.back().first;
+        };
+        torch::manual_seed(seed);
+        bool old_training = model.training;
+        model.training = args.has("dropout") ? args.b("dropout", true) : !args.has("no-dropout");
+        eval_now(opt.step);
+        opt.zero_grad(model.W);
+        std::cout << std::setprecision(8);
+        double t0 = now_s();
+        for (int64_t step = 1; step <= steps; ++step) {
+            vector<float> iv((size_t)batch * (size_t)seq * 8);
+            vector<float> tv((size_t)batch * (size_t)seq * 8);
+            for (int64_t bi = 0; bi < batch; ++bi) {
+                int64_t off = sample_offset();
+                vector<uint8_t> seg(train_raw.begin() + off,
+                                    train_raw.begin() + off + seq + 1);
+                vector<float> siv, stv;
+                raw_to_bit_pair(seg, 1, (int)seq, siv, stv);
+                std::copy(siv.begin(), siv.end(), iv.begin() + (size_t)bi * (size_t)seq * 8);
+                std::copy(stv.begin(), stv.end(), tv.begin() + (size_t)bi * (size_t)seq * 8);
+            }
+            auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+            auto inp = torch::from_blob(iv.data(), {batch, seq, 8}, opts).clone().to(dev);
+            auto tgt = torch::from_blob(tv.data(), {batch, seq, 8}, opts).clone().to(dev);
+            auto out_full = model.forward_components(inp, tgt, Tensor(), Tensor());
+            auto lf = out_full.first.to(torch::kFloat32);
+            auto yf = tgt.to(torch::kFloat32);
+            auto maxv = torch::maximum(lf, torch::zeros_like(lf));
+            auto bce = maxv - lf * yf + torch::log1p(torch::exp(-lf.abs()));
+            auto loss = bce.mean();
+            opt.zero_grad(model.W);
+            loss.backward();
+            double loss_bpb = loss.item<double>() * 8.0 / std::log(2.0);
+            double gnorm = opt.update(model.W, grad_clip);
+            if (step == 1 || step == steps || (log_every > 0 && step % log_every == 0))
+                std::cout << "V74_TRAIN step=" << opt.step
+                          << " loss_bpb=" << loss_bpb
+                          << " grad_norm=" << gnorm
+                          << " elapsed=" << (now_s() - t0) << "\n" << std::flush;
+            if (eval_every > 0 && step % eval_every == 0) eval_now(opt.step);
+            if (save_every > 0 && step % save_every == 0) {
+                save_v74_raw(out, model, &opt);
+                std::cout << "V74_TRAIN_SAVED step=" << opt.step << " saved=" << out << "\n" << std::flush;
+            }
+        }
+        model.training = false;
+        eval_now(opt.step);
+        save_v74_raw(out, model, &opt);
+        model.training = old_training;
+        std::cout << "V74_TRAIN_DONE opt_step=" << opt.step
+                  << " params=" << v74_param_count(model.W)
+                  << " best_val_bpb=" << (val_raw.empty() ? -1.0 : best_val)
+                  << " best_val_step=" << best_step
+                  << " saved=" << out << "\n";
         return 0;
     }
     if (mode == "v74-parity") {
@@ -3906,10 +4992,14 @@ static int run_main(int argc, char** argv) {
     if (mode == "selftest") return selftest(dev, is_cuda);
     try {
         bool pt_checkpoint = false;
+        bool v74_raw_checkpoint = false;
         string pt_path = args.get("checkpoint", args.get("resume", ""));
         if (pt_path.size() >= 3 && pt_path.substr(pt_path.size() - 3) == ".pt")
             pt_checkpoint = true;
-        if ((mode == "inspect" || mode == "eval") && pt_checkpoint) {
+        if (!pt_checkpoint && !pt_path.empty() && !v74::file_is_zip(pt_path) &&
+            v74::raw_file_has_key(pt_path, "__v74_cfg"))
+            v74_raw_checkpoint = true;
+        if ((mode == "inspect" || mode == "eval") && (pt_checkpoint || v74_raw_checkpoint)) {
             Args a2 = args;
             if (!a2.has("checkpoint")) a2.kv["checkpoint"] = pt_path;
             string m2 = (mode == "inspect") ? "v74-inspect" : "v74-eval";
