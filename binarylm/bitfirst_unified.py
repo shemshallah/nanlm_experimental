@@ -2201,7 +2201,7 @@ class ActiveDefinitionMemory(nn.Module):
 
     def __init__(self, query_dim: int = 1024, slots: int = 8192,
                  key_dim: int = 128, topk: int = 8, value_dim: int = 256,
-                 chunk: int = 256):
+                 chunk: int = 256, concept_capacity: int = 0):
         super().__init__()
         self.query_dim = int(query_dim)
         self.slots = int(slots)
@@ -2209,9 +2209,11 @@ class ActiveDefinitionMemory(nn.Module):
         self.topk = int(topk)
         self.value_dim = int(value_dim)
         self.chunk = int(chunk)
+        self.concept_capacity = int(concept_capacity)
         self.config = dict(
             query_dim=self.query_dim, slots=self.slots, key_dim=self.key_dim,
-            topk=self.topk, value_dim=self.value_dim, chunk=self.chunk)
+            topk=self.topk, value_dim=self.value_dim, chunk=self.chunk,
+            concept_capacity=self.concept_capacity)
         self.query_proj = nn.Linear(self.query_dim, self.key_dim, bias=False)
         nn.init.normal_(self.query_proj.weight,
                         std=1.0 / math.sqrt(float(self.query_dim)))
@@ -2237,6 +2239,24 @@ class ActiveDefinitionMemory(nn.Module):
         self.register_buffer("slot_used", torch.zeros(self.slots))
         self.register_buffer("slot_writes", torch.zeros(self.slots))
         self.register_buffer("slot_protected", torch.zeros(self.slots))
+        if self.concept_capacity > 0:
+            self.concept_keys = nn.Parameter(
+                torch.zeros(self.concept_capacity, self.key_dim))
+            self.register_buffer("concept_used",
+                                 torch.zeros(self.concept_capacity))
+            self.register_buffer("slot_concept",
+                                 torch.full((self.slots,), -1.0))
+            self.concept_unknown_logit = nn.Parameter(torch.zeros(1))
+            self.concept_unknown_proj = nn.Linear(self.query_dim, 1, bias=True)
+            nn.init.zeros_(self.concept_unknown_proj.weight)
+            nn.init.zeros_(self.concept_unknown_proj.bias)
+            self.concept_gate = nn.Parameter(torch.zeros(8))
+            self.concept_log_temp = nn.Parameter(torch.tensor(math.log(8.0)))
+            self.concept_trust_proj = nn.Linear(self.query_dim, 1, bias=True)
+            nn.init.zeros_(self.concept_trust_proj.weight)
+            nn.init.zeros_(self.concept_trust_proj.bias)
+            self.concept_sim_scale = nn.Parameter(torch.zeros(1))
+            self.concept_sim_bias = nn.Parameter(torch.zeros(1))
         # Protected exact-definition slots keep their stored values during
         # gradient training; unprotected slots remain trainable.
         self.keys.register_hook(
@@ -2252,7 +2272,9 @@ class ActiveDefinitionMemory(nn.Module):
     def write_entries(self, h_core: torch.Tensor, targets: torch.Tensor,
                       target_strength: float = 4.0, eta: float = 1.0,
                       max_entries: Optional[int] = None,
-                      protect: bool = False) -> int:
+                      protect: bool = False,
+                      concept_id: Optional[int] = None,
+                      return_slots: bool = False):
         """Actively write context->next-byte entries into persistent slots."""
         if self.slots <= 0:
             return 0
@@ -2272,6 +2294,7 @@ class ActiveDefinitionMemory(nn.Module):
         free = (self.slot_used <= 0).nonzero(as_tuple=False).view(-1)
         n_free = min(n, int(free.numel()))
         written = 0
+        all_idx = []
         if n_free > 0:
             idx = free[:n_free]
             self.keys.data[idx] = keys[:n_free].to(self.keys.dtype)
@@ -2280,6 +2303,9 @@ class ActiveDefinitionMemory(nn.Module):
             self.slot_writes.data[idx] = 1.0
             if protect:
                 self.slot_protected.data[idx] = 1.0
+            if concept_id is not None and self.concept_capacity > 0:
+                self.slot_concept.data[idx] = float(concept_id)
+            all_idx.append(idx)
             written += n_free
         rem = n - n_free
         if rem > 0:
@@ -2309,8 +2335,38 @@ class ActiveDefinitionMemory(nn.Module):
                 self.slot_used.data[idx] = 1.0
                 if protect:
                     self.slot_protected.data[idx] = 1.0
+                if concept_id is not None and self.concept_capacity > 0:
+                    self.slot_concept.data[idx] = float(concept_id)
+                all_idx.append(idx)
                 written += k
+        if return_slots:
+            return int(written), (torch.cat(all_idx) if all_idx else torch.zeros(0, dtype=torch.long, device=h.device))
         return int(written)
+
+    @torch.no_grad()
+    def write_definition_sequence(self, h_core: torch.Tensor, targets: torch.Tensor,
+                                  protect: bool = True,
+                                  target_strength: float = 4.0,
+                                  eta: float = 1.0,
+                                  concept_id: Optional[int] = None):
+        """Store one complete definition as a concept super-slot grouped sequence."""
+        if self.concept_capacity > 0:
+            if concept_id is None:
+                free = (self.concept_used <= 0).nonzero(as_tuple=False).view(-1)
+                if int(free.numel()) == 0:
+                    return None, 0
+                concept_id = int(free[0].item())
+            cid = int(concept_id)
+        else:
+            cid = None
+        written, idx = self.write_entries(
+            h_core, targets, target_strength=target_strength, eta=eta,
+            protect=protect, concept_id=cid, return_slots=True)
+        if cid is not None and written > 0:
+            k = self.encode_keys(h_core).reshape(-1, self.key_dim).mean(0).detach().float()
+            self.concept_keys.data[cid] = F.normalize(k, dim=-1, eps=1e-6).to(self.concept_keys.dtype)
+            self.concept_used.data[cid] = 1.0
+        return cid, int(written)
 
     def _superpose_query(self, q_raw: torch.Tensor) -> torch.Tensor:
         T = q_raw.shape[1]
@@ -2361,11 +2417,21 @@ class ActiveDefinitionMemory(nn.Module):
         chunk = max(1, int(self.chunk))
         outs = []
         st_conf, st_unk, st_ent, st_top, st_col = [], [], [], [], []
+        st_cconf, st_cunk, st_cent, st_ctop, st_ccol = [], [], [], [], []
         gate = self.read_gate.view(1, 1, 8).float()
-        u_scale = self.unknown_mix.clamp(0.0, 1.0)
+        u_scale = self.unknown_mix
         thresh = self.collapse_threshold.float()
+        concept_on = (self.concept_capacity > 0
+                      and int((self.concept_used > 0).sum().item()) > 0)
+        if concept_on:
+            ck = F.normalize(self.concept_keys.float(), dim=-1, eps=1e-6)
+            cvalid = self.concept_used > 0
+            temp_c = torch.exp(self.concept_log_temp.clamp(-2.0, 5.0))
+            cgate = self.concept_gate.view(1, 1, 8).float()
+            C = self.concept_capacity
         for s in range(0, T, chunk):
             e = min(T, s + chunk)
+            hc = h_core[:, s:e].float()
             scores = torch.matmul(q_all[:, s:e], keys.t()).float() * temp
             if k_eff < self.slots:
                 scores = scores.masked_fill((~valid).view(1, 1, -1), -1e9)
@@ -2374,10 +2440,7 @@ class ActiveDefinitionMemory(nn.Module):
             selected = vals[topi]
             bl = (w.unsqueeze(-1) * selected).sum(dim=-2)
             bit = byte_logits_to_conditional_bit_logits(bl, target_bits[:, s:e])
-            hc = h_core[:, s:e].float()
-            # Straight-through clamp keeps exact zero at init but nonzero
-            # gradient at the zero boundary so the unknown path can turn on.
-            u_raw = self.unknown_mix
+            u_raw = u_scale
             u_scale_raw = u_raw + (u_raw.clamp(min=0.0, max=1.0) - u_raw).detach()
             u = (u_scale_raw * torch.sigmoid(self.unknown_proj(hc).squeeze(-1)))
             ubyte = self.unknown_value.view(1, 1, self.value_dim).expand(
@@ -2389,7 +2452,42 @@ class ActiveDefinitionMemory(nn.Module):
                            + topv[:, :, 0].float() * self.sim_scale
                            + self.sim_bias)
             trust = torch.sigmoid(trust_logit).unsqueeze(-1)
-            outs.append(bit * (gate * trust).to(bit.dtype))
+            res = bit * (gate * trust).to(bit.dtype)
+            if concept_on:
+                cs = torch.matmul(q_all[:, s:e], ck.t()).float() * temp_c
+                if bool((~cvalid).any()):
+                    cs = cs.masked_fill((~cvalid).view(1, 1, -1), -1e9)
+                cu = (self.concept_unknown_proj(hc).squeeze(-1)
+                      + self.concept_unknown_logit)
+                pcat = torch.softmax(torch.cat([cs, cu.unsqueeze(-1)], dim=-1), dim=-1)
+                pknown = pcat[..., :C]
+                punk = pcat[..., -1]
+                cid = self.slot_concept[topi].long()
+                validc = (cid >= 0) & (cid < C)
+                cid_safe = cid.clamp(0, C - 1)
+                pc = torch.gather(pknown, 2, cid_safe)
+                wc = w * pc * validc.to(w.dtype)
+                denom = wc.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+                wcn = wc / denom
+                blc = (wcn.unsqueeze(-1) * selected).sum(dim=-2)
+                bitc = byte_logits_to_conditional_bit_logits(blc, target_bits[:, s:e])
+                cconf = pknown.max(dim=-1).values
+                ctrust_logit = (self.concept_trust_proj(hc).squeeze(-1)
+                                + cconf * self.concept_sim_scale
+                                + self.concept_sim_bias)
+                ctrust = torch.sigmoid(ctrust_logit).unsqueeze(-1)
+                rc = bitc * (1.0 - punk.unsqueeze(-1)) * (
+                    cgate * ctrust).to(bitc.dtype)
+                res = res + rc
+                if want_state:
+                    cent = -(pcat.clamp_min(1e-12) * pcat.clamp_min(1e-12).log()
+                             ).sum(dim=-1) / math.log(float(C + 1))
+                    st_cconf.append(cconf.detach())
+                    st_cunk.append(punk.detach())
+                    st_cent.append(cent.detach())
+                    st_ctop.append(pknown.argmax(dim=-1).detach())
+                    st_ccol.append((cconf >= thresh).detach())
+            outs.append(res)
             if want_state:
                 conf = w.max(dim=-1).values
                 ent = -(w.clamp_min(1e-12) * w.clamp_min(1e-12).log()
@@ -2408,6 +2506,14 @@ class ActiveDefinitionMemory(nn.Module):
                 'top_slot': torch.cat(st_top, dim=1),
                 'collapsed': torch.cat(st_col, dim=1),
             }
+            if concept_on:
+                st.update({
+                    'concept_confidence': torch.cat(st_cconf, dim=1),
+                    'concept_unknown_mass': torch.cat(st_cunk, dim=1),
+                    'concept_entropy': torch.cat(st_cent, dim=1),
+                    'top_concept': torch.cat(st_ctop, dim=1),
+                    'concept_collapsed': torch.cat(st_ccol, dim=1),
+                })
             return residual, st
         return residual
 
@@ -2495,7 +2601,9 @@ class BitFirstUnifiedLM(nn.Module):
                  definition_memory2_key_dim: int = 128,
                  definition_memory2_topk: int = 8,
                  definition_memory2_value_dim: int = 256,
-                 definition_memory2_chunk: int = 256):
+                 definition_memory2_chunk: int = 256,
+                 definition_memory_concept_capacity: int = 0,
+                 definition_memory2_concept_capacity: int = 0):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -2573,6 +2681,8 @@ class BitFirstUnifiedLM(nn.Module):
             definition_memory2_topk=int(definition_memory2_topk),
             definition_memory2_value_dim=int(definition_memory2_value_dim),
             definition_memory2_chunk=int(definition_memory2_chunk),
+            definition_memory_concept_capacity=int(definition_memory_concept_capacity),
+            definition_memory2_concept_capacity=int(definition_memory2_concept_capacity),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -2678,7 +2788,8 @@ class BitFirstUnifiedLM(nn.Module):
                 key_dim=int(definition_memory_key_dim),
                 topk=int(definition_memory_topk),
                 value_dim=int(definition_memory_value_dim),
-                chunk=int(definition_memory_chunk))
+                chunk=int(definition_memory_chunk),
+                concept_capacity=int(definition_memory_concept_capacity))
             if int(definition_memory_slots) > 0 else None)
         self.definition_memory2 = (
             ActiveDefinitionMemory(
@@ -2687,7 +2798,8 @@ class BitFirstUnifiedLM(nn.Module):
                 key_dim=int(definition_memory2_key_dim),
                 topk=int(definition_memory2_topk),
                 value_dim=int(definition_memory2_value_dim),
-                chunk=int(definition_memory2_chunk))
+                chunk=int(definition_memory2_chunk),
+                concept_capacity=int(definition_memory2_concept_capacity))
             if int(definition_memory2_slots) > 0 else None)
 
     def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
@@ -3148,6 +3260,8 @@ def load_unified_checkpoint(path, device="cpu",
         definition_memory2_topk=int(cfg.get("definition_memory2_topk", 8)),
         definition_memory2_value_dim=int(cfg.get("definition_memory2_value_dim", 256)),
         definition_memory2_chunk=int(cfg.get("definition_memory2_chunk", 256)),
+        definition_memory_concept_capacity=int(cfg.get("definition_memory_concept_capacity", 0)),
+        definition_memory2_concept_capacity=int(cfg.get("definition_memory2_concept_capacity", 0)),
         long_branch_retrieval_hist_lags=int(
             cfg.get("long_branch_retrieval_hist_lags", 1)),
         long_branch_per_bit_gate=bool(cfg.get("long_branch_per_bit_gate", False)),
