@@ -68,7 +68,7 @@ def active_error_write(model, data: np.ndarray, device, seq: int, max_chunks: in
 
 def store_lines_write(model, data: np.ndarray, device, n_lines: int,
                       min_len: int, max_len: int, target_strength: float,
-                      eta: float, seed: int = 0):
+                      eta: float, seed: int = 0, protect: bool = False):
     # Split into non-empty lines from the WordNet corpus.
     lines = [ln for ln in bytes(data).split(b"\n") if min_len <= len(ln) <= max_len]
     rng = np.random.default_rng(int(seed))
@@ -89,7 +89,7 @@ def store_lines_write(model, data: np.ndarray, device, n_lines: int,
         with torch.no_grad():
             h_core = model.bit_core.encode_bits(inp)
             w = dm.write_entries(h_core, tgt, target_strength=float(target_strength),
-                                 eta=float(eta))
+                                 eta=float(eta), protect=bool(protect))
         wrote += int(w)
         stored.append({"len": int(row.shape[1]),
                        "sha256": __import__("hashlib").sha256(line).hexdigest(),
@@ -113,6 +113,7 @@ def main():
     ap.add_argument("--max-len", type=int, default=220)
     ap.add_argument("--target-strength", type=float, default=4.0)
     ap.add_argument("--eta", type=float, default=1.0)
+    ap.add_argument("--protect-lines", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     device = a.device
@@ -133,7 +134,8 @@ def main():
     if a.mode in ("store_lines", "both"):
         w, stored = store_lines_write(
             model, data, device, a.n_lines, a.min_len, a.max_len,
-            a.target_strength, a.eta, seed=int(a.seed) + 29)
+            a.target_strength, a.eta, seed=int(a.seed) + 29,
+            protect=bool(a.protect_lines))
         report["modes"]["store_lines"] = {
             "wrote": int(w),
             "used": int((model.definition_memory.slot_used > 0).sum().item()),

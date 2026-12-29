@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Test stored-definition recall, unseen WordNet generalization, active write,
+and semantic-superposition / collapse diagnostics for ActiveDefinitionMemory."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from binarylm.bitfirst_unified import (  # noqa: E402
+    bytes_to_bits_torch,
+    load_unified_checkpoint,
+)
+
+
+@torch.no_grad()
+def line_bpb(model, line: bytes, dev):
+    arr = np.frombuffer(line, dtype=np.uint8).copy()
+    t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
+    bits = bytes_to_bits_torch(t)
+    inp = bits[:, :-1].contiguous()
+    tgt = bits[:, 1:].contiguous()
+    logits = model.forward_bits(inp, tgt).float()
+    bce = F.binary_cross_entropy_with_logits(
+        logits, tgt, reduction="none").sum(-1)[0] / math.log(2.0)
+    return float((8.0 + bce.sum().item()) / len(line))
+
+
+@torch.no_grad()
+def analyze_states(model, lines, dev):
+    dm = model.definition_memory
+    confs, ents, unks, cols, early, late, tops = [], [], [], [], [], [], []
+    for line in lines:
+        arr = np.frombuffer(line, dtype=np.uint8).copy()
+        t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
+        bits = bytes_to_bits_torch(t)
+        inp = bits[:, :-1].contiguous()
+        tgt = bits[:, 1:].contiguous()
+        h = model.bit_core.encode_bits(inp)
+        _, st = dm.read_state(h, tgt)
+        conf = st["confidence"][0].float().cpu()
+        ent = st["entropy"][0].float().cpu()
+        unk = st["unknown_mass"][0].float().cpu()
+        col = st["collapsed"][0].float().cpu()
+        top = st["top_slot"][0].cpu()
+        L = int(conf.shape[0])
+        if L <= 0:
+            continue
+        q = max(1, L // 4)
+        confs.append(float(conf.mean()))
+        ents.append(float(ent.mean()))
+        unks.append(float(unk.mean()))
+        cols.append(float(col.mean()))
+        early.append(float(conf[:q].mean()))
+        late.append(float(conf[-q:].mean()))
+        if L > 1:
+            tops.append(float((top[1:] == top[:-1]).float().mean()))
+    return {
+        "n_lines": len(confs),
+        "mean_confidence": float(np.mean(confs)),
+        "mean_entropy": float(np.mean(ents)),
+        "mean_unknown_mass": float(np.mean(unks)),
+        "collapsed_fraction": float(np.mean(cols)),
+        "early_confidence": float(np.mean(early)),
+        "late_confidence": float(np.mean(late)),
+        "top_slot_consistency": float(np.mean(tops)) if tops else 0.0,
+    }
+
+
+def find_stored_lines(meta, corpus_lines):
+    by_hash = {hashlib.sha256(ln).hexdigest(): ln for ln in corpus_lines}
+    shas = set()
+    for rep in (meta.get("defmem_active_writes") or []):
+        try:
+            for x in rep["modes"]["store_lines"]["lines"]:
+                shas.add(x["sha256"])
+        except Exception:
+            pass
+    return [by_hash[h] for h in shas if h in by_hash], shas
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--checkpoint", action="append", required=True)
+    ap.add_argument("--corpus", required=True)
+    ap.add_argument("--prose-blocks", default="")
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--out", default="")
+    a = ap.parse_args()
+    dev = a.device
+    raw = open(a.corpus, "rb").read()
+    all_lines = [ln for ln in raw.split(b"\n") if 64 <= len(ln) <= 200]
+    prose_lines = []
+    if a.prose_blocks and Path(a.prose_blocks).exists():
+        z = np.load(a.prose_blocks)
+        prose = np.asarray(z["bytes"], dtype=np.uint8).tobytes()
+        prose_lines = [ln for ln in prose.split(b"\n") if 48 <= len(ln) <= 180][:64]
+    rng = random.Random(20270101)
+    out = {}
+    for ckpt in a.checkpoint:
+        model, meta = load_unified_checkpoint(ckpt, device=dev)
+        model.eval()
+        dm = model.definition_memory
+        stored, stored_shas = find_stored_lines(meta, all_lines)
+        if not stored:
+            rng2 = random.Random(7)
+            stored = rng2.sample(all_lines, min(32, len(all_lines)))
+        rest = [ln for ln in all_lines
+                if hashlib.sha256(ln).hexdigest() not in stored_shas]
+        rr = random.Random(123)
+        unseen = rr.sample(rest, min(len(stored), len(rest)))
+        rec = {
+            "params": int(sum(p.numel() for p in model.parameters())),
+            "slots": int(dm.slots),
+            "used_slots": int((dm.slot_used > 0).sum().item()),
+            "protected_slots": int((dm.slot_protected > 0).sum().item()),
+            "gate": [float(x) for x in dm.read_gate.detach().cpu().tolist()],
+            "superpos_gates": [float(x) for x in dm.superpos_gates.detach().cpu().tolist()],
+            "unknown_mix": float(dm.unknown_mix.detach().cpu().item()),
+        }
+        # recall evaluation
+        gate_save = dm.read_gate.data.clone()
+        sets = {"stored_lines": stored, "unseen_wordnet_lines": unseen}
+        if prose_lines:
+            sets["prose_lines"] = prose_lines[:min(32, len(prose_lines))]
+        recall = {}
+        for name, lines in sets.items():
+            active = float(np.mean([line_bpb(model, ln, dev) for ln in lines]))
+            dm.read_gate.data.zero_()
+            disabled = float(np.mean([line_bpb(model, ln, dev) for ln in lines]))
+            dm.read_gate.data.copy_(gate_save)
+            recall[name] = {"active": active, "disabled": disabled,
+                            "gain": disabled - active}
+        rec["recall"] = recall
+        # superposition / collapse diagnostics
+        states = {}
+        for name, lines in sets.items():
+            states[name] = analyze_states(model, lines, dev)
+        rec["states"] = states
+        # active write test on a few unseen lines
+        free = int(dm.slots - (dm.slot_used > 0).sum().item())
+        pick = []
+        total = 0
+        for ln in unseen:
+            e = len(ln) - 1
+            if total + e <= max(32, free):
+                pick.append(ln)
+                total += e
+            if len(pick) >= 8:
+                break
+        if pick and int((dm.slot_used > 0).sum().item()) > 0:
+            before = float(np.mean([line_bpb(model, ln, dev) for ln in pick]))
+            for ln in pick:
+                arr = np.frombuffer(ln, dtype=np.uint8).copy()
+                t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
+                bits = bytes_to_bits_torch(t)
+                inp = bits[:, :-1].contiguous()
+                tgt = torch.from_numpy(arr[1:].astype(np.int64))[None].to(dev)
+                h = model.bit_core.encode_bits(inp)
+                dm.write_entries(h, tgt, target_strength=4.0, eta=1.0,
+                                 protect=True)
+            after = float(np.mean([line_bpb(model, ln, dev) for ln in pick]))
+            rec["active_write_test"] = {
+                "n_lines": len(pick), "entries": total,
+                "bpb_before": before, "bpb_after": after,
+                "gain": before - after,
+                "used_slots_after": int((dm.slot_used > 0).sum().item()),
+            }
+        out[Path(ckpt).stem] = rec
+        print("DEFMEM_TEST", Path(ckpt).stem, json.dumps(rec), flush=True)
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    if a.out:
+        Path(a.out).write_text(json.dumps(out, indent=2))
+    print("DEFMEM_TEST_DONE", flush=True)
+
+
+if __name__ == "__main__":
+    main()

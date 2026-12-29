@@ -2224,8 +2224,25 @@ class ActiveDefinitionMemory(nn.Module):
         nn.init.zeros_(self.trust_proj.bias)
         self.sim_scale = nn.Parameter(torch.zeros(1))
         self.sim_bias = nn.Parameter(torch.zeros(1))
+        # Causal multi-window query superposition (zero-init = exact v70 parity).
+        self.superpos_windows = (8, 32, 128)
+        self.superpos_gates = nn.Parameter(torch.zeros(len(self.superpos_windows)))
+        # Unknown/novelty slot and semantic superposition fallback (zero-init).
+        self.unknown_proj = nn.Linear(self.query_dim, 1, bias=True)
+        nn.init.zeros_(self.unknown_proj.weight)
+        nn.init.zeros_(self.unknown_proj.bias)
+        self.unknown_mix = nn.Parameter(torch.zeros(1))
+        self.unknown_value = nn.Parameter(torch.zeros(self.value_dim))
+        self.register_buffer("collapse_threshold", torch.tensor(0.5))
         self.register_buffer("slot_used", torch.zeros(self.slots))
         self.register_buffer("slot_writes", torch.zeros(self.slots))
+        self.register_buffer("slot_protected", torch.zeros(self.slots))
+        # Protected exact-definition slots keep their stored values during
+        # gradient training; unprotected slots remain trainable.
+        self.keys.register_hook(
+            lambda grad: grad * (1.0 - self.slot_protected.to(grad.dtype)).view(-1, 1))
+        self.values.register_hook(
+            lambda grad: grad * (1.0 - self.slot_protected.to(grad.dtype)).view(-1, 1))
 
     def encode_keys(self, h_core: torch.Tensor) -> torch.Tensor:
         q = self.query_proj(h_core.float())
@@ -2234,7 +2251,8 @@ class ActiveDefinitionMemory(nn.Module):
     @torch.no_grad()
     def write_entries(self, h_core: torch.Tensor, targets: torch.Tensor,
                       target_strength: float = 4.0, eta: float = 1.0,
-                      max_entries: Optional[int] = None) -> int:
+                      max_entries: Optional[int] = None,
+                      protect: bool = False) -> int:
         """Actively write context->next-byte entries into persistent slots."""
         if self.slots <= 0:
             return 0
@@ -2260,6 +2278,8 @@ class ActiveDefinitionMemory(nn.Module):
             self.values.data[idx] = vals[:n_free].to(self.values.dtype)
             self.slot_used.data[idx] = 1.0
             self.slot_writes.data[idx] = 1.0
+            if protect:
+                self.slot_protected.data[idx] = 1.0
             written += n_free
         rem = n - n_free
         if rem > 0:
@@ -2269,9 +2289,13 @@ class ActiveDefinitionMemory(nn.Module):
                 bk = rk[start:start + 128]
                 bv = rv[start:start + 128]
                 k = int(bk.shape[0])
-                scores = self.slot_writes.data
-                _, idx = torch.topk(scores, k=min(k, self.slots), largest=False)
-                idx = idx[:k]
+                eligible = (self.slot_protected <= 0).nonzero(as_tuple=False).view(-1)
+                if int(eligible.numel()) < k:
+                    eligible = torch.arange(self.slots, device=self.slot_writes.device)
+                scores = self.slot_writes.data[eligible]
+                _, sub = torch.topk(scores, k=min(k, int(eligible.numel())),
+                                    largest=False)
+                idx = eligible[sub][:k]
                 oldk = self.keys.data[idx].float()
                 newk = F.normalize((1.0 - float(eta)) * oldk
                                    + float(eta) * bk.float(),
@@ -2283,30 +2307,69 @@ class ActiveDefinitionMemory(nn.Module):
                 ).to(self.values.dtype)
                 self.slot_writes.data[idx] += 1.0
                 self.slot_used.data[idx] = 1.0
+                if protect:
+                    self.slot_protected.data[idx] = 1.0
                 written += k
         return int(written)
 
-    def read(self, h_core: torch.Tensor, target_bits: torch.Tensor) -> torch.Tensor:
-        """Return gated conditional-bit residual read from top-k memory slots."""
+    def _superpose_query(self, q_raw: torch.Tensor) -> torch.Tensor:
+        T = q_raw.shape[1]
+        q = q_raw
+        if bool((self.superpos_gates != 0).any()):
+            cs = torch.cumsum(q_raw, dim=1)
+            pos = torch.arange(1, T + 1, device=q_raw.device,
+                               dtype=torch.float32).view(1, T, 1)
+            for gi, w in enumerate(self.superpos_windows):
+                g = self.superpos_gates[gi]
+                if g == 0:
+                    continue
+                if T <= w:
+                    ma = cs / pos
+                else:
+                    shifted = cs.clone()
+                    shifted[:, :w, :] = 0.0
+                    shifted[:, w:, :] = shifted[:, w:, :] - cs[:, :-w, :]
+                    ma = shifted / pos.clamp(max=float(w))
+                q = q + g * ma
+            q = F.normalize(q, dim=-1, eps=1e-6)
+        return q
+
+    def _read_impl(self, h_core: torch.Tensor, target_bits: torch.Tensor,
+                   want_state: bool = False):
         B, T, _ = h_core.shape
         zero = h_core.new_zeros((B, T, 8))
         if self.slots <= 0:
-            return zero
+            return (zero, None) if want_state else zero
         valid = self.slot_used > 0
         k_valid = int(valid.sum().item())
         if k_valid <= 0:
+            if want_state:
+                st = {
+                    'confidence': h_core.new_zeros((B, T)),
+                    'unknown_mass': h_core.new_zeros((B, T)),
+                    'entropy': h_core.new_zeros((B, T)),
+                    'top_slot': torch.zeros((B, T), dtype=torch.long,
+                                            device=h_core.device),
+                    'collapsed': torch.zeros((B, T), dtype=torch.bool,
+                                             device=h_core.device),
+                }
+                return zero, st
             return zero
         k_eff = min(int(self.topk), self.slots, k_valid)
-        q = F.normalize(self.query_proj(h_core.float()), dim=-1, eps=1e-6)
+        q_raw = F.normalize(self.query_proj(h_core.float()), dim=-1, eps=1e-6)
+        q_all = self._superpose_query(q_raw)
         keys = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
         vals = self.values.float()
         temp = torch.exp(self.log_temp.clamp(-2.0, 5.0))
         chunk = max(1, int(self.chunk))
         outs = []
+        st_conf, st_unk, st_ent, st_top, st_col = [], [], [], [], []
         gate = self.read_gate.view(1, 1, 8).float()
+        u_scale = self.unknown_mix.clamp(0.0, 1.0)
+        thresh = self.collapse_threshold.float()
         for s in range(0, T, chunk):
             e = min(T, s + chunk)
-            scores = torch.matmul(q[:, s:e], keys.t()).float() * temp
+            scores = torch.matmul(q_all[:, s:e], keys.t()).float() * temp
             if k_eff < self.slots:
                 scores = scores.masked_fill((~valid).view(1, 1, -1), -1e9)
             topv, topi = torch.topk(scores, k=k_eff, dim=-1)
@@ -2315,12 +2378,46 @@ class ActiveDefinitionMemory(nn.Module):
             bl = (w.unsqueeze(-1) * selected).sum(dim=-2)
             bit = byte_logits_to_conditional_bit_logits(bl, target_bits[:, s:e])
             hc = h_core[:, s:e].float()
+            u = (u_scale * torch.sigmoid(self.unknown_proj(hc).squeeze(-1)))
+            if bool((u_scale != 0).any()):
+                ubyte = self.unknown_value.view(1, 1, self.value_dim).expand(
+                    B, e - s, self.value_dim)
+                ubit = byte_logits_to_conditional_bit_logits(
+                    ubyte, target_bits[:, s:e])
+                bit = (1.0 - u.unsqueeze(-1)) * bit + u.unsqueeze(-1) * ubit
             trust_logit = (self.trust_proj(hc).squeeze(-1)
                            + topv[:, :, 0].float() * self.sim_scale
                            + self.sim_bias)
             trust = torch.sigmoid(trust_logit).unsqueeze(-1)
             outs.append(bit * (gate * trust).to(bit.dtype))
-        return torch.cat(outs, dim=1).to(h_core.dtype)
+            if want_state:
+                conf = w.max(dim=-1).values
+                ent = -(w.clamp_min(1e-12) * w.clamp_min(1e-12).log()
+                        ).sum(dim=-1) / math.log(float(k_eff))
+                st_conf.append(conf.detach())
+                st_unk.append(u.detach())
+                st_ent.append(ent.detach())
+                st_top.append(topi[:, :, 0].detach())
+                st_col.append((conf >= thresh).detach())
+        residual = torch.cat(outs, dim=1).to(h_core.dtype)
+        if want_state:
+            st = {
+                'confidence': torch.cat(st_conf, dim=1),
+                'unknown_mass': torch.cat(st_unk, dim=1),
+                'entropy': torch.cat(st_ent, dim=1),
+                'top_slot': torch.cat(st_top, dim=1),
+                'collapsed': torch.cat(st_col, dim=1),
+            }
+            return residual, st
+        return residual
+
+    def read(self, h_core: torch.Tensor, target_bits: torch.Tensor) -> torch.Tensor:
+        """Return gated conditional-bit residual read from top-k memory slots."""
+        return self._read_impl(h_core, target_bits, want_state=False)
+
+    def read_state(self, h_core: torch.Tensor, target_bits: torch.Tensor):
+        """Return residual and semantic-superposition/collapse diagnostics."""
+        return self._read_impl(h_core, target_bits, want_state=True)
 
 
 class BitFirstUnifiedLM(nn.Module):
@@ -3086,6 +3183,9 @@ def load_unified_checkpoint(path, device="cpu",
                         ".moe.down", ".moe.up", ".moe.router.weight", ".moe.alpha",
                         ".alpha_delta")
     allowed_infixes = (".delta_mem.", ".norm_delta.")
+    allowed_defmem_new = ("definition_memory.superpos_", "definition_memory.unknown_",
+                          "definition_memory.slot_protected",
+                          "definition_memory.collapse_threshold")
     if unexpected or any(k not in allowed_missing
                          and not k.endswith(allowed_suffixes)
                          and not any(s in k for s in allowed_infixes)
@@ -3096,6 +3196,7 @@ def load_unified_checkpoint(path, device="cpu",
                          and not k.startswith("fusion.long_proj")
                          and not k.startswith("fusion.deep_")
                          and not k.startswith("fusion.rich_")
+                         and not k.startswith(allowed_defmem_new)
                          for k in missing):
         raise RuntimeError(f"checkpoint state mismatch missing={missing} unexpected={unexpected}")
     model.to(device)
