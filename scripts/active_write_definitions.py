@@ -14,6 +14,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import torch
@@ -31,7 +32,8 @@ from binarylm.bitfirst_unified import (  # noqa: E402
 
 def active_error_write(model, data: np.ndarray, device, seq: int, max_chunks: int,
                        top_per_chunk: int, target_strength: float, eta: float,
-                       seed: int = 0, memory_attr: str = "definition_memory"):
+                       seed: int = 0, memory_attr: str = "definition_memory",
+                       policy: str = "evict_unprotected"):
     rng = np.random.default_rng(int(seed))
     n = len(data)
     max_start = n - (seq + 1)
@@ -59,7 +61,8 @@ def active_error_write(model, data: np.ndarray, device, seq: int, max_chunks: in
             idx = torch.topk(loss, k=k).indices
             wrote += dm.write_entries(
                 h_core[idx], tgt_bytes[0, idx],
-                target_strength=float(target_strength), eta=float(eta))
+                target_strength=float(target_strength), eta=float(eta),
+                policy=policy)
         if (si + 1) % 20 == 0:
             print("ACTIVE_WRITE", si + 1, "/", len(starts), "wrote", wrote,
                   "used", int((dm.slot_used > 0).sum().item()), flush=True)
@@ -69,7 +72,9 @@ def active_error_write(model, data: np.ndarray, device, seq: int, max_chunks: in
 def store_lines_write(model, data: np.ndarray, device, n_lines: int,
                       min_len: int, max_len: int, target_strength: float,
                       eta: float, seed: int = 0, protect: bool = False,
-                      memory_attr: str = "definition_memory"):
+                      memory_attr: str = "definition_memory",
+                      policy: str = "reject",
+                      existing_shas: Optional[set] = None):
     # Split into non-empty lines from the WordNet corpus.
     lines = [ln for ln in bytes(data).split(b"\n") if min_len <= len(ln) <= max_len]
     rng = np.random.default_rng(int(seed))
@@ -77,10 +82,17 @@ def store_lines_write(model, data: np.ndarray, device, n_lines: int,
     dm = getattr(model, memory_attr)
     wrote = 0
     stored = []
+    skipped_existing = skipped_duplicate = failed = 0
+    seen = set(existing_shas or ())
     for oi in order:
         if len(stored) >= int(n_lines):
             break
         line = lines[int(oi)]
+        sha = __import__("hashlib").sha256(line).hexdigest()
+        if sha in seen:
+            skipped_existing += 1
+            continue
+        seen.add(sha)
         row = torch.from_numpy(np.frombuffer(line, dtype=np.uint8).copy())[None].to(device)
         if row.shape[1] < 2:
             continue
@@ -92,17 +104,26 @@ def store_lines_write(model, data: np.ndarray, device, n_lines: int,
             if getattr(dm, "concept_capacity", 0) > 0:
                 cid, w = dm.write_definition_sequence(
                     h_core, tgt, protect=bool(protect),
-                    target_strength=float(target_strength), eta=float(eta))
+                    target_strength=float(target_strength), eta=float(eta),
+                    policy=policy)
             else:
                 cid = None
                 w = dm.write_entries(h_core, tgt,
                                      target_strength=float(target_strength),
-                                     eta=float(eta), protect=bool(protect))
+                                     eta=float(eta), protect=bool(protect),
+                                     policy=policy)
+        if int(w) <= 0:
+            failed += 1
+            # Failed writes do not count as stored and do not consume seen hash.
+            seen.discard(sha)
+            continue
         wrote += int(w)
         stored.append({"len": int(row.shape[1]), "concept_id": cid,
-                       "sha256": __import__("hashlib").sha256(line).hexdigest(),
+                       "sha256": sha,
                        "head": line[:80].decode("utf-8", "replace")})
-    return wrote, stored
+    report = {"stored": stored, "skipped_existing": skipped_existing,
+              "skipped_duplicate": skipped_duplicate, "failed": failed}
+    return wrote, report
 
 
 def main():
@@ -123,6 +144,9 @@ def main():
     ap.add_argument("--eta", type=float, default=1.0)
     ap.add_argument("--protect-lines", action="store_true")
     ap.add_argument("--memory-attr", default="definition_memory2")
+    ap.add_argument("--write-policy", choices=("reject", "evict_unprotected"), default="reject")
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="skip definition lines already stored in memory metadata")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     device = a.device
@@ -136,22 +160,39 @@ def main():
         w = active_error_write(
             model, data, device, a.seq, a.max_chunks, a.top_per_chunk,
             a.target_strength, a.eta, seed=int(a.seed) + 11,
-            memory_attr=a.memory_attr)
+            memory_attr=a.memory_attr,
+            policy=("evict_unprotected" if a.write_policy == "evict_unprotected"
+                    else "reject"))
         report["modes"]["error_gated"] = {
             "wrote": int(w),
             "used": int((getattr(model, a.memory_attr).slot_used > 0).sum().item()),
             "memory_attr": a.memory_attr,
         }
     if a.mode in ("store_lines", "both"):
-        w, stored = store_lines_write(
+        existing = set()
+        if a.skip_existing:
+            for rep in (meta.get("defmem_active_writes") or []):
+                try:
+                    mode = rep.get("modes", {}).get("store_lines", {})
+                    if mode.get("memory_attr", "definition_memory") == a.memory_attr:
+                        existing.update(x.get("sha256") for x in mode.get("lines", [])
+                                        if x.get("sha256"))
+                except Exception:
+                    pass
+        w, wr = store_lines_write(
             model, data, device, a.n_lines, a.min_len, a.max_len,
             a.target_strength, a.eta, seed=int(a.seed) + 29,
-            protect=bool(a.protect_lines), memory_attr=a.memory_attr)
+            protect=bool(a.protect_lines), memory_attr=a.memory_attr,
+            policy=a.write_policy, existing_shas=existing)
         report["modes"]["store_lines"] = {
             "wrote": int(w),
             "used": int((getattr(model, a.memory_attr).slot_used > 0).sum().item()),
             "memory_attr": a.memory_attr,
-            "lines": stored,
+            "write_policy": a.write_policy,
+            "skipped_existing": wr["skipped_existing"],
+            "skipped_duplicate": wr["skipped_duplicate"],
+            "failed": wr["failed"],
+            "lines": wr["stored"],
         }
     meta = dict(meta or {})
     hist = list(meta.get("defmem_active_writes") or [])

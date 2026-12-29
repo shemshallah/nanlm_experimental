@@ -2248,6 +2248,10 @@ class ActiveDefinitionMemory(nn.Module):
         self.unknown_value = nn.Parameter(torch.zeros(self.value_dim))
         self.novelty_conf_scale = nn.Parameter(torch.zeros(1))
         self.novelty_sim_scale = nn.Parameter(torch.zeros(1))
+        self.novelty_entropy_scale = nn.Parameter(torch.zeros(1))
+        self.novelty_margin_scale = nn.Parameter(torch.zeros(1))
+        self.novelty_rawsim_scale = nn.Parameter(torch.zeros(1))
+        self.novelty_concept_scale = nn.Parameter(torch.zeros(1))
         self.register_buffer("collapse_threshold", torch.tensor(0.5))
         self.register_buffer("slot_used", torch.zeros(self.slots))
         self.register_buffer("slot_writes", torch.zeros(self.slots))
@@ -2282,13 +2286,46 @@ class ActiveDefinitionMemory(nn.Module):
         return F.normalize(q, dim=-1, eps=1e-6)
 
     @torch.no_grad()
+    def evict_unprotected_slots(self, count: int,
+                                max_writes: Optional[int] = None) -> int:
+        """Clear up to ``count`` unprotected slots (least-written first)."""
+        if count <= 0 or self.slots <= 0:
+            return 0
+        eligible = ((self.slot_used > 0) & (self.slot_protected <= 0)).nonzero(
+            as_tuple=False).view(-1)
+        if max_writes is not None:
+            keep = self.slot_writes[eligible] <= float(max_writes)
+            eligible = eligible[keep]
+        if int(eligible.numel()) <= 0:
+            return 0
+        scores = self.slot_writes.data[eligible]
+        _, sub = torch.topk(scores, k=min(int(count), int(eligible.numel())),
+                            largest=False)
+        idx = eligible[sub]
+        self.keys.data[idx].zero_()
+        self.values.data[idx].zero_()
+        self.slot_used.data[idx] = 0.0
+        self.slot_writes.data[idx] = 0.0
+        self.slot_protected.data[idx] = 0.0
+        if self.concept_capacity > 0:
+            self.slot_concept.data[idx] = -1.0
+        return int(idx.numel())
+
+    @torch.no_grad()
     def write_entries(self, h_core: torch.Tensor, targets: torch.Tensor,
                       target_strength: float = 4.0, eta: float = 1.0,
                       max_entries: Optional[int] = None,
                       protect: bool = False,
                       concept_id: Optional[int] = None,
-                      return_slots: bool = False):
-        """Actively write context->next-byte entries into persistent slots."""
+                      return_slots: bool = False,
+                      policy: str = "evict_unprotected"):
+        """Actively write context->next-byte entries into persistent slots.
+
+        Free slots are always used first.  If more entries must be written,
+        ``policy='evict_unprotected'`` may overwrite only unprotected slots
+        (least-written first), while ``policy='reject'`` refuses overflow.
+        Protected exact-definition slots are never overwritten.
+        """
         if self.slots <= 0:
             return 0
         h = h_core.reshape(-1, h_core.shape[-1])
@@ -2308,6 +2345,14 @@ class ActiveDefinitionMemory(nn.Module):
         n_free = min(n, int(free.numel()))
         written = 0
         all_idx = []
+        # Only slots occupied before this call may be evicted by overflow; newly
+        # filled free slots are never self-evicted in the same call.
+        evict_order = ((self.slot_protected <= 0) & (self.slot_used > 0)).nonzero(
+            as_tuple=False).view(-1)
+        if int(evict_order.numel()) > 0:
+            scores_all = self.slot_writes.data[evict_order]
+            _, sort_sub = torch.sort(scores_all, stable=True)
+            evict_order = evict_order[sort_sub]
         if n_free > 0:
             idx = free[:n_free]
             self.keys.data[idx] = keys[:n_free].to(self.keys.dtype)
@@ -2321,20 +2366,21 @@ class ActiveDefinitionMemory(nn.Module):
             all_idx.append(idx)
             written += n_free
         rem = n - n_free
-        if rem > 0:
+        if rem > 0 and policy != "reject" and int(evict_order.numel()) > 0:
             rk = keys[n_free:]
             rv = vals[n_free:]
+            used_evict = 0
             for start in range(0, rem, 128):
+                avail = int(evict_order.numel()) - used_evict
+                if avail <= 0:
+                    break
                 bk = rk[start:start + 128]
                 bv = rv[start:start + 128]
-                k = int(bk.shape[0])
-                eligible = (self.slot_protected <= 0).nonzero(as_tuple=False).view(-1)
-                if int(eligible.numel()) < k:
-                    eligible = torch.arange(self.slots, device=self.slot_writes.device)
-                scores = self.slot_writes.data[eligible]
-                _, sub = torch.topk(scores, k=min(k, int(eligible.numel())),
-                                    largest=False)
-                idx = eligible[sub][:k]
+                k = min(int(bk.shape[0]), avail)
+                idx = evict_order[used_evict:used_evict + k]
+                used_evict += k
+                bk = bk[:k]
+                bv = bv[:k]
                 oldk = self.keys.data[idx].float()
                 newk = F.normalize((1.0 - float(eta)) * oldk
                                    + float(eta) * bk.float(),
@@ -2357,24 +2403,69 @@ class ActiveDefinitionMemory(nn.Module):
         return int(written)
 
     @torch.no_grad()
+    def evict_unprotected_concept(self) -> Optional[int]:
+        """Evict one concept whose slots are all unprotected, oldest/lowest writes first."""
+        if self.concept_capacity <= 0:
+            return None
+        used = (self.concept_used > 0).nonzero(as_tuple=False).view(-1)
+        best = None
+        best_score = None
+        for cid_t in used.tolist():
+            idx = (self.slot_concept == float(cid_t)).nonzero(as_tuple=False).view(-1)
+            if int(idx.numel()) <= 0:
+                # Empty/stale concept bookkeeping can be recycled immediately.
+                self.concept_used.data[cid_t] = 0.0
+                self.concept_keys.data[cid_t].zero_()
+                return int(cid_t)
+            if bool((self.slot_protected[idx] > 0).any()):
+                continue
+            score = float(self.slot_writes[idx].sum().item())
+            if best_score is None or score < best_score:
+                best_score = score
+                best = int(cid_t)
+        if best is None:
+            return None
+        idx = (self.slot_concept == float(best)).nonzero(as_tuple=False).view(-1)
+        self.keys.data[idx].zero_()
+        self.values.data[idx].zero_()
+        self.slot_used.data[idx] = 0.0
+        self.slot_writes.data[idx] = 0.0
+        self.slot_protected.data[idx] = 0.0
+        self.slot_concept.data[idx] = -1.0
+        self.concept_keys.data[best].zero_()
+        self.concept_used.data[best] = 0.0
+        return best
+
+    @torch.no_grad()
     def write_definition_sequence(self, h_core: torch.Tensor, targets: torch.Tensor,
                                   protect: bool = True,
                                   target_strength: float = 4.0,
                                   eta: float = 1.0,
-                                  concept_id: Optional[int] = None):
-        """Store one complete definition as a concept super-slot grouped sequence."""
+                                  concept_id: Optional[int] = None,
+                                  policy: str = "evict_unprotected",
+                                  evict_unprotected_concept: bool = False):
+        """Store one complete definition as a dynamically created concept group.
+
+        A free concept id is allocated automatically; when the concept table is
+        full, an unprotected concept can optionally be recycled, otherwise the
+        write is refused without touching protected memory.
+        """
         if self.concept_capacity > 0:
             if concept_id is None:
                 free = (self.concept_used <= 0).nonzero(as_tuple=False).view(-1)
                 if int(free.numel()) == 0:
-                    return None, 0
-                concept_id = int(free[0].item())
+                    if evict_unprotected_concept:
+                        concept_id = self.evict_unprotected_concept()
+                    if concept_id is None:
+                        return None, 0
+                else:
+                    concept_id = int(free[0].item())
             cid = int(concept_id)
         else:
             cid = None
         written, idx = self.write_entries(
             h_core, targets, target_strength=target_strength, eta=eta,
-            protect=protect, concept_id=cid, return_slots=True)
+            protect=protect, concept_id=cid, return_slots=True, policy=policy)
         if cid is not None and written > 0:
             k = self.encode_keys(h_core).reshape(-1, self.key_dim).mean(0).detach().float()
             self.concept_keys.data[cid] = F.normalize(k, dim=-1, eps=1e-6).to(self.concept_keys.dtype)
@@ -2453,10 +2544,34 @@ class ActiveDefinitionMemory(nn.Module):
             selected = vals[topi]
             bl = (w.unsqueeze(-1) * selected).sum(dim=-2)
             bit = byte_logits_to_conditional_bit_logits(bl, target_bits[:, s:e])
+            conf = w.max(dim=-1).values
+            ent = -(w.clamp_min(1e-12) * w.clamp_min(1e-12).log()
+                    ).sum(dim=-1) / math.log(float(k_eff))
+            if k_eff > 1:
+                top2 = w.topk(k=2, dim=-1).values
+                margin = top2[:, :, 0] - top2[:, :, 1]
+            else:
+                margin = conf
+            rawsim_top = topv[:, :, 0].float() / temp
+            cs = pcat = pknown = punk = None
+            if concept_on:
+                cs = torch.matmul(q_all[:, s:e], ck.t()).float() * temp_c
+                if bool((~cvalid).any()):
+                    cs = cs.masked_fill((~cvalid).view(1, 1, -1), -1e9)
+                cu = (self.concept_unknown_proj(hc).squeeze(-1)
+                      + self.concept_unknown_logit)
+                pcat = torch.softmax(torch.cat([cs, cu.unsqueeze(-1)], dim=-1), dim=-1)
+                pknown = pcat[..., :C]
+                punk = pcat[..., -1]
             u_raw = u_scale
             u_scale_raw = u_raw + (u_raw.clamp(min=0.0, max=1.0) - u_raw).detach()
-            nov_feat = (self.novelty_conf_scale * (w.max(dim=-1).values - 0.25)
-                        + self.novelty_sim_scale * (topv[:, :, 0].float() - 0.5))
+            nov_feat = (self.novelty_conf_scale * (conf - 0.25)
+                        + self.novelty_sim_scale * (topv[:, :, 0].float() - 0.5)
+                        + self.novelty_entropy_scale * (ent - 0.5)
+                        + self.novelty_margin_scale * (margin - 0.25)
+                        + self.novelty_rawsim_scale * (rawsim_top - 0.5)
+                        + self.novelty_concept_scale * ((punk - 0.5) if concept_on
+                                                       else torch.zeros_like(conf)))
             u = (u_scale_raw * torch.sigmoid(
                 self.unknown_proj(hc).squeeze(-1) + nov_feat))
             ubyte = self.unknown_value.view(1, 1, self.value_dim).expand(
@@ -2470,14 +2585,6 @@ class ActiveDefinitionMemory(nn.Module):
             trust = torch.sigmoid(trust_logit).unsqueeze(-1)
             res = bit * (gate * trust).to(bit.dtype)
             if concept_on:
-                cs = torch.matmul(q_all[:, s:e], ck.t()).float() * temp_c
-                if bool((~cvalid).any()):
-                    cs = cs.masked_fill((~cvalid).view(1, 1, -1), -1e9)
-                cu = (self.concept_unknown_proj(hc).squeeze(-1)
-                      + self.concept_unknown_logit)
-                pcat = torch.softmax(torch.cat([cs, cu.unsqueeze(-1)], dim=-1), dim=-1)
-                pknown = pcat[..., :C]
-                punk = pcat[..., -1]
                 cid = self.slot_concept[topi].long()
                 validc = (cid >= 0) & (cid < C)
                 cid_safe = cid.clamp(0, C - 1)
@@ -2507,9 +2614,6 @@ class ActiveDefinitionMemory(nn.Module):
                     st_ccol.append((cconf >= thresh).detach())
             outs.append(res)
             if want_state:
-                conf = w.max(dim=-1).values
-                ent = -(w.clamp_min(1e-12) * w.clamp_min(1e-12).log()
-                        ).sum(dim=-1) / math.log(float(k_eff))
                 st_conf.append(conf.detach() if detach_state else conf)
                 st_unk.append(u.detach() if detach_state else u)
                 st_ent.append(ent.detach() if detach_state else ent)

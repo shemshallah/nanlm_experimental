@@ -22,6 +22,16 @@ from binarylm.bitfirst_unified import (  # noqa: E402
 )
 
 
+def auroc_pairwise(pos_scores, neg_scores):
+    pos = np.asarray(pos_scores, dtype=np.float64)
+    neg = np.asarray(neg_scores, dtype=np.float64)
+    if len(pos) == 0 or len(neg) == 0:
+        return None
+    cmp = pos[:, None] - neg[None, :]
+    return float(((cmp > 0).sum() + 0.5 * (cmp == 0).sum())
+                 / (len(pos) * len(neg)))
+
+
 @torch.no_grad()
 def line_bpb(model, line: bytes, dev):
     arr = np.frombuffer(line, dtype=np.uint8).copy()
@@ -95,6 +105,37 @@ def analyze_states(model, lines, dev, dm):
     return out
 
 
+@torch.no_grad()
+def novelty_auroc(model, known_lines, novel_lines, dev, dm):
+    def scores(lines):
+        us, cs = [], []
+        for line in lines:
+            arr = np.frombuffer(line, dtype=np.uint8).copy()
+            t = torch.from_numpy(arr.astype(np.int64))[None].to(dev)
+            bits = bytes_to_bits_torch(t)
+            inp = bits[:, :-1].contiguous()
+            tgt = bits[:, 1:].contiguous()
+            h = model.bit_core.encode_bits(inp)
+            _, st = dm.read_state(h, tgt)
+            us.append(float(st["unknown_mass"][0].float().mean().item()))
+            if "concept_unknown_mass" in st:
+                cs.append(float(st["concept_unknown_mass"][0].float().mean().item()))
+        return us, cs
+    ku, kc = scores(known_lines)
+    nu, nc = scores(novel_lines)
+    out = {
+        "n_known": len(known_lines), "n_novel": len(novel_lines),
+        "unknown_mass_auroc": auroc_pairwise(nu, ku),
+        "known_unknown_mass": float(np.mean(ku)),
+        "novel_unknown_mass": float(np.mean(nu)),
+    }
+    if kc and nc:
+        out["concept_unknown_auroc"] = auroc_pairwise(nc, kc)
+        out["known_concept_unknown_mass"] = float(np.mean(kc))
+        out["novel_concept_unknown_mass"] = float(np.mean(nc))
+    return out
+
+
 def find_stored_lines(meta, corpus_lines, memory_attr="definition_memory"):
     by_hash = {hashlib.sha256(ln).hexdigest(): ln for ln in corpus_lines}
     shas = set()
@@ -157,13 +198,26 @@ def main():
             "gate": [float(x) for x in dm.read_gate.detach().cpu().tolist()],
             "superpos_gates": [float(x) for x in dm.superpos_gates.detach().cpu().tolist()],
             "unknown_mix": float(dm.unknown_mix.detach().cpu().item()),
+            "stored_lines_total": len(stored_shas),
         }
         if getattr(dm, "concept_capacity", 0) > 0:
             rec["concept_capacity"] = int(dm.concept_capacity)
             rec["concepts_used"] = int((dm.concept_used > 0).sum().item())
             rec["concept_gate"] = [float(x) for x in dm.concept_gate.detach().cpu().tolist()]
-            rec["novelty_conf_scale"] = float(dm.novelty_conf_scale.detach().cpu().item())
-            rec["novelty_sim_scale"] = float(dm.novelty_sim_scale.detach().cpu().item())
+            rec["novelty_scales"] = {
+                k: float(getattr(dm, k).detach().cpu().item())
+                for k in ("novelty_conf_scale", "novelty_sim_scale",
+                          "novelty_entropy_scale", "novelty_margin_scale",
+                          "novelty_rawsim_scale", "novelty_concept_scale")
+                if hasattr(dm, k)
+            }
+            rec["novelty_calibration_v2"] = meta.get("defmem_unknown_calibration_v2")
+            rec["write_policy_audit"] = {
+                "unprotected_slots": int(((dm.slot_used > 0)
+                                          & (dm.slot_protected <= 0)).sum().item()),
+                "free_slots": int((dm.slot_used <= 0).sum().item()),
+                "protected_slots": int((dm.slot_protected > 0).sum().item()),
+            }
         # recall evaluation
         gate_save = dm.read_gate.data.clone()
         slow_gate_save = dm_slow.read_gate.data.clone() if (dm_slow is not None and dm_slow is not dm) else None
@@ -191,13 +245,16 @@ def main():
         for name, lines in sets.items():
             states[name] = analyze_states(model, lines, dev, dm)
         rec["states"] = states
+        rec["novelty_auroc"] = novelty_auroc(
+            model, stored[:min(32, len(stored))],
+            unseen[:min(32, len(unseen))], dev, dm)
         # active write test on a few unseen lines
         free = int(dm.slots - (dm.slot_used > 0).sum().item())
         pick = []
         total = 0
         for ln in unseen:
             e = len(ln) - 1
-            if total + e <= max(32, free):
+            if total + e <= free:
                 pick.append(ln)
                 total += e
             if len(pick) >= 8:
@@ -213,10 +270,11 @@ def main():
                 h = model.bit_core.encode_bits(inp)
                 if getattr(dm, "concept_capacity", 0) > 0:
                     dm.write_definition_sequence(
-                        h, tgt, protect=True, target_strength=4.0, eta=1.0)
+                        h, tgt, protect=True, target_strength=4.0, eta=1.0,
+                        policy="reject")
                 else:
                     dm.write_entries(h, tgt, target_strength=4.0, eta=1.0,
-                                     protect=True)
+                                     protect=True, policy="reject")
             after = float(np.mean([line_bpb(model, ln, dev) for ln in pick]))
             rec["active_write_test"] = {
                 "n_lines": len(pick), "entries": total,
