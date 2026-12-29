@@ -2315,24 +2315,19 @@ class ActiveDefinitionMemory(nn.Module):
     def _superpose_query(self, q_raw: torch.Tensor) -> torch.Tensor:
         T = q_raw.shape[1]
         q = q_raw
-        if bool((self.superpos_gates != 0).any()):
-            cs = torch.cumsum(q_raw, dim=1)
-            pos = torch.arange(1, T + 1, device=q_raw.device,
-                               dtype=torch.float32).view(1, T, 1)
-            for gi, w in enumerate(self.superpos_windows):
-                g = self.superpos_gates[gi]
-                if g == 0:
-                    continue
-                if T <= w:
-                    ma = cs / pos
-                else:
-                    shifted = cs.clone()
-                    shifted[:, :w, :] = 0.0
-                    shifted[:, w:, :] = shifted[:, w:, :] - cs[:, :-w, :]
-                    ma = shifted / pos.clamp(max=float(w))
-                q = q + g * ma
-            q = F.normalize(q, dim=-1, eps=1e-6)
-        return q
+        cs = torch.cumsum(q_raw, dim=1)
+        pos = torch.arange(1, T + 1, device=q_raw.device,
+                           dtype=torch.float32).view(1, T, 1)
+        for gi, w in enumerate(self.superpos_windows):
+            if T <= w:
+                ma = cs / pos
+            else:
+                shifted = cs.clone()
+                shifted[:, :w, :] = 0.0
+                shifted[:, w:, :] = shifted[:, w:, :] - cs[:, :-w, :]
+                ma = shifted / pos.clamp(max=float(w))
+            q = q + self.superpos_gates[gi] * ma
+        return F.normalize(q, dim=-1, eps=1e-6)
 
     def _read_impl(self, h_core: torch.Tensor, target_bits: torch.Tensor,
                    want_state: bool = False):
@@ -2378,13 +2373,16 @@ class ActiveDefinitionMemory(nn.Module):
             bl = (w.unsqueeze(-1) * selected).sum(dim=-2)
             bit = byte_logits_to_conditional_bit_logits(bl, target_bits[:, s:e])
             hc = h_core[:, s:e].float()
-            u = (u_scale * torch.sigmoid(self.unknown_proj(hc).squeeze(-1)))
-            if bool((u_scale != 0).any()):
-                ubyte = self.unknown_value.view(1, 1, self.value_dim).expand(
-                    B, e - s, self.value_dim)
-                ubit = byte_logits_to_conditional_bit_logits(
-                    ubyte, target_bits[:, s:e])
-                bit = (1.0 - u.unsqueeze(-1)) * bit + u.unsqueeze(-1) * ubit
+            # Straight-through clamp keeps exact zero at init but nonzero
+            # gradient at the zero boundary so the unknown path can turn on.
+            u_raw = self.unknown_mix
+            u_scale_raw = u_raw + (u_raw.clamp(min=0.0, max=1.0) - u_raw).detach()
+            u = (u_scale_raw * torch.sigmoid(self.unknown_proj(hc).squeeze(-1)))
+            ubyte = self.unknown_value.view(1, 1, self.value_dim).expand(
+                B, e - s, self.value_dim)
+            ubit = byte_logits_to_conditional_bit_logits(
+                ubyte, target_bits[:, s:e])
+            bit = (1.0 - u.unsqueeze(-1)) * bit + u.unsqueeze(-1) * ubit
             trust_logit = (self.trust_proj(hc).squeeze(-1)
                            + topv[:, :, 0].float() * self.sim_scale
                            + self.sim_bias)
