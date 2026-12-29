@@ -89,10 +89,17 @@ def store_lines_write(model, data: np.ndarray, device, n_lines: int,
         tgt = row[:, 1:].contiguous()
         with torch.no_grad():
             h_core = model.bit_core.encode_bits(inp)
-            w = dm.write_entries(h_core, tgt, target_strength=float(target_strength),
-                                 eta=float(eta), protect=bool(protect))
+            if getattr(dm, "concept_capacity", 0) > 0:
+                cid, w = dm.write_definition_sequence(
+                    h_core, tgt, protect=bool(protect),
+                    target_strength=float(target_strength), eta=float(eta))
+            else:
+                cid = None
+                w = dm.write_entries(h_core, tgt,
+                                     target_strength=float(target_strength),
+                                     eta=float(eta), protect=bool(protect))
         wrote += int(w)
-        stored.append({"len": int(row.shape[1]),
+        stored.append({"len": int(row.shape[1]), "concept_id": cid,
                        "sha256": __import__("hashlib").sha256(line).hexdigest(),
                        "head": line[:80].decode("utf-8", "replace")})
     return wrote, stored

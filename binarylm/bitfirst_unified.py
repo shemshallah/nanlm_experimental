@@ -547,7 +547,9 @@ class BitFirstCore(nn.Module):
                  long_mem_offsets: Tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64),
                  long_mem_views: int = 8,
                  core_dilation_residual: bool = False,
-                 core_dilation_mode: str = "post"):
+                 core_dilation_mode: str = "post",
+                 dense_adapter_hidden: int = 0,
+                 dense_adapter_dilations: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)):
         super().__init__()
         self.refine_passes = max(1, int(refine_passes))
         self.long_mem_buckets = int(long_mem_buckets)
@@ -570,6 +572,8 @@ class BitFirstCore(nn.Module):
             long_mem_views=int(long_mem_views),
             core_dilation_residual=bool(core_dilation_residual),
             core_dilation_mode=str(core_dilation_mode),
+            dense_adapter_hidden=int(dense_adapter_hidden),
+            dense_adapter_dilations=tuple(int(x) for x in dense_adapter_dilations),
         )
         d = int(d_model)
         self.bit_encoder = nn.Sequential(
@@ -606,6 +610,11 @@ class BitFirstCore(nn.Module):
         self.core_dilation_mode = str(core_dilation_mode)
         self.core_dilation = (MultiScaleDilatedResidual(d)
                               if bool(core_dilation_residual) else None)
+        self.dense_adapter = (
+            MultiScaleDilatedResidual(
+                d, dilations=tuple(int(x) for x in dense_adapter_dilations),
+                mlp_hidden=int(dense_adapter_hidden))
+            if int(dense_adapter_hidden) > 0 else None)
 
     def encode_bits(self, input_bits: torch.Tensor) -> torch.Tensor:
         x0 = self.bit_encoder(input_bits.float())
@@ -631,6 +640,8 @@ class BitFirstCore(nn.Module):
                 pass
             else:
                 raise ValueError(f"unknown core_dilation_mode {self.core_dilation_mode}")
+        if self.dense_adapter is not None:
+            h = h + self.dense_adapter(h)
         return h
 
     def _core_logits_hidden(self, h: torch.Tensor) -> torch.Tensor:
