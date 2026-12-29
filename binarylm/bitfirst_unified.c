@@ -2162,6 +2162,14 @@ static int run_main(int argc, char** argv) {
                           << " global_step=" << meta.global_step
                           << " stage=" << meta.stage
                           << " stage_step=" << meta.stage_step << "\n";
+                if (args.has("start-stage")) {
+                    string ss = args.get("start-stage", "noise");
+                    if (ss == "noise") { meta.stage = 0; meta.stage_step = 0; }
+                    else if (ss == "self") { meta.stage = 1; meta.stage_step = 0; }
+                    else if (ss == "alt") { meta.stage = 2; meta.stage_step = 0; }
+                    else if (ss == "done") { meta.stage = 3; meta.stage_step = 0; }
+                    std::cout << "STAGE_OVERRIDE " << ss << "\n";
+                }
             } else {
                 model.lex_rebuild_state();
                 if (args.has("start-stage")) {
