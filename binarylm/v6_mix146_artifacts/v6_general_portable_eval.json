@@ -1,0 +1,49 @@
+{
+  "status": "V6_GENERAL_PORTABLE_EVAL",
+  "checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_external_byte_v6_mix146.pt",
+  "portable_static_warm_proxy": "syn20",
+  "gate": -0.6125508546829224,
+  "segments_per_domain": 8,
+  "segment_bytes": 2048,
+  "domains": {
+    "code": {
+      "n_segments": 8,
+      "v5_portable_bpb": 0.5875887231643672,
+      "v6_portable_bpb": 0.3385880760403672,
+      "delta": 0.24900064712399989
+    },
+    "fineweb": {
+      "n_segments": 8,
+      "v5_portable_bpb": 1.1021263642711396,
+      "v6_portable_bpb": 0.5219338033772482,
+      "delta": 0.5801925608938916
+    },
+    "fineweb_edu": {
+      "n_segments": 8,
+      "v5_portable_bpb": 1.0345124492270785,
+      "v6_portable_bpb": 0.4647421364029434,
+      "delta": 0.5697703128241352
+    },
+    "finemath": {
+      "n_segments": 8,
+      "v5_portable_bpb": 1.0381757549328663,
+      "v6_portable_bpb": 0.49470626520397465,
+      "delta": 0.5434694897288914
+    },
+    "openwebmath": {
+      "n_segments": 8,
+      "v5_portable_bpb": 1.1581957073998899,
+      "v6_portable_bpb": 0.5761708003480431,
+      "delta": 0.5820249070518465
+    },
+    "ultrachat": {
+      "n_segments": 8,
+      "v5_portable_bpb": 0.7238517383258638,
+      "v6_portable_bpb": 0.3151318352414786,
+      "delta": 0.4087199030843851
+    }
+  },
+  "elapsed": 73.76931699600027,
+  "mean_v5_portable_bpb": 0.9407417895535342,
+  "mean_v6_portable_bpb": 0.4518788194356758
+}

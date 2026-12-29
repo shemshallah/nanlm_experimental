@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-23",
+  "run": "unified joint trainer continuing best unified checkpoint with optimized NT kernels",
+  "unified_files_modified": [
+    "binarylm/sscf_unified.py",
+    "scripts/train_unified_joint_1h.py",
+    "binarylm/notokenlm_gen55_native.py"
+  ],
+  "source_checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_external_byte_joint_hour2_best.pt",
+  "out_dir": "/home/ubuntu/data/ckpt/sscf_unified_positive_run1",
+  "best_checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_positive_run1/sscf_unified_external_byte_joint_best.pt",
+  "best_checkpoint_sha256": "53a3838399ec0292d491452b02510ce8733b1e155b18a08b4ee79d70f5c8fa39",
+  "snapshot_name": "sscf-unified-pos50-20261223",
+  "snapshot_id": "iE4Lkem9hbVUBGLHx9vt",
+  "kernel_status": {"wkv_triton": true, "rmsnorm_triton": true, "nt_grad_checkpoint": false},
+  "recipe": {
+    "batch": 4, "seq": 2048, "ext_window": 256, "wiki_weight": 0.5,
+    "lr_canonical": 3e-06, "lr_nt": 1e-06, "lr_bytelm": 1e-06,
+    "lr_ext": 0.0001, "lr_head": 5e-05, "warmup": 50, "nt_train_views": ["notokenlm_ft24"],
+    "eval_every": 50
+  },
+  "result": {
+    "initial_extension_bpb": 1.0859997768269634,
+    "step50_extension_bpb": 1.0858076507081182,
+    "delta_extension_bpb": -0.0001921261188452,
+    "initial_router_bpb": 1.088336956558695,
+    "step50_router_bpb": 1.0881340815241707,
+    "delta_router_bpb": -0.0002028750345243,
+    "best_step": 50,
+    "steps_done_at_stop": 71,
+    "step_seconds_observed": [6.53, 2.74, 2.54, 2.24, 2.30, 2.27, 1.9, 2.0, 2.1],
+    "peak_mem_gb": 29.13,
+    "historical_hour2_best_extension_bpb": 1.085845,
+    "beats_historical_hour2_best": true,
+    "note": "Positive train-calib improvement in unified trainer; run stopped early after best was saved to minimize GPU billing. Snapshot preserves disk including best checkpoint."
+  }
+}

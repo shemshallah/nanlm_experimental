@@ -1,0 +1,15 @@
+{
+  "status": "V7_10X_REPLAY_RUN_STOPPED_EARLY_REGRESSION",
+  "run": {
+    "steps_done": "~220 (stopped early)",
+    "elapsed_sec": "~383",
+    "config": "batch 2 live + cached-batch 24 replay, alternate NT views, no NT checkpointing",
+    "actual_effective_bytes_per_sec": "~30-36 KB/s (fixed formula; previous log overcounted bits by 8x)",
+    "initial_bpb": 1.0880539161110374,
+    "eval_100_bpb": 1.092724,
+    "eval_200_bpb": 1.097093,
+    "peak_memory_gb": 30.17
+  },
+  "diagnosis": "Replay cache only contained rows produced by the tiny live batch (2 rows/step), so the 50M head repeatedly overfit the same small rolling cache (~12 epochs replay); throughput was ~15-17x in head rows but unique data was still tiny.",
+  "instance": "restored snapshot, run stopped, instance deleted as requested"
+}

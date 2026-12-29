@@ -1,0 +1,139 @@
+{
+  "status": "EXTERNAL_UNIFIED_V2_PANEL_DONE",
+  "format": "sscf-unified-external-byte-v1",
+  "total_params": 570822276,
+  "canonical_params": 50673080,
+  "external_params": 520149196,
+  "external_config": {
+    "version": 3,
+    "name": "SSCF Unified External Byte Compute-Multiplier + Train-Only Fine-Tune Hybrid",
+    "protocol": {
+      "selection": "train_calib__0..3 only; panels evaluated once after fixed selection",
+      "calibration_span": [
+        17500000,
+        17508192
+      ],
+      "holdout_bytes": 2000000,
+      "segment_bytes": 2048
+    },
+    "experts": [
+      {
+        "id": "notokenlm_ft18",
+        "kind": "notokenlm",
+        "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+        "weights_file": "notokenlm_wiki_ft_best.pt",
+        "weights_sha256": "d08b7fab78a8f5d1b8a4f5534d01acffad3a65cafad6a8d6a225dbeb634c589f",
+        "license": "Apache-2.0",
+        "params": 168862668,
+        "theta": 1.8,
+        "patch_max_len": 16,
+        "loc_window": 32,
+        "bit_temperature": 0.9,
+        "note": "train-only Wiki fine-tuned NoTokenLM at compute-multiplier theta=1.8"
+      },
+      {
+        "id": "notokenlm_ft16",
+        "kind": "notokenlm",
+        "model_id": "VeroLM/NoTokenLM-Gen-5.5",
+        "weights_file": "notokenlm_wiki_ft_best.pt",
+        "weights_sha256": "d08b7fab78a8f5d1b8a4f5534d01acffad3a65cafad6a8d6a225dbeb634c589f",
+        "theta": 1.6,
+        "patch_max_len": 16,
+        "loc_window": 32,
+        "bit_temperature": 0.9,
+        "note": "second theta view sharing the same fine-tuned weights"
+      },
+      {
+        "id": "bytelm48",
+        "kind": "bytelm_local64",
+        "repo_url": "https://github.com/AsadullahMaliyawala/bytelm-local64/archive/refs/heads/main.tar.gz",
+        "checkpoint_url": "https://huggingface.co/Asadullah1569/bytelm-local64-350m/resolve/main/matched350m_local64.pt",
+        "checkpoint_sha256": "5080ed9b27bf491465b335f8dff6ceea200ec52d1e7fe4bcbd08a9cb35d0bd0a",
+        "license": "Apache-2.0",
+        "params": 351286528,
+        "local_window": 48,
+        "bit_temperature": 1.25,
+        "model_config": {
+          "d_model": 1024,
+          "n_heads": 16,
+          "n_layers": 26,
+          "ffn_mult": 4,
+          "dropout": 0.0,
+          "pool_factor": 4,
+          "vocab_size": 256,
+          "max_len": 2048,
+          "pos_type": "rope",
+          "local_window": 64
+        },
+        "note": "window-48 local decoder view"
+      }
+    ],
+    "canonical": {
+      "bit_temperature": 0.6,
+      "fusion_weight": 0.05
+    },
+    "fusion_experts": [
+      {
+        "name": "wb_ft18",
+        "canonical_weight": 0.05,
+        "external_weights": {
+          "notokenlm_ft18": 1.15
+        }
+      },
+      {
+        "name": "wb_ft16",
+        "canonical_weight": 0.05,
+        "external_weights": {
+          "notokenlm_ft16": 1.15
+        }
+      }
+    ],
+    "router": {
+      "type": "bayes_tier_router",
+      "experts": [
+        "static_warm",
+        "wb_ft18",
+        "wb_ft18",
+        "wb_ft18",
+        "bytelm48",
+        "wb_ft16",
+        "wb_ft16"
+      ],
+      "alpha": 1.75,
+      "gamma": 0.95,
+      "priors": [
+        32.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "panel_bpb": {
+    "wiki_valid_clean": 0.9570738077163696,
+    "wiki_valid_noise": 2.7014570236206055,
+    "dev_clean": 1.18134206533432,
+    "dev_noise": 3.231317400932312
+  },
+  "panel_bpb_segments": {
+    "wiki_valid_clean__0": 1.0156095027923584,
+    "wiki_valid_clean__1": 0.8985381126403809,
+    "wiki_valid_noise__0": 2.774038314819336,
+    "wiki_valid_noise__1": 2.628875732421875,
+    "dev_clean__0": 1.2707501649856567,
+    "dev_clean__1": 1.0919339656829834,
+    "dev_noise__0": 3.2429933547973633,
+    "dev_noise__1": 3.2196414470672607
+  },
+  "calib_bpb": {
+    "train_calib__0": 1.0109803676605225,
+    "train_calib__1": 1.0885138511657715,
+    "train_calib__2": 1.0957950353622437,
+    "train_calib__3": 1.0729150772094727
+  },
+  "calib_mean_bpb": 1.0670510828495026,
+  "elapsed_seconds": 104.019139742
+}

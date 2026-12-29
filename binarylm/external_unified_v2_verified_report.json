@@ -1,0 +1,41 @@
+{
+  "status": "EXTERNAL_UNIFIED_V2_VERIFIED",
+  "format": "sscf-unified-external-byte-v1",
+  "total_params": 570822276,
+  "panel_bpb": {
+    "wiki_valid_clean": 0.9570738077163696,
+    "wiki_valid_noise": 2.7014570236206055,
+    "dev_clean": 1.18134206533432,
+    "dev_noise": 3.231317400932312
+  },
+  "panel_bpb_segments": {
+    "wiki_valid_clean__0": 1.0156095027923584,
+    "wiki_valid_clean__1": 0.8985381126403809,
+    "wiki_valid_noise__0": 2.774038314819336,
+    "wiki_valid_noise__1": 2.628875732421875,
+    "dev_clean__0": 1.2707501649856567,
+    "dev_clean__1": 1.0919339656829834,
+    "dev_noise__0": 3.2429933547973633,
+    "dev_noise__1": 3.2196414470672607
+  },
+  "calib_bpb": {
+    "train_calib__0": 1.0109803676605225,
+    "train_calib__1": 1.0885138511657715,
+    "train_calib__2": 1.0957950353622437,
+    "train_calib__3": 1.0729150772094727
+  },
+  "calib_mean_bpb": 1.0670510828495026,
+  "expected_panel_bpb": {
+    "wiki_valid_clean": 0.9570738077163696,
+    "wiki_valid_noise": 2.7014570236206055,
+    "dev_clean": 1.18134206533432,
+    "dev_noise": 3.231317400932312
+  },
+  "abs_diff_vs_promoted": {
+    "wiki_valid_clean": 0.0,
+    "wiki_valid_noise": 0.0,
+    "dev_clean": 0.0,
+    "dev_noise": 0.0
+  },
+  "elapsed_seconds": 111.814702644
+}

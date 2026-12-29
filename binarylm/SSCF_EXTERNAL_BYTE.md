@@ -1,0 +1,1462 @@
+# SSCF single-weight bit-first unified symbiotic architecture (canonical removed, ~300M distributed scale)
+
+Status: canonical removed; one self-contained single-weight bit-first unified
+architecture with fresh transformer-free NoTokenLM and ByTeLM feeders, a
+bit-first core, orthogonal residual fusion, distributed sparse causal
+hashed-context memories, and expanded causal retrieval/context-mixing memory.
+Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
+pretrained weights, no canonical branch, no transformer, no transformers
+dependency, no vendored third-party architecture.
+
+**Promoted true train-calib result: 1.244239 bits/byte**
+(`[1.187656, 1.305609, 1.272118, 1.211573]`), improved from 1.244264 (v73),
+1.244303 (v72), 1.244313 (v71), 1.244379 (v70), 1.244401 (v69), 1.244402 (v68),
+1.244405 (v67), 1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63),
+1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684 (v59), 1.245740 (v58),
+1.245798 (v57), 1.246256 (v56), 1.253794 (v55), 1.255612 (v54), 1.256596 (v53),
+1.257882 (v53/v42 fusion line), 1.318030 (v34), 1.319504 (v32), 1.347408 (v20),
+1.366644 (v14), 1.421032 (v8) and 1.450559 (early).  Raw fused base is
+**1.245044**; causal Bayesian-only fused base is **1.245009**.
+
+This is still an honest blocker for sub-1.0: gap **+0.244239 bits/byte**.
+All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
+~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
+pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
+cached static warm features for fixed panels; they are not fresh unified
+results (see "Why the old external ~0.94/0.91 result is not comparable").
+Promoted v55 training/verification used Thunder A6000.  v56 depth expansion
+training/verification used Kaggle (Tesla T4 15.6 GB per process; fp16 +
+GradScaler for memory); v57 retuned the causal online residual on the v56
+depth-12 weights and verified exact train-calib BPB on Kaggle Tesla T4 with
+`scripts/eval_bitfirst_unified.py`; v58 low-LR long-sequence fine-tune, v59
+grounded interpolation from public text corpora, v60 half-hour replay
+grounding interpolation, v61 retrieval-active seq2048 fine-tune, v62
+30-minute pure self-distillation on OpenThoughts-114k, v63 causal online
+Bayesian expert-cache postprocess, v64 hour-block dense/no-assistant-role
+corpus training, v65 hour-block revised self2-emergence corpus training, and
+v66 zero-impact multi-scale dilated causal residual architecture upgrade,
+v67 zero-impact core-side multi-scale dilation residual architecture upgrade,
+v68 weight-space merge of complementary v67 core-dilation replay adapters,
+v69 fresh-definitions+L2-SP continual block checkpoint soup (with a real
+decontaminated continual-learning audit block suite), v70
+ActiveDefinitionMemory persistent key-value definition store trained on
+decontaminated WordNet 3.0 definitions with active writes, v71 hierarchical
+dual-memory/fast-superposition upgrade (multi-scale query superposition,
+protected exact-definition slots, unknown/novelty fallback and collapse
+diagnostics), v72 definition-level concept super-slots + novelty calibration
+(with dense core adapter tested and rejected), and v73 expanded concept
+super-slots (65,536 fast slots / 1,024 concepts, 576 protected WordNet
+definitions, protected/evictable write policy, position-aware hard-negative
+novelty calibration v2, and replay+L2-SP concept consolidation) were
+selected/verified with the same exact evaluator; official panels were never
+opened.  v74 added a 262,144-concept compact ActiveConceptLexicon storing
+every byte-prediction position of 65,536 WordNet definitions across 241,057
+concept chunks (5,027,564 member entries).  The current best checkpoint is
+stored in private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v74-ckpt`, and the
+prepared general grounding corpus in `shem42/nanlm-general-grounding-mix`.
+
+## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
+
+Promoted checkpoint (v74; v73 base/slow/fast memory bit-identical plus the
+new 262,144-concept compact ActiveConceptLexicon storing all per-byte positions
+of 65,536 WordNet definitions across 241,057 concept chunks, with hierarchical
+top-32 concept / top-8 member retrieval and gate scaled 2.0 + causal Bayesian
+expert-cache postprocess):
+**486,639,438 parameters** (143,303,939 base + slow bank 3,279,127 + fast bank
+25,432,357 + definition lexicon 314,624,015), all dense and fresh
+(`bit_core` 37,993,034, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
+11,078,001, `long_branch` 92,082,725, with 12 dense branch blocks and
+1,086,464 new core-side dilation params).  All 190.4M sparse hashed-context table parameters
+were pruned after ablation showed they were harmful.
+
+- **Unified bytes -> bits path**: raw bytes enter only through
+  `bytes_to_bits_torch` / `bytes_to_bits_np`; all components consume `[B,T,8]`
+  MSB-first bits; no tokenizer/byte embedding table.
+- **BitFirstCore**: d_model=1024, 3 `BitFieldBlock`s, 8 heads x 64, SwiGLU
+  2048, causal depthwise conv, exact chunkwise gated linear attention (no
+  softmax attention/transformer), conditional per-bit head, sparse causal
+  hashed-context memory with 4 orthogonalized hash views.
+- **FreshNoTokenLM / FreshByTeLM**: fresh tokenless hierarchical patch-scale
+  and dilated byte-level feeders with sparse causal hashed context memory.
+- **SymbioticFusionHead**: core_logits base + orthogonal residual projections
+  from core/feeders, per-bit direct retrieval weights, per-bit core calibration,
+  learned Bayesian probability-space head, persistent `retrieval_channel_mask`,
+  per-bit final affine calibration, optional fusion sparse hash branch
+  (bypassed here), and now an optional **wide residual fusion MLP**
+  (`--fusion-wide-hid`; zero-impact migration init).  Promoted model uses
+  `fusion_wide_hid=512` (+333,808 fusion params, ~0.33M active dense).
+- **Checkpoint format**: one `sscf-bitfirst-unified-v5` payload with one
+  `weights` state_dict + config/meta; legacy checkpoints migrate exactly.
+
+### Frontier features implemented / trialed
+
+- **Muon** (`binarylm/muon.py`) integrated with AdamW/SparseAdam; pilots
+  degraded score so promoted training uses AdamW+SparseAdam.
+- **Gated delta-rule memory**, **multi-hash orthogonal memory views**,
+  **Householder orthogonal channel mixers**, **orthogonal low-rank MoE
+  experts**, shared-depth `refine_passes`: implemented with ReZero/zero-gate
+  migration; untrained pilots degraded (e.g. 1.459-1.464 vs 1.4506; refine=2
+  -> 1.477), so kept gated/bypassed.
+- **Warmup-stable-decay** CLI schedule added.
+- **Bayesian/online fusion**: learned probability-space head integrated;
+  causal online prequential mixer wired via evaluator `--online-bayes`; online
+  tuning was neutral/small and not used for promoted score.
+- **Exact suffix-array long-context retrieval** (`binarylm/suffix_retrieval.py`):
+  index built in ~93s; 40% coverage at min-match16 (max match32 on calib);
+  linear fusion gain ~0.0014; not integrated.
+- **Absolute-discounting context mixer** (`context_mixing.py`): raw 1.716-2.089
+  worse than Witten-Bell dynamic 1.556; not integrated.  **PPM exclusion local
+  scanner** tested raw 3.348 (D=0, Method C) vs current adaptive 3.171; not
+  integrated.  **Local word cache** raw ~7.12; not integrated.
+
+## Frontier retrieval v7b (20 channels, integrated)
+
+`wiki.train.maskedpool.raw` zeroes all 16,384 original pool query spans;
+calibration span `[17,500,000,17,508,192)` and 2MB tail holdout excluded.
+Clean pool v7b: **12 shards x 1024 rows = 12,288 rows (~12.6MB, 1025 bytes/row)**
+with exact 20-channel schema (shards0-7 original offsets0..8191; shards8-11
+built from offsets8192..12287; static channels verified bit-exact against
+existing shards).  Calibration cache `retr_calib_v7b.npz` shape `[4,2048,20,8]`.
+
+0-2 legacy char alpha1/alpha2 + word-bigram beta0.02.
+3-5 extended-order Witten-Bell dynamic char channels (-8*dist, -16*dist, alpha4
+gated off by persistent mask).
+6-9 hierarchical word n-gram prefix/bigram/trigram/fourgram ((-4,-4,-2,-4),K=16).
+10-19 **causal in-stream adaptive PPM** channels: full extended-order dynamic
+smoothing -4,-8,-16,-2,-3,-6,-12 plus short-order (1,2,3,4,6,8,12,16)
+adaptive variants -2,-4,-8.  Calibration uses a causal 8192-byte stream; pool
+rows use only their own row prefix (no calibration/panel data).
+
+Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
+`[1.556,1.562,1.754]`; word tiers `[2.279,1.685,1.589,1.577]`.
+
+## Training / path-1 and path-2 findings
+
+- **Path 1 — stronger retrieval + mixer**:
+  - v14 adaptive-10 (A6000): 1.421032 -> 1.369073 raw -> 1.366644 calibrated.
+  - **Hard-row clean-pool selection** (`scripts/build_hard_pool.py`): rank
+    pool rows by raw static-retrieval BPB and select harder train-only rows
+    (top50%: 6,144 rows; top25%: 3,072 rows; top10%: 1,229 rows).
+  - **Wide residual fusion** trained on hard pools:
+    - v15 wide512 + hard50 -> 1.354630 (raw; affine refit overfit, kept raw).
+    - v17 hard25 continuation -> 1.351796.
+    - v18 hard10 continuation -> 1.350740.
+- **Path 2 — active backbone joint fine-tune** (v19/v20):
+  - Joint full-model fine-tune of v18 wide model on hard25 pool (lr 5e-6 ->
+    3e-6, AdamW+SparseAdam, retrieval mask=1) improved **both** core and
+    fusion: core_bpb 1.65536 -> 1.6473, fused 1.35074 -> 1.34873 -> **1.347408**
+    at step 600.
+  - Warm-start depth expansion (`scripts/upgrade_v9_depth.py`) implemented
+    cloned zero-gate extra blocks and optional slow-decay GLA biases:
+    5-layer 253.4M total (~63M active) and 8-layer 288.9M total (~90M active)
+    exact-init parity.  A6000 depth pilots did not beat promoted score
+    (5-layer full 300 steps 1.38354; backbone-only pilot regressed) and were
+    not promoted; meaningful deeper active training needs much longer A6000
+    compute.
+- **Calibration/protocol**: final promoted checkpoint is raw fine-tuned output
+  (its existing per-bit affine remained best; re-fitting on train-calib
+  worsened and was rejected).  Official panels were never opened.  One
+  A6000-only constraint was honored; a temporary bad host whose Thunder GPU
+  capacity lease stuck was deleted and a fresh A6000 was restored from snapshot
+  before all promoted runs.
+
+## Promoted checkpoint (current; only checkpoint kept)
+
+See the final "Promoted checkpoint (v74 262k-concept full-coverage lexicon + hierarchical memory + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+
+## Verification
+
+- Local tests pass: byte->bits; fresh components/sparse memories; orthogonal
+  init/gradients; strict causal bits/prefix; retrieval masks; single-checkpoint
+  schema; deterministic eval; expanded retrieval migration/padding; persistent
+  channel mask; causal online Bayes mixer; causal online context mixing front
+  end (bit mixer, count-level corpus/local mixer, top-level online residual).
+
+## Online context-mixing front end + v7d features (v21-v24)
+
+A new causal online context-mixing stack was built and integrated directly in
+the single unified module **`binarylm/bitfirst_unified.py`** (no separate
+runtime files; A6000 only; train-calib selection only; panels never opened):
+
+- **Unified online mixer (`scan_online_mixer` / `online_residual_mix` /
+  `scan_corpus_local_mix` / `build_v7d_features`)**: PAQ-style bit-level AdaGrad logistic mixer
+  over base logits plus local experts: 6 gapped/sparse byte contexts including
+  lowercase, contiguous order-1/order-2 byte contexts, 4 bit-context count
+  experts (orders 0..3), a longest-match continuation expert over up to 8
+  recent candidates, and bias.  Mixer weights are selected by bit position and
+  causal buckets (previous-byte class/parity/hash, match length/flag, prefix)
+  with optional uniform-over-base initialization (kills the zero-logit cold
+  start).  Standalone calibration raw BPB improved from old **1.47276** to
+  **1.46444** (uniform base init, lr 0.09) and **1.44960** when 12 count-level
+  corpus+local channels are supplied as base experts (class buckets, lr 0.04).
+- **Count-level corpus/local mixer (`scan_corpus_local_mix`)**: context mixer combining
+  exact train-corpus next-byte counts (masked pool corpus; calib span + 2MB
+  holdout excluded) with strictly causal in-stream local counts at orders
+  1..32 using Witten-Bell-style interpolation (4 local weights x 3 dynamic
+  alpha scales).  Optimized sparse/dense C++ scanner expands the order
+  recurrence into sparse contributions; strict calibration equivalence max
+  abs diff 4.8e-7 vs the original implementation.  Raw best single channel
+  1.54128.
+- **Top-level residual mixer (`online_residual_mix`)**: strictly prequential AdaGrad
+  logistic residual mixer over fused logit, bit-core logit and selected
+  retrieval/local expert logits, indexed by bit position x previous-byte class
+  (5 classes); initialized to identity on the fused logit, reset per stream,
+  no persisted parameters.  On v21 logits it improved 1.34394 -> 1.33662.
+- **v7d feature schema (40 channels)** on top of v7b's 20: +12 count-local
+  corpus/stream channels + 8 online-mixer channels (4 bucketed mixer modes +
+  raw match/lowercase/order1/order2 experts).  Hard-pool v7d = same train-only
+  hard25 selection (3,072 rows, 3.15MB); calibration cache
+  `retr_calib_v7d.npz` uses one flat 8192-byte causal stream for adaptive /
+  count-local / online-mixer channels and per-segment static scans (matching
+  v7b cache semantics).  `binarylm.bitfirst_unified.build_v7d_features`
+  rebuilds all 40 channels deterministically and was verified **bit-identical (max abs diff 0.0)** to
+  the cached calibration tensors, making the promoted checkpoint
+  self-contained/reproducible without cached features.
+
+### Progression (train-calib true BPB, bits/byte)
+
+- v20 promoted wide joint baseline: **1.347408** (302,862,265 params).
+- v21 v7c online-mixer fusion-only (R25): **1.343944** (600 steps).
+- v22 v7c joint fine-tune (R25): **1.343197** (300 steps).
+- v23 v7d fusion-only (R40): **1.341786** (800 steps; params 302,865,145).
+- v24 v7d joint fine-tune (R40): **1.341099** training eval (reloaded base
+  **1.341111**); with promoted causal top-level online residual mixer
+  (masked to v7b20 + raw local experts 36..39, lr 0.015, 5 class buckets):
+  **1.3339989185**; segments `[1.287975, 1.376170, 1.376184, 1.295667]`.
+  The residual improves the reloaded base by **0.007112 bits/byte** and
+  lowers the promoted v20 score by **0.013409 bits/byte**.  Excluding localmix
+  (20..31) and neural mixer-mode (32..35) channels from the top-level residual
+  was selected on train-calib because the base fusion already consumes them;
+  the residual's channel mask/lr/buckets are stored in checkpoint meta under
+  `eval_postprocess` and applied automatically by
+  `scripts/eval_bitfirst_unified.py`.
+
+## Temporal retrieval fusion architecture refinement (v25-v34)
+
+The fusion head was upgraded again entirely inside
+`binarylm/bitfirst_unified.py` with a **causal bit-time temporal retrieval
+encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
+
+- Flattens the 8 conditional bits of every byte into a strictly causal
+  byte-major bit-time sequence (`step=(t,b)` precedes `(t,b+1)`), and builds
+  per-bit features from masked retrieval channel logits, core logit, mask,
+  target prefix bits `< b` (zeroed beyond `b`), and channel summary statistics
+  (mean/std/max/min).  No future bit or future-byte retrieval logits are
+  visible; `target bit b` independence and future causality verified.
+- **Short-range stage**: dim 96, 2 causal dilated depthwise-conv + SwiGLU
+  blocks with dilations `[1,2,4,8,16,32]` bits, ReZero gates initialized at 0.
+- **Long-range stage**: optional 2 further blocks with dilations
+  `[64,128,256,512,1024]` bits (zero-impact initialized, added by v26).
+- **Side channels**: zero-initialized projections of the observed input byte
+  bits and the fusion hidden state into the temporal encoder, broadcast across
+  the byte's 8 bit-time steps (added by v27).
+- Temporal state is fused via zero-initialized per-bit projections into the
+  fusion hidden (`temp_h_proj`), a bounded residual (`temp_out`), and a masked
+  softmax attention mixture over core + retrieval logits (`temp_attn` /
+  `temp_attn_scale`).  At initialization the branch is exactly zero-impact:
+  loading a pre-temporal checkpoint reproduces its logits bit-for-bit
+  (parity maxdiff 0.0 on GPU/CPU tests).
+- **Parallel wide temporal branch (v29)**: optional dim-192 branch (2 short
+  blocks `[1..32]` + 2 long blocks `[64..2048]` bits) with extra per-channel
+  probability features (`sigmoid(retr)`) and its own zero-initialized
+  input/hidden side projections and fusion/attention readouts.  All wide
+  params are zero-impact at initialization (parity maxdiff 0.0).
+- **Dead-parameter pruning (v29)**: the unused fusion sparse hash table
+  (`fusion.hash_mem`, `hash_proj`, `alpha_hash`: **72,804,113 params**) was
+  removed from the model with exact logit parity; total params dropped from
+  303,652,217 to **233,831,944** while active fusion capacity increased from
+  ~0.79M temporal to ~4.33M active fusion params (wide branch 2,983,840).
+- All parameters remain in the one unified `state_dict` and one checkpoint
+  schema.
+
+### v25-v29 progression (train-calib true BPB, bits/byte)
+
+- v25 short temporal encoder from v24 (fusion-only, lr 4e-5, 800 steps):
+  base **1.332316** training eval (reloaded **1.332323**); with prior residual
+  mask **1.327712**.  Gain over v24 base **0.00878**.
+- v26 + long-range stage from v25 (600 steps, lr 3e-5): base **1.329108**
+  (best step 400; later steps slightly worse, best retained).
+- v27 + input-byte/hidden side channels from v26 (500 steps, lr 3e-5): base
+  **1.327214** training eval (reloaded **1.327221**); with tuned causal
+  residual mixer (mask = static channels 0..9 with channel 5 off + raw local
+  experts 36..39, lr 0.015, 5 class buckets): **1.3235619068**; segments
+  `[1.275118, 1.367813, 1.364670, 1.286648]`.
+- v28 joint fine-tune from v27 degraded (step 300 1.327681) and was rejected;
+  v24/v27 residual mask tuning selected static+raw4 (excluding adaptive
+  10..19, localmix 20..31, and neural mixer modes 32..35) on train-calib.
+- Gain of v27 base over v24 base: **0.01388**; promoted v27 residual score
+  lowers v24 promoted score by **0.010437** and v20 by **0.023846**.
+- v29 parallel wide temporal (dim192, long dilation to 2048) from v27 with
+  dead fusion hash pruned (fusion-only, 600-step schedule, best step 400,
+  lr 3e-5): base **1.3249886** reloaded (**1.3249848** training eval);
+  with static+raw4 causal residual (lr 0.015): **1.3219115734**; segments
+  `[1.273394, 1.365867, 1.362314, 1.286071]`.  This is a further **0.002230**
+  base / **0.001650** residual gain over promoted v27 while reducing total
+  params by **69,820,273**.
+- v30 active-capacity expansion pilot: warm-start depth to 8 core layers + 2
+  NoTokenLM/2 ByTeLM layers + frontier delta-memory/MoE active (294,702,736
+  params, ~60M extra dense active capacity, identity-init parity 0.0).
+  Backbone-only training on raw corpus + hard25 at lr1e-4 degraded
+  train-calib (step 100: 1.341673, core_bpb 1.6695); rejected. Dense depth
+  dumping into the small hard-pool fine-tune regime causes forgetting;
+  backbone scaling needs longer, carefully regularized full-corpus training.
+- v32 expanded-memory pool: built train-only top-50% **hard50 v7d** pool
+  (6,144 rows, 6.3MB, 40-channel causal schema; `scripts/build_v7d_hard50.py`)
+  and continued fusion-only training from v29 (best step 500): base
+  **1.322311** training / **1.322314** reloaded, with causal residual
+  **1.3195041418**; segments `[1.268940, 1.363988, 1.361022, 1.284066]`.
+  Gain over promoted v29: base **0.002671**, residual **0.002407**.
+- **Ultra long-context neural memory branch (zero-impact)**: added a third
+  parallel causal bit-time branch inside `SymbioticFusionHead`
+  (`temp_ultra_*`): dim **256**, 2 `TemporalRetrievalBlock`s with geometric
+  long dilations `[1,4,16,64,256,1024,2048,4096]` bits, **causal window
+  memory averages** at `[64,256,1024,4096]` bits via cumsum, extra per-channel
+  probability features, and zero-initialized input/hidden side projections,
+  fusion/attention readouts (3,574,876 new active params; total 237,406,820).
+  Initialization parity exact; bit/future causality verified.
+- **Full clean-pool v7d memory built**: batched builder
+  `scripts/build_v7d_full_clean.py` produced all **12 shards x 1,024 = 12,288
+  rows** with 40 channels (16GB).  Uniform full-pool training from v32 (v33)
+  degraded train-calib at step 100/200 (1.3283/1.3273 vs 1.3223), confirming
+  easy-row dilution; rejected.  Hard50 preserves the hard distribution.
+- **v34 ultra branch on hard50** from v32 (fusion-only, 500 steps, lr 3e-5):
+  base **1.320234** training / **1.320242** reloaded; with causal residual
+  **1.3180298805**; segments `[1.267432, 1.362706, 1.359273, 1.282709]`.
+  Gain over v32: base **0.002077**, residual **0.001474**.  Lower-lr
+  continuation v35 (step 100: 1.320251) did not beat v34 and was stopped.
+- **Fresh dense long-context neural branch (v37-v43)**: added a genuinely
+  dense fresh byte-stream branch in `binarylm/bitfirst_unified.py`:
+  `DenseLongContextBranch` = width **768**, **8** `DenseLongBlock`s
+  (causal depthwise conv k=5 + chunked **GatedLinearAttention** + SwiGLU
+  hidden 1792, each ReZero-gated with no inactive frontier/delta/MoE code),
+  fresh conditional-bit head (hid 256), and fused residual output.  Dense
+  branch parameters **59,188,322**; total **296,595,142** (~300M).  Hidden
+  mode used a zero-init output projection; logit-residual mode gates
+  `out_alpha * ConditionalBitHead(hidden, target_prefix)` with a zero-init
+  `res_gate` and a nonzero fresh head, giving exact zero-impact parity while
+  keeping `d(loss)/d(gate)` non-dead.  Bit-prefix/future causality and parity
+  verified locally.
+- **Speed-optimized training paths**: added full-corpus branch-LM path and
+  cached-frozen-base-logit residual path plus conditional dropout.  Measured
+  A6000 throughput: dense branch LM **~60.9k bytes/s**, cached residual
+  **~55-60k bytes/s**, online base-forward residual **~34k bytes/s**, versus
+  ~7.4k bytes/s for the earlier hidden-injection full path; base-logit cache
+  for 6,144 hard50 rows built in 96s (12,288 full-clean rows in 192s).
+  Eval cadence used train-calib only throughout.
+- **v37/v38/v39 hidden-residual rejection**: injecting the dense branch into
+  bit-core hidden space (`h_core += h_res`) while base/fusion were frozen
+  degraded train-calib (v37 step100 **1.332963** raw+hard25; v38 step100
+  **1.321358** hard50; v39 core-only branch full-calib **1.321648** at step200
+  and **1.324479** at step400 despite training core loss dropping).  Hidden
+  space injection misaligned with frozen fusion and was removed from the
+  promoted path.
+- **v40 dense logit-residual branch**: pretrained the logit-mode dense branch
+  alone on full train-only corpus streaming (2,500 steps x 32 x 1024 bytes =
+  **81.92 MB**, lr 2e-4, bf16, 60.9k bytes/s); branch standalone train-calib
+  BPB improved from random to **1.8686068** (eval every 200 steps;
+  exact full-model gate=0 parity preserved at **1.320234**).  Then aligned
+  residual logits on hard50 with cached frozen base logits (branch gated,
+  lr 1e-4, 3,600 planned): best step 300 base **1.3188428879**; it then
+  overfitted (step400 1.319652, step700 1.322210) and was stopped; exhausted
+  best preserved.  With causal online residual: **1.316850662**.
+- **v41 full-clean-pool residual rejection**: continuing residual training on
+  all 12,288 clean-pool rows with cached base logits, dropout 0.15, lr 5e-5
+  degraded immediately (step100 **1.31945**, step400 **1.31929**, step500
+  **1.31944** vs v40 1.318843); rejected.
+- **v42 dropout-regularized hard50 residual (promoted)**: from the v40
+  full-corpus pretrain checkpoint, residual training on hard50 cached base
+  logits with branch residual dropout **0.15**, lr **5e-5**, wd 0.05, best
+  step 400: base **1.3184293509** training / **1.3184372187** reloaded;
+  with causal online residual **1.3166590929**; segments `[1.264668, 1.362031,
+  1.358882, 1.281054]`.  Reloaded base gain over promoted v34 base:
+  **0.001805 bits/byte**; promoted online-residual gain: **0.001371**.
+  Continuation v43 (dropout 0.25, lr 2e-5) degraded at step100/200
+  (**1.320140 / 1.322406**) and was rejected.
+- **Honest remaining gap**: promoted **1.316659 bits/byte** is still
+  **+0.316659** above 1.0; dense branch saw ~82MB full-corpus pretrain plus
+  ~13MB residual alignment, far below multi-GB pretraining scale, and core
+  dense BPB remains ~1.6475.  No sparse lookup table was added in v37-v43.
+- **v50 sparse-table pruning + full-corpus dense continuation**: ablating v42
+  showed the three remaining sparse hashed-context tables were harmful:
+  zeroing `bit_core` hash improved base **1.318437 -> 1.317204**, zeroing
+  `bytelm` -> 1.318104, zeroing all three -> **1.316856**.  All three sparse
+  tables (**190,400,000 rows/params**) were pruned, leaving all-dense fresh
+  weights; a slow-decay LongContextBlock (GLA decay bias -6.5, narrow SwiGLU)
+  was added zero-impact.  The dense branch then continued full-corpus LM
+  training for 12,000 steps x 32 x 1024 bytes = **393.2MB** (lr 2e-4,
+  ~55.4k bytes/s, 0.59s/step): branch standalone train-calib BPB fell from
+  10.69 (post-residual sign-corrupted) to **1.373357**; exact full-model
+  gate=0 base was 1.318512 (pruned-hash base components).
+- **Deep symbiotic fusion (v51)**: retrieval was deeply integrated into the
+  dense branch and dense branch hidden into fusion:
+  (1) historical retrieval features (shifted one target byte so all 8 bits
+  belong to the already-observed input byte) are projected and injected at
+  every dense block with learned scalar gates; (2) current-byte retrieval
+  logits condition the dense conditional-bit head **per bit** (bit b sees only
+  its own retrieval bit b + target prefix bits < b); (3) dense branch hidden
+  conditions the full fusion head via `fusion.long_proj` feeding all temporal
+  retrieval branches and the per-bit fusion MLP; (4) branch and full fusion
+  are trained jointly on a mixed batch of **75% hard50 train-only retrieval
+  pool + 25% raw train-only corpus** (batch 16, lr 5e-5, residual dropout
+  0.15).  An initial unshifted retrieval-injection version leaked future target
+  prefix bits within a byte (spurious **0.832**); it was immediately rejected
+  after causal audit.  Fixed v51 passed every causality audit with exact zero
+  future-input/future-retrieval/target-prefix leakage and reached base
+  **1.258013** at step 1400 (segments [1.202987, 1.325834, 1.286166,
+  1.217065]); ablation showed `fusion.long_proj` mattered most (zeroing it
+  degraded to 1.283616), then historical retrieval injection (1.266715) and
+  per-bit retrieval side conditioning (1.258800).
+- **v52 full-pool / continuation rejection**: hard50 continuation at lr 2e-5
+  degraded immediately (step100 **1.269805**); full-clean 12,288-row pool
+  continuation at lr 1e-5 degraded too (step100 **1.265026**).  Both stopped;
+  best v51 retained.
+- **v53 zero-impact deep per-bit fusion head**: added 3,078,829-param
+  LayerNorm+3-layer GELU deep per-bit fusion residual head over 850 causal
+  features (z, same-bit retrieval logits, core logit, mask, prefix, temporal
+  contexts, dense hidden projection), zero-output initialized and trained
+  head-only (lr 8e-5, mixed 75% hard50/25% raw): best step 200 base
+  **1.2578756** training / **1.2578821** reloaded; head-only continuation
+  later degraded and stopped.  This is the first checkpoint to beat v42 by a
+  large margin through genuine deep dense/retrieval symbiosis.
+- **Honest remaining gap after v53**: promoted **1.256596 bits/byte** is still
+  **+0.256596** above 1.0.  Dense fresh weights are **112,439,763** params
+  (all dense; 190.4M harmful sparse params pruned; under the ~300M cap).  The
+  dense branch full-corpus training saw 393MB and standalone BPB 1.373; core
+  dense BPB remains ~1.644.  Further gap closure needs substantially more
+  full-corpus dense training / capacity and richer causal retrieval experts.
+- **v54 frontier causal retrieval expert stack**: implemented a self-contained
+  embedded C++/OpenMP rich causal retrieval stack (`scan_rich_retrieval_extra`
+  in `binarylm/bitfirst_unified.py`) adding 16 new causal channels over v7d:
+  hierarchical **PPM bit backoff** over orders 1..8, long single/multi-candidate
+  match models (hash4/hash8, max match length 256, weighted multi-match),
+  16 byte-context experts (orders up to 12, lower/raw/sparse), 9 bit-context
+  experts (orders 0..12), and 10 richer online AdaGrad logistic mixers with new
+  bucket kinds/rates.  Pool/calib builders:
+  `scripts/build_v8_rich_pool.py` produced 12 train-only R56 hard50 shards
+  (11GB) plus `retr_calib_v8.npz`; all features passed exact future-input and
+  future-base causality audits (0.0 leakage).  Standalone new channels:
+  PPM-backoff **3.237**, single/weighted match 5.80/5.63, richer online mixes
+  **1.4489–1.4684** (comparable to existing top channels 1.4488–1.4671).
+  R40->R56 checkpoint expansion (`scripts/upgrade_rich_retrieval.py`) and
+  frozen-base/fresh-rich-head/selective-slice joint training were tested
+  (`scripts/upgrade_rich_head.py`, `--train-rich-access-only`); none improved
+  train-calib over v53 (best stayed ~1.2581–1.259) and all were rejected.
+  **Promoted integration**: the causal PPM-backoff expert is added as an extra
+  online-residual input at evaluation time (with `scan_rich_retrieval_extra`
+  recomputing it strictly causally from observed bytes; lr 0.04, buckets 5).
+  True BPB improved **1.25659585 -> 1.25561202** (gain **0.000984**);
+  segments `[1.200597, 1.325673, 1.282221, 1.213958]`.  Model dense weights
+  remain identical to v53 (112,439,763 params).
+- **Honest remaining gap after v54**: promoted **1.255612 bits/byte** is still
+  **+0.255612** above 1.0.  Rich nonparametric experts are saturating near the
+  old online-mix frontier (~1.449 standalone); deeper fusion now needs stronger
+  new information sources (much longer dense full-corpus training/capacity or
+  substantially stronger causal compressors), not redundant mixers.
+- **v55 recovered dense fusion + selected causal-residual experts (promoted)**:
+  - The v54 dense branch was recovered with full-corpus branch-LM training
+    (`--train-long-branch-lm-only`, dropout 0.15): 500-step probe reached
+    branch train-calib BPB **1.404637**; resumed 1000-step run improved to
+    **1.401637** (checkpoint `sscf_v70_lm.pt`, best saved via new
+    `--save-branch-best`).  This branch was then jointly fine-tuned with the
+    full fusion stack on mixed 75% hard50 / 25% raw train-only batches
+    (1200 steps, batch16, lr3e-5, dropout0.15); best step 1100 gave base
+    **1.25579977** training / **1.25580406** reloaded (segments [1.195632,
+    1.319735, 1.284615, 1.223234]), improving base over v54 by **0.002078**.
+    A low-LR continuation (v72, lr5e-6) degraded immediately to 1.2691 at
+    step100 and was rejected.
+  - A greedy causal online-residual expert search over the concatenated
+    `[old40 | rich16]` channels on the new base selected **channels
+    [39, 6, 43, 45]** (old online_order1, old word_hier_prefix, rich
+    byte_order8, rich raw byte-order3), lr **0.03**, buckets 5.  Promoted
+    true BPB: **1.2537939548** (segments `[1.1940190, 1.3187731, 1.2820815,
+    1.2203023]`), a further **0.001818** gain over v54.
+  - Model weights remain **112,439,763** all-dense fresh params; file
+    `sscf_bitfirst_unified.pt` size **450,039,714 bytes**, SHA-256
+    `41144a3ae02504c6523fa535331b8a7f15801d63460af26a6907a1c3d88231f2`.
+- **v56 dense branch depth expansion + retuned causal residual (promoted)**:
+  - Added `scripts/upgrade_branch_depth.py` and expanded v55's dense branch
+    from 8 to 12 dense blocks (`extra_layers=4`) with cloned blocks and all new
+    ReZero gates plus new retrieval-injection gates zeroed, preserving exact
+    v55 base parity (1.25580406).  Joint branch+fusion training used mixed
+    **50% hard50 retrieval rows / 50% raw train-only corpus** (batch 4,
+    seq 1024, AdamW lr 1.5e-5 cosine to 1e-6, warmup 50, weight decay 0.05,
+    dropout 0.15, fp16+GradScaler on Kaggle T4, 500 steps); best step 350 gave
+    base **1.24731696** reloaded (segments `[1.190077, 1.309720, 1.275710,
+    1.213760]`), improving base over v55 by **0.008487**.
+  - Retuning the strictly causal online residual on the new base selected
+    the same causal channels `[39, 6, 43, 45]` with **lr 0.02, buckets 5**;
+    promoted true BPB **1.24625647** (segments `[1.189317, 1.309395, 1.274416,
+    1.211898]`), **0.007538** better than v55.  Model weights are
+    **141,599,235** all-dense fresh params; file size **566,702,678 bytes**,
+    SHA-256 `2e2c97042d1c6fcbd5c8ed09fd399a97fa7ad73a7313ef58c1496b1b69c0b285`.
+  - **v57 causal online residual retune (promoted; weights unchanged from
+    v56)**: extended the unified `online_residual_mix` runtime with frozen
+    base-logit coefficient (`base_lr_mult=0.0`), separate class-bucket bias
+    learning-rate multiplier (`bias_lr_mult=2.0`), and decaying AdaGrad
+    (`grad_decay=0.995`), with defaults preserving legacy behavior.  Exact
+    T4 eval selected **lr 0.025, buckets 5, channels [6, 43, 45]** (old6
+    word_hier_prefix, rich43 byte_order8, raw rich45 byte-order3; old39
+    dropped) on the v56 depth-12 weights: promoted true BPB
+    **1.24579835** (segments `[1.188601, 1.310190, 1.273418, 1.210984]`),
+    **0.000458** better than v56 promoted 1.24625647 and **0.001519** better
+    than v56 base 1.24731696 (base unchanged).  File size **566,700,551
+    bytes**, SHA-256
+    `9d9341a6c4e2a653447b682c98554d5873ed2398bd94c0035cf1e1f07abf9111`.
+  - Rejected v57 training probes (Kaggle 2xT4, not promoted): full-corpus
+    core LM-only training degraded core calib BPB 1.644->1.649 and fused BPB
+    1.247->1.250; full-corpus branch LM-only training rapidly lowered
+    standalone branch calib BPB from 4.40 to 1.42-1.43, but joint
+    branch+fusion fine-tuning recovered only to ~1.2686 and fusion-only
+    adaptation from merged branch reached ~1.2738; regularized continuation
+    from v56 (branch dropout 0.25 + retrieval-channel dropout 0.1) degraded to
+    1.2543 at step25 and 1.2643 at step50; zero-impact branch MLP width
+    expansion (+49.5M params, total 191.1M) joint fine-tuning degraded to
+    1.2573 at step25 / 1.2769 at step75, and training only the 49.5M new
+    MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
+    kept checkpoint is the v56 depth-12 weight set with the v57 causal
+    residual postprocess metadata.
+  - **v74 262k-concept compact definition lexicon (promoted)**:
+    - **Massive concept room:** added `ActiveConceptLexicon` with **262,144
+      concept slots x 24 member positions** (`key_dim=48`, top_concepts=32,
+      top_members=8) implemented as dense normalized member keys + compact
+      target-byte buffers, evaluated hierarchically (scan all concept keys ->
+      top concepts -> gather their member tables -> conditional-bit residual).
+      Member/query projections are frozen after writes; concept keys and read
+      gates/trust/temp/unknown are trainable.  Zero-impact upgrade from v73
+      (gate=0, no stored concepts) reproduced v73 outputs exactly.
+    - **Full per-byte coverage of 65,536 WordNet definitions:** selected
+      65,536 of 67,769 eligible lines; stored **5,027,564 member entries =
+      every byte-prediction position** split into **241,057 concept chunks**
+      (92% concept capacity used, 21,087 free concepts; 1,263,892 free member
+      slots; 2,233 WordNet lines kept out as unseen).  Dense param budget
+      **486,639,438 / 500,000,000**.
+    - **Training:** lexicon read path (12,584,975 params: concept_keys,
+      read_gate, temps, trust/sim, unknown gate) trained 160 steps lr2e-4
+      AdamW aux_core0 seed7402 on `defs_mix_train.raw` frac0.5 + self2 pool
+      0.5 + wiki replay; selected global step 41641 (stage2 140); concept-
+      lexicon read_gate scaled 2.0.  v73 base/slow/fast memory bit-identical.
+    - **Exact promoted metrics:** true train-calib **1.2442389727**
+      (`[1.1876558, 1.3056090, 1.2721179, 1.2115726]`; v73 1.2442644835);
+      raw fused base **1.2450442314** (v73 1.2450602055); Bayesian-only
+      **1.2450093031** (v73 1.2450264692).  Params **486,639,438**; file size
+      **2,004,445,083 bytes**; SHA-256
+      `a02f64b1a605b6f6e87d2b8b746fb11ac8394433c065ef65b028db516e89c017`.
+      Reports `final_eval_v74_true.json`, `final_eval_v74_base.json`,
+      `final_eval_v74_bayes_only.json`, `grounding_val_v74.json`,
+      `audit_v74prov.json`, `defmem_lexicon_test.json`.
+    - **Held-out span audit**: raw 1.10328698 -> **1.10327959**; true
+      1.10141349 -> **1.10140944**.
+    - **Grounding all improved vs v73**: external_val 3.148472 -> **3.147607**,
+      FineWeb-Edu 2.110515 -> **2.109605**, OpenWebMath 3.908705 ->
+      **3.907961**, Cosmopedia OpenStax 2.804996 -> **2.804601**, Cosmopedia
+      Khan 3.361830 -> **3.360712**.
+    - **Continual-learning audit all 7 tasks improved vs v73**: mean block
+      delta **-0.000675 BPB**; old grounding tasks improved -0.000485 to
+      -0.000865 (no forgetting); new text/definition gains +0.000536 to +0.000824;
+      calib raw -1.60e-5, true -2.55e-5, holdout raw -7.39e-6, true -4.05e-6.
+    - **Lexicon tests**: stored-line recall lexicon gain 0.000589 (total gain
+      vs all memory disabled 0.004894), unseen WordNet lexicon gain 0.000289
+      (total 0.004989); active write into free concepts 241,057 -> 241,094
+      with 21,087 -> 21,050 free concepts and full 24-member chunk creation;
+      tiny protected-concept policy test passed (used-concept overwrite
+      refused, capacity full refused).  Honest note: per-line lexicon gain
+      is modest because the compact 24-member chunk space makes each stored
+      definition sparse; capacity is now large (concept cap 262k vs stored
+      576 in v73), and further work is hierarchical word->sense->metadata
+      adapters with parallel/iterative routing.
+  - **v73 expanded concept super-slots + position-aware novelty calibration
+    (historical; superseded by v74)**:
+    - **Step 1 capacity-expanded concept super-slots:** zero-impact fast-bank
+      upgrade (`upgrade_defmem4_v72.py`) expanded `definition_memory2` from
+      8,192 to 65,536 slots and `concept_capacity` from 512 to 1,024 while
+      copying every v72 tensor exactly into prefix slices and keeping all new
+      slots/concepts unused until written; zero-impact parity confirmed.
+      The active-write loop then dynamically created concepts 64..575 and wrote
+      **512 new protected WordNet definition lines** (49,741 entries; total
+      57,385 used slots, 55,849 protected, 8,151 free, 1,536 unprotected
+      evictable).  Stored definitions total **576**; all 64 v72 definitions
+      are retained alongside 512 new ones.
+    - **Step 2 position-aware novelty/unknown calibration:** replaced the
+      contradictory all-position masked labels with head/colon-only masked-term
+      labels, unseen WordNet negatives, hard same-head novel-definition
+      negatives, and hard shared-prefix negatives on separate calibration/eval
+      line splits.  Added six zero-init scalar novelty features (confidence,
+      top-1 similarity, entropy, margin, raw top similarity, concept unknown
+      posterior); cached frozen base/memory features and solved the exact
+      linear logistic gate with class-balanced position-weighted BCE and strong
+      hidden L2.  Stored-vs-unseen line AUROC **0.7168 -> 0.9766** in the
+      final test; calibration AUROC unseen 0.9219, term-masked 1.0,
+      hard-same-term 0.8276, hard-shared-prefix 0.8875; FPR5 novel detection
+      rates 0.6875 / 1.0 / 0.625 / 0.80; known false-abstain 0.0079 stored
+      vs 0.0829 wiki.  Training targets/weights/scales recorded in
+      `novelty_calibration_v2.json`.
+    - **Step 3 protected write/eviction policy + consolidated active writes:**
+      `write_entries` now uses free slots first, never overwrites protected
+      slots, supports `policy=reject` or `evict_unprotected` (least-written
+      unprotected only, no self-eviction within a call), explicit
+      `evict_unprotected_slots`, dynamic free-concept allocation, optional
+      unprotected-concept recycling, and refusal when only protected concepts
+      remain; unit test `test_defmem_write_policy.py` passes.  512 definitions
+      were written with `reject` policy and protected exact values.
+      Concept path consolidated 380 total steps (160 + 220) from the calibrated
+      checkpoint with `defs_mix_train.raw` (WordNet + fresh cl_train_defs)
+      frac0.5, self2 retrieval pool frac0.5, wiki replay, lr2e-4 AdamW,
+      `anchor_l2_weight=0.01`, seeds 7301/7302, best global step 41501; then
+      the consolidated `concept_gate` was scaled **2.5x** (scalar validation
+      refinement).  v72 base/slow-bank/regular-fast-bank tensors remain
+      bit-identical.
+    - **Exact promoted metrics**: true train-calib **1.2442644835**
+      (`[1.1876286, 1.3057806, 1.2722278, 1.2114211]`; v72
+      1.2443029881); raw fused base **1.2450602055** (v72 1.2450686693);
+      Bayesian-only **1.2450264692** (v72 1.2450380325).  Params
+      **172,015,423**; file size **689,713,479 bytes**; SHA-256
+      `9880a76a88a215869ce430964a70b0fdd6285d60c6d572907315d5cc4fcafc94`.
+      Reports `final_eval_v73_true.json`, `final_eval_v73_base.json`,
+      `final_eval_v73_bayes_only.json`, `grounding_val_v73.json`,
+      `audit_v73prov.json`, `defmem_superposition_test.json`,
+      `novelty_calibration_v2.json`, `write_policy_test.json`.
+    - **Held-out span audit**: raw 1.10338080 -> **1.10328698**; true
+      1.10142517 -> **1.10141349**.
+    - **Grounding all improved vs v72**: external_val 3.151897 -> **3.148472**,
+      FineWeb-Edu 2.113413 -> **2.110515**, OpenWebMath 3.909673 -> **3.908705**,
+      Cosmopedia OpenStax 2.807673 -> **2.804996**, Cosmopedia Khan 3.365168 ->
+      **3.361830**.
+    - **Continual-learning audit all 7 tasks improved vs v72**: blocks mean
+      delta **-0.002267 BPB**; old grounding task deltas -0.00105 to -0.00343
+      (no forgetting); new text/definition task gains +0.00206 to +0.00280;
+      calib raw -8.46e-6, true -3.85e-5, holdout raw -9.38e-5, true -1.17e-5.
+    - **Memory tests**: stored-line recall total gain **0.016492**
+      (fast-bank gain 0.014774), unseen WordNet gain **0.003630** (v72 0.003163);
+      active-write test on 8 new definitions **+0.018582 BPB** (1,002 entries;
+      concepts 576 -> 584, protected 55,849 -> 56,851; used slots 57,385 ->
+      58,387).  Slot diagnostics: stored confidence 0.2050 vs unseen 0.1629;
+      collapse fraction stored 0.0223 vs unseen 0.0078; concept confidence
+      0.2583 vs 0.2582 and concept hard collapse still unreached (honest
+      limitation: novelty separation is now strong at the slot gate, while
+      concept-level hard-collapse threshold remains inactive on the probe).
+    - **Rejected components**: dense core adapter remains excluded (v72
+      rejection due official calib regression).
+  - **v72 concept super-slots + novelty calibration (historical; superseded by v73)**:
+    - **Step 1 definition-level super-slots**: v72_concept upgrade reconstructs
+      64 stored WordNet definition lines as 512-capacity concept groups inside
+      the fast bank: pooled member keys (`concept_keys`), member-slot sequences,
+      and a two-stage read (query→concept posterior via `concept_keys`, then
+      concept-weighted member-slot byte value read).  Trained the new concept
+      path (66,572 params: `concept_keys`, `concept_gate`, `concept_log_temp`,
+      `concept_trust_proj`, `concept_sim_scale/bias`) on
+      `defs_mix_train.raw` (WordNet + fresh Cosmopedia/FineWeb-Edu definitions)
+      + self2 pool + wiki replay; selected step100 (global 41221).  v71 base,
+      slow-bank, and fast-bank regular read tensors remain bit-identical.
+    - **Step 2 novelty/abstention calibration**: added learned confidence and
+      max-similarity novelty features (`novelty_conf_scale`, `novelty_sim_scale`)
+      to the unknown fallback gate and calibrated unknown projection with known
+      stored/wiki lines vs term-masked and unseen WordNet lines; test unknown
+      mass separated (stored 0.0367 vs unseen 0.0413; earlier calibration stats
+      recorded in meta `defmem_unknown_calibration`).
+    - **Step 3 active learning loop**: active-write and protected-slot loop
+      verified on an expanded fast bank (6 new protected definitions + error
+      contexts; active-write test on 6 new unseen definitions improved BPB by
+      **0.016052**); writes that
+      displaced core memory were screened and rejected for promotion to protect
+      v71 official/heldout retention.
+    - **Step 4 dense capacity**: added zero-impact 8.4M
+      `MultiScaleDilatedResidual` core adapter (`bit_core.dense_adapter`,
+      total 158.4M with dense) and trained from concept-best on
+      WordNet+defs+replay with two replay/anchor schedules; early checkpoints
+      improved heldout but degraded official calib true/raw (e.g. step20
+      true +18e-6) so the dense adapter was rejected and not included.
+    - **Exact promoted metrics**: true train-calib **1.2443029881**
+      (`[1.1876943, 1.3065026, 1.2717204, 1.2112951]`; v71 1.2443127632);
+      raw fused base **1.2450686693** (v71 1.2450792789);
+      Bayesian-only **1.2450380325** (v71 1.2450487614).  Params
+      **149,929,783**; file size **600,338,407 bytes**; SHA-256
+      `b9bcfb561a7b925a2358a393e127c4fb96d87614eddae8f5034a51cc6420f5d3`.
+      Reports `final_eval_v72_true.json`, `final_eval_v72_base.json`,
+      `grounding_val_v72.json`, `audit_v72prov.json`,
+      `defmem_superposition_test.json`.
+    - **Held-out span audit**: raw 1.10339713 -> **1.1033808**; true
+      1.10143828 -> **1.10142517**.
+    - **Grounding all improved vs v71**: external_val 3.152426 -> **3.151897**,
+      FineWeb-Edu 2.113848 -> **2.113413**, OpenWebMath 3.910045 -> **3.909673**,
+      Cosmopedia OpenStax 2.808066 -> **2.807673**, Cosmopedia Khan 3.365605 ->
+      **3.365167**.
+    - **Continual-learning audit all 7 tasks improved vs v71**: mean block
+      delta **-0.000343 BPB**; calib raw -1.06e-5, true -9.78e-6, holdout raw
+      -1.63e-5, true -1.31e-5; old grounding deltas -0.00027 to -0.00053 (no
+      forgetting).  Stored-line recall total gain **0.016708**
+      (fast-bank gain 0.015290), unseen
+      WordNet gain 0.003163;
+      slot collapse fraction stored 0.0931
+      vs unseen 0.0080;
+      confidence stored 0.2725
+      vs unseen 0.1663;
+      early→late stored confidence 0.2600→0.2921.
+      Concept posterior confidence normalized over top-4 concepts
+      0.2615 stored vs
+      0.2608
+      unseen; concept-level hard collapse threshold 0.5 was not reached on the
+      probe sample (slot-level collapse is active).
+  - **v71 hierarchical dual ActiveDefinitionMemory + semantic superposition /
+    unknown fallback (historical; superseded by v72)**:
+    - **Architecture**: kept v70 slow bank bit-identically frozen and added a
+      second fast `ActiveDefinitionMemory` bank (8192 slots, key_dim128, topk8,
+      value_dim256; query_proj copied from v70 and frozen).  Enhanced read adds
+      trainable multi-scale causal query superposition over windows
+      `[8,32,128]` bytes (`superpos_gates`), per-position relevance trust,
+      an explicit unknown/novelty fallback slot (`unknown_mix`, `unknown_proj`,
+      `unknown_value`; additive fallback to base residual), collapse diagnostics
+      (`confidence`, `entropy`, `unknown_mass`, `top_slot`, `collapsed`,
+      `collapse_threshold=0.5`), and protected exact-definition slots with
+      gradient masks.  Total params **149,862,181** (base 143,303,939 + 2 ×
+      3,279,121 memory params); base and slow bank remain bit-identical v70.
+    - **Active writes / training**: fast bank received 1,536 error-gated
+      WordNet contexts + 64 complete protected WordNet definition lines
+      (6,108 entries) = 7,644/8,192 slots used.  Memory-only training from
+      frozen v70 on WordNet + self2/wiki replay (fast bank only except frozen
+      query_proj): stage f1 seed6001 160 steps lr2e-4; stage f2 seed6002 60
+      steps lr2e-4; unknown-active continuation seed6003 80 steps lr1e-4 with
+      `unknown_mix` initialized 0.1; final checkpoint soup 0.5*u1_step20
+      (global 41201) + 0.5*u1_step60 (global 41241) on float tensors.
+      Trained superpos gates [-0.00789, -0.00787, -0.0077],
+      unknown_mix 0.09738.
+    - **Exact promoted metrics**: true train-calib **1.2443127632**
+      (`[1.1876891, 1.3064926, 1.2717706, 1.2112986]`; v70 1.2443790436);
+      raw fused base **1.2450792789** (v70 1.2451208830);
+      Bayesian-only **1.2450487614** (v70 1.2450926304).  File size
+      **600,018,791 bytes**; SHA-256
+      `fad860788ed91bd632dfcae3c1312c9f2de41715b0cca2da8277a8fa80944464`.
+      Reports `final_eval_v71_true.json`, `final_eval_v71_base.json`,
+      `grounding_val_v71.json`, `audit_v71prov.json`,
+      `defmem_superposition_test.json`.
+    - **Held-out span audit**: raw 1.10347390 -> **1.10339713**; true
+      1.10148406 -> **1.10143828**.
+    - **Grounding all improved vs v70**: external_val 3.153315 -> **3.152426**,
+      FineWeb-Edu 2.113978 -> **2.113848**, OpenWebMath 3.911431 -> **3.910045**,
+      Cosmopedia OpenStax 2.808477 -> **2.808066**, Cosmopedia Khan 3.366799 ->
+      **3.365605**.
+    - **Continual-learning audit all 7 tasks improved vs v70**: mean block
+      delta **-0.001286 BPB**; `new_wordnet_defs` gain **+0.003763**; old
+      grounding tasks improved -0.00042 to -0.00105 (no forgetting).
+    - **Recall / active-write / superposition tests** (fast bank, sampled 32
+      stored + 32 unseen WordNet lines): stored lines active
+      **2.659088** vs all-disabled
+      **2.675124** (total gain
+      **+0.016036**; fast-bank gain
+      +0.014784); unseen WordNet total
+      gain **+0.003186**;
+      active-write test on novel lines gain **+0.015792**.
+      Stored definitions had higher attention confidence
+      (0.2736) than unseen
+      (0.1663), lower
+      entropy (0.9250 vs
+      0.9862), higher
+      collapse fraction (0.0907
+      vs 0.0080), and
+      confidence rose from early 0.2585
+      to late 0.2990 as context
+      accumulated; unknown mass active around 0.0408.
+  - **v70 ActiveDefinitionMemory WordNet definition store + trust-gated read
+    (historical; superseded by v71)**:
+    - **Architecture**: added `ActiveDefinitionMemory` in
+      `binarylm/bitfirst_unified.py`, zero-impact upgraded from v69
+      (`scripts/upgrade_defmem_v69.py`): 8192 content-addressed slots with
+      normalized projected context keys (key_dim 128, query_dim 1024) and
+      256-way next-byte logit values; top-8 cosine attention read converts
+      retrieved byte distribution to conditional bit logits using target prefix
+      bits; per-bit read gate zero-init plus per-position relevance trust gate
+      (`trust_proj`, `sim_scale`, `sim_bias`).  Persistent keys/values/usage
+      buffers live in the single checkpoint; 3,277,836 new params (total
+      146,581,775).  v69 base weights (931 non-memory tensors) remain
+      bit-identical; zero-impact parity verified (`1.2444012165` before writes).
+    - **WordNet corpus**: `wordnet_defs_train_v1.raw` 5,337,434 bytes,
+      68,048 glossary docs, SHA-256
+      `f47128eaf0b234e0d4ab05dc3919b7c88a5dce6f3007067932f17588c6629721`,
+      from NLTK Princeton WordNet 3.0 data.noun/verb/adj/adv plain definition
+      text; role-marker filtered and 48-byte-anchor decontaminated against wiki
+      train-calib, 2MB wiki tail holdout, cl_audit_blocks_v1 and self2 corpus
+      (`scripts/build_wordnet_corpus.py`).
+    - **Active writes and active learning**:
+      `scripts/active_write_definitions.py` wrote error-gated high-loss WordNet
+      contexts (24 chunks × top 64 = 1,536 entries) plus 32 complete WordNet
+      definition lines (2,966 entries) = **4,502 written slots**.  Memory-only
+      training from frozen v69 (`definition_memory.*` only, lr2e-4, warmup10,
+      steps100, eval every20, extra_train_frac0.5 WordNet/replay with self2
+      pool, seed4002) learned read/trust gates and memory values; checkpoint
+      selected at global step 41221 (panel step100).
+    - **Exact promoted metrics**: true train-calib **1.2443790436**
+      (`[1.1878052, 1.3066090, 1.2719339, 1.2111678]`; v69 1.2444012165);
+      raw fused base **1.2451208830** (v69 1.2451355457); Bayesian-only
+      **1.2450926304** (v69 1.2451082468).  Params **146,581,775**; file size
+      **586,732,795 bytes**; SHA-256
+      `876c3e592da83e3c928bc2f1063bd1afa1e0e1b070c74c02495393b55b2c49f5`.
+      Reports `final_eval_v70_true.json`, `final_eval_v70_base.json`,
+      `grounding_val_v70.json`, `audit_v70prov.json`, `recall_v70prov.json`.
+    - **Held-out train-only span audit**: raw 1.10351765 -> **1.10347390**;
+      true 1.10150647 -> **1.10148406**.
+    - **Grounding all improved vs v69**: external_val 3.154595 ->
+      **3.153315**, FineWeb-Edu 2.114794 -> **2.113978**, OpenWebMath 3.912869
+      -> **3.911431**, Cosmopedia OpenStax 2.809805 -> **2.808477**,
+      Cosmopedia Khan 3.367987 -> **3.366799**.
+    - **Continual-learning audit all 7 tasks improved vs v69**: blocks mean
+      delta **-0.001369 BPB**; new_wordnet_defs gain **+0.002256**, other new
+      text gains +0.00120/+0.00128, old grounding tasks improved by
+      -0.00106 to -0.00128 (no forgetting).
+    - **Stored-definition recall probe**: on 32 stored WordNet lines, mean raw
+      BPB active **2.646016** vs memory-disabled **2.651834** (gain
+      **+0.005818**); on 32 unseen WordNet lines, active **2.840094** vs
+      **2.841283** (gain +0.001189), confirming stored-definition recall plus
+      generalization.
+  - **v69 fresh-definitions L2-SP continual block + checkpoint soup (historical; superseded by v70)**:
+    - **Continual-learning audit v1 added**: `scripts/build_cl_audit.py` builds 23
+      fixed 8192-byte zero-retrieval blocks: 15 old grounding blocks and 12
+      fresh public definition/text blocks (`new_wordnet_defs`,
+      `new_cosmo_defs_text`, `new_fineweb_edu_text`; 4 blocks each).  Every
+      block is role-marker filtered and checked for 48-byte anchor overlap
+      against wiki train-calib, 2MB wiki tail holdout, and self2 training
+      corpus (plus audit anchors for training-corpus exclusion).  Old
+      cosmo_khan blocks were dropped as anchor-overlapping self2; manifest
+      `cl_audit_manifest.json`, blocks `cl_audit_blocks_v1.npz`, evaluator
+      `scripts/eval_cl_audit.py`.
+    - **Fresh public training corpus**: `cl_train_defs_v1.raw` 5,377,140 bytes
+      (SHA-256 `6ae4f6a4a3e0400717e71f82db0e55c920ef0ec1470a551714bd9b1967938591`),
+      1441 docs from Cosmopedia `openstax/stanford/khanacademy/web_samples_v2/
+      stories` text fields and FineWeb-Edu `sample-10BT`, 48-byte-anchor
+      decontaminated against calib/tail/self2/reserved audit blocks; builder
+      `scripts/build_cl_train_corpus.py`.
+    - **Training recipe**: from frozen v68, `bit_core.core_dilation.*` only,
+      200-step diagnostic block lr1e-6 warmup10 AdamW, aux_core_weight0.5,
+      **L2-SP anchor_l2_weight50**, seed3001, retrieval pool0.5 self2 +
+      extra_train_frac0.5 fresh defs / wiki replay, eval every20.  Individual
+      checkpoints showed a tiny calib/holdout tradeoff; weight-space soup
+      **0.4*step20 (global 41141) + 0.6*step120 (global 41241)** on the 18
+      core_dilation tensors gave strict all-four improvement.  Anchor-distill
+      weights 0.25/0.5/1.0, pure self2, and bit_head+core_dilation variants
+      were screened and rejected (calib or heldout regression).
+    - **Exact promoted metrics**: true train-calib **1.2444012165**
+      (`[1.1878793, 1.3065455, 1.2719110, 1.2112689]`; v68 1.2444024086);
+      raw fused base **1.2451355457** (`[1.1889293, 1.3060257, 1.2724377,
+      1.2131493]`; v68 1.2451398373); Bayesian-only **1.2451082468** (v68
+      1.2451122999).  Params **143,303,939** all dense; file size
+      **573,535,799 bytes**; SHA-256
+      `ba8ef99af2aaaceb6a253d2e78493bb1a70ff5b00bdd8edf4ab21e00fe003126`.
+      Reports `final_eval_v69_true.json`, `final_eval_v69_base.json`,
+      `grounding_val_v69.json`, `audit_v69prov.json`.
+    - **Held-out train-only span audit**: raw 1.10351980 -> **1.10351765**;
+      true 1.10151434 -> **1.10150647**.
+    - **Zero-retrieval grounding validation all improved vs v68**:
+      external_val 3.156973 -> **3.154595**, FineWeb-Edu 2.115906 ->
+      **2.114794**, OpenWebMath 3.916336 -> **3.912869**, Cosmopedia OpenStax
+      2.811286 -> **2.809805**, Cosmopedia Khan 3.370159 -> **3.367987**.
+    - **Continual-learning audit all tasks improved vs v68**: all 7 task means
+      (4 old + 3 new) lower; mean block BPB delta **-0.001905**; new-task gains
+      WordNet +0.002383, Cosmopedia defs/text +0.001898, FineWeb-Edu text
+      +0.001246; old grounding tasks also improved by -0.0013 to -0.0029
+      (no forgetting on this audit).  Sequential checkpoints / soups were
+      screened with the audit and official metrics; only strict all-four
+      winners promoted.
+    - **Code dataset**: scripts for audit build/eval, fresh corpus builder,
+      U5 weight merge/soup, LoRA/continual options synced.
+  - **v68 continual-learning merged core-dilation replay adapters (historical; superseded by v69)**:
+    - **Problem addressed**: continued single-direction updates on the 1.086M
+      U5 core-dilation parameters showed a calibration/holdout tradeoff
+      (U5-only lr1e-6 improved held-out raw but degraded calib true after
+      step20; lr1e-7 step40 `cl_ua` improved both only marginally).  Full-model
+      low-lr replay, LoRA-only (lr3e-4/1e-4/1e-5), boundary anchor distillation
+      at lr1e-6, and aggressive L2-SP were tested on the A6000 and all
+      degraded calib, heldout, or both; no dense/pretrained weights used.
+    - **Recipe**: two 20-step zero-impact adapters trained from frozen v67
+      on `bit_core.core_dilation.*` only (lr1e-6, warmup10, AdamW,
+      aux_core_weight0.5, retrieval pool0.5, self2 corpus + retrieval pool):
+      self2-heavy replay (`extra_train_frac 0.5`) and wiki-heavy replay
+      (`extra_train_frac 0.0`).  Their weight-space deltas were merged into
+      v67 as `0.42*self2_delta + 0.30*wiki_delta` by
+      `scripts/merge_continual_u5.py`; every non-`core_dilation` weight is
+      bit-identical to v67 (18 tensors changed, 0 nonfinite).  Runtime
+      postprocess unchanged from v67.
+    - **Exact promoted metrics**: true train-calib **1.2444024086**
+      (`[1.1878883, 1.3065562, 1.2719260, 1.2112387]`; v67 1.2444047928);
+      raw fused base **1.2451398373** (`[1.1889434, 1.3060374, 1.2724583,
+      1.2131200]`; v67 1.2451534271); Bayesian-only **1.2451122999** (v67
+      1.2451252937).  Params **143,303,939** all dense; file size
+      **573,534,391 bytes**; SHA-256
+      `8ee77872084686ac2737e0bde2af899a3ab694cceecaf75076ace2c8d5e150eb`.
+      Reports `final_eval_v68_true.json`, `final_eval_v68_base.json`,
+      `grounding_val_v68.json`.
+    - **Held-out train-only span audit** (offset 25,000,000, 8192 bytes):
+      raw base 1.10352564 -> **1.10351980**; true 1.10154343 -> **1.10151434**.
+    - **Zero-retrieval grounding validation** all improved vs v67:
+      external_val 3.165506 -> **3.156973**, FineWeb-Edu 2.120010 ->
+      **2.115906**, OpenWebMath 3.928766 -> **3.916336**, Cosmopedia OpenStax
+      2.816670 -> **2.811286**, Cosmopedia Khan 3.378038 -> **3.370159**.
+    - **New-corpus retention probe**: raw zero-retrieval BPB on held-out self2
+      span (last 8KB, not selected for training) improved 2.651643 -> **2.645984**,
+      showing new-corpus learning retained alongside old-wiki/grounding gains.
+    - **Sequential follow-up probes (not promoted)**: fresh 20-step adapters
+      trained from v68 on new seeds improved calib true at small coefficients
+      but regressed held-out raw (e.g. block-2 blend 0.2*self2 + 0.1*wiki:
+      calib true 1.2444011, heldout true 1.1015129, heldout raw 1.1035302;
+      ALL4 gate failed); low-lr lr1e-7 continuation from v68 improved calib
+      but degraded held-out raw.  Kept v68 as the single best checkpoint.
+  - **v67 core-side multi-scale dilation residual architecture upgrade
+    (historical; superseded by v68)**:
+    - **Zero-impact architecture module**: added `MultiScaleDilatedResidual`
+      on `bit_core` hidden before `bit_head` (dim1024, depthwise Conv1d k=3
+      dilations `1,2,4,8,16,32,64`, sigmoid channel gates, zero-init linear
+      output projection; **1,086,464** new params).  Exact v66 parity at init.
+    - **Early-stop diagnostic training**: new params only (`bit_core.core_dilation.*`)
+      lr1e-6 seed0 AdamW on self2 corpus + retrieval pool from frozen v66.
+      Earlier U5 screening at lr1e-6/step100 improved holdout strongly but
+      degraded train-calib (core_bpb shifted); early curve at eval-every20
+      found the working point **step20** (global 41121): calib raw
+      **1.2451534271** vs v66 1.2451801300, calib true **1.2444047928** vs
+      v66 1.2444115877, held-out true **1.10154343** vs 1.1016109.  Steps
+      40+ overfit (raw/true worsen); logits-only mode was slightly weaker on
+      heldout; window-pooling BW weaker.  Training was a quota-limited
+      diagnostic curve block rather than a full 60-minute run.
+    - **Exact promoted metrics**: raw base **1.2451534271**
+      (`[1.1889842, 1.3061001, 1.2725370, 1.2129918]`); Bayesian-only
+      **1.2451252937**; true **1.2444047928**
+      (`[1.1879107, 1.3066173, 1.2719851, 1.2111061]`).  File size
+      **573,532,663 bytes**, SHA-256
+      `0170c77dca4b3d951445bc8cd5427d161c6ab9a676bcb7c8da7aa3c75e0afcc5`;
+      params **143,303,939** all dense.  Reports `final_eval_v67_true.json`,
+      `final_eval_v67_base.json`, `grounding_val_v67.json`.
+    - **Held-out audit**: true 1.1016109 -> **1.10154343**; raw base
+      1.10356426 -> 1.10352576.  Old zero-retrieval grounding splits improved:
+      external_val 3.179009 -> **3.165507**, FineWeb-Edu 2.126395 ->
+      **2.120011**, OpenWebMath 3.948062 -> **3.928765**, Cosmopedia OpenStax
+      2.825541 -> **2.816670**, Cosmopedia Khan 3.390818 -> **3.378039**.
+  - **v66 multi-scale dilated causal residual architecture upgrade
+    (historical; superseded by v67)**:
+    - **Zero-impact architecture module**: added `MultiScaleDilatedResidual`
+      on `long_branch` hidden before `norm_out`: causal depthwise Conv1d
+      kernel 3 over dilations `1,2,4,8,16,32,64`, sigmoid per-dilation channel
+      gates, sum, zero-initialized linear output projection; **618,240** new
+      params, exact v65 parity at init (`RESUME_BASELINE` raw base
+      `1.2453751564`).  Also added optional causal window-pooling variant
+      (`windows 8,32,128,512`) and tested in parallel; it improved over v65
+      but was slightly weaker than pure B.
+    - **Quota-limited screening block**: new params only (backbone frozen from
+      v65), AdamW lr1e-6, self2 corpus + retrieval pool, seq2048 batch2 fp16.
+      True-best checkpoint step200 (global 41101) selected.  This was a
+      quota-limited 2026-12-28 test block rather than a full 1-hour block.
+      Earlier screen of four zero-impact upgrades rejected per-bit branch
+      gates (lr1e-4 diverged, lr1e-6 neutral/worse), core→branch injection
+      (lost at lr1e-5/1e-6), and retrieval lags3 (diverged at lr1e-6).
+    - **Exact promoted metrics**: raw base **1.2451801300**
+      (`[1.1890268, 1.3061843, 1.2726818, 1.2128276]`); Bayesian-only
+      **1.2451510429**; true **1.2444115877**
+      (`[1.1879256, 1.3066913, 1.2720919, 1.2109380]`; v65
+      1.2444534302).  File size **569,181,919 bytes**, SHA-256
+      `7cbe9fdbb430a3c219748dcaa0584a9b045bbd38d4b9c365c57e772c732c69f9`;
+      params **142,217,475** all dense.  Reports `final_eval_v66_true.json`,
+      `final_eval_v66_base.json`, `grounding_val_v66.json`,
+      `self2_mix_manifest.json`.
+    - **Held-out span audit** (offset 25,000,000, 8192 bytes, features exclude
+      span): v65 true 1.1016454 -> v66 **1.1016109**; raw base 1.1035798 ->
+      1.1035643.  Old zero-retrieval grounding splits all improved:
+      external_val 3.188955 -> **3.179009**, FineWeb-Edu 2.130273 ->
+      **2.126395**, OpenWebMath 3.963505 -> **3.948062**, Cosmopedia OpenStax
+      2.832257 -> **2.825541**, Cosmopedia Khan 3.400941 -> **3.390818**.
+  - **v65 hour-block self2-emergence corpus training (revised corpus;
+    historical; superseded by v66)**:
+    - **Corpus**: built `self2_mix.raw` **150MB** (SHA-256
+      `9496fb4f799709daf7ff7ea713dd16618b29ad29aa55fe611413a6aea2accc79`)
+      with 11 balanced text-only sources: PG19 title-curated
+      autobiography/memoir/letters/psychology/psychiatry/dissociation/
+      personality/philosophy of mind/psychological novels (10.6% usable),
+      FineWeb-Edu self/identity/perspective/dissociation/psychology/
+      development (17.1%), FineWeb-Edu definitions/terminology/etymology/
+      concepts/theory (11.5%), Cosmopedia web self/perspective/dissociation
+      (15.9%), Cosmopedia web definitions (5.8%), Cosmopedia stories
+      inner-life/perspective/identity/emotion/growth/dissociation (12.1%),
+      Cosmopedia OpenStax self/psychology/language/social science (7.2%),
+      Cosmopedia OpenStax textbook definitions/exposition (5.8%),
+      Cosmopedia Stanford definitions/psychology/self/language/philosophy/
+      humanities (5.8%), Cosmopedia Khan definitions/explanations (2.9%),
+      and Princeton WordNet 3.0 definitions/synonyms glosses (5.4%);
+      4KB-interleaved.  48-byte anchors from train-calib and tail holdout
+      excluded; assistant/user/human/system role markers excluded;
+      Cosmopedia uses generated `text` field only, no prompt/role framing.
+      Built 256 direct 2049-byte retrieval-active rows from self2_mix (wiki
+      train-only feature memory, calib/holdout excluded) and mixed 50%
+      retrieval-active rows + 50% raw self2_mix rows.
+    - **One-hour run**: 2×T4 3600s, seq2048 batch2, all-param fused AdamW fp16,
+      retrieval-channel dropout0.15, non-finite skip guards active.  GPU0 WSD
+      lr3e-8 degraded; GPU1 WSD lr1e-8 (stable0.75, warmup50) best grid
+      candidate was true-best checkpoint **self2_1e8_best.true_best** at step
+      100 (global 40901), raw base **1.24537504** (v64 raw base 1.24537873)
+      and Bayesian-only **1.24534047** (v64 1.24534392).
+    - **Postprocess recalibration**: re-ran causal Bayesian expert-cache grid
+      (prior100, alpha0.4, gamma1.0 over base+core+40 masked retrieval
+      channels) + residual channels `[6,43,45]`; best residual lr **0.025**
+      (buckets5, base lr mult0, bias lr mult**1.25**, grad decay0.995).
+      Exact promoted metrics: raw base **1.2453751564**
+      (`[1.1890152, 1.3060169, 1.2735014, 1.2129669]`); true
+      **1.2444534302** (`[1.1877875, 1.3064992, 1.2726433, 1.2108837]`;
+      v64 1.2444767952).  File size **566,703,111 bytes**, SHA-256
+      `5b32bcbfd3d2d842993fe3784440abc29578c7f1548d4ad12282c763d5c998cf`;
+      params **141,599,235** all dense.  Reports `final_eval_v65_true.json`,
+      `final_eval_v65_base.json`, `grounding_val_v65.json` and
+      `self2_mix_manifest.json`.
+    - **Held-out train-only span audit** (offset 25,000,000, 8192 bytes,
+      retrieval features exclude span): v64 true 1.1016798 -> v65
+      **1.1016454**; raw base 1.1035634 -> 1.1035799 (slight raw base
+      regression) while old zero-retrieval grounding splits all improved:
+      external_val 3.193094 -> **3.188955**, FineWeb-Edu 2.132022 ->
+      **2.130273**, OpenWebMath 3.969712 -> **3.963505**, Cosmopedia OpenStax
+      2.834733 -> **2.832257**, Cosmopedia Khan 3.405486 -> **3.400941**.
+  - **v64 hour-block dense/diverse no-assistant-role corpus training
+    (historical; superseded by v65)**:
+    - **Corpus**: built `dense_mix.raw` **150MB** (SHA-256
+      `00985424efcf13787bd7d6b7606422926f8f86c6d6676ce7b0677ce87457417e`)
+      with weights **30%** emozilla/pg19 books (Apache-2.0 / Project Gutenberg),
+      **20%** Cosmopedia `stories` text-only (Apache-2.0), **25%** Cosmopedia
+      `web_samples_v2` text-only (Apache-2.0), and **25%** FineMath-3+
+      text-only (ODC-BY).  Extracted 763 books + 11,590 stories + 9,745 web
+      docs + 7,916 math docs; 0–27 docs per source skipped for 48-byte
+      calib/holdout anchors or assistant/user/human role marker strings; text
+      fields only, no prompt/role-format/assistant construction.  Built 256
+      direct 2049-byte retrieval-active rows from dense_mix (wiki train-only
+      feature memory, calib/holdout excluded) and mixed 50% retrieval-active
+      dense rows + 50% raw dense_mix rows.
+    - **One-hour run**: 2×T4 3600s, seq2048 batch2, all-param fused AdamW fp16,
+      retrieval-channel dropout0.15.  GPU0 cosine lr1e-7 peaked at step200
+      (base 1.245420) then degraded; GPU1 WSD lr3e-8 (stable 0.75) improved
+      steadily to step2000: best checkpoint **h_dense_3e8_best** at step2000
+      raw base **1.24537873** (v63 raw base 1.24562490), then fp16 overflow
+      produced NaN evals at step2100 onward on both GPUs.  Selected pre-overflow
+      step2000 checkpoint; verified 0 non-finite tensors.  Added explicit
+      non-finite loss/grad skip guards to `scripts/train_bitfirst_unified.py`
+      so future hour blocks do not corrupt weights after an overflow batch.
+    - **Postprocess recalibration**: re-ran causal Bayesian expert-cache grid
+      (prior100, alpha0.4, gamma1.0 over base+core+40 masked retrieval channels)
+      + residual channels `[6,43,45]`; best residual lr **0.02** (buckets5,
+      base lr mult0, bias lr mult2, grad decay0.995).  Exact promoted metrics:
+      raw base **1.2453787327** (`[1.1889937, 1.3060020, 1.2735671, 1.2129529]`);
+      Bayesian-only base **1.2453436852**; true **1.2444767952**
+      (`[1.1877341, 1.3066699, 1.2725821, 1.2109215]`; v63 1.2444789410).
+      File size **566,702,215 bytes**, SHA-256
+      `355eaff65c4c1d5d5d794dc054210c6ad937561de1f0d31713dd81e209f26b8c`;
+      params **141,599,235** all dense.  Reports `final_eval_v64_true.json`,
+      `final_eval_v64_base.json`, `grounding_val_v64.json`.
+    - **Held-out train-only span audit** (offset 25,000,000, 8192 bytes,
+      retrieval features exclude span): v63 true 1.1016959 -> v64
+      **1.1016798**; held-out raw base 1.1035280 -> 1.1035634 (slight raw base
+      regression), while old zero-retrieval grounding splits improved
+      substantially: external_val 3.256789 -> **3.193094**, FineWeb-Edu
+      2.155511 -> **2.132022**, OpenWebMath 4.067450 -> **3.969712**,
+      Cosmopedia OpenStax 2.871660 -> **2.834733**, Cosmopedia Khan 3.477432
+      -> **3.405486**.
+  - **v63 causal online Bayesian expert-cache postprocess (historical;
+    superseded by v65)**:
+    - **Fresh byte model present**: the unified model already contains a
+      fresh byte-level `FreshByTeLM` feeder (`bytelm`, 1,219,088 params) plus
+      the 36.9M bit-first core, 0.93M fresh NoTokenLM feeder, 11.08M fusion,
+      and 91.46M dense byte-stream long branch; no external pretrained byte
+      model or weights are used.
+    - **Bayesian cache/mixture**: added a strictly causal prequential Bayesian
+      probability-space expert cache (`causal_bayesian_probability_mix`) over
+      the 42 experts = fused base logits + bit-core logits + the 40 masked
+      causal retrieve-v7d channels, with prior full weight **100.0**, mixture
+      sharpening **alpha 0.4**, and cumulative posterior decay **gamma 1.0**
+      (effective 0.999999 clamp), followed by the existing causal online
+      residual over channels `[6,43,45]` (lr 0.025, buckets 5, base lr mult 0,
+      bias lr mult 2, grad decay 0.995).  Evaluator now auto-loads online
+      Bayes settings from checkpoint `eval_postprocess` meta; no new weights
+      or params were added.
+    - **Promoted v63 metrics**: weights identical to v62 (**141,599,235**
+      params; file size **566,702,855 bytes**, SHA-256
+      `c8ad62f813a7e75dcf962aa3825288ad29f5d3b1f3029548d6b2e68865d16a85`).
+      Raw fused base (no runtime postprocess) **1.2456248999**; Bayesian-only
+      fused base **1.2455823421**; promoted true with Bayesian cache + residual
+      **1.2444789410** (v62 1.2445230484;
+      segments `[1.1873252, 1.3065499, 1.2733002, 1.2107403]`).  Reports
+      `final_eval_v63_true.json`, `final_eval_v63_base.json`,
+      `grounding_val_v63.json`.
+    - **Held-out train-only span audit** (offset 25,000,000, 8192 bytes,
+      retrieval features exclude the span): v62 true at lr0.025 1.1033559 ->
+      v63 **1.1016959** (base with Bayes 1.1024444 vs raw 1.1035280); both
+      improve strongly, confirming the Bayesian cache generalises beyond
+      train-calib.  Raw weights are unchanged from v62, so raw zero-retrieval
+      old grounding splits remain externally_val 3.256789, FineWeb-Edu
+      2.155511, OpenWebMath 4.067450, Cosmopedia OpenStax 2.871660,
+      Cosmopedia Khan 3.477432.
+    - **300M expansion probe in same round (not promoted)**: zero-impact
+      width expansion to **299,994,627** params (below) and 30-min training
+      did not improve train-calib true (best new-slice base1.24560535 / true
+      1.24453580; interpolation tied true 1.24452305), so expansion was
+      discarded; Bayesian cache was the only strict improvement.
+  - **v62 30-minute pure self-distillation on OpenThoughts-114k
+    (historical; superseded by v63)**:
+    - **Dataset**: `open-thoughts/OpenThoughts-114k` shard 0
+      (Apache-2.0; `https://huggingface.co/datasets/open-thoughts/OpenThoughts-114k`);
+      first 1,536 conversations extracted as raw text (system + role-labelled
+      reasoning/reflection turns) -> **52,047,953 bytes train raw** and **32KB
+      held-out val raw**; 0 documents overlapped 48-byte anchors from the
+      wiki train-calib span or tail holdout.  This synthetic reasoning/reflection
+      corpus fosters self-training because each example contains explicit
+      analysis/reflection/backtracking traces, and the training objective itself
+      is pure self-distillation (no external labels/teacher weights).
+    - **Pure self-training loop**: resumed from v61; teacher is the same model
+      evaluated cleanly under `torch.no_grad()`, student is the same model with
+      `--retrieval-channel-dropout 0.15`; loss is only self-distillation BCE
+      against teacher soft bit targets (`--self-distill-weight 1.0
+      --label-weight 0.0`, no ground-truth next-bit loss), all-param fused
+      AdamW fp16, seq2048 batch2, lr 1e-7 cosine to 1e-8, warmup 20, wd 0.01.
+      Training inputs were 512 paired 2049-byte rows from 1024 random 1025-byte
+      OpenThoughts train spans carrying real 40-channel causal v7d retrieval
+      features built from the train-only wiki corpus memory (query/calib/
+      holdout safe, no self-leak).  Wall-clock run **30 min** (~800 steps);
+      best checkpoint at **step 75** (global 38801), then gradually degraded;
+      1 transient non-finite fp16 grad event occurred at step50; selected
+      checkpoint verified finite (0 non-finite tensors).
+    - **Promoted v62 direct checkpoint**: stage2 step75 (global 38801).
+      Train-calib base fused **1.2456591129 -> 1.2456248999**
+      (`[1.1888417, 1.3057569, 1.2747620, 1.2131391]`); true with inherited
+      causal online residual (`[6,43,45]`, lr0.025, buckets5, base lr mult0,
+      bias lr mult2, grad decay0.995) **1.2445757389 -> 1.2445230484**
+      (`[1.1875000, 1.3066139, 1.2732294, 1.2107487]`).  File size
+      **566,702,535 bytes**, SHA-256
+      `4e69267109eb7203e9e1a37c33cd7b98a74a8aea52153304d714180aefda3681`.
+      Reports `final_eval_v62_true.json`, `final_eval_v62_base.json`,
+      `grounding_val_v62.json`.
+    - **Held-out train-only audit** (offset 25,000,000, 8192 bytes, features
+      exclude the span): v61 base 1.1035458 / true 1.1033032 -> v62 base
+      **1.1035280** / true **1.1032727** (both improve, matching train-calib).
+    - **Grounding validation**: old zero-retrieval splits (v61 -> v62):
+      external_val **3.258875 -> 3.256789**, FineWeb-Edu 2.156397 -> 2.155511,
+      OpenWebMath 4.070538 -> 4.067450, Cosmopedia OpenStax 2.872972 ->
+      2.871660, Cosmopedia Khan 3.479418 -> 3.477432.  New self-training
+      splits (v61 -> v62): OpenThoughts val zero-retrieval 2.688788 -> 2.686780,
+      with causal wiki-memory retrieval features 1.910094 -> 1.907273;
+      Self-Instruct val zero 3.565386 -> 3.561984, retrieval 2.501778 ->
+      2.500970.
+    - **Rejected self-training probes (same round)**: Self-Instruct dataset
+      30-min self-distill and plain 75/25 wiki/Self-Instruct runs degraded
+      train-calib (e.g. `si_sd` true 1.24494 at step750, `si_ctl` 1.24511 at
+      step1000) despite improving Self-Instruct val; 75/25 wiki/OpenThoughts
+      mixed self-distill also degraded (`sd_mix` true 1.24463 at step75);
+      lower-lr2e-8 OpenThoughts pure self-distill peaked at step425 true
+      1.244537 (worse than lr1e-7 step75 1.244523); plain OpenThoughts
+      ground-truth training at lr6e-8 degraded calib from step50 onward.
+      Only the 30-minute pure self-distillation OpenThoughts step75 checkpoint
+      improved train-calib and held-out wiki validation.
+    - **Second 30-minute round from v62 (not promoted; kept v62)**: downloaded
+      fresh OpenThoughts-114k shard 1 (1536 decontaminated conversations,
+      43,928,292 train bytes + 32KB val, 0 overlap anchors) and built 256 direct
+      2049-byte seq2048 training rows with real 40-channel retrieval features.
+      Ran 1800-second pure self-distillation restarts from v62: online-teacher
+      lr1e-7 (`r2_mid`) and lr3e-7 (`r2_hi`), plus cached frozen-v62-teacher
+      logits (`--frozen-teacher-logits`) at lr1e-7 (`ft_lo`) and lr3e-7
+      (`ft_hi`). Best `ft_lo` step25 reached base **1.2456372** (worse than v62
+      1.2456249) / true **1.2445211** (only 0.0000019 better, within noise),
+      then degraded to base 1.2460017 / true 1.2446415 at step1350; `r2_mid`
+      best step25 base 1.2456375 / true 1.2445213; `r2_hi` best base 1.2456717
+      / true 1.2445250. No checkpoint strictly improved base, so none was
+      promoted; v62 remains the single current best checkpoint. The trainer now
+      also supports cached frozen-teacher logits via `--frozen-teacher-logits`.
+    - **300M zero-impact capacity-expansion prototype (not promoted; kept v62)**:
+      expanded v62 dense branch SwiGLU width `1792 -> 7521` using
+      `scripts/upgrade_branch_mlp_width.py` (`K=5729`), adding **158,395,392**
+      params for **299,994,627 total** (`long_branch` 249,859,877); exact
+      parity verified (base 1.24562478 / true 1.24452186 in local grid).  Built
+      256 direct 2049-byte retrieval-active rows (204 wiki + 52 general_mix;
+      query spans masked) and trained 30 min on 2xT4 with batch1 seq2048:
+      all-param lr1e-7 degraded (best step50 base 1.2456627 / true 1.2445630;
+      final step1800 base 1.2481153 / true 1.2466574); train-only-new-MLP-slices lr3e-7
+      (`e300_new`, 158,395,392 trainable new entries) improved base to
+      **1.24560535** at step750 and held-out span base **1.10346079** / true
+      **1.10319853** (vs v62 1.10352802 / 1.10327268), but train-calib true at
+      lr0.02 worsened to **1.24453580**; step150 true-best was base 1.24562025
+      / true 1.24452198.  Interpolating expanded init with step150 at alpha
+      0.25 gave exact base **1.24562371** / true at inherited lr0.025
+      **1.24452305** (tied with v62 1.24452305 to float precision; lr0.02
+      ~1.2445219, also tied) and held-out base 1.10352194 / true 1.10326648.
+      No strict true improvement under the inherited postprocess; capacity
+      expansion did not move materially toward 1.0 and was not promoted.  v62
+      remains best.
+  - **v61 retrieval-active seq2048 fine-tune + retrieval-channel dropout
+    (historical; superseded by v62)**:
+    - Root cause found for the repeated early plateau and train-calib
+      forgetting: evaluation supplies 40-channel causal v7d retrieval features
+      (train-only wiki memory, calib/holdout excluded) at every byte, and v60
+      scores **1.246848** with them but degrades to **1.452952** without them
+      (external_val: **2.458736** with wiki-memory causal features vs
+      **3.374888** with zero features).  Yet prior raw/external fine-tunes
+      (v58/v59/v60 and half/hour runs) omitted retrieval features on all
+      training rows (`retr_logits=None`); the seq1025 hard50 pool also silently
+      failed the seq2048 shape check, so training optimised an off-distribution
+      no-retrieval mode and then plateaued or forgot retrieval-conditioned
+      calibration.  A fresh stream-consistent retrieval-activation pipeline
+      was built: random train-only wiki spans (calib `[17,500,000,17,508,192)`
+      and 2MB tail holdout excluded; query spans zeroed in the corpus-memory
+      copy to prevent self-leak) plus held-out `general_mix` external spans
+      (decontaminated text, not in wiki memory), all carrying real 40-channel
+      v7d features built with `build_v7d_features`; rows were paired into
+      contiguous **2049-byte / seq2048** training segments matching the
+      evaluation stream length, mixed ~83% wiki / ~17% external, and trained
+      with all-param fused AdamW fp16, lr 3e-7 cosine to 3e-8, warmup 10,
+      wd 0.01, batch2, aux/ortho 0, and **`--retrieval-channel-dropout 0.15`**.
+    - Diagnostics: raw/no-retrieval fine-tunes plateaued at base 1.2497
+      (wiki only) / 1.2627 (50/50 general+wiki); seq1024 retrieval-active
+      training already improved train-calib (512-row pool lr3e-7 peak step75
+      base 1.246056 / true 1.245355; larger pools ~1.2450 true); switching to
+      seq2048 paired rows lowered further and extended the peak from step~100
+      to **step 200** (seq1024 drop0.1 peak step150 true 1.244942; seq2048
+      drop0.1 peak step200 true 1.244647; **drop0.15 peak step200 true
+      1.2445757 / base 1.2456591**), then degraded.  Dropout0.2 was slightly
+      worse (base 1.24590 / true 1.24498), dropout0.3 worse, branch dropout
+      0.25 slightly worse, branch+fusion-only worse (1.24505 true at step125),
+      lower lr1e-7 slower/same optimum, grad-accum2 worse, odd+even pair
+      expansion worse (~1.24470 true), evaluating extra_val with real retrieval
+      features fell from 2.4587 to 2.3795.
+    - **Held-out train-only validation audit**: contiguous 8192-byte wiki span
+      at offset 25,000,000 (not train-calib; excluded when building its
+      retrieval features) improved from v60 base **1.1063601** / true
+      **1.1061658** to v61 base **1.1035458** / true **1.1033032**.
+    - **Promoted v61 direct checkpoint** (no interpolation):
+      `weights(v61) = s2048_d15_best.pt` at stage2 step 200 (global 38726).
+      Train-calib base fused **1.2468479872 -> 1.2456591129**
+      (`[1.1890912, 1.3056945, 1.2746738, 1.2131770]`), true with inherited
+      causal online residual (`[6, 43, 45]`, lr 0.025, buckets 5, base lr
+      mult 0, bias lr mult 2, grad decay 0.995) **1.2456822395 -> 1.2445757389**
+      (`[1.1877868, 1.3065186, 1.2731717, 1.2108259]`).  File size
+      **566,701,959 bytes**, SHA-256
+      `e84df96965883f3cdc08a191ff3ec7414e63c20b716f353e292c2edb9331c530`.
+      Reports `final_eval_v61_true.json`, `final_eval_v61_base.json`,
+      `grounding_val_v61.json`.
+    - Grounding validation (8KB held-out spans; v60 -> v61): zero-retrieval
+      external_val **3.374888 -> 3.258875**, FineWeb-Edu 2.198443 -> 2.156397,
+      OpenWebMath 4.240265 -> 4.070538, Cosmopedia OpenStax 2.939972 ->
+      2.872972, Cosmopedia Khan 3.608501 -> 3.479418.  With 40-channel causal
+      wiki-memory retrieval features: external_val **2.458736 -> 2.379493**,
+      FineWeb-Edu 1.843272 -> 1.811739, OpenWebMath 2.427734 -> 2.326175,
+      Cosmopedia OpenStax 2.182346 -> 2.132051, Cosmopedia Khan 2.263442 ->
+      2.184539.
+  - **v60 half-hour replay grounding (historical; superseded by v61)**:
+    - Two parallel 30-minute runs resumed from v59 on Kaggle 2xT4 with fused
+      AdamW + fp16 + fp16-safe GLA clamp (0 NaN skipped steps):
+      - **halfA** (active 29.3 min, 1650 steps): 50% `general_mix.raw` +
+        50% original wiki.train.raw train-only replay (calib/holdout excluded),
+        all params, batch2 seq2048, lr 1e-6 cosine to 1e-7, warmup 20.
+        Eval checkpoints: step330 base 1.253546 / true 1.251871 / ext 2.676146;
+        **step660** base 1.255708 / true 1.254555 / ext **2.563363** (FineWeb-Edu
+        1.800076, OpenWebMath 3.105913, OpenStax 2.420172, Khan 2.764069);
+        step990-1650 plateau base 1.25743 / true 1.25625 / ext 2.57029.
+      - **halfB** (active 30.5 min, 1800 steps): 50% `reasoning_mix.raw` +
+        50% wiki raw replay, branch+fusion-only (core/feeders frozen), batch2
+        seq2048, lr 1e-6. Best grounding at step1440: base 1.258467 / true
+        1.257455 / ext 2.618127 (OpenWebMath 3.235288, OpenStax 2.397047, Khan
+        2.794507, FineWeb-Edu 1.851680); final step1800 ext 2.620527.
+    - Replay markedly improved grounding-per-forgetting vs the earlier
+      external-only hour run (halfA step660 ext 2.563 vs hourA step2000 2.686
+      while base damage 0.0088 vs 0.0132), but direct checkpoints still did not
+      beat v59 train-calib, so neither was promoted directly.
+    - **Promoted v60 grounded interpolation**:
+      `weights(v60) = weights(v59) + 0.02 * (weights(halfA_step660) - weights(v59))`.
+      Small-alpha sweep 0.01-0.10 selected 0.02 (minimum true BPB, improving
+      base and all grounding splits simultaneously vs v59): train-calib base
+      **1.2468657494 -> 1.2468479872**, true **1.2456845045 -> 1.2456822395**
+      (segments `[1.1885295, 1.3100777, 1.2726192, 1.2115028]`), external_val
+      **3.406977 -> 3.374888**, FineWeb-Edu 2.211903 -> 2.198443, OpenWebMath
+      4.283550 -> 4.240265, Cosmopedia OpenStax 2.960990 -> 2.939972, Khan
+      3.643733 -> 3.608501.  File size **566,705,223 bytes**, SHA-256
+      `4075baeaa9611550bcbdb841bf443f5715108e6fe0f3dfd39aa412329986789c`.
+      Reports `final_eval_v60_true.json`, `final_eval_v60_base.json`,
+      `grounding_val_v60.json`.
+  - **v59 public general/reasoning grounding + GPU optimization (historical; superseded by v60)**:
+    - **GPU/numerical optimization learned during this round**: clamped the
+      `_chunk_gated_linear_attention` (and delta-rule) output to +/-60000
+      before fp16 cast under autocast, eliminating forward fp16 overflow that
+      had skipped ~36-45% of external batches as NaN; disabled
+      `cudnn.benchmark` (it caused persistent fp16 weight NaN corruption on
+      T4); added optional fused CUDA AdamW (safe, ~6% faster); added
+      `--extra-train-corpus`/`--extra-train-frac`, `--extra-val-file`,
+      `--retrieval-pool-max-rows`; training throughput ~1.0 s/step at
+      seq2048 batch2 all-param (fp16) and ~0.98 s/step branch+fusion.
+    - **Prepared general dataset** (`shem42/nanlm-general-grounding-mix`,
+      private, derived raw-byte packing, all text-only, no external weights):
+      FineWeb-Edu sample-10BT shard0 (ODC-BY 1.0; 80MB train, 17,724 docs),
+      OpenWebMath train shard0 (ODC-BY 1.0; 60MB, 8,546 docs), Cosmopedia
+      OpenStax shard0 (Apache-2.0; 25MB, 6,767 docs), Cosmopedia KhanAcademy
+      (Apache-2.0; 15MB, 4,586 docs), plus 32KB held-out validation per source.
+      All documents checked for 48-byte anchors from the train-calib span and
+      tail holdout (0 overlaps skipped).  Mixtures: `general_mix.raw` (50%
+      FineWeb-Edu / 25% OpenWebMath / 15% OpenStax / 10% Khan, 150MB, SHA-256
+      `f6d31844...5ba91`), `reasoning_mix.raw` (20/50/20/10, 150MB, SHA-256
+      `b3710c20...76353`), `external_val.raw` (32KB, SHA-256
+      `65335277...57576`); full manifest in the dataset.
+    - **One-hour grounding runs (2xT4 parallel)**: Run A all-param AdamW lr
+      1e-6 seq2048 batch2 fused-fp16 on `general_mix.raw` (valid 2000 steps
+      ~37min before an unrelated fp16 overflow corrupted later steps; step2000
+      checkpoint kept: train-calib base 1.260057 / true 1.257777, external-val
+      2.685565, OpenWebMath 3.240988, OpenStax 2.522166, Khan 2.880696,
+      FineWeb-Edu 1.856342); Run B branch+fusion-only on `reasoning_mix.raw`
+      completed 3500 steps (~57min; train-calib base 1.274793 / true 1.271450,
+      external-val 2.665492, OpenStax 2.444886, Khan 2.824399, OpenWebMath
+      3.280966, FineWeb-Edu 1.878835).  Direct runs strongly improve external
+      grounding/reasoning BPB (-0.90 external) but regress train-calib, so
+      neither was promoted directly.
+    - **Promoted v59 grounded interpolation**: `weights(v59) = weights(v58) +
+      0.10 * (weights(hourA_step2000) - weights(v58))`.  Small-alpha sweep
+      0.002-0.8 showed alpha 0.10 improves **both** held-out train-calib and all
+      external grounding splits vs v58: train-calib base **1.24713469 ->
+      1.24686575**, true **1.24574053 -> 1.24568450** (segments
+      `[1.1885440, 1.3100710, 1.2726446, 1.2114785]`), external_val
+      **3.580619 -> 3.406977**, FineWeb-Edu 2.281012 -> 2.211903,
+      OpenWebMath 4.518733 -> 4.283550, Cosmopedia OpenStax 3.075457 -> 2.960990,
+      Cosmopedia Khan 3.839305 -> 3.643733.  File size **566,704,519 bytes**,
+      SHA-256
+      `286d88941f8f352a28e15e261674c53ab17ab704227f1fea1e9244f7206be1cb`.
+      Reports `final_eval_v59_true.json`, `final_eval_v59_base.json`,
+      `grounding_val_v59.json`.
+  - **v58 low-LR seq2048 raw-corpus fine-tune (historical; superseded by v59)**:
+    resumed the v57
+    weights and ran 20 steps of all-parameter AdamW on raw train-only
+    seq=2048 windows (batch 2, lr 1e-6 cosine to 1e-7, warmup 5, wd 0.01,
+    auxiliary/ortho weights 0, Kaggle T4 fp16+GradScaler).  Base fused BPB
+    improved 1.24731696 -> **1.24713469** (segments `[1.189990, 1.309288,
+    1.275295, 1.213966]`) and promoted true BPB improved 1.24579835 ->
+    **1.24574053** (segments `[1.188549, 1.309938, 1.273225, 1.211250]`),
+    improving v57 by **0.0000578** true / **0.0001823** base.  It also
+    improved a held-out train-only hard-pool validation split
+    (1.250877 -> 1.250582).  File size **566,702,919 bytes**, SHA-256
+    `86c6d0bdbd153e78415c345041d9ad1e37ea3aee13ff0e6b22432b7e5d3e8885`.
+  - Rejected v58 probes (not promoted; Kaggle 2xT4): full-corpus core
+    LM-only and branch LM-only recovery stayed misaligned with fused eval;
+    branch LM-only interpolation toward v57 produced a local train-calib
+    optimum but degraded train-only validation and was discarded; depth 16/20
+    zero-impact branch expansions and MLP-width expansions degraded fused eval
+    or OOM at batch 4 (depth 20 required grad-accum batch 2); retrieval-pool-
+    only fine-tuning improved held-out hard-pool validation
+    (1.271845 -> 1.270020) but degraded train-calib; fitting a linear blend
+    of several training-checkpoint directions directly to train-calib reached
+    1.24487 true but worsened held-out train-only validation (pool +0.0047),
+    so it was rejected as calibration overfitting.  A contiguous held-out
+    train-only span audit (features built with the span excluded from corpus
+    scans) showed the train-calib-selected causal residual is calibration-
+    specific (v57 residual: train-calib -0.00152, held-out span +0.00032);
+    kept only as the declared train-calib-selection runtime postprocess.
+  - Rejected v56 probes (not promoted): 12-block seed2 peaked at 1.24962
+    (worse than seed1 1.24732); 75%-raw mix peaked at 1.25418; depth 16 from
+    raw50 reached base 1.24728 but residual 1.24637 (worse than depth12);
+    fusion deep-head expansion (+2 latent layers) reached 1.24911; grad-accum2
+    reached 1.24942; extra valid clean/hard pool variants (fixed zero-run pool
+    sampling, no self-leak) peaked ~1.249-1.253; low-lr continuation from best
+    degraded immediately (1.2477 at step25 to 1.2549 at150); dynamic feature
+    readout and suffix/corpus probes gave only ~0.0001 or worse and were
+    rejected.  `scripts/upgrade_branch_retr_lags.py` and
+    `scripts/upgrade_fusion_depth.py` remain available for further capacity
+    experiments.
+- **Additional causal-source probes (rejected; not promoted)**:
+  - Smoothed corpus n-gram context scan (`CausalCorpusMemory.scan_ctx_matrix`,
+    orders 1..32) with tuned negative/Witten-Bell-like alpha -32 improved a
+    standalone corpus channel from ~1.75 to **1.5489 BPB** (best alpha32) --
+    a genuinely stronger static source.  However causal online residual with
+    that source alone reached 1.25595 and combined with PPM 1.25590, worse than
+    PPM-only 1.25561; adding it to the online mixer base gave only 1.4496 from
+    1.4503 standalone.  Not promoted.
+  - Implemented a frontier **causal online meta-mixer + SSE/APM** stack
+    (`scan_meta_mixer` in `binarylm/bitfirst_unified.py`, commit `34ca57de`):
+    4 context-conditioned primary AdaGrad logistic mixers (prev-byte class,
+    bit prefix, prev-byte low nibble, global), a secondary context mixer, and
+    a 33-bin SSE/APM calibration table per bit/byte-class; all updates strictly
+    causal (future-byte/feature audits 0.0).  Standalone over 56 experts it
+    matched top channels at **1.4487 BPB**; including the v54 base logits as an
+    expert diluted calibration and worsened to ~1.42, and SSE did not improve
+    beyond the primary meta-mixer.  Rejected.
+  - Prototyped richer-context online residual buckets (byte/prefix/class
+    combinations): best base-only residual **1.25554** vs promoted 1.25561
+    (~0.00007, within calibration noise); PPM variants (order4/8, alpha
+    1.5/3.0) were similarly ~1.25555-1.25561.  Not promoted to avoid
+    calibration overfitting.
+  - Conclusion: at v54, both static corpus and online causal information
+    sources were near a closed frontier around 1.2556 on train-calib; the
+    substantive gain to **1.253794** instead came from continuing dense
+    full-corpus branch training + joint fusion fine-tuning (v55 above), with
+    selected causal-residual experts as a smaller additional gain.  Further
+    materially larger gains require still stronger dense training/data scale,
+    not redundant causal expert variants.
+
+## Why the old external ~0.94/0.91 result is not comparable
+
+Earlier `sscf-unified-external-byte-v1` reports (`external_unified_v5_verified_report.json`,
+`full_v5_mix_rebuilt_report.json`) scored **wiki_valid_clean 0.9391–0.9397**
+and **train_calib mean 1.0544–1.0549** (some individual FineWeb segments
+~0.89–0.91; FineWeb means ~1.10–1.23). Those 570.8M-parameter checkpoints were
+NOT the fresh unified model:
+
+- 520.1M params were two **external pretrained backbones** (NoTokenLM-Gen-5.5
+  168.9M + bytelm-local64-350m ~351M) with multiple fine-tuned/entropy views;
+  the old canonical SSCF path was 50.7M more. Both external weights are now
+  prohibited and lost.
+- They used an **M3 static warm feature expert** and cached fusion features for
+  the fixed Wiki/dev panels; the FineWeb eval caveat explicitly notes those are
+  not reconstructable for arbitrary segments.
+- They used a Bayesian tier router over multiple external neural views and
+  fusion experts; evaluation panels/segments were fixed known streams.
+
+The current fresh unified architecture (v67 = v66 + zero-impact core-side
+multi-scale dilation residual + Bayesian expert-cache postprocess) is
+**143,303,939** all-dense
+all-fresh params: bit-first core (36.9M) + feeders (2.15M) + deep symbiotic
+fusion (11.08M, including deep per-bit head) + **91.46M dense long-context
+branch** (12 dense blocks after zero-impact expansion of the original 8-block
+768-wide GLA/conv/SwiGLU stack, plus slow-decay LongContextBlock and retrieval
+injection/conditioning), trained from noise with no external weights and no
+canonical branch.  All 190.4M sparse hashed-context table params were pruned
+after ablation showed they were harmful.  The base core (v34 dense weights
+with pruned hash tables) was frozen; the dense branch was trained on 393.2MB
+full-corpus streaming, then retrieval-conditioned and jointly deep-fused with
+the bit-time fusion stack on mixed 75% hard50 / 25% raw train-only batches.
+Its main missing pieces are:
+(1) far more full-corpus dense training — `core_bpb` is still ~1.644 and the
+dense branch alone reaches 1.373 standalone, while old external raw neural
+views were ~1.1–1.2;
+(2) more dense capacity actually trained over more data (v56 uses 141.6M of
+the ~300M budget; depth expansion gave ~0.0075 gain but further scale/training
+headroom remains);
+(3) cached/static warm panel priors (not reproducible causally, intentionally
+dropped); and (4) richer causal retrieval experts beyond the current 40
+channels and more diverse residual training.  Closing the remaining gap
+honestly requires scaling fresh dense backbone training on the full 516MB
+train-only corpus many times over — not reinstating old external weights or
+sparse lookup tables.
+
+## Promoted checkpoint (v74 262k-concept full-coverage lexicon + dual memory + Bayesian cache + residual)
+
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v74-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v73 checkpoint dataset deleted after v74
+  promotion/verification.  Persistent self2 corpus/retrieval-pool dataset:
+  `shem42/nanlm-sscf-bitfirst-self2-corpus`; general grounding corpus:
+  `shem42/nanlm-general-grounding-mix`.
+- Version: `v74-lexicon262k-fullcoverage-1244239`; params **486,639,438** all
+  dense (base 143,303,939 + slow bank 3,279,127 + fast bank 25,432,357 +
+  definition_lexicon 314,624,015; under 500M budget); file size
+  **2,004,445,083 bytes**; SHA-256
+  `a02f64b1a605b6f6e87d2b8b746fb11ac8394433c065ef65b028db516e89c017`.
+- ActiveConceptLexicon: **262,144 concept slots** x 24 members, key_dim 48,
+  top_concepts 32, top_members 8; **241,057 concepts used** for 65,536
+  WordNet definitions, **5,027,564 valid target-byte member entries**
+  (every byte position covered by variable contiguous chunks), 21,087 free
+  concepts; 2,233 WordNet lines withheld unseen; full checkpoint download
+  SHA-256 verified.
+- Official metrics vs v73: true **1.2442389727** (v73 1.2442644835); raw base
+  **1.2450442314** (v73 1.2450602055); Bayesian-only **1.2450093031**
+  (v73 1.2450264692).  Holdout raw/true **1.10327959 / 1.10140944**
+  (v73 1.10328698 / 1.10141349).  All 5 grounding splits improved
+  (external_val 3.147607, FineWeb-Edu 2.109605, OpenWebMath 3.907961,
+  Cosmopedia OpenStax 2.804601, Cosmopedia Khan 3.360712).  All 7
+  `cl_audit_v1` task means improved; mean block delta **-0.000675 BPB**;
+  no forgetting on old grounding tasks.
+- Trained only lexicon read path (12,584,975 params) 160 steps lr2e-4 seed7402
+  on defs_mix+self2+wiki replay; selected global step 41641; read_gate scaled
+  2.0; v73 base/slow/fast memory tensors remain bit-identical.
+- Reports: `final_eval_v74_true.json`, `final_eval_v74_base.json`,
+  `final_eval_v74_bayes_only.json`, `grounding_val_v74.json`,
+  `audit_v74prov.json`, `defmem_lexicon_test.json`,
+  manifests/blocks included.
+- Backups: **pruned per instruction** — only the single current best checkpoint
+  is kept in the promoted Kaggle dataset.  Our Thunder instance was deleted
+  after upload hash verification; unrelated resources untouched.

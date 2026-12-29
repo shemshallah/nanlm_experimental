@@ -1,0 +1,17 @@
+{
+  "status": "V8_STRONG_NT_ALTERNATING_IMPLEMENTED_NOT_GPU_TESTED",
+  "design": {
+    "experts": ["notokenlm_ft24", "notokenlm_ft20", "bytwin56", "static64"],
+    "params_nt": 168862668,
+    "params_bytelm": 351286528,
+    "params_head": 50770121,
+    "params_total": 570919317,
+    "orig_budget": 570927620,
+    "nt_view_strategy": "alternate one live NT view per step (ft24/ft20) updating shared NT weights; inactive NT expert slot filled detached from active logits; optional --no-alternate-nt-views runs both",
+    "memory": "NT gradient checkpointing enabled by default; --no-nt-grad-checkpoint available for batch2 speed mode",
+    "head_init": "reuses trained 4-expert v7 halfhour head; bytelm initialized from v7 halfhour checkpoint",
+    "expected_speed": "alternating NT roughly halves NT forward/backward vs v7 two-view; still NT-bound overall"
+  },
+  "files": ["binarylm/sscf_unified_v8.py", "scripts/train_unified_v8_joint.py"],
+  "gpu_test": "pending (instance deleted after prior v8 shared-bytelm smoke; snapshot available)"
+}

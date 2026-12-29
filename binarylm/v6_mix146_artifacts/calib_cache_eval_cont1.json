@@ -1,0 +1,19 @@
+{
+  "status": "SELF_V6_CALIB_CACHE_EVAL",
+  "router_bpb": 1.0543850445342762,
+  "candidates": [
+    {
+      "extension": "/home/ubuntu/data/v6_d15_unw_cont1/sscf_self_v6_extension.pt",
+      "mean_bpb": 0.550136577233926,
+      "delta_vs_router": 0.5042484673003502,
+      "segments": {
+        "train_calib__0": 0.512239060731244,
+        "train_calib__1": 0.531680581524054,
+        "train_calib__2": 0.5996985160617387,
+        "train_calib__3": 0.5569281506186669
+      },
+      "gate": -0.6125508546829224,
+      "sec": 16.503642350000064
+    }
+  ]
+}

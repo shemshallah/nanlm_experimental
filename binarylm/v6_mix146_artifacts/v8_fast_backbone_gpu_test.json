@@ -1,0 +1,23 @@
+{
+  "status": "V8_GPU_TEST_DONE_INSTANCE_DELETED",
+  "v8_design": "shared full bytelm backbone with four local-decoder window views [32,44,56,64] + 50.77M tokenizer/fusion head",
+  "why_revised": "first 11-layer layer-subsampled fast backbone collapsed to ~3.08 expert BPB due residual-depth mismatch; replaced by shared full-bytelm multi-window views",
+  "params_total": 402056649,
+  "params_bytelm": 351286528,
+  "params_head": 50770121,
+  "original_budget": 570927620,
+  "smoke_2_steps": {
+    "batch": 8,
+    "seq": 2048,
+    "initial_bpb": 1.1868575620707564,
+    "expert_bpb": [1.1886959276, 1.185837662, 1.1849937431, 1.1861289146],
+    "step1_sec": 2.46,
+    "step2_sec": 1.0896,
+    "bytes_per_sec_step2": 15037.1,
+    "peak_memory_gb": 21.96,
+    "eval_step1": 1.187138,
+    "eval_step2": 1.187145
+  },
+  "notes": "Technically fast/memory-safe (~15 KB/s at batch8 vs ~2 KB/s v7; ~7.5x, more with batch16), but initial quality 1.187 is far behind v7 1.088 because removing NT/canonical loses strong expert information. Needs either additional fast trainable capacity/teacher or longer training to be competitive.",
+  "instance": "deleted after test as requested"
+}

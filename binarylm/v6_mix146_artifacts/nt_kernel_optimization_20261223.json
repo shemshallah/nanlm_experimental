@@ -1,0 +1,62 @@
+{
+  "date": "2026-12-23",
+  "scope": "NoTokenLM RWKV-7 / trunk kernel optimization for v8 joint training",
+  "files_changed": [
+    "binarylm/notokenlm_gen55_native.py",
+    "binarylm/triton_nt_ops.py"
+  ],
+  "canonical_artifacts_untouched": true,
+  "optimizations": {
+    "wkv_pure_fp32": "Autocast disabled inside chunked RWKV kernel; removes repeated bf16/fp32 cast copies and is faster than previous autocast mixed path (19.8 ms vs 25.4 ms per WKV fwd+bwd batch4 T=528).",
+    "precomputed_doc_masks": "Chunk causal/document masks computed once per trunk batch and reused across all layers.",
+    "cached_identity_matrices": "Cached eye matrices for chunk/head sizes.",
+    "removed_redundant_float_casts": "Removed bf16->fp32->bf16 double casts in RWKV low-rank gating matmuls (exactly equivalent under autocast).",
+    "triton_token_recurrence_rwkv7": "Custom Triton forward and backward kernels for the exact row-parallel RWKV-7 token recurrence, with document resets and per-row real patch lengths; skips padded patches, pure fp32, custom autograd with per-token checkpoint states.",
+    "triton_rmsnorm": "Fused Triton RMSNorm forward/backward with graceful fallback to native PyTorch implementation.",
+    "parallel_blocked_scan_options": "Retained exact blocked affine scan and added parallel prefix scan options for chunked reference/fallback."
+  },
+  "parity_checks": {
+    "chunked_fp32_vs_serial_fp32": {"max_abs": 2.288818359375e-05, "mean_abs": 1.199164216814097e-06},
+    "chunk32_vs_chunk16_fp32_logits": {"max_abs": 5.197525024414062e-05, "mean_abs": 1.4409937421078212e-06},
+    "triton_wkv_fwd_vs_serial_random": {"max_abs": 1.1920928955078125e-07},
+    "triton_wkv_grads_vs_chunked_real_inputs_rel_norm": {
+      "r": 9.630172547539606e-07,
+      "lw": 1.1367503037948217e-06,
+      "k": 1.4565038344518428e-06,
+      "v": 8.149844308516902e-07,
+      "kk": 1.1218235284217375e-06,
+      "a": 1.2740693808395946e-06
+    },
+    "note": "End-to-end logits differ slightly because fp32 accumulation-order differences flip rare bf16 rounding boundaries; perturbation tests confirmed model bf16 boundary sensitivity. v7 initial protocol BPB shifted 1.088054 -> 1.088276."
+  },
+  "microbenchmarks": {
+    "batch4_T528_H12_N64": {
+      "wkv_chunked_fwd_ms": 7.02,
+      "wkv_triton_fwd_ms": 1.09,
+      "wkv_chunked_fp32_fb_ms": 19.82,
+      "wkv_triton_fb_ms": 4.97,
+      "wkv_triton_backward_ms": 3.88,
+      "triton_chk_peak_mem_gb": 0.5,
+      "speedup_fwd": 6.4,
+      "speedup_fb": 4.0
+    },
+    "nt_step_chunked_ref_ms": [868.7, 838.0, 980.7],
+    "nt_step_triton_ms": [535.0, 531.7, 625.0],
+    "nt_peak_mem_gb": {"chunked": 12.09, "triton": 12.67}
+  },
+  "v8_smoke": {
+    "command": "scripts/train_unified_v8_joint.py --init-v7 /home/ubuntu/data/v7_halfhour1/sscf_unified_v7_best.pt --steps 2 --batch 4 --seq 2048 --warmup 2 --eval-every 0 --save-every 0 --log-every 1 --no-nt-grad-checkpoint",
+    "params_total": 570919317,
+    "initial_bpb": 1.0882759242154698,
+    "initial_expert_bpb": [1.126529100840136, 1.1162306937151456, 1.1849937430876936, 1.1861289145747134],
+    "initial_first_byte_bpb": 7.890656204286523,
+    "initial_gate_entropy": 1.1330236196517944,
+    "step_times_sec": [2.96877, 2.636861],
+    "bytes_per_sec": [2759.39, 3106.72],
+    "peak_mem_gb": 30.842561,
+    "active_nt": ["notokenlm_ft24", "notokenlm_ft20"],
+    "grad_norms_step2": {"head": 0.016, "notokenlm": 0.032, "bytelm": 0.042},
+    "previous_v8_smoke": {"step_times_sec": [3.74, 4.41], "bytes_per_sec": 2190, "peak_mem_gb": 23.49, "initial_bpb": 1.0880539}
+  },
+  "status": "Optimized path verified with short GPU smoke; instance deleted after tests. Full v8 run not started in this session."
+}

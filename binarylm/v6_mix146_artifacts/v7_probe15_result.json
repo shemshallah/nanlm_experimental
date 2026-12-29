@@ -1,0 +1,24 @@
+{
+  "status": "V7_PROBE15_DONE",
+  "checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_v7_probe15_best.pt",
+  "bytes": 2293611827,
+  "sha256": "546851aa6e051b4c35d6d38a4f93c98a3922f46b46834e1f7931e659db46a23c",
+  "training": {
+    "steps_done": 539,
+    "time_limit_sec": 900,
+    "best_step": 400,
+    "warmup": 20,
+    "initial_fused_bpb_protocol_aligned": 1.0944804348214907,
+    "evals_bpb": {"100": 1.094703, "200": 1.093075, "300": 1.093243, "400": 1.092515, "500": 1.092806},
+    "best_protocol_aligned_bpb": 1.092515,
+    "first_byte_bpb_step400": 7.862135,
+    "gate_entropy_step400": 0.852353,
+    "gap_vs_v6_hour2_best": 0.006670
+  },
+  "heldout_domains_probe_best_protocol_aligned": {
+    "code": 0.575025, "fineweb_edu": 0.983267, "finemath": 0.965690,
+    "openwebmath": 1.056707, "ultrachat": 0.751179, "mean": 0.8663736
+  },
+  "comparison_v6_hour2_best_domains_mean": 0.8655176207109625,
+  "notes": "v7 beats v6 on fineweb_edu, finemath, openwebmath but trails on code/ultrachat and overall mean by 0.00086; calib still trails by 0.00667. Peak memory rose to 44.7GB by end of 900s probe; address memory margin before long run."
+}

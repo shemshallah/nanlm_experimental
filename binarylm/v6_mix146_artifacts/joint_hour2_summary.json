@@ -1,0 +1,55 @@
+{
+  "status": "UNIFIED_JOINT_HOUR2_BEST",
+  "checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_external_byte_joint_hour2_best.pt",
+  "bytes": 2293431564,
+  "sha256": "491295f9e79493db25d99b75c9884407da9494b0ce5c6b09442a5a9770620e1a",
+  "params_total": 570927620,
+  "resume_from": "/home/ubuntu/data/ckpt/sscf_unified_external_byte_joint_hour1_best.pt",
+  "training": {
+    "steps_done": 1313,
+    "elapsed_sec": 3617.99,
+    "time_limit_sec": 3600,
+    "best_step": 100,
+    "batch": 4,
+    "seq": 2048,
+    "ext_window": 256,
+    "wiki_weight": 0.5,
+    "nt_train_views": ["notokenlm_ft24"],
+    "lr_canonical": 3e-6,
+    "lr_nt": 1e-6,
+    "lr_bytelm": 1e-6,
+    "lr_ext": 1e-4,
+    "lr_head": 5e-5,
+    "empty_cache_every": 100,
+    "completed_without_oom": true,
+    "peak_memory_gb_note": "~48.8 GB peak observed; close to limit"
+  },
+  "train_calib_same_harness": {
+    "initial_router_bpb": 1.0883959036122781,
+    "initial_extension_bpb": 1.0860015181513032,
+    "best_eval_extension_bpb": 1.085895039392588,
+    "reload_router_bpb": 1.088184149973403,
+    "reload_extension_bpb": 1.0858452289173317,
+    "hour1_best_extension_bpb": 1.0859722381049939
+  },
+  "heldout_general_domains_4seg_2048B_extension_bpb": {
+    "hour2_best": {
+      "code": 0.5651991725107081,
+      "fineweb_edu": 0.9912333591027547,
+      "finemath": 0.9677117433987067,
+      "openwebmath": 1.0582071439713883,
+      "ultrachat": 0.7452366845712547,
+      "mean": 0.8655176207109625
+    },
+    "hour2_latest_not_selected": {
+      "code": 0.5629799513796371,
+      "fineweb_edu": 0.9867213727595374,
+      "finemath": 0.9616996383833387,
+      "openwebmath": 1.053192731811507,
+      "ultrachat": 0.7395991470205503,
+      "mean": 0.8608385682709141
+    },
+    "hour1_best_mean": 0.8664814415833616
+  },
+  "panels_opened": false
+}

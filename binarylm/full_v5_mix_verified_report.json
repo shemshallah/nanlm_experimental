@@ -1,0 +1,47 @@
+{
+  "status": "FULL_V5_MIX_SINGLE_CHECKPOINT_VERIFIED",
+  "format": "sscf-unified-external-byte-v1",
+  "total_params": 570822276,
+  "single_checkpoint": true,
+  "checkpoint_path": "/kaggle/input/notebooks/shem42/nanlm-full-v5-mix-build-checkpoint/sscf_unified_external_byte_mix146.pt",
+  "backbones_loaded": {
+    "notokenlm": "notokenlm",
+    "bytelm": "bytelm_local64"
+  },
+  "panel_bpb": {
+    "wiki_valid_clean": 0.9391352832317352,
+    "wiki_valid_noise": 2.703224539756775,
+    "dev_clean": 1.1814502477645874,
+    "dev_noise": 3.233858823776245
+  },
+  "panel_bpb_segments": {
+    "wiki_valid_clean__0": 0.9946710467338562,
+    "wiki_valid_clean__1": 0.8835995197296143,
+    "wiki_valid_noise__0": 2.7739996910095215,
+    "wiki_valid_noise__1": 2.6324493885040283,
+    "dev_clean__0": 1.2734408378601074,
+    "dev_clean__1": 1.0894596576690674,
+    "dev_noise__0": 3.246039867401123,
+    "dev_noise__1": 3.221677780151367
+  },
+  "calib_bpb": {
+    "train_calib__0": 1.0003345012664795,
+    "train_calib__1": 1.0828959941864014,
+    "train_calib__2": 1.0804945230484009,
+    "train_calib__3": 1.0538110733032227
+  },
+  "calib_mean_bpb": 1.054384022951126,
+  "expected_panel_bpb": {
+    "wiki_valid_clean": 0.9391352832317352,
+    "wiki_valid_noise": 2.703224539756775,
+    "dev_clean": 1.1814502477645874,
+    "dev_noise": 3.233858823776245
+  },
+  "abs_diff_vs_rebuilt": {
+    "wiki_valid_clean": 0.0,
+    "wiki_valid_noise": 0.0,
+    "dev_clean": 0.0,
+    "dev_noise": 0.0
+  },
+  "elapsed_seconds": 67.27796734699996
+}

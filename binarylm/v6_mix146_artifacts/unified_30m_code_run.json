@@ -1,0 +1,162 @@
+{
+  "date": "2026-12-23",
+  "run": "30-minute code-heavy diverse unified joint training",
+  "checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_positive_run1/sscf_unified_external_byte_joint_best.pt",
+  "out_dir": "/home/ubuntu/data/ckpt/sscf_unified_30m_code",
+  "final_checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_30m_code/sscf_unified_external_byte_joint_latest.pt",
+  "final_checkpoint_sha256": "f03b17e291cf5d56e393455531727933682df933ce6669fbc68b645151d39281",
+  "snapshot_name": "sscf-unified-30m-code-20261223",
+  "snapshot_id": "gPbE9ckCBZ01LCdoEJzs",
+  "params_total": 570927620,
+  "recipe": {
+    "steps_done": 704,
+    "elapsed_sec": 1813.39,
+    "time_limit_sec": 1800,
+    "batch": 4,
+    "seq": 2048,
+    "ext_window": 256,
+    "wiki_weight": 0.35,
+    "domain_weights": {
+      "code_extra": 0.3,
+      "code": 0.22,
+      "openwebmath": 0.09,
+      "finemath": 0.09,
+      "ultrachat": 0.07,
+      "fineweb_edu": 0.07,
+      "fineweb": 0.04
+    },
+    "code_share_overall": "~38%",
+    "lr_canonical": 3e-06,
+    "lr_nt": 1e-06,
+    "lr_bytelm": 1e-06,
+    "lr_ext": 0.0001,
+    "lr_head": 5e-05,
+    "warmup": 50,
+    "min_lr_frac": 0.1,
+    "nt_train_views": [
+      "notokenlm_ft24"
+    ],
+    "eval_every": 50,
+    "peak_mem_gb": 41.2,
+    "steady_step_sec": "~2.1-2.4"
+  },
+  "train_calib_curve": [
+    {
+      "step": 0,
+      "elapsed_sec": 69.3,
+      "extension_bpb": 1.085808,
+      "router_bpb": 1.088134
+    },
+    {
+      "step": 50,
+      "elapsed_sec": 196.3,
+      "extension_bpb": 1.085915,
+      "router_bpb": 1.088239
+    },
+    {
+      "step": 100,
+      "elapsed_sec": 321.3,
+      "extension_bpb": 1.086232,
+      "router_bpb": 1.088493
+    },
+    {
+      "step": 150,
+      "elapsed_sec": 443.6,
+      "extension_bpb": 1.08655,
+      "router_bpb": 1.088783
+    },
+    {
+      "step": 200,
+      "elapsed_sec": 563.4,
+      "extension_bpb": 1.086779,
+      "router_bpb": 1.088913
+    },
+    {
+      "step": 250,
+      "elapsed_sec": 691.6,
+      "extension_bpb": 1.086653,
+      "router_bpb": 1.088756
+    },
+    {
+      "step": 300,
+      "elapsed_sec": 810.0,
+      "extension_bpb": 1.086689,
+      "router_bpb": 1.088739
+    },
+    {
+      "step": 350,
+      "elapsed_sec": 928.8,
+      "extension_bpb": 1.086915,
+      "router_bpb": 1.088995
+    },
+    {
+      "step": 400,
+      "elapsed_sec": 1049.2,
+      "extension_bpb": 1.087093,
+      "router_bpb": 1.08917
+    },
+    {
+      "step": 450,
+      "elapsed_sec": 1181.2,
+      "extension_bpb": 1.08692,
+      "router_bpb": 1.088985
+    },
+    {
+      "step": 500,
+      "elapsed_sec": 1301.1,
+      "extension_bpb": 1.086872,
+      "router_bpb": 1.088929
+    },
+    {
+      "step": 550,
+      "elapsed_sec": 1419.9,
+      "extension_bpb": 1.086996,
+      "router_bpb": 1.089096
+    },
+    {
+      "step": 600,
+      "elapsed_sec": 1539.7,
+      "extension_bpb": 1.086792,
+      "router_bpb": 1.088904
+    },
+    {
+      "step": 650,
+      "elapsed_sec": 1670.2,
+      "extension_bpb": 1.086887,
+      "router_bpb": 1.088987
+    },
+    {
+      "step": 700,
+      "elapsed_sec": 1790.4,
+      "extension_bpb": 1.086851,
+      "router_bpb": 1.088939
+    }
+  ],
+  "domain_eval_heldout_4x2048B": {
+    "start_checkpoint": {
+      "code": 0.564714278175516,
+      "fineweb_edu": 0.9910617419150249,
+      "finemath": 0.9673662302531233,
+      "openwebmath": 1.0576695477026226,
+      "ultrachat": 0.7447813067585171,
+      "mean": 0.8651186209609609
+    },
+    "final_checkpoint": {
+      "code": 0.5618863459495476,
+      "fineweb_edu": 0.9867355398304023,
+      "finemath": 0.96127583013595,
+      "openwebmath": 1.0524754351704209,
+      "ultrachat": 0.7389390991043702,
+      "mean": 0.8602624500381382
+    },
+    "delta": {
+      "code": -0.0028279322259684,
+      "fineweb_edu": -0.0043262020846226,
+      "finemath": -0.0060904001171733,
+      "openwebmath": -0.0051941125322017,
+      "ultrachat": -0.0058422076541469,
+      "mean": -0.0048561709228227
+    }
+  },
+  "interpretation": "Code-heavy corpus improved all held-out coding/general domains, especially math/chat/code; train-calib wiki BPB rose slightly (~+0.00104) as expected distribution tradeoff. No new train-calib best saved; latest_final unified checkpoint preserved."
+}

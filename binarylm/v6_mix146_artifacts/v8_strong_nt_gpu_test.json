@@ -1,0 +1,21 @@
+{
+  "status": "V8_STRONG_NT_ALTERNATING_GPU_SMOKE_DONE_INSTANCE_DELETED",
+  "params_total": 570919317,
+  "experts": ["notokenlm_ft24", "notokenlm_ft20", "bytwin56", "static64"],
+  "smoke": {
+    "batch": 4,
+    "seq": 2048,
+    "steps": 2,
+    "initial_bpb": 1.0880539161110374,
+    "active_nt": ["notokenlm_ft24", "notokenlm_ft20"],
+    "step1_sec": 4.414,
+    "step2_sec": 3.740,
+    "bytes_per_sec_step2": 2190.2,
+    "peak_memory_gb": 23.49,
+    "eval_step1": 1.088103,
+    "eval_step2": 1.088683,
+    "grad_norms_nonzero": {"head": 0.016, "notokenlm": 0.032, "bytelm": 0.042},
+    "checkpoint_latest": "/home/ubuntu/data/v8_smoke3/sscf_unified_v8_latest.pt"
+  },
+  "notes": "Technical pass: restored NT expert, alternating views works, all components get gradients, checkpoint saved, memory low (~23.5 GB). Step time ~3.7-4.4s at batch4 with NT gradient checkpointing (similar to v7; alternation alone did not speed much while NT checkpointing enabled). Instance deleted after test."
+}

@@ -1,0 +1,35 @@
+name: SSCF v6 unified CPU tests
+on:
+  push:
+    paths:
+      - "binarylm/sscf_self_v6.py"
+      - "binarylm/sscf_external_unified.py"
+      - "binarylm/tests/test_sscf_self_v6.py"
+      - "binarylm/tests/test_sscf_external_unified.py"
+      - ".github/workflows/sscf-v6-cpu.yml"
+  pull_request:
+    paths:
+      - "binarylm/sscf_self_v6.py"
+      - "binarylm/sscf_external_unified.py"
+      - "binarylm/tests/test_sscf_self_v6.py"
+      - "binarylm/tests/test_sscf_external_unified.py"
+      - ".github/workflows/sscf-v6-cpu.yml"
+  workflow_dispatch:
+jobs:
+  v6-cpu-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pytest
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Compile unified and v6 modules
+        run: python -m py_compile binarylm/sscf_unified.py binarylm/sscf_external_unified.py binarylm/sscf_self_v6.py scripts/train_sscf_self_v6.py scripts/build_bit_feature_cache.py scripts/bench_self_v6_cpu.py
+      - name: Run v6 and unified external tests
+        run: python -m pytest -q binarylm/tests/test_sscf_self_v6.py binarylm/tests/test_sscf_external_unified.py

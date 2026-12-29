@@ -1,0 +1,33 @@
+{
+  "status": "REQUESTED_MODULE_TRIALS",
+  "order": ["2_scratchpad", "3_learned_fusion", "4_learned_memory", "6_data_scaling", "1_distillation_last"],
+  "portable_base_checkpoint": "/home/ubuntu/data/ckpt/sscf_unified_external_byte_portable_reasoning_shared.pt",
+  "portable_base_calib_bpb": 1.0903010070323944,
+  "portable_aligned_shards": {"unique_wiki": 85, "mixed_reasoning_general": 32, "total": 117},
+  "extension_trials": {
+    "scratchpad_reasoning_steps": 2,
+    "episodic_associative_memory": "enabled in SelfExtension",
+    "learned_contextual_fusion_head": "SelfExtension trained on actual portable-aligned features",
+    "wiki_only_extension_calib_bpb": 1.0883352367321861,
+    "combined_reasoning_scaled_extension_calib_bpb": 1.0876056003359007,
+    "delta_vs_router": 0.0026954410913100357,
+    "gate": 0.05349268764257431,
+    "extension_params": 105344
+  },
+  "integrated_checkpoint": {
+    "path": "/home/ubuntu/data/ckpt/sscf_unified_external_byte_portable_reasoning_shared_ext.pt",
+    "bytes": 1586141436,
+    "sha256": "f79b6e6ffd1e7a3557a7b4f1865ff21851a4d0b5abe2eaa0efa7c582ddbc9347",
+    "total_params": 570927620,
+    "portable_static_extra_params": 0,
+    "verified_seg0_bpb": 1.066075086593628,
+    "verified_seg0_bpb_cached": 1.066075049278723
+  },
+  "distillation_pilot_last": {
+    "student": "single 351M bytelm",
+    "base_calib_raw": 1.182826,
+    "step50_calib_raw": 1.182828,
+    "step100_calib_raw": 1.183525,
+    "outcome": "no improvement in 60s pilot; no checkpoint saved"
+  }
+}
