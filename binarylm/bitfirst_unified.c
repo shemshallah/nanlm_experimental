@@ -31,7 +31,8 @@
 //
 // Modes: selftest | prepare-self | prepare-wordnet | inspect | train | eval |
 //        write-lexicon | v74-inspect | v74-convert | v74-expand | v74-parity |
-//        v74-eval | v74-write-defmem | v74-write-lexicon | v74-train
+//        v74-eval | v74-write-defmem | v74-write-lexicon | v74-train |
+//        v74-generate
 // (inspect/eval automatically route to v74-inspect/v74-eval when given a .pt
 // checkpoint or a C++ v74 raw checkpoint via --checkpoint or --resume).
 // v74 expansion (fusion.deep_expand.* zero-init residual blocks plus a shared
@@ -263,7 +264,7 @@ static bool is_bool_kv(const string& k) {
         "amp", "no-amp", "no-lexicon", "lexicon", "with-text", "no-text",
         "online-ngram", "online-bayes", "online-mix", "help", "all",
         "shuffle", "no-shuffle", "protect-lines", "dropout", "no-dropout",
-        "fresh-optimizer", "no-online-bayes", "no-online-residual"
+        "fresh-optimizer", "no-online-bayes", "no-online-residual", "greedy"
     };
     return names.count(k) != 0 || k.rfind("no-", 0) == 0;
 }
@@ -2893,6 +2894,9 @@ struct V74Model {
     std::pair<vector<int64_t>, int64_t> lex_write_full_definition(
         const Tensor& h_core, const Tensor& targets,
         const string& policy = "reject", int64_t max_concepts = -1);
+    vector<uint8_t> generate_bytes(const vector<uint8_t>& prompt,
+                                   int max_new_bytes, bool greedy,
+                                   float temperature, uint64_t seed) const;
     std::pair<Tensor, Tensor> long_branch_forward(const Tensor& input_bits,
                                                   const Tensor& target_bits,
                                                   const Tensor& retr_logits,
@@ -3939,6 +3943,73 @@ std::pair<vector<int64_t>, int64_t> V74Model::lex_write_full_definition(
     return {out, used_n};
 }
 
+vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
+                                         int max_new_bytes, bool greedy,
+                                         float temperature, uint64_t seed) const {
+    if (prompt.empty()) throw std::runtime_error("v74-generate requires a non-empty prompt");
+    if (cfg.lb.dim > 0 && cfg.lb.mode != "logits")
+        throw std::runtime_error("v74-generate: only logits-mode long branch is supported");
+    int L = (int)prompt.size();
+    vector<float> pv((size_t)L * 8);
+    for (int i = 0; i < L; ++i)
+        for (int k = 0; k < 8; ++k) pv[(size_t)i * 8 + k] = BIT_VAL[prompt[(size_t)i]][k];
+    auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto bits = torch::from_blob(pv.data(), {1, L, 8},
+                                 torch::TensorOptions().dtype(torch::kFloat32))
+                    .clone().to(dev);
+    std::mt19937_64 rng(seed);
+    std::uniform_real_distribution<double> urd(0.0, 1.0);
+    vector<uint8_t> out = prompt;
+    float temp = std::max(temperature, 1e-5f);
+    for (int step = 0; step < max_new_bytes; ++step) {
+        int64_t T = bits.size(1);
+        auto hc = bit_core_encode(bits).slice(1, T - 1, T);
+        Tensor branch_h;
+        if (cfg.lb.dim > 0) {
+            auto dummy_tgt = torch::zeros({1, T, 8}, opts);
+            auto lbr = long_branch_forward(bits, dummy_tgt, Tensor(), Tensor());
+            branch_h = lbr.second.slice(1, T - 1, T);
+        }
+        auto hn = nt_forward(bits).slice(1, T - 1, T);
+        auto hb = bt_forward(bits).slice(1, T - 1, T);
+        auto pc = lin_nb(hc, "fusion.core_proj");
+        auto pn = lin_nb(hn, "fusion.nt_proj");
+        auto pb = lin_nb(hb, "fusion.bt_proj");
+        auto prefix = torch::zeros({1, 1, 8}, opts);
+        auto nxt = torch::zeros({1, 1, 8}, opts);
+        auto last_bits = bits.slice(1, T - 1, T);
+        Tensor branch_scale;
+        if (branch_h.defined())
+            branch_scale = t("long_branch.out_alpha") * t("long_branch.res_gate");
+        int byte_val = 0;
+        for (int b = 0; b < 8; ++b) {
+            auto cl = bit_head(hc, "bit_core.bit_head", prefix);
+            auto fl = fusion_forward_projected(pc, pn, pb, prefix, cl,
+                                               Tensor(), Tensor(), last_bits, branch_h);
+            auto logit_t = fl.slice(2, b, b + 1).reshape({1});
+            if (branch_h.defined()) {
+                auto bl = bit_head(branch_h, "long_branch.bit_head", prefix);
+                logit_t = logit_t + bl.slice(2, b, b + 1).reshape({1}) * branch_scale;
+            }
+            float logit = logit_t.item<float>();
+            float bitv = 0.0f;
+            if (greedy) {
+                bitv = logit > 0.0f ? 1.0f : 0.0f;
+            } else {
+                float prob = 1.0f / (1.0f + std::exp(-logit / temp));
+                bitv = ((float)urd(rng) < prob) ? 1.0f : 0.0f;
+            }
+            int ib = bitv > 0.5f ? 1 : 0;
+            byte_val = (byte_val << 1) | ib;
+            prefix.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
+            nxt.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
+        }
+        out.push_back((uint8_t)byte_val);
+        bits = torch::cat({bits, nxt}, 1);
+    }
+    return out;
+}
+
 std::pair<Tensor, Tensor> V74Model::long_branch_forward(
     const Tensor& input_bits, const Tensor& target_bits,
     const Tensor& retr_logits, const Tensor& retr_mask) const {
@@ -4753,6 +4824,40 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " best_val_bpb=" << (val_raw.empty() ? -1.0 : best_val)
                   << " best_val_step=" << best_step
                   << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-generate") {
+        model.training = false;
+        torch::NoGradGuard ng;
+        vector<uint8_t> prompt;
+        if (args.has("prompt-file")) {
+            prompt = v74_read_file_bytes(args.get("prompt-file"));
+        } else {
+            string ps = args.get("prompt", "The meaning of");
+            prompt.assign(ps.begin(), ps.end());
+        }
+        int max_new = (int)args.i("max-new-bytes", 32);
+        if (max_new < 0) throw std::runtime_error("v74-generate: --max-new-bytes must be >= 0");
+        bool greedy = args.has("greedy") || args.b("greedy", false);
+        float temp = args.f("temperature", 0.8f);
+        uint64_t seed = (uint64_t)args.i("seed", 7401);
+        auto out = model.generate_bytes(prompt, max_new, greedy, temp, seed);
+        string outpath = args.get("out", "");
+        if (!outpath.empty()) {
+            std::ofstream f(outpath, std::ios::binary);
+            if (!f) throw std::runtime_error("cannot write " + outpath);
+            f.write((const char*)out.data(), (std::streamsize)out.size());
+        }
+        std::cout << "V74_GENERATE_BEGIN\n";
+        std::cout.write((const char*)out.data(), (std::streamsize)out.size());
+        std::cout << "\nV74_GENERATE_END\n";
+        std::cout << "V74_GENERATE_DONE bytes=" << out.size()
+                  << " new=" << max_new
+                  << " greedy=" << (greedy ? 1 : 0)
+                  << " temperature=" << temp
+                  << " seed=" << seed;
+        if (!outpath.empty()) std::cout << " out=" << outpath;
+        std::cout << "\n";
         return 0;
     }
     if (mode == "v74-parity") {

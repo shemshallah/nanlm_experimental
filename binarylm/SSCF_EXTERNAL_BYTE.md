@@ -1468,7 +1468,8 @@ sparse lookup tables.
   `inspect`/`eval` for `.pt` or C++ v74 raw checkpoints.
 - Added C++ v74 raw checkpoint I/O (`__v74_cfg` codec plus optimizer state)
   and modes `v74-convert`, `v74-expand`, `v74-write-defmem`,
-  `v74-write-lexicon`, and `v74-train`.
+  `v74-write-lexicon`, `v74-train`, and native `v74-generate` (greedy or
+  seeded-temperature freeform continuation).
 - Write parity: definition-memory `store_lines` / `error_gated` writes
   (including concept allocation and `evict_unprotected` least-written EMA
   policy) and lexicon `write_full_definition` chunked member writes match the
