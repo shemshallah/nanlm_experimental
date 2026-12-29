@@ -90,7 +90,7 @@ def main():
         p.requires_grad_(False)
     opt_params = []
     for n, p in dm.named_parameters():
-        if "unknown" in n and "value" not in n:
+        if "unknown_proj" in n:
             p.requires_grad_(True)
             opt_params.append((n, p))
     print("CALIB_PARAMS", [(n, tuple(p.shape)) for n, p in opt_params], flush=True)
