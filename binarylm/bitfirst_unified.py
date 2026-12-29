@@ -3206,7 +3206,7 @@ class SymbioticHierarchy(nn.Module):
                 'top_weights': h.new_zeros((B, T, 1)), 'n_valid': 0,
             }
         temp = torch.exp(self.temp_word.clamp(-2.0, 5.0))
-        scores = (torch.matmul(qs, ks.t()) + torch.matmul(ql, kl.t())) * temp
+        scores = (torch.matmul(qs, ks.t()) + torch.matmul(ql, kl.t())).float() * temp
         if n_valid < self.words:
             scores = scores.masked_fill((~valid).view(1, 1, -1), -1e9)
         k = min(self.top_words, n_valid)
@@ -3228,7 +3228,7 @@ class SymbioticHierarchy(nn.Module):
         trust_logit = (self.word_trust_proj(h).squeeze(-1)
                        + conf * self.word_sim_scale + self.word_sim_bias)
         trust = torch.sigmoid(trust_logit).unsqueeze(-1)
-        out = self.word_out_proj(vec) * (1.0 - punk.unsqueeze(-1)) * (
+        out = self.word_out_proj(vec).float() * (1.0 - punk.unsqueeze(-1)) * (
             self.word_gate.view(1, 1, 8).float() * trust).to(vec.dtype)
         state = {
             'confidence': conf, 'entropy': ent, 'unknown': punk,
@@ -3277,7 +3277,7 @@ class SymbioticHierarchy(nn.Module):
         q_sense = F.normalize(q_sense.float(), dim=-1, eps=1e-6)
         sk = F.normalize(self.sense_keys.float(), dim=-1, eps=1e-6)
         temp_s = torch.exp(self.temp_sense.clamp(-2.0, 5.0))
-        scores = torch.matmul(q_sense, sk.t()) * temp_s
+        scores = torch.matmul(q_sense, sk.t()).float() * temp_s
         if n_valid < self.senses:
             scores = scores.masked_fill((~valid).view(1, 1, -1), -1e9)
         ks = min(self.top_senses, n_valid)
@@ -3299,7 +3299,7 @@ class SymbioticHierarchy(nn.Module):
         cand_ck = ckeys[chunk_safe]  # [B,T,Ks,Mc,Klex]
         q_chunk = F.normalize(self.sense_to_chunk_query(q_sense.float()), dim=-1, eps=1e-6)
         temp_c = torch.exp(self.temp_chunk.clamp(-2.0, 5.0))
-        c_scores = (cand_ck * q_chunk[:, :, None, None, :]).sum(-1) * temp_c
+        c_scores = (cand_ck * q_chunk[:, :, None, None, :]).sum(-1).float() * temp_c
         c_scores = c_scores.masked_fill(~valid_chunks, -1e9)
         flat_cs = c_scores.reshape(B, T, ks * self.max_chunks_per_sense)
         n_cand = ks * self.max_chunks_per_sense
@@ -3318,7 +3318,7 @@ class SymbioticHierarchy(nn.Module):
         mvalid = lexicon.member_valid[sel_chunks_safe] > 0
         mvalid = mvalid & (selected_chunks >= 0).unsqueeze(-1) & selected_cmask.unsqueeze(-1)
         temp_m = torch.exp(self.temp_member.clamp(-2.0, 5.0))
-        m_scores = (mkeys * q_chunk[:, :, None, None, :]).sum(-1) * temp_m
+        m_scores = (mkeys * q_chunk[:, :, None, None, :]).sum(-1).float() * temp_m
         m_scores = m_scores.masked_fill(~mvalid, -1e9)
         P = int(lexicon.members)
         flat_ms = m_scores.reshape(B, T, kc * P)
@@ -3364,7 +3364,7 @@ class SymbioticHierarchy(nn.Module):
             keys = field_keys[fidx]
             fvalid = valid[:, fidx]
             n_valid = int(fvalid.sum().item())
-            scores = torch.matmul(q, keys.t()) * temp
+            scores = torch.matmul(q, keys.t()).float() * temp
             if n_valid <= 0:
                 vecs.append(h.new_zeros((B, T, self.meta_dim)))
                 confs.append(h.new_zeros((B, T)))
@@ -3395,7 +3395,7 @@ class SymbioticHierarchy(nn.Module):
         ent_avg = torch.stack(ents, dim=-1).mean(-1)
         trust_logit = self.meta_trust_proj(h).squeeze(-1)
         trust = torch.sigmoid(trust_logit).unsqueeze(-1)
-        out = self.meta_out_proj(meta_vec) * (1.0 - punk.unsqueeze(-1)) * (
+        out = self.meta_out_proj(meta_vec).float() * (1.0 - punk.unsqueeze(-1)) * (
             self.meta_gate.view(1, 1, 8).float() * trust).to(meta_vec.dtype)
         state = {
             'confidence': conf_avg, 'entropy': ent_avg, 'unknown': punk,
