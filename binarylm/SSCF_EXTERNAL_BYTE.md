@@ -1333,7 +1333,7 @@ sparse lookup tables.
   reconstructed WordNet definition concepts (pooled member keys + member-slot
   sequences), trained two-stage concept read path (66,572 concept params,
   nonzero concept gate), calibrated novelty/unknown projection features.
-  Stored-line recall total gain **0.017934 BPB**; active-write test **+0.016052
+  Stored-line recall total gain **0.016708 BPB** (fast-bank gain 0.015290); active-write test **+0.016052
   BPB** on 6 new definitions; unseen WordNet gain **+0.003163**; slot collapse
   fraction stored 0.0931 vs unseen 0.0080; confidence stored 0.2725 vs unseen
   0.1663; early→late confidence 0.2600→0.2921.  Concept posterior confidence
