@@ -8,17 +8,17 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.244264 bits/byte**
-(`[1.187629, 1.305781, 1.272228, 1.211421]`), improved from 1.244303 (v72),
-1.244313 (v71), 1.244379 (v70), 1.244401 (v69), 1.244402 (v68), 1.244405 (v67),
-1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63), 1.244523 (v62),
-1.244576 (v61), 1.245682 (v60), 1.245684 (v59), 1.245740 (v58), 1.245798 (v57),
-1.246256 (v56), 1.253794 (v55), 1.255612 (v54), 1.256596 (v53), 1.257882
-(v53/v42 fusion line), 1.318030 (v34), 1.319504 (v32), 1.347408 (v20),
+**Promoted true train-calib result: 1.244239 bits/byte**
+(`[1.187656, 1.305609, 1.272118, 1.211573]`), improved from 1.244264 (v73),
+1.244303 (v72), 1.244313 (v71), 1.244379 (v70), 1.244401 (v69), 1.244402 (v68),
+1.244405 (v67), 1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63),
+1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684 (v59), 1.245740 (v58),
+1.245798 (v57), 1.246256 (v56), 1.253794 (v55), 1.255612 (v54), 1.256596 (v53),
+1.257882 (v53/v42 fusion line), 1.318030 (v34), 1.319504 (v32), 1.347408 (v20),
 1.366644 (v14), 1.421032 (v8) and 1.450559 (early).  Raw fused base is
-**1.245060**; causal Bayesian-only fused base is **1.245026**.
+**1.245044**; causal Bayesian-only fused base is **1.245009**.
 
-This is still an honest blocker for sub-1.0: gap **+0.244264 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244239 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -49,18 +49,21 @@ super-slots (65,536 fast slots / 1,024 concepts, 576 protected WordNet
 definitions, protected/evictable write policy, position-aware hard-negative
 novelty calibration v2, and replay+L2-SP concept consolidation) were
 selected/verified with the same exact evaluator; official panels were never
-opened.  The current best checkpoint is stored in private Kaggle dataset
-`shem42/nanlm-sscf-bitfirst-v73-ckpt`, and the prepared general grounding corpus
-in `shem42/nanlm-general-grounding-mix`.
+opened.  v74 added a 262,144-concept compact ActiveConceptLexicon storing
+every byte-prediction position of 65,536 WordNet definitions across 241,057
+concept chunks (5,027,564 member entries).  The current best checkpoint is
+stored in private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v74-ckpt`, and the
+prepared general grounding corpus in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v73; v72 base and slow bank unchanged, fast bank
-expanded to 65,536 slots / 1,024 concepts with 576 stored protected WordNet
-definitions, position-aware novelty-calibrated unknown gate, concept-gate-scaled
-two-stage read path + causal Bayesian expert-cache postprocess):
-**172,015,423 parameters** (143,303,939 base + slow bank 3,279,127 + fast bank
-25,432,357; both banks stored in the same checkpoint), all dense and fresh
+Promoted checkpoint (v74; v73 base/slow/fast memory bit-identical plus the
+new 262,144-concept compact ActiveConceptLexicon storing all per-byte positions
+of 65,536 WordNet definitions across 241,057 concept chunks, with hierarchical
+top-32 concept / top-8 member retrieval and gate scaled 2.0 + causal Bayesian
+expert-cache postprocess):
+**486,639,438 parameters** (143,303,939 base + slow bank 3,279,127 + fast bank
+25,432,357 + definition lexicon 314,624,015), all dense and fresh
 (`bit_core` 37,993,034, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 92,082,725, with 12 dense branch blocks and
 1,086,464 new core-side dilation params).  All 190.4M sparse hashed-context table parameters
@@ -159,7 +162,7 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Promoted checkpoint (current; only checkpoint kept)
 
-See the final "Promoted checkpoint (v73 expanded concept super-slots, position-aware novelty calibration, and dual memory + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+See the final "Promoted checkpoint (v74 262k-concept full-coverage lexicon + hierarchical memory + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
 
 ## Verification
 
@@ -512,8 +515,57 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
+  - **v74 262k-concept compact definition lexicon (promoted)**:
+    - **Massive concept room:** added `ActiveConceptLexicon` with **262,144
+      concept slots x 24 member positions** (`key_dim=48`, top_concepts=32,
+      top_members=8) implemented as dense normalized member keys + compact
+      target-byte buffers, evaluated hierarchically (scan all concept keys ->
+      top concepts -> gather their member tables -> conditional-bit residual).
+      Member/query projections are frozen after writes; concept keys and read
+      gates/trust/temp/unknown are trainable.  Zero-impact upgrade from v73
+      (gate=0, no stored concepts) reproduced v73 outputs exactly.
+    - **Full per-byte coverage of 65,536 WordNet definitions:** selected
+      65,536 of 67,769 eligible lines; stored **5,027,564 member entries =
+      every byte-prediction position** split into **241,057 concept chunks**
+      (92% concept capacity used, 21,087 free concepts; 1,263,892 free member
+      slots; 2,233 WordNet lines kept out as unseen).  Dense param budget
+      **486,639,438 / 500,000,000**.
+    - **Training:** lexicon read path (12,584,975 params: concept_keys,
+      read_gate, temps, trust/sim, unknown gate) trained 160 steps lr2e-4
+      AdamW aux_core0 seed7402 on `defs_mix_train.raw` frac0.5 + self2 pool
+      0.5 + wiki replay; selected global step 41641 (stage2 140); concept-
+      lexicon read_gate scaled 2.0.  v73 base/slow/fast memory bit-identical.
+    - **Exact promoted metrics:** true train-calib **1.2442389727**
+      (`[1.1876558, 1.3056090, 1.2721179, 1.2115726]`; v73 1.2442644835);
+      raw fused base **1.2450442314** (v73 1.2450602055); Bayesian-only
+      **1.2450093031** (v73 1.2450264692).  Params **486,639,438**; file size
+      **2,004,445,083 bytes**; SHA-256
+      `a02f64b1a605b6f6e87d2b8b746fb11ac8394433c065ef65b028db516e89c017`.
+      Reports `final_eval_v74_true.json`, `final_eval_v74_base.json`,
+      `final_eval_v74_bayes_only.json`, `grounding_val_v74.json`,
+      `audit_v74prov.json`, `defmem_lexicon_test.json`.
+    - **Held-out span audit**: raw 1.10328698 -> **1.10327959**; true
+      1.10141349 -> **1.10140944**.
+    - **Grounding all improved vs v73**: external_val 3.148472 -> **3.147607**,
+      FineWeb-Edu 2.110515 -> **2.109605**, OpenWebMath 3.908705 ->
+      **3.907961**, Cosmopedia OpenStax 2.804996 -> **2.804601**, Cosmopedia
+      Khan 3.361830 -> **3.360712**.
+    - **Continual-learning audit all 7 tasks improved vs v73**: mean block
+      delta **-0.000675 BPB**; old grounding tasks improved -0.000485 to
+      -0.000865 (no forgetting); new text/definition gains +0.000536 to +0.000824;
+      calib raw -1.60e-5, true -2.55e-5, holdout raw -7.39e-6, true -4.05e-6.
+    - **Lexicon tests**: stored-line recall lexicon gain 0.000589 (total gain
+      vs all memory disabled 0.004894), unseen WordNet lexicon gain 0.000289
+      (total 0.004989); active write into free concepts 241,057 -> 241,094
+      with 21,087 -> 21,050 free concepts and full 24-member chunk creation;
+      tiny protected-concept policy test passed (used-concept overwrite
+      refused, capacity full refused).  Honest note: per-line lexicon gain
+      is modest because the compact 24-member chunk space makes each stored
+      definition sparse; capacity is now large (concept cap 262k vs stored
+      576 in v73), and further work is hierarchical word->sense->metadata
+      adapters with parallel/iterative routing.
   - **v73 expanded concept super-slots + position-aware novelty calibration
-    (promoted)**:
+    (historical; superseded by v74)**:
     - **Step 1 capacity-expanded concept super-slots:** zero-impact fast-bank
       upgrade (`upgrade_defmem4_v72.py`) expanded `definition_memory2` from
       8,192 to 65,536 slots and `concept_capacity` from 512 to 1,024 while
@@ -1372,68 +1424,39 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v73 expanded concept super-slots, position-aware novelty calibration, and dual memory + Bayesian cache + residual)
+## Promoted checkpoint (v74 262k-concept full-coverage lexicon + dual memory + Bayesian cache + residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v73-ckpt`
-  (`sscf_bitfirst_unified.pt`, dataset version 2 README fix); old v72
-  checkpoint dataset deleted after v73 promotion/verification.  Persistent
-  self2 corpus/retrieval-pool dataset: `shem42/nanlm-sscf-bitfirst-self2-corpus`;
-  general grounding corpus: `shem42/nanlm-general-grounding-mix`.
-- Version: `v73-concept-expansion-novelty-1244264`; params **172,015,423** all
-  dense (base 143,303,939 + slow bank 3,279,127 + fast bank 25,432,357); file
-  size **689,713,479 bytes**; SHA-256
-  `9880a76a88a215869ce430964a70b0fdd6285d60c6d572907315d5cc4fcafc94`.
-- Model layout: v72 base and slow bank bit-identical; fast
-  `ActiveDefinitionMemory` expanded zero-impact to **65,536 slots / 1,024
-  concepts**; **576 stored protected WordNet definition concepts** (64 v72 +
-  512 new actively written; concepts 64..575); 57,385 used slots, 55,849
-  protected, 8,151 free, 1,536 unprotected evictable; two-stage concept read
-  with consolidated `concept_gate` scaled 2.5; position-aware novelty gate
-  calibrated v2 (`novelty_calibration_v2.json`).
-- Raw fused BPB (no runtime postprocess): **1.2450602055** reloaded; segments
-  `[1.1887243, 1.3053174, 1.2728512, 1.2133482]` (v72 1.2450686693).
-- Bayesian-cache-only fused BPB (no residual): **1.2450264692**
-  (v72 1.2450380325).
-- Promoted BPB (same causal Bayesian expert cache prior100 / alpha0.4 /
-  gamma1.0 over base+core+40 masked causal retrieval channels, then causal
-  online residual `[6,43,45]` lr0.025 buckets5 base lr mult0 bias lr mult1.25
-  grad decay 0.995): **1.2442644835**
-  (`[1.1876286, 1.3057806, 1.2722278, 1.2114211]`; v72 1.2443029881), report
-  `final_eval_v73_true.json`; raw base report `final_eval_v73_base.json`;
-  Bayesian-only `final_eval_v73_bayes_only.json`; grounding
-  `grounding_val_v73.json`; audit `audit_v73prov.json`;
-  superposition/concept tests `defmem_superposition_test.json`; calibration
-  `novelty_calibration_v2.json`; write policy `write_policy_test.json`.
-- Zero-retrieval grounding validation (8KB held-out spans): external_val
-  **3.148472** (v72 3.151897), FineWeb-Edu **2.110515** (2.113413), OpenWebMath
-  **3.908705** (3.909673), Cosmopedia OpenStax **2.804996** (2.807673),
-  Cosmopedia Khan **3.361830** (3.365168) — all five improved.
-- Held-out train-only span audit (offset 25,000,000, 8192 bytes, feature memory
-  excludes span): v72 true 1.10142517 -> v73 **1.10141349**; raw base
-  1.10338080 -> **1.10328698**.
-- Continual-learning audit `cl_audit_v1`: all 7 task means improved vs v72,
-  mean block delta **-0.002267 BPB**; old grounding tasks improved -0.00105 to
-  -0.00343 (no forgetting); new text/definition tasks improved +0.00206 to
-  +0.00280; calib raw -8.46e-6, true -3.85e-5, holdout raw -9.38e-5, true
-  -1.17e-5.
-- Definition-memory tests vs v72: stored-line recall total gain **0.016492
-  BPB** (fast-bank gain 0.014774) vs v72 0.017257; unseen WordNet gain
-  **0.003630** (v72 0.003163); active-write test on 8 new definitions
-  **+0.018582 BPB** (1,002 entries, concepts 576 -> 584, protected 55,849 ->
-  56,851, used slots 57,385 -> 58,387).  Stored-vs-unseen novelty AUROC
-  **0.9766** (v72 0.7168); calibration AUROC unseen 0.9219, term-masked 1.0,
-  hard same-head 0.8276, hard shared-prefix 0.8875; false-abstain stored
-  0.0079 vs wiki 0.0829; FPR5 novel detection 0.6875 / 1.0 / 0.625 / 0.80.
-  Slot confidence stored 0.2050 vs unseen 0.1629; slot collapse fraction
-  stored 0.0223 vs unseen 0.0078; concept posterior confidence 0.2583 vs
-  0.2582, concept-level hard collapse still not reached on probe (honest
-  limitation).  Write-policy unit test verifies protected slots survive
-  overflow/eviction, free-slot first allocation, reject/evict-unprotected
-  behavior, dynamic concept IDs, and protected-concept recycle refusal.
-- Consolidated write/consolidate loop: upgraded v72 -> expanded bank ->
-  512 protected WordNet definition writes -> position-aware novelty
-  calibration -> 380-step concept path consolidation (WordNet + fresh
-  definitions + self2 pool + wiki replay, L2-SP anchor 0.01) -> gate scale 2.5.
-  Dense core adapter remains rejected/not included.
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v74-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v73 checkpoint dataset deleted after v74
+  promotion/verification.  Persistent self2 corpus/retrieval-pool dataset:
+  `shem42/nanlm-sscf-bitfirst-self2-corpus`; general grounding corpus:
+  `shem42/nanlm-general-grounding-mix`.
+- Version: `v74-lexicon262k-fullcoverage-1244239`; params **486,639,438** all
+  dense (base 143,303,939 + slow bank 3,279,127 + fast bank 25,432,357 +
+  definition_lexicon 314,624,015; under 500M budget); file size
+  **2,004,445,083 bytes**; SHA-256
+  `a02f64b1a605b6f6e87d2b8b746fb11ac8394433c065ef65b028db516e89c017`.
+- ActiveConceptLexicon: **262,144 concept slots** x 24 members, key_dim 48,
+  top_concepts 32, top_members 8; **241,057 concepts used** for 65,536
+  WordNet definitions, **5,027,564 valid target-byte member entries**
+  (every byte position covered by variable contiguous chunks), 21,087 free
+  concepts; 2,233 WordNet lines withheld unseen; full checkpoint download
+  SHA-256 verified.
+- Official metrics vs v73: true **1.2442389727** (v73 1.2442644835); raw base
+  **1.2450442314** (v73 1.2450602055); Bayesian-only **1.2450093031**
+  (v73 1.2450264692).  Holdout raw/true **1.10327959 / 1.10140944**
+  (v73 1.10328698 / 1.10141349).  All 5 grounding splits improved
+  (external_val 3.147607, FineWeb-Edu 2.109605, OpenWebMath 3.907961,
+  Cosmopedia OpenStax 2.804601, Cosmopedia Khan 3.360712).  All 7
+  `cl_audit_v1` task means improved; mean block delta **-0.000675 BPB**;
+  no forgetting on old grounding tasks.
+- Trained only lexicon read path (12,584,975 params) 160 steps lr2e-4 seed7402
+  on defs_mix+self2+wiki replay; selected global step 41641; read_gate scaled
+  2.0; v73 base/slow/fast memory tensors remain bit-identical.
+- Reports: `final_eval_v74_true.json`, `final_eval_v74_base.json`,
+  `final_eval_v74_bayes_only.json`, `grounding_val_v74.json`,
+  `audit_v74prov.json`, `defmem_lexicon_test.json`,
+  manifests/blocks included.
 - Backups: **pruned per instruction** — only the single current best checkpoint
-  is kept in the promoted Kaggle dataset.
+  is kept in the promoted Kaggle dataset.  Our Thunder instance was deleted
+  after upload hash verification; unrelated resources untouched.
