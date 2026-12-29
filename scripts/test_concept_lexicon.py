@@ -178,8 +178,8 @@ def main():
             tgt = torch.from_numpy(arr[1:].astype(np.int64))[None].to(dev)
             with torch.no_grad():
                 h = model.bit_core.encode_bits(inp)
-                cid, n = lex.write_definition_sequence(h, tgt, policy="reject")
-            written.append({"cid": cid, "members": n})
+                cids, n = lex.write_full_definition(h, tgt, policy="reject")
+            written.append({"cids": cids, "members": n})
         after = float(np.mean([line_bpb(model, ln, dev) for ln in pick]))
         rec["active_write_test"] = {
             "n_lines": len(pick),

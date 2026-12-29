@@ -81,7 +81,8 @@ def main():
     records = []
     total_entries = 0
     done = 0
-    t0 = torch.cuda.Event(enable_timing=True) if torch.cuda.is_available() else None
+    concepts_written = 0
+    P = int(a.members)
     import time
     t0w = time.time()
     for start in range(0, n_store, int(a.batch_size)):
@@ -96,28 +97,47 @@ def main():
         inp = bits[:, :-1].contiguous()
         with torch.no_grad():
             h = model.bit_core.encode_bits(inp)
-        key_list, target_list = [], []
+            q_all = lex.encode_keys(h)  # normalized [B,M-1,K]
+        key_chunks, target_chunks = [], []
+        line_num_chunks = []
         for i, ln in enumerate(batch):
-            pos = select_positions(len(ln), int(a.members))
-            pos_t = torch.tensor(pos, device=dev, dtype=torch.long)
-            key_list.append(lex.encode_keys(h[i, pos_t]))
-            tgt = np.asarray([ln[p + 1] for p in pos], dtype=np.int64)
-            target_list.append(torch.from_numpy(tgt).to(dev))
-        keys = torch.stack(key_list, dim=0)
-        targets = torch.stack(target_list, dim=0)
-        ids = list(range(done, done + B))
+            T = len(ln) - 1  # number of next-byte prediction positions
+            n_ch = (T + P - 1) // P
+            if concepts_written + sum(line_num_chunks) + n_ch > lex.concepts:
+                raise RuntimeError("concept capacity exceeded")
+            q = q_all[i, :T].float()
+            y = torch.from_numpy(
+                np.frombuffer(ln[1:], dtype=np.uint8).astype(np.int64)).to(dev)
+            kp = torch.zeros((n_ch, P, lex.key_dim), device=dev, dtype=torch.float32)
+            tp = torch.full((n_ch, P), -1.0, device=dev, dtype=torch.float32)
+            for ci in range(n_ch):
+                lo = ci * P
+                hi = min(T, lo + P)
+                n = hi - lo
+                kp[ci, :n] = q[lo:hi]
+                tp[ci, :n] = y[lo:hi].float()
+            key_chunks.append(kp)
+            target_chunks.append(tp)
+            line_num_chunks.append(n_ch)
+            total_entries += T
+        keys = torch.cat(key_chunks, dim=0)
+        targets = torch.cat(target_chunks, dim=0)
+        n_new = int(keys.shape[0])
+        ids = list(range(concepts_written, concepts_written + n_new))
         wrote, _ = lex.write_concepts_batch(keys, targets, concept_ids=ids)
-        if wrote != B:
+        if wrote != n_new:
             raise RuntimeError("partial batch write")
-        for ln in batch:
+        concepts_written += n_new
+        for ln, nch in zip(batch, line_num_chunks):
             sh = hashlib.sha256(ln).hexdigest()
             records_shas.append(sh)
-            records.append({"sha256": sh, "len": len(ln), "head": ln[:60].decode("utf-8", "replace")})
-        total_entries += B * int(a.members)
+            records.append({"sha256": sh, "len": len(ln), "concepts": int(nch),
+                            "head": ln[:60].decode("utf-8", "replace")})
         done += B
         if done % 4096 == 0 or done == n_store:
-            print("LEXICON_WRITE", done, "/", n_store, "used", lex.num_used(),
-                  "free", lex.free_concept_count(), "sec", round(time.time() - t0w, 1),
+            print("LEXICON_WRITE", done, "/", n_store,
+                  "concepts", lex.num_used(), "free", lex.free_concept_count(),
+                  "entries", total_entries, "sec", round(time.time() - t0w, 1),
                   flush=True)
     meta = dict(meta or {})
     meta["defmem_lexicon_store"] = {
@@ -128,6 +148,8 @@ def main():
         "n_stored": int(n_store),
         "n_unseen_kept_out": len(unseen_lines),
         "members_per_concept": int(a.members),
+        "concept_chunks_per_line": "ceil(all next-byte positions / members); full per-byte definition coverage",
+        "concept_chunks_written": int(concepts_written),
         "member_entries_written": int(total_entries),
         "concept_capacity": int(lex.concepts),
         "concept_used": int(lex.num_used()),
@@ -146,6 +168,7 @@ def main():
         "out": a.out,
         "stored": int(n_store),
         "unseen": len(unseen_lines),
+        "concepts_written": int(concepts_written),
         "entries": int(total_entries),
         "used": int(lex.num_used()),
         "free": int(lex.free_concept_count()),
