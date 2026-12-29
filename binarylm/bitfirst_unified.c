@@ -1279,6 +1279,33 @@ static BitBatch make_corpus_batch(const ByteCorpus& corpus, int B, int T,
     return {float_vec_tensor(inp, B, T, dev), float_vec_tensor(tgt, B, T, dev)};
 }
 
+static BitBatch make_mixed_corpus_batch(const ByteCorpus& a, const ByteCorpus& b,
+                                        double frac_a, int B, int T,
+                                        torch::Device dev, std::mt19937_64& rng) {
+    int64_t max_a = a.max_offset(T), max_b = b.max_offset(T);
+    if (max_a < 0 || max_b < 0)
+        throw std::runtime_error("corpus too short for mixed seq/holdout");
+    vector<uint8_t> raw((size_t)B * (T + 1));
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    for (int row = 0; row < B; ++row) {
+        bool use_a = u01(rng) < frac_a;
+        const ByteCorpus& c = use_a ? a : b;
+        int64_t maxoff = use_a ? max_a : max_b;
+        int64_t s = -1;
+        for (int tries = 0; tries < 2000; ++tries) {
+            s = (int64_t)(rng() % (uint64_t)(maxoff + 1));
+            if (c.span_ok(s, T + 1)) break;
+            s = -1;
+        }
+        if (s < 0) throw std::runtime_error("could not sample valid mixed span");
+        std::memcpy(raw.data() + (size_t)row * (T + 1),
+                    c.data.data() + (size_t)s, T + 1);
+    }
+    vector<float> inp, tgt;
+    raw_to_bit_pair(raw, B, T, inp, tgt);
+    return {float_vec_tensor(inp, B, T, dev), float_vec_tensor(tgt, B, T, dev)};
+}
+
 static BitBatch make_noise_mirror_batch(int B, int T, torch::Device dev,
                                         std::mt19937_64& rng) {
     vector<uint8_t> raw((size_t)B * (T + 1));
@@ -2390,17 +2417,25 @@ static int run_main(int argc, char** argv) {
                 int alt_no_improve = 0;
                 std::map<string, Tensor> alt_best_w;
                 bool alt_stopped = false;
+                float alt_replay = args.f("alt-replay", 0.0f);
+                alt_replay = std::max(0.0f, std::min(0.9f, alt_replay));
                 for (int si = start; si < total; ++si) {
                     int block = si / every;
                     bool is_wn = ((block + (cfg.alt_start == 0 ? 0 : 1)) % 2 == 0);
                     const ByteCorpus& corp = is_wn ? wn_train : self_train;
+                    const ByteCorpus& other = is_wn ? self_train : wn_train;
                     const char* phase = is_wn ? "wordnet" : "self";
                     if (si % every == 0)
                         std::cout << "ALT_BLOCK step=" << (si + 1) << " phase=" << phase
+                                  << " replay=" << alt_replay
                                   << "\n" << std::flush;
                     opt.lr = (float)lr_schedule(si, total, std::min(cfg.warmup, 50),
                                                 alt_lr, alt_min_lr);
-                    auto b = make_corpus_batch(corp, cfg.batch, cfg.seq, dev, rng);
+                    BitBatch b = (alt_replay > 0.0f)
+                                     ? make_mixed_corpus_batch(corp, other,
+                                                               1.0 - (double)alt_replay,
+                                                               cfg.batch, cfg.seq, dev, rng)
+                                     : make_corpus_batch(corp, cfg.batch, cfg.seq, dev, rng);
                     double loss_bpb = 0.0, gn = 0.0;
                     bool ok = train_one_step(model, opt, b, cfg, use_amp, loss_bpb,
                                              nullptr, nullptr, &gn);
