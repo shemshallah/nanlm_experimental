@@ -694,8 +694,15 @@ struct BitFirstModel {
     vector<uint8_t> lex_used;
     int lex_used_count = 0;
     int lex_next_free = 0;
+    bool training = false;
 
     BitFirstModel(const Cfg& c, torch::Device d) : cfg(c), dev(d) { init(); }
+
+    Tensor drop(const Tensor& x) {
+        if (training && cfg.dropout > 0.0f)
+            return torch::dropout(x, cfg.dropout, true);
+        return x;
+    }
 
     Tensor param(const string& n, vector<int64_t> shape, float scale = 0.02f,
                  int mode = 0) {
@@ -900,14 +907,14 @@ struct BitFirstModel {
         auto c = causal_dwconv_gated(h1, W.at(p + ".conv_w"),
                                      W.at(p + ".conv_b"),
                                      W.at(p + ".conv_proj_w"), cfg.conv_kernel);
-        auto x1 = x + W.at(p + ".alpha_conv") * c;
+        auto x1 = x + W.at(p + ".alpha_conv") * drop(c);
         auto h2 = layer_norm_t(x1, W.at(p + ".norm2_w"), W.at(p + ".norm2_b"));
         auto m = gla_forward(h2, p);
-        auto x2 = x1 + W.at(p + ".alpha_gla") * m;
+        auto x2 = x1 + W.at(p + ".alpha_gla") * drop(m);
         auto h3 = layer_norm_t(x2, W.at(p + ".norm3_w"), W.at(p + ".norm3_b"));
         auto ml = swiglu(h3, W.at(p + ".mlp13_w"), W.at(p + ".mlp13_b"),
                          W.at(p + ".mlp2_w"), W.at(p + ".mlp2_b"));
-        return x2 + W.at(p + ".alpha_mlp") * ml;
+        return x2 + W.at(p + ".alpha_mlp") * drop(ml);
     }
 
     Tensor encode_bits(const Tensor& input_bits) {
@@ -935,11 +942,11 @@ struct BitFirstModel {
             if (dilated) c = causal_dilated_gated(h1, p, W, cfg.feeder_kernel, FD);
             else c = causal_dwconv_gated(h1, W.at(p + ".conv_w"), W.at(p + ".conv_b"),
                                          W.at(p + ".conv_proj_w"), cfg.feeder_kernel);
-            auto x1 = x + W.at(p + ".alpha_conv") * c;
+            auto x1 = x + W.at(p + ".alpha_conv") * drop(c);
             auto h2 = layer_norm_t(x1, W.at(p + ".ln2_w"), W.at(p + ".ln2_b"));
             auto ml = swiglu(h2, W.at(p + ".mlp13_w"), W.at(p + ".mlp13_b"),
                              W.at(p + ".mlp2_w"), W.at(p + ".mlp2_b"));
-            x = x1 + W.at(p + ".alpha_mlp") * ml;
+            x = x1 + W.at(p + ".alpha_mlp") * drop(ml);
         }
         return layer_norm_t(x + x0, W.at(pref + ".out_norm_w"),
                             W.at(pref + ".out_norm_b"));
@@ -1109,7 +1116,9 @@ struct BitFirstModel {
         auto bt = feeder_forward(input_bits, "bt", true);
         auto fused_in = torch::cat({h.to(torch::kFloat32), nt.to(torch::kFloat32),
                                     bt.to(torch::kFloat32)}, -1);
+        fused_in = drop(fused_in);
         auto fh = torch::gelu(lin(fused_in, W.at("fusion_w1"), W.at("fusion_b1")));
+        fh = drop(fh);
         fh = torch::gelu(lin(fh, W.at("fusion_w2"), W.at("fusion_b2")));
         auto fusion_logits = lin(fh, W.at("fusion_w3"), W.at("fusion_b3"))
                                  .to(core_logits.dtype());
@@ -1598,7 +1607,10 @@ static double eval_corpus_bpb(BitFirstModel& model, const ByteCorpus& corpus,
         {
             torch::NoGradGuard ng;
             AutoCast ac(use_amp);
+            bool prev_training = model.training;
+            model.training = false;
             logits = model.forward(inp, tgt);
+            model.training = prev_training;
         }
         auto lf = logits.to(torch::kFloat32);
         auto bce = torch::binary_cross_entropy_with_logits(lf, tgt);
@@ -1670,7 +1682,10 @@ static bool train_one_step(BitFirstModel& model, AdamW& opt, const BitBatch& b,
     Tensor logits, core_logits;
     {
         AutoCast ac(use_amp);
+        bool prev_training = model.training;
+        model.training = true;
         logits = model.forward(b.inp, b.tgt, &core_logits);
+        model.training = prev_training;
     }
     auto lf = logits.to(torch::kFloat32);
     auto bce = torch::binary_cross_entropy_with_logits(lf, b.tgt);
@@ -1723,6 +1738,22 @@ static void apply_loaded_weights(const std::map<string, Tensor>& loaded,
         bool req = is_trainable(kv.first);
         kv.second = it->second.detach().clone().to(dev);
         kv.second.set_requires_grad(req);
+    }
+    model.lex_rebuild_state();
+}
+
+static std::map<string, Tensor> clone_model_weights(const BitFirstModel& model) {
+    std::map<string, Tensor> snap;
+    for (auto& kv : model.W) snap[kv.first] = kv.second.detach().clone();
+    return snap;
+}
+static void restore_model_weights(BitFirstModel& model,
+                                  const std::map<string, Tensor>& snap) {
+    torch::NoGradGuard ng;
+    for (auto& kv : model.W) {
+        auto it = snap.find(kv.first);
+        if (it == snap.end()) continue;
+        kv.second.data().copy_(it->second);
     }
     model.lex_rebuild_state();
 }
@@ -2195,7 +2226,8 @@ static int run_main(int argc, char** argv) {
                           << " stage=" << meta.stage << " stage_step=" << meta.stage_step
                           << "\n" << std::flush;
             };
-            auto eval_both = [&](const char* tag, int64_t step) {
+            int patience = (int)args.i("patience", 2);
+            auto eval_both = [&](const char* tag, int64_t step) -> std::pair<double, double> {
                 int nseg = cfg.eval_segments;
                 int seglen = std::min(cfg.eval_len, cfg.seq);
                 double sb = -1.0, wb = -1.0;
@@ -2208,6 +2240,7 @@ static int run_main(int argc, char** argv) {
                           << "\n" << std::flush;
                 if (sb > 0 && sb < meta.best_self_bpb) meta.best_self_bpb = sb;
                 if (wb > 0 && wb < meta.best_wordnet_bpb) meta.best_wordnet_bpb = wb;
+                return {sb, wb};
             };
             std::mt19937_64 rng((uint64_t)cfg.seed + 101 + (uint64_t)meta.global_step);
             std::cout << std::setprecision(6);
@@ -2274,12 +2307,16 @@ static int run_main(int argc, char** argv) {
                 }
             }
 
-            // Stage 1: self corpus training
+            // Stage 1: self corpus training (regularized, best-val checkpoint)
             if (meta.stage == 1) {
                 if (cfg.self_steps > 0 && !has_self_train)
                     throw std::runtime_error("self training corpus required for stage self");
                 int total = cfg.self_steps;
                 int start = (int)std::min<int64_t>(meta.stage_step, total);
+                double stage_best = 1e9;
+                int no_improve = 0;
+                std::map<string, Tensor> stage_best_w;
+                bool stopped = false;
                 for (int si = start; si < total; ++si) {
                     opt.lr = (float)lr_schedule(si, total, cfg.warmup, cfg.lr, cfg.min_lr);
                     auto b = make_corpus_batch(self_train, cfg.batch, cfg.seq, dev, rng);
@@ -2299,12 +2336,39 @@ static int run_main(int argc, char** argv) {
                     }
                     if (cfg.eval_every > 0 &&
                         ((si + 1) % cfg.eval_every == 0 || si == total - 1)) {
-                        eval_both("EVAL2", meta.global_step);
+                        auto ev = eval_both("EVAL2", meta.global_step);
+                        double sb = ev.first;
+                        if (sb > 0) {
+                            if (sb < stage_best - 1e-4) {
+                                stage_best = sb;
+                                stage_best_w = clone_model_weights(model);
+                                no_improve = 0;
+                            } else {
+                                ++no_improve;
+                            }
+                            if ((si + 1) >= 200 && no_improve >= patience) {
+                                stopped = true;
+                                std::cout << "SELF_EARLY_STOP step=" << (si + 1)
+                                          << " best_self_bpb=" << stage_best << "\n"
+                                          << std::flush;
+                                break;
+                            }
+                        }
                     }
                     if (cfg.save_every > 0 && (si + 1) % cfg.save_every == 0) save_now();
                 }
+                if (!stage_best_w.empty()) {
+                    restore_model_weights(model, stage_best_w);
+                    opt.m.clear(); opt.v.clear(); opt.step = 0;
+                    std::cout << "RESTORED_BEST_SELF self_bpb=" << stage_best << "\n"
+                              << std::flush;
+                    eval_both("SELF_BEST_EVAL", meta.global_step);
+                }
+                int done_steps = (int)meta.stage_step;
                 meta.stage = 2; meta.stage_step = 0;
-                std::cout << "STAGE2_SELF_DONE steps=" << total
+                std::cout << "STAGE2_SELF_DONE steps=" << done_steps
+                          << " requested=" << total
+                          << (stopped ? " early_stopped=1" : "")
                           << " self_bpb=" << meta.best_self_bpb
                           << " wordnet_bpb=" << meta.best_wordnet_bpb << "\n" << std::flush;
                 save_now();
@@ -2317,6 +2381,15 @@ static int run_main(int argc, char** argv) {
                     throw std::runtime_error("both self and wordnet training corpora required for alt stage");
                 int start = (int)std::min<int64_t>(meta.stage_step, total);
                 int every = std::max(1, cfg.alt_every);
+                float alt_lr = args.has("alt-lr") ? args.f("alt-lr", cfg.lr)
+                                                  : cfg.lr * 0.6f;
+                float alt_min_lr = args.has("alt-min-lr")
+                                       ? args.f("alt-min-lr", alt_lr * 0.1f)
+                                       : alt_lr * 0.1f;
+                double alt_best = 1e9;
+                int alt_no_improve = 0;
+                std::map<string, Tensor> alt_best_w;
+                bool alt_stopped = false;
                 for (int si = start; si < total; ++si) {
                     int block = si / every;
                     bool is_wn = ((block + (cfg.alt_start == 0 ? 0 : 1)) % 2 == 0);
@@ -2326,7 +2399,7 @@ static int run_main(int argc, char** argv) {
                         std::cout << "ALT_BLOCK step=" << (si + 1) << " phase=" << phase
                                   << "\n" << std::flush;
                     opt.lr = (float)lr_schedule(si, total, std::min(cfg.warmup, 50),
-                                                cfg.lr, cfg.min_lr);
+                                                alt_lr, alt_min_lr);
                     auto b = make_corpus_batch(corp, cfg.batch, cfg.seq, dev, rng);
                     double loss_bpb = 0.0, gn = 0.0;
                     bool ok = train_one_step(model, opt, b, cfg, use_amp, loss_bpb,
@@ -2345,14 +2418,49 @@ static int run_main(int argc, char** argv) {
                     }
                     if (cfg.eval_every > 0 &&
                         ((si + 1) % cfg.eval_every == 0 || si == total - 1)) {
-                        eval_both("EVAL3", meta.global_step);
+                        auto ev = eval_both("EVAL3", meta.global_step);
+                        double sb = ev.first, wb = ev.second;
+                        double bal = (sb > 0 && wb > 0) ? 0.5 * (sb + wb)
+                                                        : (sb > 0 ? sb : wb);
+                        if (bal > 0) {
+                            if (bal < alt_best - 1e-4) {
+                                alt_best = bal;
+                                alt_best_w = clone_model_weights(model);
+                                alt_no_improve = 0;
+                                std::cout << "ALT_BEST balanced=" << bal
+                                          << " self_bpb=" << sb
+                                          << " wordnet_bpb=" << wb << "\n"
+                                          << std::flush;
+                            } else {
+                                ++alt_no_improve;
+                            }
+                            if ((si + 1) >= 400 && alt_no_improve >= patience) {
+                                alt_stopped = true;
+                                std::cout << "ALT_EARLY_STOP step=" << (si + 1)
+                                          << " best_balanced=" << alt_best << "\n"
+                                          << std::flush;
+                                break;
+                            }
+                        }
                     }
                     if (cfg.save_every > 0 && (si + 1) % cfg.save_every == 0) save_now();
                 }
+                if (!alt_best_w.empty()) {
+                    restore_model_weights(model, alt_best_w);
+                    opt.m.clear(); opt.v.clear(); opt.step = 0;
+                    std::cout << "RESTORED_BEST_ALT balanced=" << alt_best << "\n"
+                              << std::flush;
+                }
+                int alt_done_steps = (int)meta.stage_step;
                 meta.stage = 3; meta.stage_step = 0;
-                std::cout << "STAGE3_ALT_DONE steps=" << total
-                          << " self_bpb=" << meta.best_self_bpb
-                          << " wordnet_bpb=" << meta.best_wordnet_bpb << "\n" << std::flush;
+                auto fev = eval_both("FINAL_EVAL", meta.global_step);
+                if (fev.first > 0) meta.best_self_bpb = fev.first;
+                if (fev.second > 0) meta.best_wordnet_bpb = fev.second;
+                std::cout << "STAGE3_ALT_DONE steps=" << alt_done_steps
+                          << " requested=" << total
+                          << (alt_stopped ? " early_stopped=1" : "")
+                          << " self_bpb=" << fev.first
+                          << " wordnet_bpb=" << fev.second << "\n" << std::flush;
                 save_now();
             }
             if (meta.stage == 3) {
