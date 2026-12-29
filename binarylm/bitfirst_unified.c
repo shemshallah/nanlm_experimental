@@ -4721,6 +4721,10 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         float wd = args.f("weight-decay", args.f("wd", 0.0f));
         float grad_clip = args.f("grad-clip", 1.0f);
         int64_t steps = args.i("steps", 10);
+        double duration = args.f("duration-seconds", 0.0);
+        bool time_mode = duration > 0.0;
+        if (!time_mode && steps <= 0)
+            throw std::runtime_error("v74-train: --steps must be >0 or set --duration-seconds");
         int64_t batch = args.i("batch", 1);
         int64_t seed = args.i("seed", 7401);
         int64_t log_every = args.i("log-every", 1);
@@ -4758,7 +4762,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " trainable_params=" << trainable
                   << " scope=" << scope
                   << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
-                  << " steps=" << steps << " batch=" << batch
+                  << " steps=" << steps
+                  << " duration_seconds=" << duration
+                  << " batch=" << batch
                   << " seq=" << seq << " lr=" << lr
                   << " offsets=" << range_total << "\n" << std::flush;
         std::mt19937_64 rng((uint64_t)seed + (uint64_t)opt.step * 1000003ULL);
@@ -4779,7 +4785,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         opt.zero_grad(model.W);
         std::cout << std::setprecision(8);
         double t0 = now_s();
-        for (int64_t step = 1; step <= steps; ++step) {
+        for (int64_t step = 1;; ++step) {
+            if (!time_mode && step > steps) break;
+            if (time_mode && step > 1 && (now_s() - t0) >= duration) break;
             vector<float> iv((size_t)batch * (size_t)seq * 8);
             vector<float> tv((size_t)batch * (size_t)seq * 8);
             for (int64_t bi = 0; bi < batch; ++bi) {
@@ -4804,16 +4812,19 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             loss.backward();
             double loss_bpb = loss.item<double>() * 8.0 / std::log(2.0);
             double gnorm = opt.update(model.W, grad_clip);
-            if (step == 1 || step == steps || (log_every > 0 && step % log_every == 0))
+            double elapsed = now_s() - t0;
+            bool stop = time_mode ? (elapsed >= duration) : (step >= steps);
+            if (step == 1 || stop || (log_every > 0 && step % log_every == 0))
                 std::cout << "V74_TRAIN step=" << opt.step
                           << " loss_bpb=" << loss_bpb
                           << " grad_norm=" << gnorm
-                          << " elapsed=" << (now_s() - t0) << "\n" << std::flush;
+                          << " elapsed=" << elapsed << "\n" << std::flush;
             if (eval_every > 0 && step % eval_every == 0) eval_now(opt.step);
             if (save_every > 0 && step % save_every == 0) {
                 save_v74_raw(out, model, &opt);
                 std::cout << "V74_TRAIN_SAVED step=" << opt.step << " saved=" << out << "\n" << std::flush;
             }
+            if (stop) break;
         }
         model.training = false;
         eval_now(opt.step);
