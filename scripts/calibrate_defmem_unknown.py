@@ -326,7 +326,10 @@ def main():
     ap.add_argument("--memory-attr", default="definition_memory2")
     ap.add_argument("--steps", type=int, default=800)
     ap.add_argument("--lr", type=float, default=0.01)
-    ap.add_argument("--l2", type=float, default=1e-4)
+    ap.add_argument("--l2", type=float, default=0.01,
+                    help="compatibility alias for --scale-l2")
+    ap.add_argument("--hidden-l2", type=float, default=100.0)
+    ap.add_argument("--scale-l2", type=float, default=None)
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--seed", type=int, default=77)
@@ -380,7 +383,10 @@ def main():
         opt.zero_grad(set_to_none=True)
         z = Xtr @ theta
         bce = F.binary_cross_entropy_with_logits(z, ytr, reduction="none")
-        loss = (ctr * bce).sum() + float(a.l2) * (theta[:1024] ** 2).mean()
+        scale_l2 = float(a.l2 if a.scale_l2 is None else a.scale_l2)
+        loss = ((ctr * bce).sum()
+                + float(a.hidden_l2) * (theta[:1024] ** 2).mean()
+                + scale_l2 * (theta[1024:] ** 2).mean())
         if step % max(1, int(a.eval_every)) == 0 or step == int(a.steps):
             with torch.no_grad():
                 zev = Xev @ theta
@@ -407,7 +413,9 @@ def main():
     meta["defmem_unknown_calibration_v2"] = {
         "steps": int(a.steps), "best_step": int(best_step),
         "best_eval_loss": float(best_loss), "lr": float(a.lr),
-        "l2": float(a.l2), "seed": int(a.seed),
+        "hidden_l2": float(a.hidden_l2),
+        "scale_l2": float(a.l2 if a.scale_l2 is None else a.scale_l2),
+        "seed": int(a.seed),
         "position_aware": True, "feature_dim": FEATURE_DIM,
         "novelty_target": float(a.novel_target),
         "groups_train": {g: sum(1 for x in train_cached if x["group"] == g)
