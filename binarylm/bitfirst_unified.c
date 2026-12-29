@@ -3675,13 +3675,14 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         auto d3 = model.lex_read(hc, tgt);
         auto full = model.forward_components(inp, tgt, retr, rm);
         auto logits = full.first;
-        float e_hc = max_abs_diff(hc, ref_hc);
-        float e_core = max_abs_diff(core_logits, ref_core);
-        float e_branch = max_abs_diff(branch_logits, ref_branch);
-        float e_d1 = max_abs_diff(d1, ref_d1);
-        float e_d2 = max_abs_diff(d2, ref_d2);
-        float e_d3 = max_abs_diff(d3, ref_d3);
-        float e_logits = max_abs_diff(logits, ref_logits);
+        auto squeeze0 = [](const Tensor& x) { return x.dim() > 0 && x.size(0) == 1 ? x.squeeze(0) : x; };
+        float e_hc = max_abs_diff(squeeze0(hc), ref_hc);
+        float e_core = max_abs_diff(squeeze0(core_logits), ref_core);
+        float e_branch = max_abs_diff(squeeze0(branch_logits), ref_branch);
+        float e_d1 = max_abs_diff(squeeze0(d1), ref_d1);
+        float e_d2 = max_abs_diff(squeeze0(d2), ref_d2);
+        float e_d3 = max_abs_diff(squeeze0(d3), ref_d3);
+        float e_logits = max_abs_diff(squeeze0(logits), ref_logits);
         std::cout << std::setprecision(8)
                   << "V74_PARITY T=" << T
                   << " hc=" << e_hc << " core_logits=" << e_core
