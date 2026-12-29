@@ -75,15 +75,22 @@ def analyze_states(model, lines, dev, dm):
     }
 
 
-def find_stored_lines(meta, corpus_lines):
+def find_stored_lines(meta, corpus_lines, memory_attr="definition_memory"):
     by_hash = {hashlib.sha256(ln).hexdigest(): ln for ln in corpus_lines}
     shas = set()
+    all_shas = set()
     for rep in (meta.get("defmem_active_writes") or []):
         try:
-            for x in rep["modes"]["store_lines"]["lines"]:
-                shas.add(x["sha256"])
+            mode = rep["modes"]["store_lines"]
+            attr = mode.get("memory_attr", "definition_memory")
+            for x in mode["lines"]:
+                all_shas.add(x["sha256"])
+                if attr == memory_attr:
+                    shas.add(x["sha256"])
         except Exception:
             pass
+    if not shas:
+        shas = all_shas
     return [by_hash[h] for h in shas if h in by_hash], shas
 
 
@@ -111,13 +118,15 @@ def main():
         model.eval()
         dm = getattr(model, a.memory_attr, None) or model.definition_memory
         dm_slow = getattr(model, "definition_memory", None)
-        stored, stored_shas = find_stored_lines(meta, all_lines)
+        stored, stored_shas = find_stored_lines(meta, all_lines, a.memory_attr)
         if not stored:
             rng2 = random.Random(7)
             stored = rng2.sample(all_lines, min(32, len(all_lines)))
         rest = [ln for ln in all_lines
                 if hashlib.sha256(ln).hexdigest() not in stored_shas]
         rr = random.Random(123)
+        if len(stored) > 32:
+            stored = rr.sample(stored, 32)
         unseen = rr.sample(rest, min(len(stored), len(rest)))
         rec = {
             "params": int(sum(p.numel() for p in model.parameters())),
