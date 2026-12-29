@@ -2156,6 +2156,163 @@ class SymbioticFusionHead(nn.Module):
 # ---------------------------------------------------------------------------
 # Unified symbiotic model
 # ---------------------------------------------------------------------------
+def byte_logits_to_conditional_bit_logits(byte_logits: torch.Tensor,
+                                          target_bits: torch.Tensor) -> torch.Tensor:
+    """Convert [B,T,256] next-byte logits to [B,T,8] conditional bit logits.
+
+    Bit b conditions only on target prefix bits < b, matching the bit-first
+    conditional head.  This lets a next-byte definition memory feed the same
+    conditional-bit path as the rest of the model.
+    """
+    B, T, V = byte_logits.shape
+    if V != 256:
+        raise ValueError(f"expected 256 byte classes, got {V}")
+    lp = F.log_softmax(byte_logits.float(), dim=-1)
+    tb = (target_bits > 0.5).long()
+    prefix = torch.zeros((B, T), device=byte_logits.device, dtype=torch.long)
+    outs = []
+    for b in range(8):
+        half = 1 << (7 - b)
+        g = lp.view(B, T, 1 << b, 2, half)
+        idx = prefix.view(B, T, 1, 1, 1).expand(B, T, 1, 2, half)
+        sel = g.gather(2, idx).squeeze(2)  # [B,T,2,half]
+        lse0 = torch.logsumexp(sel[:, :, 0, :], dim=-1)
+        lse1 = torch.logsumexp(sel[:, :, 1, :], dim=-1)
+        outs.append(lse1 - lse0)
+        if b < 7:
+            prefix = (prefix << 1) | tb[:, :, b]
+    return torch.stack(outs, dim=-1)
+
+
+class ActiveDefinitionMemory(nn.Module):
+    """Persistent content-addressed definition memory with active writes.
+
+    Each slot stores a normalized projected context key and a 256-way next-byte
+    logit value.  Reading performs top-k cosine attention over Written slots,
+    converts the retrieved next-byte distribution into conditional bit logits,
+    and adds a per-bit gated residual to the unified bit path.  ``read_gate``
+    is zero-initialized for exact zero-impact checkpoint upgrades.
+
+    ``write_entries`` actively stores (context key, target byte) entries into
+    free slots, or updates low-usage slots using EMA when full.  Calling it on
+    WordNet definition contexts seeds the architecture with explicit stored
+    definitions while base model weights stay frozen.
+    """
+
+    def __init__(self, query_dim: int = 1024, slots: int = 8192,
+                 key_dim: int = 128, topk: int = 8, value_dim: int = 256,
+                 chunk: int = 256):
+        super().__init__()
+        self.query_dim = int(query_dim)
+        self.slots = int(slots)
+        self.key_dim = int(key_dim)
+        self.topk = int(topk)
+        self.value_dim = int(value_dim)
+        self.chunk = int(chunk)
+        self.config = dict(
+            query_dim=self.query_dim, slots=self.slots, key_dim=self.key_dim,
+            topk=self.topk, value_dim=self.value_dim, chunk=self.chunk)
+        self.query_proj = nn.Linear(self.query_dim, self.key_dim, bias=False)
+        nn.init.normal_(self.query_proj.weight,
+                        std=1.0 / math.sqrt(float(self.query_dim)))
+        self.keys = nn.Parameter(torch.randn(self.slots, self.key_dim) * 0.02)
+        self.values = nn.Parameter(torch.zeros(self.slots, self.value_dim))
+        self.read_gate = nn.Parameter(torch.zeros(8))
+        self.log_temp = nn.Parameter(torch.tensor(math.log(8.0)))
+        self.register_buffer("slot_used", torch.zeros(self.slots))
+        self.register_buffer("slot_writes", torch.zeros(self.slots))
+
+    def encode_keys(self, h_core: torch.Tensor) -> torch.Tensor:
+        q = self.query_proj(h_core.float())
+        return F.normalize(q, dim=-1, eps=1e-6)
+
+    @torch.no_grad()
+    def write_entries(self, h_core: torch.Tensor, targets: torch.Tensor,
+                      target_strength: float = 4.0, eta: float = 1.0,
+                      max_entries: Optional[int] = None) -> int:
+        """Actively write context->next-byte entries into persistent slots."""
+        if self.slots <= 0:
+            return 0
+        h = h_core.reshape(-1, h_core.shape[-1])
+        y = targets.reshape(-1).long()
+        if max_entries is not None and int(max_entries) < int(h.shape[0]):
+            h = h[:int(max_entries)]
+            y = y[:int(max_entries)]
+        n = int(h.shape[0])
+        if n <= 0:
+            return 0
+        keys = self.encode_keys(h).detach().float()
+        vals = torch.zeros((n, self.value_dim), device=keys.device,
+                           dtype=torch.float32)
+        vals.scatter_(1, y.view(-1, 1).to(keys.device),
+                      float(target_strength))
+        free = (self.slot_used <= 0).nonzero(as_tuple=False).view(-1)
+        n_free = min(n, int(free.numel()))
+        written = 0
+        if n_free > 0:
+            idx = free[:n_free]
+            self.keys.data[idx] = keys[:n_free].to(self.keys.dtype)
+            self.values.data[idx] = vals[:n_free].to(self.values.dtype)
+            self.slot_used.data[idx] = 1.0
+            self.slot_writes.data[idx] = 1.0
+            written += n_free
+        rem = n - n_free
+        if rem > 0:
+            rk = keys[n_free:]
+            rv = vals[n_free:]
+            for start in range(0, rem, 128):
+                bk = rk[start:start + 128]
+                bv = rv[start:start + 128]
+                k = int(bk.shape[0])
+                scores = self.slot_writes.data
+                _, idx = torch.topk(scores, k=min(k, self.slots), largest=False)
+                idx = idx[:k]
+                oldk = self.keys.data[idx].float()
+                newk = F.normalize((1.0 - float(eta)) * oldk
+                                   + float(eta) * bk.float(),
+                                   dim=-1, eps=1e-6)
+                self.keys.data[idx] = newk.to(self.keys.dtype)
+                oldv = self.values.data[idx].float()
+                self.values.data[idx] = (
+                    (1.0 - float(eta)) * oldv + float(eta) * bv.float()
+                ).to(self.values.dtype)
+                self.slot_writes.data[idx] += 1.0
+                self.slot_used.data[idx] = 1.0
+                written += k
+        return int(written)
+
+    def read(self, h_core: torch.Tensor, target_bits: torch.Tensor) -> torch.Tensor:
+        """Return gated conditional-bit residual read from top-k memory slots."""
+        B, T, _ = h_core.shape
+        zero = h_core.new_zeros((B, T, 8))
+        if self.slots <= 0:
+            return zero
+        valid = self.slot_used > 0
+        k_valid = int(valid.sum().item())
+        if k_valid <= 0:
+            return zero
+        k_eff = min(int(self.topk), self.slots, k_valid)
+        q = F.normalize(self.query_proj(h_core.float()), dim=-1, eps=1e-6)
+        keys = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
+        vals = self.values.float()
+        temp = torch.exp(self.log_temp.clamp(-2.0, 5.0))
+        chunk = max(1, int(self.chunk))
+        outs = []
+        gate = self.read_gate.view(1, 1, 8).float()
+        for s in range(0, T, chunk):
+            e = min(T, s + chunk)
+            scores = torch.matmul(q[:, s:e], keys.t()) * temp
+            if k_eff < self.slots:
+                scores = scores.masked_fill((~valid).view(1, 1, -1), -1e9)
+            topv, topi = torch.topk(scores, k=k_eff, dim=-1)
+            w = torch.softmax(topv.float(), dim=-1)
+            selected = vals[topi]
+            bl = (w.unsqueeze(-1) * selected).sum(dim=-2)
+            bit = byte_logits_to_conditional_bit_logits(bl, target_bits[:, s:e])
+            outs.append(bit * gate.to(bit.dtype))
+        return torch.cat(outs, dim=1).to(h_core.dtype)
+
+
 class BitFirstUnifiedLM(nn.Module):
     """One-weight bit-first unified model with fresh NT + bytelm feeders."""
 
@@ -2221,7 +2378,12 @@ class BitFirstUnifiedLM(nn.Module):
                  long_branch_core_inject: bool = False,
                  lora_rank: int = 0,
                  lora_alpha: float = 1.0,
-                 lora_targets: str = "long_branch.blocks,long_branch.long_blocks,bit_core.blocks,fusion"):
+                 lora_targets: str = "long_branch.blocks,long_branch.long_blocks,bit_core.blocks,fusion",
+                 definition_memory_slots: int = 0,
+                 definition_memory_key_dim: int = 128,
+                 definition_memory_topk: int = 8,
+                 definition_memory_value_dim: int = 256,
+                 definition_memory_chunk: int = 256):
         super().__init__()
         core_config = dict(core_config or {})
         notokenlm_config = dict(notokenlm_config or {})
@@ -2289,6 +2451,11 @@ class BitFirstUnifiedLM(nn.Module):
             lora_rank=int(lora_rank),
             lora_alpha=float(lora_alpha),
             lora_targets=str(lora_targets),
+            definition_memory_slots=int(definition_memory_slots),
+            definition_memory_key_dim=int(definition_memory_key_dim),
+            definition_memory_topk=int(definition_memory_topk),
+            definition_memory_value_dim=int(definition_memory_value_dim),
+            definition_memory_chunk=int(definition_memory_chunk),
             n_retrieval_channels=int(n_retrieval_channels),
             fusion_hash_buckets=int(fusion_hash_buckets),
             fusion_hash_dim=int(fusion_hash_dim),
@@ -2387,6 +2554,15 @@ class BitFirstUnifiedLM(nn.Module):
             n_wrapped, n_lora = inject_lora_linear_modules(
                 self, int(lora_rank), float(lora_alpha), _targets)
             print(f"LORA_INJECTED wrapped={n_wrapped} params={n_lora}", flush=True)
+        self.definition_memory = (
+            ActiveDefinitionMemory(
+                query_dim=int(self.bit_core.config["d_model"]),
+                slots=int(definition_memory_slots),
+                key_dim=int(definition_memory_key_dim),
+                topk=int(definition_memory_topk),
+                value_dim=int(definition_memory_value_dim),
+                chunk=int(definition_memory_chunk))
+            if int(definition_memory_slots) > 0 else None)
 
     def _fuse_from_core(self, h_core: torch.Tensor, core_logits: torch.Tensor,
                         input_bits: torch.Tensor, target_bits: torch.Tensor,
@@ -2408,6 +2584,9 @@ class BitFirstUnifiedLM(nn.Module):
             pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
             hash_feat=hash_feat, input_bits=input_bits,
             long_hidden=long_hidden)
+        if self.definition_memory is not None:
+            final_logits = final_logits + self.definition_memory.read(
+                h_core, target_bits)
         return final_logits, {
             "core_logits": core_logits,
             "ortho_loss": self.fusion.orthogonal_loss(pc, pn, pb),
@@ -2550,7 +2729,8 @@ def param_count(model: nn.Module) -> int:
 
 def param_breakdown(model: nn.Module) -> dict:
     out = {"total": param_count(model)}
-    for name in ("bit_core", "notokenlm", "bytelm", "fusion", "long_branch"):
+    for name in ("bit_core", "notokenlm", "bytelm", "fusion", "long_branch",
+                 "definition_memory"):
         mod = getattr(model, name, None)
         if mod is not None:
             out[name] = int(sum(p.numel() for p in mod.parameters()))
@@ -2829,6 +3009,11 @@ def load_unified_checkpoint(path, device="cpu",
             cfg.get("long_branch_retrieval_inject", False)),
         long_branch_fuse_hidden=bool(
             cfg.get("long_branch_fuse_hidden", False)),
+        definition_memory_slots=int(cfg.get("definition_memory_slots", 0)),
+        definition_memory_key_dim=int(cfg.get("definition_memory_key_dim", 128)),
+        definition_memory_topk=int(cfg.get("definition_memory_topk", 8)),
+        definition_memory_value_dim=int(cfg.get("definition_memory_value_dim", 256)),
+        definition_memory_chunk=int(cfg.get("definition_memory_chunk", 256)),
         long_branch_retrieval_hist_lags=int(
             cfg.get("long_branch_retrieval_hist_lags", 1)),
         long_branch_per_bit_gate=bool(cfg.get("long_branch_per_bit_gate", False)),
