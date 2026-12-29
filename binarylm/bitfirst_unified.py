@@ -2487,9 +2487,11 @@ class ActiveDefinitionMemory(nn.Module):
                 wcn = wc / denom
                 blc = (wcn.unsqueeze(-1) * selected).sum(dim=-2)
                 bitc = byte_logits_to_conditional_bit_logits(blc, target_bits[:, s:e])
-                cconf = pknown.max(dim=-1).values
+                cconf_raw = pknown.max(dim=-1).values
+                top_c = pknown.topk(k=min(4, C), dim=-1).values
+                cconf = top_c[:, :, 0] / top_c.sum(dim=-1).clamp_min(1e-12)
                 ctrust_logit = (self.concept_trust_proj(hc).squeeze(-1)
-                                + cconf * self.concept_sim_scale
+                                + cconf_raw * self.concept_sim_scale
                                 + self.concept_sim_bias)
                 ctrust = torch.sigmoid(ctrust_logit).unsqueeze(-1)
                 rc = bitc * (1.0 - punk.unsqueeze(-1)) * (
