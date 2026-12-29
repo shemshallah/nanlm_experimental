@@ -11,20 +11,28 @@
 //   * native causal online mixer / Bayesian mixture / online n-gram expert
 //     salvaged from sscf_unified.py,
 //   * AdamW with checkpointed optimizer state and raw BFCU2 checkpoint I/O,
-//   * JSONL self-corpus and WordNet dictionary raw corpus preparation.
+//   * JSONL self-corpus and WordNet dictionary raw corpus preparation,
+//   * native v74 adapter: direct LibTorch .pt checkpoint loading, exact
+//     BitFirstUnifiedLM v5 C++ forward (BitFirstCore, NT/ByTe feeders, dense
+//     long-context branch, deep/temporal fusion, dual definition memories,
+//     ActiveConceptLexicon), cached retrieval eval, and v74 Bayesian/online
+//     residual postprocess.
 //
 // Build CPU:
 //   g++ -O3 -march=native -std=c++20 -x c++ binarylm/bitfirst_unified.c \
 //     -o bitfirst_unified \
 //     -I$TORCH/include -I$TORCH/include/torch/csrc/api/include \
 //     -L$TORCH/lib -Wl,-rpath,$TORCH/lib \
-//     -ltorch -ltorch_cpu -lc10 -D_GLIBCXX_USE_CXX11_ABI=1 -pthread
+//     -ltorch -ltorch_cpu -lc10 -D_GLIBCXX_USE_CXX11_ABI=1 -pthread -lz
 // Build GPU: add -ltorch_cuda -lc10_cuda (requires CUDA-enabled Torch; no
 // CUDA toolkit headers are needed because CUDA availability is probed at
-// runtime through ATen).
+// runtime through ATen).  If libz-dev is absent but libz.so.1 exists, link
+// with -L/usr/lib/x86_64-linux-gnu -Wl,-l:libz.so.1 instead of -lz.
 //
 // Modes: selftest | prepare-self | prepare-wordnet | inspect | train | eval |
-//        write-lexicon
+//        write-lexicon | v74-inspect | v74-parity | v74-eval
+// (inspect/eval automatically route to v74-inspect/v74-eval when given a .pt
+// checkpoint via --checkpoint or --resume).
 
 #include <torch/torch.h>
 #include <torch/csrc/jit/serialization/import_read.h>
@@ -3897,6 +3905,16 @@ static int run_main(int argc, char** argv) {
     }
     if (mode == "selftest") return selftest(dev, is_cuda);
     try {
+        bool pt_checkpoint = false;
+        string pt_path = args.get("checkpoint", args.get("resume", ""));
+        if (pt_path.size() >= 3 && pt_path.substr(pt_path.size() - 3) == ".pt")
+            pt_checkpoint = true;
+        if ((mode == "inspect" || mode == "eval") && pt_checkpoint) {
+            Args a2 = args;
+            if (!a2.has("checkpoint")) a2.kv["checkpoint"] = pt_path;
+            string m2 = (mode == "inspect") ? "v74-inspect" : "v74-eval";
+            return v74::run_v74_mode(m2, a2, dev);
+        }
         if (mode.rfind("v74-", 0) == 0)
             return v74::run_v74_mode(mode, args, dev);
         if (mode == "prepare-wordnet") {
