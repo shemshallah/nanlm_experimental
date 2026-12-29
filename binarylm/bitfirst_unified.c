@@ -2210,15 +2210,27 @@ static string ival_str(const IValue& v) {
 }
 static vector<int64_t> ival_int_list(const IValue& v) {
     vector<int64_t> out;
-    if (!v.isList()) throw std::runtime_error("expected list checkpoint value");
-    for (const auto& e : v.toList()) out.push_back(ival_int(e));
-    return out;
+    if (v.isList()) {
+        for (const auto& e : v.toList()) out.push_back(ival_int(e));
+        return out;
+    }
+    if (v.isTuple()) {
+        for (const auto& e : v.toTuple()->elements()) out.push_back(ival_int(e));
+        return out;
+    }
+    throw std::runtime_error("expected list/tuple checkpoint value");
 }
 static vector<float> ival_float_list(const IValue& v) {
     vector<float> out;
-    if (!v.isList()) throw std::runtime_error("expected float list checkpoint value");
-    for (const auto& e : v.toList()) out.push_back((float)ival_double(e));
-    return out;
+    if (v.isList()) {
+        for (const auto& e : v.toList()) out.push_back((float)ival_double(e));
+        return out;
+    }
+    if (v.isTuple()) {
+        for (const auto& e : v.toTuple()->elements()) out.push_back((float)ival_double(e));
+        return out;
+    }
+    throw std::runtime_error("expected float list/tuple checkpoint value");
 }
 static int64_t cfg_i(const IValue& d, const string& k, int64_t def) {
     if (!idict_has(d, k)) return def;
