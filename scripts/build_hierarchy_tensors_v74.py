@@ -80,8 +80,7 @@ def parse_wordnet_line(raw_line: bytes):
     if len(gloss) < 12:
         return None
     txt = f"{', '.join(words)}: {gloss}"
-    # Corpus line SHA-256 is computed on the line bytes without newline.
-    b = txt.encode("utf-8", "ignore")
+    b = txt.encode("utf-8", "ignore") + b"\n"
     pointers = []
     p_start = 4 + 2 * wcnt
     if p_start < len(toks):
