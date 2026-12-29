@@ -2306,7 +2306,7 @@ class ActiveDefinitionMemory(nn.Module):
         gate = self.read_gate.view(1, 1, 8).float()
         for s in range(0, T, chunk):
             e = min(T, s + chunk)
-            scores = torch.matmul(q[:, s:e], keys.t()) * temp
+            scores = torch.matmul(q[:, s:e], keys.t()).float() * temp
             if k_eff < self.slots:
                 scores = scores.masked_fill((~valid).view(1, 1, -1), -1e9)
             topv, topi = torch.topk(scores, k=k_eff, dim=-1)
