@@ -30,6 +30,7 @@
 #include <torch/csrc/jit/serialization/import_read.h>
 #include <caffe2/serialize/inline_container.h>
 #include <ATen/autocast_mode.h>
+#include <ATen/ops/linear.h>
 #include <ATen/ops/conv1d.h>
 #include <ATen/ops/layer_norm.h>
 #include <ATen/ops/softplus.h>
@@ -420,7 +421,7 @@ static inline Tensor l2norm(const Tensor& x, int dim, float eps = 1e-6f) {
 static inline Tensor layer_norm_t(const Tensor& x, const Tensor& w, const Tensor& b,
                                   float eps = 1e-5f) {
     std::vector<int64_t> ns{x.size(-1)};
-    return torch::layer_norm(x, ns, w, b, eps, false);
+    return torch::layer_norm(x, ns, w, b, eps);
 }
 static inline Tensor logsumexp_last(const Tensor& x) {
     auto mx = x.max(-1, true);
@@ -2531,7 +2532,7 @@ struct V74Model {
         return layer_norm_t(x, t(p + ".weight"), t(p + ".bias"), eps);
     }
     Tensor lin(const Tensor& x, const string& p) const {
-        return x.matmul(t(p + ".weight").t()) + t(p + ".bias");
+        return at::linear(x, t(p + ".weight"), t(p + ".bias"));
     }
     Tensor lin_nb(const Tensor& x, const string& p) const {
         return x.matmul(t(p + ".weight").t());
