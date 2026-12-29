@@ -12,14 +12,11 @@
 //     -I$TORCH/include -I$TORCH/include/torch/csrc/api/include \
 //     -L$TORCH/lib -Wl,-rpath,$TORCH/lib \
 //     -ltorch -ltorch_cpu -lc10 -D_GLIBCXX_USE_CXX11_ABI=1 -pthread
-// Build GPU: add -DUSE_CUDA -ltorch_cuda -lc10_cuda (requires CUDA Torch).
+// Build GPU: add -ltorch_cuda -lc10_cuda (requires CUDA-enabled Torch; no CUDA toolkit headers needed).
 //
 // Modes: selftest | train | eval | inspect
 
 #include <torch/torch.h>
-#ifdef USE_CUDA
-#include <c10/cuda/CUDAFunctions.h>
-#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -858,18 +855,18 @@ int main(int argc, char** argv) {
     }
     bool is_cuda = (device_s == "cuda");
     torch::Device dev(torch::kCPU);
-#ifdef USE_CUDA
     if (is_cuda) {
-        if (c10::cuda::device_count() <= 0) {
-            std::cerr << "CUDA requested but no GPU visible\n"; return 2;
+        try {
+            auto probe = torch::zeros({1}, torch::TensorOptions()
+                                              .dtype(torch::kFloat32)
+                                              .device(torch::kCUDA));
+            (void)probe;
+            dev = torch::Device(torch::kCUDA);
+        } catch (const std::exception& e) {
+            std::cerr << "CUDA requested but unavailable: " << e.what() << "\n";
+            return 2;
         }
-        dev = torch::Device(torch::kCUDA);
     }
-#else
-    if (is_cuda) {
-        std::cerr << "compiled without USE_CUDA; use --device cpu\n"; return 2;
-    }
-#endif
     if (mode == "selftest") {
         return selftest(dev, is_cuda);
     }
