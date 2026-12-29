@@ -8,16 +8,16 @@ Fresh from-noise -> mirroring -> corpus-bits training is preserved; no external
 pretrained weights, no canonical branch, no transformer, no transformers
 dependency, no vendored third-party architecture.
 
-**Promoted true train-calib result: 1.244401 bits/byte**
-(`[1.187879, 1.306546, 1.271911, 1.211269]`), improved from 1.244402 (v68),
-1.244405 (v67), 1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
+**Promoted true train-calib result: 1.244379 bits/byte**
+(`[1.187805, 1.306609, 1.271934, 1.211168]`), improved from 1.244401 (v69),
+1.244402 (v68), 1.244405 (v67), 1.244412 (v66), 1.244453 (v65), 1.244477 (v64), 1.244479 (v63), 1.244523 (v62), 1.244576 (v61), 1.245682 (v60), 1.245684
 (v59), 1.245740 (v58), 1.245798 (v57), 1.246256 (v56), 1.253794 (v55),
 1.255612 (v54), 1.256596 (v53), 1.257882 (v53/v42 fusion line), 1.318030
 (v34), 1.319504 (v32), 1.347408 (v20), 1.366644 (v14), 1.421032 (v8) and
-1.450559 (early).  Raw fused base is **1.245136**; causal Bayesian-only fused
-base is **1.245108**.
+1.450559 (early).  Raw fused base is **1.245121**; causal Bayesian-only fused
+base is **1.245093**.
 
-This is still an honest blocker for sub-1.0: gap **+0.244401 bits/byte**.
+This is still an honest blocker for sub-1.0: gap **+0.244379 bits/byte**.
 All claims are true bits/byte (BCE nats/byte divided by `ln(2)`).  The old
 ~0.94/0.91 external-hybrid numbers depended on prohibited/lost ~520M external
 pretrained weights (NoTokenLM-Gen-5.5 + bytelm-local64), a canonical base, and
@@ -36,19 +36,22 @@ corpus training, v65 hour-block revised self2-emergence corpus training, and
 v66 zero-impact multi-scale dilated causal residual architecture upgrade,
 v67 zero-impact core-side multi-scale dilation residual architecture upgrade,
 v68 weight-space merge of complementary v67 core-dilation replay adapters,
-and v69 fresh-definitions+L2-SP continual block checkpoint soup (with a real
-decontaminated continual-learning audit block suite) were selected/verified
+v69 fresh-definitions+L2-SP continual block checkpoint soup (with a real
+decontaminated continual-learning audit block suite), and v70
+ActiveDefinitionMemory persistent key-value definition store trained on
+decontaminated WordNet 3.0 definitions with active writes were selected/verified
 with the same exact evaluator; official panels were never opened.  The current
 best checkpoint is stored in private Kaggle dataset
-`shem42/nanlm-sscf-bitfirst-v69-ckpt`, and the prepared general grounding
+`shem42/nanlm-sscf-bitfirst-v70-ckpt`, and the prepared general grounding
 corpus in `shem42/nanlm-general-grounding-mix`.
 
 ## Architecture (`binarylm/bitfirst_unified.py`, format `sscf-bitfirst-unified-v5`)
 
-Promoted checkpoint (v69; v68 merged core-side dilation architecture plus
-fresh public definitions/exposition continual block + L2-SP checkpoint soup +
+Promoted checkpoint (v70; v69 merged core-side dilation architecture plus
+persistent ActiveDefinitionMemory WordNet definition store + trust-gated read +
 causal Bayesian expert-cache postprocess):
-**143,303,939 parameters**, all dense and fresh
+**146,581,775 parameters** (143,303,939 base + 3,277,836 ActiveDefinitionMemory
+params; memory slots stored in the same checkpoint), all dense and fresh
 (`bit_core` 37,993,034, `notokenlm` 931,091, `bytelm` 1,219,088, `fusion`
 11,078,001, `long_branch` 92,082,725, with 12 dense branch blocks and
 1,086,464 new core-side dilation params).  All 190.4M sparse hashed-context table parameters
@@ -147,7 +150,7 @@ Raw train-calib channel BPBs: legacy `[1.987,1.852,2.738]`; dynamic char
 
 ## Promoted checkpoint (current; only checkpoint kept)
 
-See the final "Promoted checkpoint (v69 fresh-definitions L2-SP continual block soup + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
+See the final "Promoted checkpoint (v70 ActiveDefinitionMemory WordNet definition store + Bayesian cache + residual)" section below for the single current best checkpoint.  Older promoted checkpoints and backups were pruned per instruction.
 
 ## Verification
 
@@ -500,7 +503,58 @@ encoder** (`TemporalRetrievalBlock` + `SymbioticFusionHead._temporal_features`):
     MLP slices degraded to 1.2494 / 1.2622.  All were discarded; the single
     kept checkpoint is the v56 depth-12 weight set with the v57 causal
     residual postprocess metadata.
-  - **v69 fresh-definitions L2-SP continual block + checkpoint soup (promoted)**:
+  - **v70 ActiveDefinitionMemory WordNet definition store + trust-gated read
+    (promoted)**:
+    - **Architecture**: added `ActiveDefinitionMemory` in
+      `binarylm/bitfirst_unified.py`, zero-impact upgraded from v69
+      (`scripts/upgrade_defmem_v69.py`): 8192 content-addressed slots with
+      normalized projected context keys (key_dim 128, query_dim 1024) and
+      256-way next-byte logit values; top-8 cosine attention read converts
+      retrieved byte distribution to conditional bit logits using target prefix
+      bits; per-bit read gate zero-init plus per-position relevance trust gate
+      (`trust_proj`, `sim_scale`, `sim_bias`).  Persistent keys/values/usage
+      buffers live in the single checkpoint; 3,277,836 new params (total
+      146,581,775).  v69 base weights (931 non-memory tensors) remain
+      bit-identical; zero-impact parity verified (`1.2444012165` before writes).
+    - **WordNet corpus**: `wordnet_defs_train_v1.raw` 5,337,434 bytes,
+      68,048 glossary docs, SHA-256
+      `f47128eaf0b234e0d4ab05dc3919b7c88a5dce6f3007067932f17588c6629721`,
+      from NLTK Princeton WordNet 3.0 data.noun/verb/adj/adv plain definition
+      text; role-marker filtered and 48-byte-anchor decontaminated against wiki
+      train-calib, 2MB wiki tail holdout, cl_audit_blocks_v1 and self2 corpus
+      (`scripts/build_wordnet_corpus.py`).
+    - **Active writes and active learning**:
+      `scripts/active_write_definitions.py` wrote error-gated high-loss WordNet
+      contexts (24 chunks × top 64 = 1,536 entries) plus 32 complete WordNet
+      definition lines (2,966 entries) = **4,502 written slots**.  Memory-only
+      training from frozen v69 (`definition_memory.*` only, lr2e-4, warmup10,
+      steps100, eval every20, extra_train_frac0.5 WordNet/replay with self2
+      pool, seed4002) learned read/trust gates and memory values; checkpoint
+      selected at global step 41221 (panel step100).
+    - **Exact promoted metrics**: true train-calib **1.2443790436**
+      (`[1.1878052, 1.3066090, 1.2719339, 1.2111678]`; v69 1.2444012165);
+      raw fused base **1.2451208830** (v69 1.2451355457); Bayesian-only
+      **1.2450926304** (v69 1.2451082468).  Params **146,581,775**; file size
+      **586,732,795 bytes**; SHA-256
+      `876c3e592da83e3c928bc2f1063bd1afa1e0e1b070c74c02495393b55b2c49f5`.
+      Reports `final_eval_v70_true.json`, `final_eval_v70_base.json`,
+      `grounding_val_v70.json`, `audit_v70prov.json`, `recall_v70prov.json`.
+    - **Held-out train-only span audit**: raw 1.10351765 -> **1.10347390**;
+      true 1.10150647 -> **1.10148406**.
+    - **Grounding all improved vs v69**: external_val 3.154595 ->
+      **3.153315**, FineWeb-Edu 2.114794 -> **2.113978**, OpenWebMath 3.912869
+      -> **3.911431**, Cosmopedia OpenStax 2.809805 -> **2.808477**,
+      Cosmopedia Khan 3.367987 -> **3.366799**.
+    - **Continual-learning audit all 7 tasks improved vs v69**: blocks mean
+      delta **-0.001369 BPB**; new_wordnet_defs gain **+0.002256**, other new
+      text gains +0.00120/+0.00128, old grounding tasks improved by
+      -0.00106 to -0.00128 (no forgetting).
+    - **Stored-definition recall probe**: on 32 stored WordNet lines, mean raw
+      BPB active **2.646016** vs memory-disabled **2.651834** (gain
+      **+0.005818**); on 32 unseen WordNet lines, active **2.840094** vs
+      **2.841283** (gain +0.001189), confirming stored-definition recall plus
+      generalization.
+  - **v69 fresh-definitions L2-SP continual block + checkpoint soup (historical; superseded by v70)**:
     - **Continual-learning audit v1 added**: `scripts/build_cl_audit.py` builds 23
       fixed 8192-byte zero-retrieval blocks: 15 old grounding blocks and 12
       fresh public definition/text blocks (`new_wordnet_defs`,
@@ -1118,47 +1172,49 @@ honestly requires scaling fresh dense backbone training on the full 516MB
 train-only corpus many times over — not reinstating old external weights or
 sparse lookup tables.
 
-## Promoted checkpoint (v69 fresh-definitions L2-SP continual block soup + Bayesian cache + residual)
+## Promoted checkpoint (v70 ActiveDefinitionMemory WordNet definition store + Bayesian cache + residual)
 
-- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v69-ckpt`
-  (`sscf_bitfirst_unified.pt`); old v68 checkpoint dataset deleted after v69
-  promotion/verification.  Prepared general corpus: private dataset
-  `shem42/nanlm-general-grounding-mix`; persistent self2 corpus/retrieval-pool
-  dataset: `shem42/nanlm-sscf-bitfirst-self2-corpus`; audit/corpus manifests
-  and reserved blocks included in the v69 checkpoint dataset.
-- Version: `v69-defs-l2-soup-1244401`; params **143,303,939** all dense;
-  file size **573,535,799 bytes**; SHA-256
-  `ba8ef99af2aaaceb6a253d2e78493bb1a70ff5b00bdd8edf4ab21e00fe003126`.
-- Raw fused BPB (no runtime postprocess): **1.2451355457** reloaded; segments
-  `[1.1889293, 1.3060257, 1.2724377, 1.2131493]` (v68 1.2451398373).
-- Bayesian-cache-only fused BPB (no residual): **1.2451082468**
-  (v68 1.2451122999).
+- Path: private Kaggle dataset `shem42/nanlm-sscf-bitfirst-v70-ckpt`
+  (`sscf_bitfirst_unified.pt`); old v69 checkpoint dataset deleted after v70
+  promotion/verification.  Persistent self2 corpus/retrieval-pool dataset:
+  `shem42/nanlm-sscf-bitfirst-self2-corpus`; general grounding corpus:
+  `shem42/nanlm-general-grounding-mix`; WordNet/corpus/audit manifests and
+  reserved audit blocks included in the v70 checkpoint dataset.
+- Version: `v70-defmem-wordnet-1244379`; params **146,581,775** all dense
+  (base 143,303,939 + ActiveDefinitionMemory 3,277,836); file size
+  **586,732,795 bytes**; SHA-256
+  `876c3e592da83e3c928bc2f1063bd1afa1e0e1b070c74c02495393b55b2c49f5`.
+- Raw fused BPB (no runtime postprocess): **1.2451208830** reloaded; segments
+  `[1.1888604, 1.3060802, 1.2724905, 1.2130525]` (v69 1.2451355457).
+- Bayesian-cache-only fused BPB (no residual): **1.2450926304**
+  (v69 1.2451082468).
 - Promoted BPB (causal Bayesian expert cache prior100 / alpha0.4 / gamma1.0
   over base+core+40 masked causal retrieval channels, then causal online
   residual `[6,43,45]` lr0.025 buckets5 base lr mult0 bias lr mult1.25 grad
-  decay 0.995): **1.2444012165**
-  (`[1.1878793, 1.3065455, 1.2719110, 1.2112689]`; v68 1.2444024086),
-  report `final_eval_v69_true.json`; raw base report `final_eval_v69_base.json`;
-  grounding validation report `grounding_val_v69.json`; audit `audit_v69prov.json`.
+  decay 0.995): **1.2443790436**
+  (`[1.1878052, 1.3066090, 1.2719339, 1.2111678]`; v69 1.2444012165),
+  report `final_eval_v70_true.json`; raw base report `final_eval_v70_base.json`;
+  grounding report `grounding_val_v70.json`; audit `audit_v70prov.json`;
+  recall `recall_v70prov.json`.
 - Zero-retrieval grounding validation (8KB held-out spans): external_val
-  **3.154595** (v68 3.156973), FineWeb-Edu **2.114794** (2.115906), OpenWebMath
-  **3.912869** (3.916336), Cosmopedia OpenStax **2.809805** (2.811286),
-  Cosmopedia Khan **3.367987** (3.370159).
+  **3.153315** (v69 3.154595), FineWeb-Edu **2.113978**, OpenWebMath
+  **3.911431**, Cosmopedia OpenStax **2.808477**, Cosmopedia Khan **3.366799**
+  (all improved vs v69).
 - Held-out train-only span audit (offset 25,000,000, 8192 bytes, feature memory
-  excludes span): v68 true 1.10151434 -> v69 **1.10150647**; raw base
-  1.10351980 -> **1.10351765**.
-- Continual-learning audit `cl_audit_v1` (23 zero-retrieval blocks: 15 old
-  grounding + 12 fresh WordNet/Cosmopedia/FineWeb-Edu definition/text blocks;
-  48-byte-anchor decontaminated): every task mean improved vs v68; mean block
-  delta **-0.001905 BPB**; new-task gains +0.00125 to +0.00238; old-task
-  deltas -0.00129 to -0.00285 (no forgetting measured).
-- Continual-learning method: from v68, one 200-step `bit_core.core_dilation.*`
-  block on `cl_train_defs_v1.raw` (5.38MB fresh public definitions/exposition;
-  text-only, role-filtered, 48-byte-anchor decontaminated against calib/tail/
-  self2/audit) with self2 pool + wiki replay, lr1e-6, aux_core_weight0.5,
-  L2-SP `anchor_l2_weight50`, seed3001.  Promoted weights are the checkpoint
-  soup `0.4*step20 (41141) + 0.6*step120 (41241)` on core_dilation only; all
-  other weights bit-identical to v68; zero nonfinite tensors.  The earlier
-  U5 core-side multi-scale dilation residual module remains as in v67/v68.
+  excludes span): v69 true 1.10150647 -> v70 **1.10148406**; raw base
+  1.10351765 -> **1.10347390**.
+- Continual-learning audit `cl_audit_v1`: all 7 task means improved vs v69,
+  mean block delta **-0.001369 BPB**; new WordNet definition gains
+  largest on `new_wordnet_defs` **+0.002256**; old grounding tasks improved
+  -0.00106 to -0.00128.
+- ActiveDefinitionMemory: persistent 8192-slot content-addressed key-value
+  store (keys projected from bit-core hidden states, values 256-way next-byte
+  logits), top-8 cosine read converted to conditional bit logits with
+  zero-init per-bit gate and learned per-position relevance trust gate.
+  Active writes from WordNet stored 4,502 slots (1,536 error-gated contexts +
+  32 complete definition lines); memory-only training from frozen v69 on
+  WordNet + self2/wiki replay selected at step100.  Base v69 weights all
+  bit-identical; zero nonfinite tensors.  Stored definition recall gain
+  +0.005818 BPB vs memory-disabled, unseen WordNet gain +0.001189.
 - Backups: **pruned per instruction** — only the single current best checkpoint
   is kept in the promoted Kaggle dataset.
