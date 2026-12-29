@@ -53,6 +53,7 @@ def analyze_states(model, lines, dev, dm):
         unk = st["unknown_mass"][0].float().cpu()
         col = st["collapsed"][0].float().cpu()
         top = st["top_slot"][0].cpu()
+        L = int(conf.shape[0])
         if "concept_confidence" in st:
             has_concept = True
             cconfs.append(float(st["concept_confidence"][0].float().mean()))
@@ -62,7 +63,6 @@ def analyze_states(model, lines, dev, dm):
             ctop = st["top_concept"][0].cpu()
             if L > 1:
                 ctops.append(float((ctop[1:] == ctop[:-1]).float().mean()))
-        L = int(conf.shape[0])
         if L <= 0:
             continue
         q = max(1, L // 4)
