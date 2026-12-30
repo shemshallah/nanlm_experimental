@@ -1795,3 +1795,80 @@ sparse lookup tables.
       `aec0645c955cff1ad8ca44381b123536fc0b1df0ac820664694ec850049d8ee9`
     - manifest SHA-256
       `70665c30c7341395999f43e86cbabb07ee12b4b6be3f31d0b94798f175537f76`
+
+### Fourth session: persistent 262k-slot layered concept tensor field + WordNet
+
+- **Architecture upgrade (`v74-add-concept-field`)**:
+  - New persistent tensor field `fusion.concept_field.*` stored in the
+    checkpoint as non-parametric memory buffers: **262,144 concept slots**
+    (64x the old 4096-unit hierarchy bank), with three layers per slot —
+    word/concept, definition, metadata — each holding a normalized **32-dim
+    key vector** and an **8-dim value vector**:
+    `word_keys/def_keys/meta_keys` `[262144,32]`,
+    `word_values/def_values/meta_values` `[262144,8]`, `unit_valid` `[262144]`,
+    `write_cursor` `[1]`. Field memory = 31,719,425 float scalars (~121 MiB);
+    field buffers are excluded from model parameter count (trainable/base
+    params **499,988,382**, headroom 11,618 under 500M).
+  - New trainable read module `fusion.deep_expand_concept.*` (6,254 params):
+    query projection 128->32, word->def and def->meta transition projections,
+    read gate, three temperatures, layer mix. Retrieval selects top-32 over the
+    active prefix with a no-grad dense candidate pass, then recomputes
+    differentiable selected-key attention/values; query is `hier_q` so the
+    64-dim thought state also conditions concept retrieval. Zero-init read gate
+    preserves old logits exactly on init (WordNet val slice: `2.369380672`
+    before/after `v74-add-concept-field`).
+  - **Continuous ingestion**: `v74-write-concept-field` appends a corpus into
+    free slots; `v74-train --concept-stream <raw> --concept-writes-per-step N`
+    writes new concept vectors into free slots during each training step while
+    gradients train the model/read modules; `write_cursor` + `unit_valid` are
+    persisted in the checkpoint, no overwrite/replay. Free-slot capacity after
+    this session: **152,128 slots**.
+  - Concept field encoder stores word/concept, definition, and metadata
+    feature vectors (hashed uni/bi/trigram + char-class structural features,
+    l2-normalized, dim 32) and per-layer 8-dim bit-logit value vectors.
+- **Fresh WordNet corpus** (private `shem42/nanlm-wordnet-concept-stream-v1`):
+  - `wordnet_fresh_train.raw` 10,657,211 bytes (110,016 fresh WordNet
+    definition lines, shuffled seed 7406) after excluding 6,271 lines present
+    in previous training/validation corpora; `wordnet_fresh_val.raw` 24,508
+    bytes (256 lines); `wordnet_concept_stream.raw` full 116,287-line WordNet
+    list. Gradient session subset `wordnet_fresh_s4.raw` 2,929,975 bytes /
+    30,255 fresh lines; **79,761 remaining fresh WordNet lines preserved for
+    future non-repeating gradient sessions**.
+  - SHA-256: fresh train
+    `baa31e3c244ef18429229a4bbdb09dd580acd16fc92a17dcd1ac236a3f9a9f75`,
+    val `5fb33ea4867c3d3bd632692b5baef4633f8dac13960c4087905a183f8071605a`,
+    concept stream `de9f232aa1872c03e0c7de9e5f87329c0066566f2817ecf8ef4026c5898e0a63`,
+    session subset `133f949f733c58fafa024ef0fef260953af6e3d1900ba1bb9c57b3eb0c4da625`.
+- **Session-4 run**: started from session-3 best (`6f6a66b5...`) + concept
+  field; A6000, true single epoch over fresh WordNet subset, batch 4 x seq 256,
+  `lr=8e-5` cosine warmup 100 min ratio 0.05, wd 0.05, aux weight 0.08, EMA
+  decay 0.995, eval 3 slices 1024 bytes, fresh optimizer, seed 7406:
+  - **2,861 steps in 1,926.07s (~32.1 min; manifest 1,944.03s ~32.4 min)**,
+    11,444/11,445 offsets; params 499,988,382; trainable 13,348,944.
+  - Concept streaming wrote **110,016 fresh WordNet concepts** into the field
+    (39 writes/step), final cursor 110,016 / capacity 262,144 / free 152,128;
+    best checkpoint at step 2800 holds 109,200 concepts.
+  - Fresh WordNet 3-slice mean val BPB (raw / EMA): step0 `2.30102 / 2.30102`;
+    400 `2.11439 / 2.11592`; 800 `2.08968 / 2.08542`; 1200 `2.06318 / 2.05112`;
+    1600 `2.04399 / 2.03587`; 2000 `2.04143 / 2.02739`; 2400 `2.03010 /
+    2.02400`; 2800 **`2.01817 / 2.02193`** (best raw step 2800); 2861
+    `2.01893 / 2.02103`. Monotonic decrease to step 2800.
+  - Learned concept read params: `q_proj` norm 5.615, `wd` 5.662, `dm` 5.477,
+    `read_gate` 0.01384 (was zero-init), `layer_mix` 0.00727, `log_temps`
+    0.000833; field valid rows normalized (norm 1.0); values/key tensors
+    persisted in checkpoints.
+  - Verification generations from final checkpoint (clean 64-byte cap):
+    `A definition is a statement that was the first\nthund: a plan to meet with the name Osina\nberhusst`
+    and `The concept of memory that results in\nwalked personal reality\nsis, lace: son (a single`.
+  - Candidate preserved privately (not promoted; base v74 remains current best):
+    `shem42/nanlm-sscf-bitfirst-v74-concept-s4-cand`
+    (**6,751,924,760 bytes** private dataset with final/best/EMA checkpoints,
+    manifests, log, WordNet README, samples):
+    - final (all 110,016 concepts) `v74_symb_concept_s4.raw` SHA-256
+      `37efca3652c0bb12aa0a8882f33e2d13a0fb7488363a647e7242864fe23acfd1`
+    - best (step 2800) `v74_symb_concept_s4_best.raw` SHA-256
+      `dc1e4c332a2b68a412bb79275f6373813716828403cfab92332564b173fb9cd9`
+    - EMA `v74_symb_concept_s4_ema.raw` SHA-256
+      `da8f5cea50af1627b27b8f50e55f3e8a5f1f13b9d7e7d0705c03f5cfbc5cedeb`
+    - manifest SHA-256
+      `8728fa31db7cc1fbcef0f7206158d20e04bc629dd195c6046ef204dccc129f9b`
