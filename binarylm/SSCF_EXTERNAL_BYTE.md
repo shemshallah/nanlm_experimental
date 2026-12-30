@@ -1917,3 +1917,102 @@ sparse lookup tables.
       `921288dd26eb51fc17c36a6b82f83f245dc40b63b52d7dc3f33afad4e947db91`
     - manifest SHA-256
       `2084ba8d48e4bf7927280e6f00674824ed92fec11467ecedffaad4e594b3b066`
+
+### Sixth session: 499.99M full-parameter run with 2.5M-slot param-backed semantic concept field
+
+- **Architecture upgrade (master `f6f8eef5`, `9d5d3cdd`, `a2ba5f33`, `49ff8aa1`)**:
+  - Repurposed the largest parameter tensor `definition_lexicon.member_keys`
+    (`[262144,24,48]` = **301,989,888 scalars**, 60.40% of the model) as a
+    flat writable concept field viewed as **`[2,500,000, 120]`** rows (9.5x
+    the old 262,144-slot buffer field). Row layout = 3 layers x (32-d key +
+    8-d value): word keys `0:32`, definition keys `32:64`, metadata keys
+    `64:96`, word values `96:104`, definition values `104:112`, metadata
+    values `112:120`. Old `fusion.concept_field.*` buffers removed and old
+    `lex_read` / `lex_prepare_single` disabled when `concept_field_param_backed=1`
+    so `member_keys` serves exclusively as the concept field.
+  - Non-param buffers `fusion.param_field.unit_valid` `[2500000]`,
+    `fusion.param_field.active_rows` `[2500000]`, and
+    `fusion.param_field.write_cursor` `[1]`; config flag persisted in raw
+    config codec (version 7407). Migration `v74-expand-param-field` moves the
+    182,088 existing buffered concept rows into semantic slots.
+  - New trainable params `fusion.deep_expand_concept.unk_collapse` `[8]` +
+    `fusion.deep_expand_concept.collapse_gate` `[4,8]` (40 params) ->
+    **499,988,422 params** (headroom 11,578 under 500M). The concept field
+    itself is trainable: retrieval `index_select`s `active_rows` from the
+    parameter-backed view, so gradients update occupied field rows along
+    with all model layers.
+  - Thought workspace (D=64) auxiliary horizons changed from `{1,3,7,15}` to
+    **`{0,1,2,3}` = NOW/+1/+2/+3**; its 4x8 aux logits are collapsed into
+    bit logits via `collapse_gate`; concept read adds `unk_collapse` for
+    word/`<unk>` collapse.
+  - **Parallel bit/hex/byte intake**: each `prompt => response` / WordNet
+    concept line is encoded by three `std::thread` workers — explicit BIT
+    layer (bit-plane densities/popcount), HEX layer (nibble histogram/parity/
+    entropy), BYTE layer (char classes/length/words/byte histogram), plus
+    hashed n-grams — into layer keys/values. A `V74ConceptPrefetch` producer
+    thread prefetches ordered batches into a bounded queue (4) while the
+    single main training loop applies them sequentially to the GPU field
+    (single ordered data path, parallel producers only).
+  - **Mathematical semantic placement**: `v74_concept_semantic_addr` maps a
+    row's 32-d word key to a deterministic 24-bit LSH hyperplane bucket
+    address mod N; open addressing uses **quadratic probing** (up to 1024
+    probes); colliding resident rows with word-key cosine >= 0.995 are merged
+    (eta=0.25 EMA, keys renormalized) instead of duplicated; a compact
+    `active_rows` list keeps retrieval over unique occupied slots.
+- **Fresh session-6 corpus** (private `shem42/nanlm-self-corpus-cont-v2`,
+  derived from `mycelium-freeform-self-corpus` train/val excluding prior
+  strong self corpus rows; zero train/val row overlap, template-rich emotion/
+  self-reasoning scenarios with names/objects swapped, no role tags/URLs):
+  - `self_train_s6_fullparam30.raw`: 1,638,485 bytes / 5,244 shuffled rows
+    (SHA-256 `9057a4af9cd2957c8e2ee00f6bf41dae9ad18a1cf976d9dad6f240b8b970c76e`)
+  - `self_concept_stream2.raw`: 13,601,542 bytes / 43,339 `prompt => response`
+    lines (SHA-256 `f975f54bf45a7d4c254cf8b39578bd4a4ec4eeefad2edb0b24072d53a764e9e0`)
+  - `self_val_s6.raw`: 1,643,299 bytes / 5,320 held-out rows (SHA-256
+    `9411ff34dbbef227b874b9c55f46dd9976f1e1fdd31f13398ede6a1bd204ab6f`)
+- **Session-6 run (A6000, `--train-scope all`, fresh AdamW, full epoch)**:
+  - Started from migrated session-5 final (`182,088` concepts), **1,600
+    steps in 2,884.20s engine (~48.1 min; manifest wall ~49.5 min)**,
+    6,400/6,400 offsets, batch 4 x seq 256, `lr=1e-5` cosine warmup 100
+    min ratio 0.05, wd 0.01, grad clip 1.0, aux weight 0.08, EMA 0.995,
+    eval 3 slices x 1024 bytes, seed 7408, 27 concept writes/step. Full
+    499,988,422 parameters (including field rows) received AdamW updates;
+    runtime exceeded 30 min because of full-param updates plus semantic
+    placement/dedup work growing with the occupied field.
+  - 3-slice val mean BPB (raw / EMA): step0 `1.5239113 / 1.5239113`; 400
+    `0.96280365 / 0.96021444`; 800 `0.83385783 / 0.84070189`; 1200
+    `0.82278351 / 0.82058238`; 1600 **`0.81437544 / 0.81214025`** (best EMA
+    at final step 1600; best raw also final at 0.81437544). Absolute BPB is
+    much lower than prose/WordNet sessions because this self corpus is highly
+    template-rich; exact held-out rows have zero overlap with train.
+  - Concept stream: **43,200 lines written**, field cursor **198,685 /
+    2,500,000** (`param_backed=1`, free 2,301,315). Relative to migrated
+    182,088 rows, only **16,597 new unique semantic slots** were needed while
+    **26,603 near-duplicate template rows merged** into resident slot rows
+    (cosine >= 0.995 word-key reduction), demonstrating semantic self-placement
+    + dedup in the param-backed field.
+  - Learned collapse/unk params and aux loss trained end-to-end; `aux_loss`
+    stayed ~0.49-0.51 with NOW/+1/+2/+3 horizons; training loss fell from
+    1.82 to ~0.33 BPB.
+  - Generation samples (identical prompts/settings start vs end: 64 new
+    bytes, temp 0.85, top-k 64, top-p 0.92, min-p 0.02, repetition penalty
+    1.1 window 128, block-ngram 4, seed 7401):
+    - start: `How do you feel right now? and shot more than I can share. Is really part of an obelisk ���`;
+      `What is a self-model? pre American knowledge of the mirror needs.\nThat master is: I kn`;
+      `I notice a feeling arising, and I pause to think about what it means: that my last is when I should know the fertility of non @-cause?`
+    - end: `How do you feel right now? What is wrong with it, and what should I felt anger 😠.\n\nIf No`;
+      `What is a self-model? What I need better and mine what should I do?\nI notice Marco's r`;
+      `I notice a feeling arising, and I pause to think about what it means: the value of the situation changed. What did I feel afterward?\nM`
+  - Candidate preserved privately (not promoted; base v74 remains current best):
+    `shem42/nanlm-sscf-bitfirst-v74-paramfield-s6-cand` (final stripped/
+    best/EMA weight-only checkpoints, train log, manifests, start/end
+    samples, corpus files, SHA256SUMS):
+    - final weight-only `v74_symb_paramfield_s6.raw` SHA-256
+      `20168deb62a83e0b30837c1bcae76fa454f6d1d261a75149861bf6ead75b18dc`
+    - best EMA (step 1600) `v74_symb_paramfield_s6_best.raw` SHA-256
+      `fa9d4cfd2ef92250ea92a58c0bc3fa2e4943a2d784adcdba0bdda575cc1243ef`
+    - EMA `v74_symb_paramfield_s6_ema.raw` SHA-256
+      `fa9d4cfd2ef92250ea92a58c0bc3fa2e4943a2d784adcdba0bdda575cc1243ef`
+    - final manifest SHA-256
+      `7b5a59012c8963eef8c2412523ad3af4a97acac3b11a8172677a217500451d35`
+    - train log SHA-256
+      `a22edf59416a2fd989320a8ac65fde582a3677b27b80cf7a3e54515cc23864ce`
