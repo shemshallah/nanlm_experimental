@@ -1732,3 +1732,66 @@ sparse lookup tables.
     `38c79aaade8fd7891424f52abdf341e5d1a7b728d447003fe4d67d0b09908435`
   - best manifest SHA-256
     `b861286c917288c3986a591dcd08c98c01f089d395191391fd49e625de173782`
+
+### Third 30-minute session: diagnosing/fixing late-training BPB rise
+
+- **Diagnosis of session-2 BPB rise**: raw validation BPB (single offset-0
+  slice) fell to 1.5265 at step1000, then rose to 1.5516 / 1.6094 / 1.6588 at
+  steps 1500/2000/2500 before a noisy drop to 1.4699 at step3000 and 1.5405 at
+  the end, while training loss stayed low (~1.7-2.0 nats). Causes: constant
+  `lr=1e-4` AdamW with no warmup/decay, direct evaluation of unaveraged raw
+  weights, model selection on one 1024-byte slice, and reuse of prefix-biased
+  data rather than fresh single-epoch data.
+- **Fixes implemented**:
+  - `--lr-schedule cosine --warmup-steps 100 --min-lr-ratio 0.05` with optional
+    constant schedule retained; cosine progress reaches min LR on final step.
+  - EMA of trainable weights (`--ema-decay`, timm-style early decay ramp;
+    `--ema-out`), evaluated/dumped alongside raw weights; best-out saves
+    whichever of raw/EMA is better.
+  - Multi-slice validation (`--eval-slices N`, spaced across val file) with
+    mean BPB logged and used for best selection.
+  - Curator freshness controls: `--source-skip-frac` (suffix selection with
+    per-source override, blank-line `docs` kind, CSV record-start skip).
+- **Fresh v7 corpus** (private `shem42/nanlm-reasoning-curated-v7`):
+  - `curated_train_v7.raw` 2,700,408 bytes, `curated_u16_v7.raw` 232,754 bytes
+    (total 2,933,162; 11,457 shuffled offsets), `curated_val_v7.raw` 155,207
+    bytes; plus `curated_val_v6.raw` for cross-check.
+  - 57% fresh suffix FineWeb prose (`--source-skip-frac 0.57`), 30% 9,290
+    unique unseen docs recovered from earlier curated pools while excluding all
+    v3/v6 train and v1-v6 val docs, plus fresh WordNet suffix, fresh UCD suffix,
+    and unicode phrases. Zero role tags/URLs/eval probes.
+  - SHA-256: train `a8b51e37ab8f9707c98843685fe1fe2019a29fb6e491932e2d69112c2fdad38e`,
+    val `45c45e6b51e2775cf61f072a6c5c029ff2eec56bd6f87bed9b81f6079f7eb14d`,
+    u16 `990d709ea2722216f1d37f198d2b2ed37940ffd12d4ae67243b36980efda5628`.
+- **Session-3 run**: started from session-2 best (`7606933f...`), A6000,
+  single epoch, batch 4 x seq 256, `lr=8e-5` cosine warmup 100 min ratio 0.05,
+  wd 0.05, grad clip 1.0, aux weight 0.08, EMA decay 0.995, eval slices 3,
+  fresh optimizer, seed 7405:
+  - **2,864 steps in 1,773.66s (~29.6 min; manifest 1,807.05s ~30.1 min)**,
+    11,456/11,457 offsets; params 499,982,128; trainable 13,342,690.
+  - v7 3-slice mean val BPB (raw / EMA), strictly decreasing every eval:
+    step0 `2.29715 / 2.29715`; 400 `2.00631 / 1.95407`; 800 `1.88634 /
+    1.85846`; 1200 `1.81968 / 1.82151`; 1600 `1.81891 / 1.79978`; 2000
+    `1.79232 / 1.78538`; 2400 `1.78230 / 1.77848`; 2800 `1.76766 / 1.76805`;
+    2864 **`1.76452 / 1.76801`** (best raw 1.76452 at step 2864; no rebound).
+  - Cross-domain v6 1024-byte slices baseline -> s3 best (offset 0/50k/100k/
+    150k/200k): `1.46988 -> 1.73494`, `1.99203 -> 1.96263`,
+    `2.13149 -> 2.12157`, `1.61680 -> 1.55278`, `1.71619 -> 1.63027`
+    (4/5 improve; offset0 reasoning template regresses due prose-heavy fresh
+    corpus; mean 1.7853 -> 1.8004). Not promoted; base v74 remains current best.
+  - Session-3 freeform examples (best raw, clean UTF-8, 96-byte cap, sentence
+    stop):
+    - prompt1 -> `we are so much creative of an experience with a big look at the, you can pitch any sort of which`
+    - prompt2 -> `was the first time in my life is sent to the offer to be an intrinsic reference in.`
+    - UTF-16LE prompt -> valid 256-byte UTF-16LE roundtrip `La curiosité est une émotion ; 思考と感情 😀 — the stepmother by Lake Omon was still in the late 1950s and its grandeur restored in.`
+  - Candidate preserved privately (not promoted):
+    `shem42/nanlm-sscf-bitfirst-v74-symb-thought-s3-cand`
+    (**4,318,578,917 bytes** private dataset containing best/EMA checkpoints,
+    manifests, training log, v7 corpus README, generation samples; end
+    checkpoint has identical SHA-256 to best checkpoint):
+    - best/end `v74_symb_thought_s3_best.raw` SHA-256
+      `6f6a66b5080347c9d07f06e96c9baaf4a2a68bdf470429de256783a07164b5dd`
+    - EMA `v74_symb_thought_s3_ema.raw` SHA-256
+      `aec0645c955cff1ad8ca44381b123536fc0b1df0ac820664694ec850049d8ee9`
+    - manifest SHA-256
+      `70665c30c7341395999f43e86cbabb07ee12b4b6be3f31d0b94798f175537f76`
