@@ -7429,7 +7429,14 @@ static vector<uint8_t> v74_encode_utf16(const vector<uint8_t>& utf8, bool le, bo
     if (bom) put16(0xFEFF);
     size_t i = 0;
     while (i < utf8.size()) {
-        uint32_t cp = v74_utf8_one(utf8.data(), utf8.size(), i);
+        uint32_t cp = 0xFFFD;
+        size_t before = i;
+        try {
+            cp = v74_utf8_one(utf8.data(), utf8.size(), i);
+        } catch (...) {
+            i = before + 1;
+            cp = 0xFFFD;
+        }
         if (cp <= 0xFFFF) put16((uint16_t)cp);
         else {
             cp -= 0x10000;
