@@ -7285,10 +7285,11 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
         int64_t processed = 0;
         for (int64_t i = 0; i < count && cursor < N; ++i) {
             const float* rp = rows.data() + (size_t)(i * rw);
-            int64_t slot = v74_concept_semantic_addr(rp, (int)K, N);
+            int64_t start = v74_concept_semantic_addr(rp, (int)K, N);
+            int64_t slot = start;
             int64_t probes = 0;
             bool placed = false;
-            while (probes < N) {
+            while (probes < 1024) {
                 float v = valid_t.select(0, slot).item<float>();
                 if (v <= 0.0f) {
                     Tensor newrow = torch::from_blob((void*)rp, {rw}, pot)
@@ -7336,8 +7337,8 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
                     placed = true;
                     break;
                 }
-                slot = (slot + 1) % N;
                 ++probes;
+                slot = (start + probes * probes) % N;
             }
             if (!placed) break;
         }
