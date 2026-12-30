@@ -1642,3 +1642,93 @@ sparse lookup tables.
     `811eecb128dd3574308e39496fa02fb909fc4e35de829954972b2fdb5d7a2039`
   - manifest SHA-256
     `75b204bce3c37b707753ce7ae6a9243a138851898d0a8ba2f46f02921bb54d03`
+
+### Second 30-minute session: deeper symbiotic thought state, base-read wiring, clean UTF-8 generation
+
+- **Generation train/inference mismatch fixed**: `v74-generate` previously called
+  only `fusion_forward_projected` (+ branch bit head) and silently omitted the
+  three trained base read systems that `forward_components` adds during
+  training/eval: `definition_memory`, `definition_memory2`, and the
+  262k-concept `definition_lexicon`. Generation now evaluates those reads once
+  per byte via prepared byte-logit/scale components
+  (`prepare_generation_reads` / `eval_read_components`) and adds their exact
+  conditional bit-tree contributions plus branch logits. Full-candidate
+  `v74-check-integration` parity: `read_prepare_maxdiff=7.45e-9` across 3
+  positions (6 components; float rounding only). `v74-add-thought` init
+  preserves eval BPB bit-exactly (`1.544947876` before/after on val slice 0).
+- **Deeper symbiotic wiring (`v74-add-thought`, D=64)**:
+  - New byte-level gated recurrent thought workspace from the 128-dim fusion
+    `u`: `in_proj` (128->64), `rec_x`/`rec_h` and `gate_x`/`gate_h` (64->64),
+    trained causal sequence recurrence `thought_forward_seq` and incremental
+    generation update `thought_step` (one recurrent matmul + `lerp` per byte).
+  - State injected into the expansion residual stream via zero-init `out_proj`
+    (64->1024), into the layered hierarchy-memory query via zero-init
+    `hier_proj` (64->128), and directly into per-bit logits via zero-init
+    `head` (64->8).
+  - Auxiliary 4-horizon future-byte head `aux_head` (64->32) predicts bytes
+    +2/+4/+8/+16 ahead from thought state and trains with weighted BCE
+    (`--aux-weight`, 0.1 in this session).
+  - Parameter cost **102,248**; full model **499,982,128 params** (17,872
+    headroom under 500M). Base v74 weights remain frozen/untouched.
+- **Clean freeform decoding / controls**: `v74-generate` defaults now
+  `max-new-bytes=160`, temperature 0.85, top-k 64, top-p 0.92, min-p 0.02,
+  repetition penalty 1.1/window 128, block-ngram 4. Byte decoding enforces
+  valid UTF-8 and printable text by default (`--raw-bytes` disables), supports
+  `--stop-on-sentence --min-new-bytes N`, and exposes inference-time
+  `--expand-scale 0..4` to calibrate learned expansion/thought contribution
+  against the base prior. `v74-curate-corpus` gained a `prose` source kind for
+  complete fluent paragraphs.
+- **Second curated corpus** (private `shem42/nanlm-reasoning-curated-v6`):
+  `curated_train_v6.raw` 3,155,826 bytes, `curated_val_v6.raw` 252,850,
+  `curated_u16_v6.raw` 282,470 alternating UTF-16LE/BE blocks; total
+  single-epoch bytes **3,438,296** (~3,357 steps at 4x256). Sources: complete
+  FineWeb prose paragraphs (1.10MB), EmpatheticDialogues with speaker labels
+  stripped (1.00MB), clean reasoning traces from saved `nx_rex`+`nx_combo`
+  (0.65MB; all role-tagged rows rejected), TinyStories (0.40MB), WordNet
+  definitions (0.20MB), UCD codec curriculum (60KB), multilingual/emoji
+  phrases. Zero User/Assistant/MYCELIUM/Human/System role markers, URLs/HTML,
+  duplicates, or eval probes. SHA-256: train
+  `76dda841dfee7d13333f685d9249aebd6c1742a9954abf0d849e607259cf31de`, val
+  `8610b9e38c934d207846094b08a1852becfecd47ec679d2a08c8861b43c9355b`, utf16
+  `0071afc0baeb182923ee315727cd4a198039430b2a34dcccd7c497e633f52428`.
+- **Second run** (A6000; starting from first-session candidate + zero-impact
+  thought module; frozen base v74):
+  - True single epoch: 13,430 shuffled offsets, batch 4 x seq 256, lr 1e-4,
+    weight decay 0.01, grad clip 1.0, aux weight 0.1, fresh optimizer, seed
+    7404; **3,357 steps in 2,001.0s (~33.4 min)**; 13,428/13,430 offsets
+    consumed; trainable params 13,342,690.
+  - Validation trajectory (offset 0, 1024 bytes): step0 1.5449479; 500
+    1.5511312; 1000 1.5264716; 1500 1.5515859; 2000 1.6093607; 2500
+    1.6588105; 3000 **1.4698760 (best, saved)**; 3357 1.5404508.
+  - Held-out slices baseline -> best-val (offset 0/50k/100k/150k/200k):
+    `1.544948 -> 1.469876`, `2.074233 -> 1.992032`,
+    `2.204798 -> 2.131494`, `1.641077 -> 1.616802`,
+    `1.781397 -> 1.716191`. Final end-of-epoch at 0/50k/100k:
+    `1.540451 / 1.985984 / 2.123972`.
+  - Thought-state tensors actually trained: `in_proj` norm 8.34,
+    `out_proj` 1.2649, `hier_proj` 0.03761, `head` 0.1172, `aux_head` 5.997;
+    hierarchy `read_gate` norm 0.0148 -> 0.01527; auxiliary future-byte loss
+    0.749 -> ~0.48 (state learns multi-horizon planning).
+- **Generation observations**: clean valid UTF-8/UTF-16LE output verified;
+  UTF-16LE roundtrip sample `La curiosité est une émotion ; 思考と感情 😀 — when offered it was released (g)\nI listed the best, more frequently in a series of soldiers.`
+  (270-byte UTF-16LE file decoding identically). Example best-checkpoint
+  continuation after `I notice a feeling arising, and I pause to think about
+  what it means: ` was `was the good moment she has said of the. when he
+  says.\n\n\n\nThe as you bear an accepted chemist album from her own
+  performance wit`. Expansion candidates improve curated-domain BPB but
+  freeform prose remains fragmentary; with the read-wiring fix, untouched base
+  v74 itself generated more fluent text (`that she does not believe in a
+  problem . That 's the same thing`). `--expand-scale` 0.2/0.4/0.6 samples were
+  preserved; not promoted. Base v74 remains current best.
+- Candidate preserved privately (not promoted):
+  `shem42/nanlm-sscf-bitfirst-v74-symb-thought30-cand`
+  (**4,318,576,832 bytes** private dataset with end/best checkpoints, manifests,
+  training log, corpus README, pre/post samples, decoding sweeps):
+  - end-of-epoch `v74_symb_thought_curated30.raw` SHA-256
+    `7ff4c7ec5a592422c291e27d2e218c916bb4b7405448296f38cc4fab9535f578`
+  - best-val (step 3000) `v74_symb_thought_curated30_best.raw` SHA-256
+    `7606933f7fa03ecd584eb4fe06a1352f570d639dbc1fd39e99d96eb0046c98fc`
+  - manifest SHA-256
+    `38c79aaade8fd7891424f52abdf341e5d1a7b728d447003fe4d67d0b09908435`
+  - best manifest SHA-256
+    `b861286c917288c3986a591dcd08c98c01f089d395191391fd49e625de173782`
