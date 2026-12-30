@@ -7110,16 +7110,18 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     int64_t active = (int64_t)valid.sum().item<int64_t>();
     if (active <= 0) return zero;
     int64_t k_eff = std::min<int64_t>(32, active);
-    auto wk = t(p + ".word_keys").to(torch::kFloat32);
-    auto dk = t(p + ".def_keys").to(torch::kFloat32);
-    auto mk = t(p + ".meta_keys").to(torch::kFloat32);
-    auto wv = t(p + ".word_values").to(torch::kFloat32);
-    auto dv = t(p + ".def_values").to(torch::kFloat32);
-    auto mv = t(p + ".meta_values").to(torch::kFloat32);
-    int64_t K = wk.size(1), N = wk.size(0);
+    // Field writes are sequential from slot 0, so scan only the active prefix;
+    // unused capacity remains available for future continuous ingestion.
+    auto wk = t(p + ".word_keys").to(torch::kFloat32).narrow(0, 0, active);
+    auto dk = t(p + ".def_keys").to(torch::kFloat32).narrow(0, 0, active);
+    auto mk = t(p + ".meta_keys").to(torch::kFloat32).narrow(0, 0, active);
+    auto wv = t(p + ".word_values").to(torch::kFloat32).narrow(0, 0, active);
+    auto dv = t(p + ".def_values").to(torch::kFloat32).narrow(0, 0, active);
+    auto mv = t(p + ".meta_values").to(torch::kFloat32).narrow(0, 0, active);
+    int64_t K = wk.size(1), N = active;
     auto temps = torch::exp(t(r + ".log_temps").to(torch::kFloat32).clamp(-2.0f, 5.0f));
     auto mix = torch::softmax(t(r + ".layer_mix").to(torch::kFloat32), 0);
-    auto valid1 = valid.reshape({1, N});
+    auto valid1 = valid.narrow(0, 0, active).reshape({1, N});
     auto qall = l2norm(lin(u.to(torch::kFloat32), r + ".q_proj"), -1);
     auto qflat = qall.reshape({-1, K});
     int64_t M = qflat.size(0);
