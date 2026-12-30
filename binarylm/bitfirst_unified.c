@@ -9128,6 +9128,18 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         }
         return 0;
     }
+    if (mode == "v74-strip-opt") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-strip-opt requires --out path.raw");
+        size_t nopt = model.opt.size();
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_STRIP_OPT removed_keys=" << nopt
+                  << " params=" << params
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-convert") {
         string out = args.get("out", "");
         if (out.empty()) throw std::runtime_error("v74-convert requires --out path.raw");
