@@ -4316,6 +4316,7 @@ struct FusionCfg {
     int deep_expand_hex = 0;
     int deep_expand_hier_units = 0, deep_expand_hier_dim = 0;
     int deep_expand_thought_dim = 0;
+    int concept_field_units = 0, concept_field_dim = 0;
     int rich_head_hid = 0, rich_channels = 0;
     int long_dim = 0;
     bool hidden_dilation = false;
@@ -4445,7 +4446,16 @@ static bool v74_is_expand_key(const string& n) {
            n.rfind("fusion.deep_expand_analytic.", 0) == 0 ||
            n.rfind("fusion.deep_expand_enc_", 0) == 0 ||
            n.rfind("fusion.deep_expand_hier.", 0) == 0 ||
-           n.rfind("fusion.deep_expand_thought.", 0) == 0;
+           n.rfind("fusion.deep_expand_thought.", 0) == 0 ||
+           n.rfind("fusion.deep_expand_concept.", 0) == 0;
+}
+
+static int64_t v74_expand_concept_read_cost(int64_t K, int64_t h) {
+    return K * h + K + 2 * (K * K + K) + 8 + 3 + 3;
+}
+
+static bool v74_is_concept_buffer_key(const string& n) {
+    return n.rfind("fusion.concept_field.", 0) == 0;
 }
 
 static const int V74_THOUGHT_HORIZONS = 4;
@@ -4457,6 +4467,92 @@ static int64_t v74_expand_thought_cost(int64_t D, int64_t h, int64_t H) {
     // auxiliary multi-horizon head (D->32).
     return D * h + 4 * D * D + 3 * D + H * D + H + h * D + h +
            8 * D + 8 + V74_THOUGHT_AUX_DIM * D + V74_THOUGHT_AUX_DIM;
+}
+
+static vector<float> v74_concept_feature_vec(const vector<uint8_t>& s, int K, int layer) {
+    vector<float> v((size_t)K, 0.0f);
+    if (K <= 0) return v;
+    int cls[6] = {0, 0, 0, 0, 0, 0};
+    int words = 1;
+    for (uint8_t c : s) {
+        int k = 5;
+        if (c == 9 || c == 10 || c == 13 || c == 32) { k = 0; ++words; }
+        else if (c >= 'a' && c <= 'z') k = 1;
+        else if (c >= 'A' && c <= 'Z') k = 2;
+        else if (c >= '0' && c <= '9') k = 3;
+        else if (c >= 33 && c <= 126) k = 4;
+        cls[k]++;
+    }
+    double inv = s.empty() ? 0.0 : 1.0 / (double)s.size();
+    double wstruct = layer == 2 ? 0.6 : 0.35;
+    for (int i = 0; i < 6 && i < K; ++i)
+        v[(size_t)i] += (float)(wstruct * 3.0 * (double)cls[i] * inv);
+    if (K > 6) v[6] += (float)(wstruct * std::log1p((double)s.size()) / 2.0);
+    if (K > 7) v[7] += (float)(wstruct * std::log1p((double)words) / 2.0);
+    uint64_t seed = 1469598103934665603ULL ^
+                    (uint64_t)(0x9e3779b97f4a7c15ULL * (uint64_t)(layer + 1));
+    uint8_t p1 = 0, p2 = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        uint8_t c = s[i];
+        auto add = [&](uint64_t val, float w) {
+            uint64_t h = seed ^ (val + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2));
+            h *= 1099511628211ULL;
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            v[(size_t)(h % (uint64_t)K)] += w;
+        };
+        add((uint64_t)c + 1, 1.0f);
+        if (i >= 1) add((uint64_t)p1 * 257ULL + (uint64_t)c + 17ULL, 0.65f);
+        if (i >= 2) {
+            add((uint64_t)p2 * 65537ULL + (uint64_t)p1 * 257ULL +
+                    (uint64_t)c + 31ULL, 0.4f);
+        }
+        p2 = p1;
+        p1 = c;
+    }
+    double n2 = 0.0;
+    for (float x : v) n2 += (double)x * (double)x;
+    n2 = std::sqrt(n2);
+    if (n2 > 1e-8) {
+        for (float& x : v) x = (float)((double)x / n2);
+    } else {
+        v[0] = 1.0f;
+    }
+    return v;
+}
+
+static vector<float> v74_bit_logit_vec(const vector<uint8_t>& s) {
+    vector<float> outv(8, 0.0f);
+    for (int b = 0; b < 8; ++b) {
+        double ones = 0.0, zeros = 0.0;
+        for (uint8_t c : s) {
+            if ((c >> (7 - b)) & 1) ones += 1.0;
+            else zeros += 1.0;
+        }
+        outv[(size_t)b] = (float)std::log((ones + 1.0) / (zeros + 1.0));
+    }
+    return outv;
+}
+
+static vector<string> v74_load_text_lines(const vector<uint8_t>& raw) {
+    vector<string> lines;
+    string cur;
+    auto flush = [&]() {
+        if (!cur.empty() && cur.back() == '\r') cur.pop_back();
+        size_t a = cur.find_first_not_of(" \t\r\n");
+        if (a != string::npos) {
+            size_t b = cur.find_last_not_of(" \t\r\n");
+            lines.push_back(cur.substr(a, b - a + 1));
+        }
+        cur.clear();
+    };
+    for (uint8_t c : raw) {
+        if (c == '\n') flush();
+        else cur.push_back((char)c);
+    }
+    flush();
+    return lines;
 }
 
 static Config parse_config(const IValue& root) {
@@ -4540,8 +4636,13 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_hier_units = (int)cfg_i(root, "fusion_deep_expand_hier_units", 0);
     f.deep_expand_hier_dim = (int)cfg_i(root, "fusion_deep_expand_hier_dim", 0);
     f.deep_expand_thought_dim = (int)cfg_i(root, "fusion_deep_expand_thought_dim", 0);
+    f.concept_field_units = (int)cfg_i(root, "fusion_concept_field_units", 0);
+    f.concept_field_dim = (int)cfg_i(root, "fusion_concept_field_dim", 0);
     if (f.deep_expand_thought_dim < 0)
         throw std::runtime_error("v74 fusion_deep_expand_thought_dim must be >= 0");
+    if ((f.concept_field_units > 0) != (f.concept_field_dim > 0) ||
+        f.concept_field_units < 0 || f.concept_field_dim < 0)
+        throw std::runtime_error("v74 invalid concept field config");
     if ((f.deep_expand_hier_units > 0) != (f.deep_expand_hier_dim > 0))
         throw std::runtime_error("v74 deep expansion hierarchy units/dim must both be set");
     if (f.deep_expand_arch != "gelu" && f.deep_expand_arch != "symbiotic")
@@ -4729,7 +4830,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7405);
+    e.put_i(7406);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -4785,6 +4886,8 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.lex.top_concepts); e.put_i(c.lex.top_members); e.put_i(c.lex.chunk);
     e.put_i(c.n_retrieval_channels);
     e.put_i(c.fusion.deep_expand_thought_dim);
+    e.put_i(c.fusion.concept_field_units);
+    e.put_i(c.fusion.concept_field_dim);
     return e.v;
 }
 
@@ -4792,7 +4895,8 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     CfgCodec d;
     d.v = vec;
     int64_t ver = d.get_i();
-    if (ver != 7401 && ver != 7402 && ver != 7403 && ver != 7404 && ver != 7405)
+    if (ver != 7401 && ver != 7402 && ver != 7403 && ver != 7404 && ver != 7405 &&
+        ver != 7406)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -4875,10 +4979,15 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     c.lex.top_members = (int)d.get_i(); c.lex.chunk = (int)d.get_i();
     c.n_retrieval_channels = (int)d.get_i();
     if (ver >= 7405) c.fusion.deep_expand_thought_dim = (int)d.get_i();
+    if (ver >= 7406) {
+        c.fusion.concept_field_units = (int)d.get_i();
+        c.fusion.concept_field_dim = (int)d.get_i();
+    }
     return c;
 }
 
 static bool v74_is_buffer_key(const string& n) {
+    if (v74_is_concept_buffer_key(n)) return true;
     static const char* suffixes[] = {
         ".slot_used", ".slot_writes", ".slot_protected", ".concept_used",
         ".slot_concept", ".member_targets", ".member_valid", ".collapse_threshold",
@@ -5074,6 +5183,9 @@ struct V74Model {
     vector<Tensor> byte_hex_features(const Tensor& input_bits,
                                      const Tensor& prefix, int bit) const;
     Tensor hier_read(const Tensor& u) const;
+    Tensor concept_read(const Tensor& u) const;
+    int64_t concept_field_append(const vector<string>& lines, size_t& pos,
+                                 int64_t max_n);
     vector<uint8_t> generate_bytes(const vector<uint8_t>& prompt,
                                    const V74GenOpts& gopt) const;
     std::pair<Tensor, Tensor> long_branch_forward(const Tensor& input_bits,
@@ -5203,6 +5315,8 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_hier_units", f.deep_expand_hier_units);
     put_i("fusion_deep_expand_hier_dim", f.deep_expand_hier_dim);
     put_i("fusion_deep_expand_thought_dim", f.deep_expand_thought_dim);
+    put_i("fusion_concept_field_units", f.concept_field_units);
+    put_i("fusion_concept_field_dim", f.concept_field_dim);
     put_i("fusion_rich_head_hid", f.rich_head_hid);
     put_i("fusion_rich_channels", f.rich_channels);
     const auto& l = c.lb;
@@ -5956,6 +6070,13 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         hier_logits = hier_read(hier_q);
     if (hier_logits.defined() && xscale != 1.0f)
         hier_logits = hier_logits * xscale;
+    Tensor concept_logits;
+    if (cfg.fusion.concept_field_units > 0 &&
+        has("fusion.concept_field.word_keys") &&
+        has("fusion.deep_expand_concept.q_proj.weight"))
+        concept_logits = concept_read(hier_q);
+    if (concept_logits.defined() && xscale != 1.0f)
+        concept_logits = concept_logits * xscale;
     Tensor temp_ctx, temp_wide_ctx, temp_ultra_ctx;
     if (cfg.fusion.temporal_dim > 0)
         temp_ctx = temporal_features(retr, core_logits, target_bits, mask,
@@ -6160,6 +6281,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         if (expand_b.defined()) base_b = base_b + expand_b.to(base_b.dtype()) * xscale;
         if (hier_logits.defined())
             base_b = base_b + hier_logits.select(2, b).to(base_b.dtype());
+        if (concept_logits.defined())
+            base_b = base_b + concept_logits.select(2, b).to(base_b.dtype());
         if (state_head.defined())
             base_b = base_b + state_head.select(2, b).to(base_b.dtype());
         outs.push_back(base_b);
@@ -6903,6 +7026,144 @@ Tensor V74Model::hier_read(const Tensor& u) const {
     }
     if (outs.empty()) return zero;
     return torch::cat(outs, 1);
+}
+
+int64_t V74Model::concept_field_append(const vector<string>& lines, size_t& pos,
+                                       int64_t max_n) {
+    const string p = "fusion.concept_field";
+    if (cfg.fusion.concept_field_units <= 0 || !has(p + ".word_keys") ||
+        !has(p + ".write_cursor"))
+        return 0;
+    torch::NoGradGuard ng;
+    int64_t N = cfg.fusion.concept_field_units;
+    int K = cfg.fusion.concept_field_dim;
+    if (N <= 0 || K <= 0) return 0;
+    auto cur_t = W.at(p + ".write_cursor").to(torch::kCPU, torch::kFloat32).contiguous();
+    int64_t cursor = (int64_t)std::llround(cur_t.data_ptr<float>()[0]);
+    cursor = std::max<int64_t>(0, std::min<int64_t>(cursor, N));
+    int64_t avail = (int64_t)lines.size() - (int64_t)pos;
+    int64_t cnt = std::min<int64_t>(max_n, std::min<int64_t>(avail, N - cursor));
+    if (cnt <= 0) return 0;
+    vector<float> wk((size_t)cnt * (size_t)K, 0.0f);
+    vector<float> dk((size_t)cnt * (size_t)K, 0.0f);
+    vector<float> mk((size_t)cnt * (size_t)K, 0.0f);
+    vector<float> wv((size_t)cnt * 8, 0.0f), dv((size_t)cnt * 8, 0.0f),
+                  mv((size_t)cnt * 8, 0.0f);
+    for (int64_t i = 0; i < cnt; ++i) {
+        const string& line = lines[pos + (size_t)i];
+        string word_s, def_s;
+        size_t sep = line.find(": ");
+        if (sep != string::npos) {
+            word_s = line.substr(0, sep);
+            def_s = line.substr(sep + 2);
+        } else {
+            word_s = line;
+            def_s = line;
+        }
+        vector<uint8_t> word(word_s.begin(), word_s.end());
+        vector<uint8_t> def(def_s.begin(), def_s.end());
+        vector<uint8_t> full(line.begin(), line.end());
+        auto kw = v74_concept_feature_vec(word, K, 0);
+        auto kd = v74_concept_feature_vec(def, K, 1);
+        auto km = v74_concept_feature_vec(full, K, 2);
+        auto vw = v74_bit_logit_vec(word);
+        auto vd = v74_bit_logit_vec(def);
+        auto vm = v74_bit_logit_vec(full);
+        for (int k = 0; k < K; ++k) {
+            wk[(size_t)i * (size_t)K + (size_t)k] = kw[(size_t)k];
+            dk[(size_t)i * (size_t)K + (size_t)k] = kd[(size_t)k];
+            mk[(size_t)i * (size_t)K + (size_t)k] = km[(size_t)k];
+        }
+        for (int b = 0; b < 8; ++b) {
+            wv[(size_t)i * 8 + (size_t)b] = vw[(size_t)b];
+            dv[(size_t)i * 8 + (size_t)b] = vd[(size_t)b];
+            mv[(size_t)i * 8 + (size_t)b] = vm[(size_t)b];
+        }
+    }
+    auto pot = torch::TensorOptions().dtype(torch::kFloat32);
+    auto make2 = [&](vector<float>& data, int64_t r, int64_t c) {
+        return torch::from_blob(data.data(), {r, c}, pot).clone().to(dev);
+    };
+    W.at(p + ".word_keys").narrow(0, cursor, cnt).copy_(make2(wk, cnt, K));
+    W.at(p + ".def_keys").narrow(0, cursor, cnt).copy_(make2(dk, cnt, K));
+    W.at(p + ".meta_keys").narrow(0, cursor, cnt).copy_(make2(mk, cnt, K));
+    W.at(p + ".word_values").narrow(0, cursor, cnt).copy_(make2(wv, cnt, 8));
+    W.at(p + ".def_values").narrow(0, cursor, cnt).copy_(make2(dv, cnt, 8));
+    W.at(p + ".meta_values").narrow(0, cursor, cnt).copy_(make2(mv, cnt, 8));
+    W.at(p + ".unit_valid").narrow(0, cursor, cnt).fill_(1.0f);
+    W.at(p + ".write_cursor").fill_((float)(cursor + cnt));
+    pos += (size_t)cnt;
+    return cnt;
+}
+
+Tensor V74Model::concept_read(const Tensor& u) const {
+    const string p = "fusion.concept_field";
+    const string r = "fusion.deep_expand_concept";
+    int B = u.size(0), T = u.size(1);
+    auto zero = torch::zeros({B, T, 8}, u.options().dtype(torch::kFloat32));
+    if (cfg.fusion.concept_field_units <= 0 || !has(p + ".word_keys") ||
+        !has(r + ".q_proj.weight") || !has(r + ".read_gate"))
+        return zero;
+    auto gate = t(r + ".read_gate").to(torch::kFloat32);
+    if (!training && gate.abs().max().item<float>() == 0.0f) return zero;
+    auto valid = t(p + ".unit_valid") > 0;
+    int64_t active = (int64_t)valid.sum().item<int64_t>();
+    if (active <= 0) return zero;
+    int64_t k_eff = std::min<int64_t>(32, active);
+    auto wk = t(p + ".word_keys").to(torch::kFloat32);
+    auto dk = t(p + ".def_keys").to(torch::kFloat32);
+    auto mk = t(p + ".meta_keys").to(torch::kFloat32);
+    auto wv = t(p + ".word_values").to(torch::kFloat32);
+    auto dv = t(p + ".def_values").to(torch::kFloat32);
+    auto mv = t(p + ".meta_values").to(torch::kFloat32);
+    int64_t K = wk.size(1), N = wk.size(0);
+    auto temps = torch::exp(t(r + ".log_temps").to(torch::kFloat32).clamp(-2.0f, 5.0f));
+    auto mix = torch::softmax(t(r + ".layer_mix").to(torch::kFloat32), 0);
+    auto valid1 = valid.reshape({1, N});
+    auto qall = l2norm(lin(u.to(torch::kFloat32), r + ".q_proj"), -1);
+    auto qflat = qall.reshape({-1, K});
+    int64_t M = qflat.size(0);
+    vector<Tensor> outs;
+    int64_t chunk = 128;
+    for (int64_t s = 0; s < M; s += chunk) {
+        int64_t e = std::min<int64_t>(M, s + chunk);
+        int64_t m = e - s;
+        auto qc = qflat.slice(0, s, e);
+        auto retrieve = [&](const Tensor& qv, const Tensor& keys,
+                            const Tensor& values, const Tensor& temp,
+                            Tensor& ctx_key, Tensor& out_val) {
+            Tensor topi;
+            {
+                torch::NoGradGuard ng;
+                auto sc = qv.detach().matmul(keys.t()).to(torch::kFloat32);
+                sc = torch::where(valid1.expand({m, N}), sc,
+                                  torch::full_like(sc, -1e9f));
+                topi = std::get<1>(sc.topk(k_eff, -1));
+            }
+            auto flat = topi.reshape({-1});
+            auto ksel = keys.index_select(0, flat).reshape({m, k_eff, K});
+            auto ssel = (ksel * qv.unsqueeze(1)).sum(-1) * temp;
+            auto w = torch::softmax(ssel.to(torch::kFloat32), -1);
+            ctx_key = (w.unsqueeze(-1) * ksel).sum(1);
+            auto vsel = values.index_select(0, flat)
+                            .reshape({m, k_eff, 8}).to(torch::kFloat32);
+            out_val = (w.unsqueeze(-1) * vsel).sum(1);
+        };
+        Tensor cw, ow;
+        retrieve(qc, wk, wv, temps.select(0, 0), cw, ow);
+        auto qd = l2norm(qc + lin(cw.to(qc.dtype()), r + ".wd"), -1);
+        Tensor cdk, od;
+        retrieve(qd, dk, dv, temps.select(0, 1), cdk, od);
+        auto qm = l2norm(qd + lin(cdk.to(qd.dtype()), r + ".dm"), -1);
+        Tensor cm, om;
+        retrieve(qm, mk, mv, temps.select(0, 2), cm, om);
+        auto res = mix.select(0, 0) * ow + mix.select(0, 1) * od +
+                   mix.select(0, 2) * om;
+        res = res * gate.reshape({1, 8});
+        outs.push_back(res);
+    }
+    if (outs.empty()) return zero;
+    return torch::cat(outs, 0).reshape({B, T, 8}).to(u.dtype());
 }
 
 vector<Tensor> V74Model::byte_hex_features(const Tensor& input_bits,
@@ -8513,6 +8774,10 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
     int64_t params = v74_param_count(model.W);
     if (mode == "v74-inspect") {
         const char* kind = model.opt.count("__opt_step") ? "resumed" : "fresh";
+        int64_t concept_used = 0;
+        if (model.has("fusion.concept_field.unit_valid"))
+            concept_used = model.W.at("fusion.concept_field.unit_valid")
+                               .gt(0).sum().item<int64_t>();
         std::cout << "V74_LOADED format=sscf-bitfirst-unified-v5 tensors="
                   << model.W.size() << " tensor_numel=" << model.declared_params
                   << " params=" << params
@@ -8524,6 +8789,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " lex_concepts=" << model.cfg.lex.concepts
                   << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
                   << " thought_dim=" << model.cfg.fusion.deep_expand_thought_dim
+                  << " concept_units=" << model.cfg.fusion.concept_field_units
+                  << " concept_dim=" << model.cfg.fusion.concept_field_dim
+                  << " concept_used=" << concept_used
                   << " opt_state=" << kind << "\n";
         for (auto& kv : model.W) {
             std::cout << kv.first << " shape=" << kv.second.sizes() << "\n";
@@ -8618,6 +8886,69 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " merged_keys=" << nkeys
                   << " merged_param_touches=" << merged_params
                   << " params=" << v74_param_count(model.W)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-add-concept-field") {
+        auto& f = model.cfg.fusion;
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-add-concept-field requires --out path.raw");
+        if (f.concept_field_units > 0 || model.has("fusion.concept_field.word_keys"))
+            throw std::runtime_error("v74-add-concept-field: checkpoint already has a concept field");
+        int64_t N = args.i("units", 262144);
+        int64_t K = args.i("dim", 32);
+        if (N <= 0 || N > 2097152 || K <= 0 || K > 256)
+            throw std::runtime_error("v74-add-concept-field: invalid units/dim");
+        int64_t h = f.hid;
+        if (h <= 0) throw std::runtime_error("v74-add-concept-field: invalid fusion hidden dim");
+        int64_t cost = v74_expand_concept_read_cost(K, h);
+        if (params + cost > 500000000LL)
+            throw std::runtime_error("v74-add-concept-field would exceed 500M parameter budget");
+        int64_t seed = args.i("seed", 7409);
+        torch::manual_seed(seed);
+        auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+        const string p = "fusion.deep_expand_concept";
+        auto rnd = [&](int64_t rows, int64_t cols, float scale) {
+            return (torch::randn({rows, cols}, opts) * scale).to(dev);
+        };
+        float sh = 1.0f / std::sqrt((float)h);
+        float sk = 1.0f / std::sqrt((float)K);
+        model.W[p + ".q_proj.weight"] = rnd(K, h, sh);
+        model.W[p + ".q_proj.bias"] = torch::zeros({K}, opts).to(dev);
+        model.W[p + ".wd.weight"] = rnd(K, K, sk);
+        model.W[p + ".wd.bias"] = torch::zeros({K}, opts).to(dev);
+        model.W[p + ".dm.weight"] = rnd(K, K, sk);
+        model.W[p + ".dm.bias"] = torch::zeros({K}, opts).to(dev);
+        model.W[p + ".read_gate"] = torch::zeros({8}, opts).to(dev);
+        model.W[p + ".log_temps"] = torch::zeros({3}, opts).to(dev);
+        model.W[p + ".layer_mix"] = torch::zeros({3}, opts).to(dev);
+        const string cp = "fusion.concept_field";
+        model.W[cp + ".word_keys"] = torch::zeros({N, K}, opts).to(dev);
+        model.W[cp + ".def_keys"] = torch::zeros({N, K}, opts).to(dev);
+        model.W[cp + ".meta_keys"] = torch::zeros({N, K}, opts).to(dev);
+        model.W[cp + ".word_values"] = torch::zeros({N, 8}, opts).to(dev);
+        model.W[cp + ".def_values"] = torch::zeros({N, 8}, opts).to(dev);
+        model.W[cp + ".meta_values"] = torch::zeros({N, 8}, opts).to(dev);
+        model.W[cp + ".unit_valid"] = torch::zeros({N}, opts).to(dev);
+        model.W[cp + ".write_cursor"] = torch::zeros({1}, opts).to(dev);
+        f.concept_field_units = (int)N;
+        f.concept_field_dim = (int)K;
+        int64_t new_params = v74_param_count(model.W);
+        if (new_params != params + cost)
+            throw std::runtime_error("v74-add-concept-field parameter accounting mismatch");
+        if (new_params > 500000000LL)
+            throw std::runtime_error("v74-add-concept-field would exceed 500M parameter budget");
+        int64_t mem_scalars = 3 * N * K + 3 * N * 8 + N + 1;
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_CONCEPT_FIELD_ADDED units=" << N
+                  << " dim=" << K
+                  << " param_cost=" << cost
+                  << " params=" << new_params
+                  << " headroom=" << (500000000LL - new_params)
+                  << " memory_scalars=" << mem_scalars
+                  << " memory_mb=" << (double)mem_scalars * 4.0 / (1024.0 * 1024.0)
                   << " saved=" << out << "\n";
         return 0;
     }
@@ -9058,6 +9389,36 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " saved=" << out << "\n";
         return 0;
     }
+    if (mode == "v74-write-concept-field") {
+        auto& f = model.cfg.fusion;
+        const string cp = "fusion.concept_field";
+        if (f.concept_field_units <= 0 || !model.has(cp + ".word_keys"))
+            throw std::runtime_error("v74-write-concept-field: checkpoint has no concept field; run v74-add-concept-field first");
+        string corpus = args.get("corpus", args.get("raw", ""));
+        if (corpus.empty())
+            throw std::runtime_error("v74-write-concept-field requires --corpus");
+        string out = args.get("out", "");
+        if (out.empty()) {
+            if (file_is_zip(ckpt)) throw std::runtime_error("v74-write-concept-field requires --out for .pt input");
+            out = ckpt;
+        }
+        auto raw = v74_read_file_bytes(corpus);
+        auto lines = v74_load_text_lines(raw);
+        int64_t max_c = args.i("max-concepts", (int64_t)lines.size());
+        if (max_c > 0 && max_c < (int64_t)lines.size()) lines.resize((size_t)max_c);
+        size_t pos = 0;
+        int64_t written = model.concept_field_append(lines, pos, (int64_t)lines.size());
+        auto cur_t = model.W.at(cp + ".write_cursor").to(torch::kCPU, torch::kFloat32).contiguous();
+        int64_t cursor = (int64_t)std::llround(cur_t.data_ptr<float>()[0]);
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_CONCEPT_FIELD_WRITTEN written=" << written
+                  << " lines_available=" << lines.size()
+                  << " cursor=" << cursor
+                  << " capacity=" << f.concept_field_units
+                  << " free=" << (f.concept_field_units - cursor)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-write-lexicon") {
         if (model.cfg.lex.concepts <= 0)
             throw std::runtime_error("v74-write-lexicon: checkpoint has no definition_lexicon");
@@ -9362,6 +9723,28 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         int64_t eval_slices = args.i("eval-slices", 1);
         if (eval_slices < 1) throw std::runtime_error("v74-train: --eval-slices must be >=1");
         string ema_out = args.get("ema-out", "");
+        string concept_stream_path = args.get("concept-stream", "");
+        int64_t concept_writes_per_step = args.i("concept-writes-per-step", 0);
+        vector<string> concept_stream_lines;
+        size_t concept_stream_pos = 0;
+        int64_t concept_written = 0;
+        if (concept_writes_per_step < 0)
+            throw std::runtime_error("v74-train: --concept-writes-per-step must be >=0");
+        if (!concept_stream_path.empty()) {
+            if (model.cfg.fusion.concept_field_units <= 0 ||
+                !model.has("fusion.concept_field.word_keys"))
+                throw std::runtime_error("v74-train: --concept-stream requires concept field; run v74-add-concept-field first");
+            if (concept_writes_per_step <= 0)
+                throw std::runtime_error("v74-train: --concept-stream requires --concept-writes-per-step >0");
+            auto craw = v74_read_file_bytes(concept_stream_path);
+            concept_stream_lines = v74_load_text_lines(craw);
+            std::cout << "V74_TRAIN_CONCEPT_STREAM path=" << concept_stream_path
+                      << " lines=" << concept_stream_lines.size()
+                      << " writes_per_step=" << concept_writes_per_step
+                      << " capacity=" << model.cfg.fusion.concept_field_units << "\n";
+        } else if (concept_writes_per_step > 0) {
+            throw std::runtime_error("v74-train: --concept-writes-per-step requires --concept-stream");
+        }
         int64_t steps = args.i("steps", 10);
         double duration = args.f("duration-seconds", 0.0);
         bool time_mode = duration > 0.0;
@@ -9443,6 +9826,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"hier_units\": " << model.cfg.fusion.deep_expand_hier_units << ",\n";
             mf << "  \"hier_dim\": " << model.cfg.fusion.deep_expand_hier_dim << ",\n";
             mf << "  \"thought_dim\": " << model.cfg.fusion.deep_expand_thought_dim << ",\n";
+            mf << "  \"concept_field_units\": " << model.cfg.fusion.concept_field_units << ",\n";
+            mf << "  \"concept_field_dim\": " << model.cfg.fusion.concept_field_dim << ",\n";
+            mf << "  \"concept_written\": " << concept_written << ",\n";
             mf << "  \"train_scope\": \"" << scope << "\",\n";
             mf << "  \"aux_weight\": " << aux_weight << ",\n";
             mf << "  \"lr\": " << lr << ",\n";
@@ -9548,6 +9934,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " expand_hex=" << model.cfg.fusion.deep_expand_hex
                   << " hier_units=" << model.cfg.fusion.deep_expand_hier_units
                   << " thought_dim=" << model.cfg.fusion.deep_expand_thought_dim
+                  << " concept_units=" << model.cfg.fusion.concept_field_units
+                  << " concept_dim=" << model.cfg.fusion.concept_field_dim
+                  << " concept_writes_per_step=" << concept_writes_per_step
                   << " aux_weight=" << aux_weight
                   << " lr_schedule=" << lr_schedule
                   << " warmup_steps=" << warmup_steps
@@ -9628,6 +10017,13 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                         (1.0f + (float)std::cos(3.14159265358979323846 * prog));
                 }
                 opt.lr = cur_lr;
+            }
+            if (!concept_stream_lines.empty() &&
+                concept_stream_pos < concept_stream_lines.size()) {
+                int64_t w = model.concept_field_append(
+                    concept_stream_lines, concept_stream_pos,
+                    concept_writes_per_step);
+                concept_written += w;
             }
             vector<float> iv((size_t)batch * (size_t)seq * 8);
             vector<float> tv((size_t)batch * (size_t)seq * 8);
@@ -9724,6 +10120,17 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             restore_from_ema();
         }
         model.training = old_training;
+        if (model.cfg.fusion.concept_field_units > 0 &&
+            model.has("fusion.concept_field.write_cursor")) {
+            auto ct = model.W.at("fusion.concept_field.write_cursor")
+                          .to(torch::kCPU, torch::kFloat32).contiguous();
+            int64_t ccur = (int64_t)std::llround(ct.data_ptr<float>()[0]);
+            std::cout << "V74_TRAIN_CONCEPTS written=" << concept_written
+                      << " cursor=" << ccur
+                      << " capacity=" << model.cfg.fusion.concept_field_units
+                      << " free=" << (model.cfg.fusion.concept_field_units - ccur)
+                      << "\n";
+        }
         std::cout << "V74_TRAIN_DONE opt_step=" << opt.step
                   << " params=" << v74_param_count(model.W)
                   << " final_val_bpb=" << final_val;
