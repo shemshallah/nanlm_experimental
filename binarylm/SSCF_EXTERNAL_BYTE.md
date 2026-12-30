@@ -2201,3 +2201,48 @@ sparse lookup tables.
       `89705605afbdd6ee295332474cdcdab4e030721833d303f978d4e7b4754017af`
     - train log SHA-256
       `2b1dd835fb2c8a82b10e0916d13cecd87749fdf1d0cd16aeadfd15e0caba26de`
+
+### Junction audit after session 8 and activation fixes (`d87c63b1`, `3f29b83a`, latest)
+
+- **Concept absorption path traced**:
+  `v74_encode_concept_rows` (3 threads: BIT layer word_s, HEX layer def_s,
+  BYTE layer full line; hashed n-grams + layer features; values =
+  `v74_bit_logit_vec`) -> prefetch queue -> `concept_field_apply_rows`
+  (semantic LSH address from word key + linear probing) -> param-backed field
+  `definition_lexicon.member_keys` `[2500000,120]` / `active_rows` /
+  `unit_valid` -> `concept_read`: q_proj from `hier_q=u+state_hier`, top-32
+  over active rows per layer, learned wd/dm transitions, layer mix, read_gate,
+  +unk_collapse -> added to each of 8 bit logits.
+- **Measured session-8 junction pathology** (val8 offset0 1024 bytes):
+  - baseline `1.902322635`; zero `fusion.deep_expand_concept.` ->
+    `1.902304622` (slightly *better* without concept); zero superpos readouts
+    (`bit_head`, `context`, `hier`, `chain_head`) -> `1.902294905`; zero both ->
+    `1.902279579`. Both new pathways were adding tiny noise, not useful signal.
+  - Norm audit: `concept.read_gate` rms `9.47e-5` (zero-init bottleneck),
+    `unk_collapse` rms `3.04e-5`; superpos `hier.weight` rms `2.19e-7`,
+    `context.weight` rms `1.34e-4`, `bit_head.weight` rms `1.17e-4`,
+    `chain_head.weight` rms `1.59e-3`. Zero-init readouts + lr 1e-5 (cosine
+    decay) + Adam eps kept these modules dormant; read_gate~0 also blocked
+    gradient to field rows, so streamed field values remained raw bit stats.
+- **Fixes implemented**:
+  - Concept duplicate handling: only merge when word/def/meta layer keys all
+    cosine >= 0.999 (not prompt boilerplate alone); never overwrite resident
+    trained weights on duplicate; cache now stores all 3 layer keys (no GPU
+    syncs). Distinct math prompts sharing template no longer collapse.
+  - Symbiotic paradoxical loop (`deep_expand_superpos_loop`): pass 1 superpos
+    -> hier_q -> concept_read -> concept prior injected into NOW `<unk>` bit
+    belief of pass 2 superpos -> bit-first/meta outputs -> bit logits; one
+    concept read per byte; generation mirrors the two-pass step.
+  - Module-aware AdamW LR multipliers: `--module-lr-mult` for
+    `fusion.superpos.*` + `fusion.deep_expand_concept.*`,
+    `--thought-lr-mult` for `fusion.deep_expand_thought.*`,
+    `--field-lr-mult` for `definition_lexicon.member_keys`.
+    `v74-enable-superpos-loop --read-gate 0.05 --reinit-superpos-out 0.005`
+    activates dormant gates/readouts from session-8 checkpoint.
+  - `v74-norms --prefix ...` and `v74-eval --zero-prefix a,b` diagnostics
+    added; `68ee7d25` linear concept probing kept.
+- Next session plan: migrate session-8 checkpoint with
+  `v74-enable-superpos-loop --read-gate 0.05 --reinit-superpos-out 0.005`, then
+  train full params with `--module-lr-mult 10 --thought-lr-mult 3
+  --field-lr-mult 10` on fresh reasoning corpus at longer context
+  (batch2 x seq512) and re-run component ablations + sentence-stopped generation.
