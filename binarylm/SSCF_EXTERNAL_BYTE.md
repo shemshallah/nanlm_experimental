@@ -2016,3 +2016,88 @@ sparse lookup tables.
       `7b5a59012c8963eef8c2412523ad3af4a97acac3b11a8172677a217500451d35`
     - train log SHA-256
       `a22edf59416a2fd989320a8ac65fde582a3677b27b80cf7a3e54515cc23864ce`
+
+### Seventh session: full-parameter training on fresh role-stripped reasoning corpus (GRPO-70k curated)
+
+- **Engine optimization (`638ae825`)**: CPU-side occupancy bitmap + dense
+  word-key cache for param-backed semantic concept placement (lazy-built from
+  `active_rows`), eliminating per-probe GPU syncs and GPU resident-row copies
+  during duplicate-cluster scans. Full-parameter step throughput stabilized
+  ~1.1-1.2 s/step through the run (session-6's growing 1.3→1.9 s/step
+  placement slowdown removed).
+- **Fresh reasoning corpus v1** (private `shem42/nanlm-reasoning-grpo70k-fresh-v1`)
+  curated from public `mantrammulchandani/grpo-70k-verified-parquet` (MIT;
+  69,898 rows: SYNTHETIC-1 math/science/coding, SmallThoughts summaries,
+  UltraFeedback creative; columns prompt/response/category/source):
+  - **Role-tag stripping**: removed 393,619 `<think>`/`</think>` markers while
+    keeping reasoning text, 1,422 `User:`/`Assistant:`/`System:`/`Human:`
+    role labels (case-insensitive, markdown/bold/inline), 79 angle role tags,
+    9 `<|...|>` special tokens, 9 `<s>`/`</s>` tags; 41 rows rejected for
+    residual tag patterns. Post-curation scans of train/val/concept-stream
+    found **zero** user/assistant/system/human role-tag patterns or
+    `<|...|>`/`<think>`/`[INST]`/`<<SYS>>` tags (natural prose words
+    user/assistant inside reasoning content are not tags).
+  - **Decontamination**: 48-byte anchors against 45 prior corpus files
+    (722,276,144 bytes: curated v1/v2/v3/v5/v6/v7, WordNet fresh/concept
+    stream, self-corpus cont v1/v2, MYCELIUM strong/freeform, general
+    grounding mix, and OpenThoughts-114k shards 0/1 first 1,536 rows each
+    for prior self-distillation); 4,190 rows removed. Also removed URLs/HTML
+    1,718, short rows 6,292, oversized rows 7,032, residual-tag 41,
+    duplicate prompt/pair 4,963 -> **45,662 unique fresh rows** (math 11,737,
+    coding 9,846, creative 8,490, science 7,946, summary 7,643).
+  - Session-7 splits (mutually disjoint rows):
+    - `reasoning_train_s7.raw`: 1,329,592 bytes / 473 rows weighted math 25% /
+      science 25% / coding 20% / summary 20% / creative 10%; SHA-256
+      `af5d7c8ac17fd38edbd9e81611f44c367ec4f6f3301e76608d2a8f5c59765c38`
+    - `reasoning_val_s7.raw`: 329,968 bytes / 66 rows; SHA-256
+      `0ef8800965afb25d517c54b8227c226a853c191ea45f5238f05fa047b4c0d56a`
+    - `reasoning_concept_stream_s7.raw`: 29,738 single-line `prompt => response`
+      records disjoint from train/val (91,370,602 bytes; prompt 900 chars /
+      response 3,600 chars truncated, whitespace collapsed); SHA-256
+      `c33ec8d7ad6e06383ead24ef84cc2c11a668c9d1f3ce83fb4c75618d10a9312d`
+    - 41,537 remaining unreserved fresh train-pool rows preserved for future
+      non-repeating sessions.
+- **Session-7 run**: A6000, start from session-6 best EMA (weight-only SHA-256
+  `fa9d4cfd...`, field 198,685 concepts), `--train-scope all` (all
+  **499,988,422** params), fresh AdamW, true single epoch:
+  - **1,298 steps in 1,615.998s engine (~26.9 min; manifest wall ~27.2 min)**,
+    5,192/5,193 offsets consumed, batch 4 x seq 256, warmup 100, cosine
+    `lr=1e-5` to 5% min, wd 0.01, grad clip 1.0, aux weight 0.08, EMA 0.995,
+    eval 3 slices x 1024 bytes, seed 7409, 23 concept writes/step,
+    save_every 700.
+  - Reasoning 3-slice val mean BPB (raw / EMA): step0
+    `6.0242104 / 6.0242104`; 400 `2.0589715 / 2.0908265`; 800
+    `1.8676256 / 1.8832572`; 1200 `1.8272419 / 1.8343137`; 1298
+    **`1.8227856 / 1.82933`** (best raw at final step; monotonic improvement).
+    Training loss fell 7.60 → 1.79 BPB; aux loss ~0.49-0.57.
+  - Concept field: **15,104 stream rows accepted** into semantic field —
+    cursor 198,685 → **208,956 / 2,500,000** (+10,271 new unique slots and
+    4,833 near-duplicate template merges; free 2,291,044). The remaining
+    stream rows were skipped when semantic placement hit the 1024-probe cap
+    in dense prompt-template LSH clusters (future fix: larger probe bound or
+    better hyperplane decorrelation).
+  - Generation samples (same prompts/settings start vs end: 64 new bytes,
+    temp 0.85, top-k 64, top-p 0.92, min-p 0.02, repetition penalty 1.1
+    window 128, block-ngram 4, seed 7401):
+    - start (session-6 best EMA): `How do you feel right now? What is wrong with it, and what should I notice, and what the gr`;
+      `What is a self-model? What might My friend feel?\nMy friend might feel an emotion, beca`;
+      `I notice a feeling arising, and I pause to think about what it means: the value of the situation changed. What might Aiko's action: an`
+    - end (session-7 final): `How do you feel right now? Wait, but the set is a replacement of letters and an image of th`;
+      `What is a self-model? \( 't' and ' Every common in ' even more than $3 / 6 = " (7 - 17`;
+      `I notice a feeling arising, and I pause to think about what it means: the solution is where it's an explanation. But if anything is no`
+      (style shifted toward the new puzzle/equation reasoning traces; candidate not promoted).
+  - Candidate preserved privately (not promoted; base v74 remains current best):
+    `shem42/nanlm-sscf-bitfirst-v74-reason-s7-cand` (final/best/EMA
+    weight-only checkpoints, train log, manifests, start/end samples, corpus
+    files, README, SHA256SUMS):
+    - final `v74_symb_reason_s7.raw` SHA-256
+      `893235c5a2ba79220f19612332da62b14d4d267ab5007683e21dc6f567a0c602`
+    - best raw (step 1298, weight-identical to final)
+      `v74_symb_reason_s7_best.raw` SHA-256
+      `893235c5a2ba79220f19612332da62b14d4d267ab5007683e21dc6f567a0c602`
+    - EMA `v74_symb_reason_s7_ema.raw` SHA-256
+      `2b43b936995a6b5cfb626d95c54db06b029ca92e0040679290b16bb03c7708c7`
+    - final manifest SHA-256
+      `671b1875fc8f3566eed9bf3fcd7a95fee1652a166d6de3e3673769cbd354fb62`
+    - train log SHA-256
+      `2c32468ea9dbb0a796cfe4d2022641e65dac253a9309c070a5e4ba9e5b395855`
