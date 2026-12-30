@@ -4322,6 +4322,7 @@ struct FusionCfg {
     int deep_expand_hex = 0;
     int deep_expand_hier_units = 0, deep_expand_hier_dim = 0;
     int deep_expand_thought_dim = 0;
+    int deep_expand_superpos_dim = 0;
     int concept_field_units = 0, concept_field_dim = 0;
     int concept_field_param_backed = 0;
     int rich_head_hid = 0, rich_channels = 0;
@@ -4393,6 +4394,13 @@ struct V74GenOpts {
     uint64_t seed = 7401;
 };
 
+struct SuperposOut {
+    Tensor bit_logits;
+    Tensor aux_logits;
+    Tensor context;
+    Tensor hier;
+};
+
 struct V74Utf8State {
     int need = 0;
     int lo = 0x80, hi = 0xBF;
@@ -4454,7 +4462,8 @@ static bool v74_is_expand_key(const string& n) {
            n.rfind("fusion.deep_expand_enc_", 0) == 0 ||
            n.rfind("fusion.deep_expand_hier.", 0) == 0 ||
            n.rfind("fusion.deep_expand_thought.", 0) == 0 ||
-           n.rfind("fusion.deep_expand_concept.", 0) == 0;
+           n.rfind("fusion.deep_expand_concept.", 0) == 0 ||
+           n.rfind("fusion.superpos.", 0) == 0;
 }
 
 static int64_t v74_expand_concept_read_cost(int64_t K, int64_t h) {
@@ -4827,6 +4836,9 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_hier_units = (int)cfg_i(root, "fusion_deep_expand_hier_units", 0);
     f.deep_expand_hier_dim = (int)cfg_i(root, "fusion_deep_expand_hier_dim", 0);
     f.deep_expand_thought_dim = (int)cfg_i(root, "fusion_deep_expand_thought_dim", 0);
+    f.deep_expand_superpos_dim = (int)cfg_i(root, "fusion_deep_expand_superpos_dim", 0);
+    if (f.deep_expand_superpos_dim < 0)
+        throw std::runtime_error("v74 fusion_deep_expand_superpos_dim must be >= 0");
     f.concept_field_units = (int)cfg_i(root, "fusion_concept_field_units", 0);
     f.concept_field_dim = (int)cfg_i(root, "fusion_concept_field_dim", 0);
     f.concept_field_param_backed = (int)cfg_i(root, "fusion_concept_field_param_backed", 0);
@@ -5024,7 +5036,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7407);
+    e.put_i(7408);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -5083,6 +5095,7 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.fusion.concept_field_units);
     e.put_i(c.fusion.concept_field_dim);
     e.put_i(c.fusion.concept_field_param_backed);
+    e.put_i(c.fusion.deep_expand_superpos_dim);
     return e.v;
 }
 
@@ -5091,7 +5104,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     d.v = vec;
     int64_t ver = d.get_i();
     if (ver != 7401 && ver != 7402 && ver != 7403 && ver != 7404 && ver != 7405 &&
-        ver != 7406 && ver != 7407)
+        ver != 7406 && ver != 7407 && ver != 7408)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -5179,6 +5192,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
         c.fusion.concept_field_dim = (int)d.get_i();
     }
     if (ver >= 7407) c.fusion.concept_field_param_backed = (int)d.get_i();
+    if (ver >= 7408) c.fusion.deep_expand_superpos_dim = (int)d.get_i();
     return c;
 }
 
@@ -5343,7 +5357,9 @@ struct V74Model {
                                     const Tensor& long_hidden,
                                     const Tensor& thought_state_in = Tensor(),
                                     Tensor* thought_state_out = nullptr,
-                                    Tensor* thought_aux_out = nullptr) const;
+                                    Tensor* thought_aux_out = nullptr,
+                                    const SuperposOut* superpos_in = nullptr,
+                                    const Tensor* concept_logits_pre = nullptr) const;
 
     Tensor defmem_read(const Tensor& h_core, const Tensor& target_bits,
                        const string& p, const DefMemCfg& dc) const;
@@ -5351,6 +5367,9 @@ struct V74Model {
 
     Tensor thought_step(const Tensor& u, const Tensor& state) const;
     Tensor thought_forward_seq(const Tensor& u) const;
+    SuperposOut superpos_forward(const Tensor& u, const Tensor& thought_seq,
+                                 const Tensor& thought_aux,
+                                 const Tensor& input_bits) const;
     vector<std::pair<Tensor, Tensor>> defmem_prepare_single(
         const Tensor& h_core, const string& p, const DefMemCfg& dc) const;
     vector<std::pair<Tensor, Tensor>> lex_prepare_single(const Tensor& h_core) const;
@@ -5527,6 +5546,7 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_hier_units", f.deep_expand_hier_units);
     put_i("fusion_deep_expand_hier_dim", f.deep_expand_hier_dim);
     put_i("fusion_deep_expand_thought_dim", f.deep_expand_thought_dim);
+    put_i("fusion_deep_expand_superpos_dim", f.deep_expand_superpos_dim);
     put_i("fusion_concept_field_units", f.concept_field_units);
     put_i("fusion_concept_field_dim", f.concept_field_dim);
     put_i("fusion_concept_field_param_backed", f.concept_field_param_backed);
@@ -6217,6 +6237,134 @@ Tensor V74Model::thought_forward_seq(const Tensor& u) const {
     return torch::cat(outs, 1);
 }
 
+SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_seq,
+                                          const Tensor& thought_aux,
+                                          const Tensor& input_bits) const {
+    SuperposOut out;
+    int Ds = cfg.fusion.deep_expand_superpos_dim;
+    if (Ds <= 0 || !has("fusion.superpos.word_chain_table") ||
+        !has("fusion.superpos.slot_u.weight"))
+        return out;
+    if (Ds != 64)
+        throw std::runtime_error("superpos_forward expects superpos_dim=64");
+    int B = (int)u.size(0), T = (int)u.size(1);
+    auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto uf = u.to(torch::kFloat32);
+    Tensor ts = thought_seq.defined() ? thought_seq.to(torch::kFloat32)
+                                      : torch::zeros({B, T, 64}, fopts);
+    if (ts.size(0) == 1 && B > 1)
+        ts = ts.expand({B, ts.size(1), ts.size(2)}).contiguous();
+    if (ts.size(1) == 1 && T > 1)
+        ts = ts.expand({B, T, ts.size(2)}).contiguous();
+    Tensor ta = thought_aux.defined() ? thought_aux.to(torch::kFloat32)
+                                      : torch::zeros({B, T, V74_THOUGHT_AUX_DIM}, fopts);
+    if (ta.dim() == 4) ta = ta.reshape({B, T, V74_THOUGHT_AUX_DIM});
+    if (ta.size(0) == 1 && B > 1)
+        ta = ta.expand({B, ta.size(1), ta.size(2)}).contiguous();
+    if (ta.size(1) == 1 && T > 1)
+        ta = ta.expand({B, T, ta.size(2)}).contiguous();
+    Tensor ib = input_bits.to(torch::kFloat32);
+    if (ib.size(0) == 1 && B > 1)
+        ib = ib.expand({B, ib.size(1), ib.size(2)}).contiguous();
+    if (ib.size(1) == 1 && T > 1)
+        ib = ib.expand({B, T, ib.size(2)}).contiguous();
+    // Bit/hex/byte intake features for the current byte chain position.
+    auto bhfeat = byte_hex_features(ib, ib, 0);
+    auto bit_in = bhfeat[0];   // [B,T,29]
+    auto hex_in = bhfeat[1];   // [B,T,64]
+    auto byte_in = bhfeat[2];  // [B,T,33]
+    auto pbits = torch::sigmoid(ta.reshape({B, T, V74_THOUGHT_HORIZONS, 8}));
+    // Deterministic word-chain hash address into the superposition table.
+    auto& tab = t("fusion.superpos.word_chain_table");
+    int64_t rows = tab.size(0);
+    int64_t rowdim = tab.size(1);
+    if (rowdim % 4 != 0)
+        throw std::runtime_error("superpos word_chain_table row width must be divisible by 4");
+    int64_t Dtab = rowdim / 4;
+    auto ib_bin = (ib > 0.5f).to(torch::kLong).reshape({B, T, 8});
+    auto pb_bin = (pbits > 0.5f).to(torch::kLong).reshape({B, T, 32});
+    auto ts_bin = (ts > 0.0f).to(torch::kLong);
+    auto bits_flat = torch::cat({ib_bin, pb_bin, ts_bin}, -1);
+    int64_t F = bits_flat.size(-1);
+    auto fv = torch::arange(F, fopts.dtype(torch::kLong));
+    auto mult = torch::remainder(
+        (fv.to(torch::kFloat64) * 2654435761.0 + 12345.0).to(torch::kLong), rows);
+    auto hash = torch::remainder(
+        (bits_flat * mult.reshape({1, 1, F})).sum(-1), rows);
+    auto trows = tab.index_select(0, hash.reshape({-1}))
+                    .reshape({B, T, V74_THOUGHT_HORIZONS, Dtab})
+                    .to(torch::kFloat32);
+    auto mm = [&](const Tensor& x, const string& name) {
+        return x.matmul(t("fusion.superpos." + name + ".weight").t());
+    };
+    auto xbase = mm(uf, "slot_u") + mm(bit_in, "slot_bit") +
+                 mm(hex_in, "slot_hex") + mm(byte_in, "slot_byte");
+    auto x_h = xbase.unsqueeze(2) +
+               pbits.matmul(t("fusion.superpos.slot_bits.weight").t()) +
+               trows.matmul(t("fusion.superpos.slot_table.weight").t()) +
+               t("fusion.superpos.slot_horizon").reshape({1, 1, V74_THOUGHT_HORIZONS, Ds}) +
+               t("fusion.superpos.slot_bias").reshape({1, 1, V74_THOUGHT_HORIZONS, Ds});
+    auto prev0 = mm(ts, "slot_thought");
+    auto prev = prev0.unsqueeze(2).expand_as(x_h);
+    auto gate = torch::sigmoid(
+        x_h.matmul(t("fusion.superpos.gate_x.weight").t()) +
+        prev.matmul(t("fusion.superpos.gate_h.weight").t()) +
+        t("fusion.superpos.gate_bias").reshape({1, 1, V74_THOUGHT_HORIZONS, Ds}));
+    auto cand = torch::tanh(
+        x_h.matmul(t("fusion.superpos.rec_x.weight").t()) +
+        prev.matmul(t("fusion.superpos.rec_h.weight").t()) +
+        t("fusion.superpos.rec_bias").reshape({1, 1, V74_THOUGHT_HORIZONS, Ds}));
+    auto S = prev + gate * (cand - prev);
+    auto S_tok = S + pbits.matmul(t("fusion.superpos.str_bits.weight").t());
+    // Meta-reason over the 4 horizon slots as a string of 4 tokens.
+    auto Q = S_tok.matmul(t("fusion.superpos.attn_q.weight").t());
+    auto K = S_tok.matmul(t("fusion.superpos.attn_k.weight").t());
+    auto V = S_tok.matmul(t("fusion.superpos.attn_v.weight").t());
+    auto sc = Q.matmul(K.transpose(-1, -2)) / std::sqrt((double)Ds);
+    sc = sc + t("fusion.superpos.attn_pos").reshape({1, 1, V74_THOUGHT_HORIZONS, V74_THOUGHT_HORIZONS});
+    auto aw = torch::softmax(sc, -1);
+    auto A = aw.matmul(V).matmul(t("fusion.superpos.attn_o.weight").t()) +
+             t("fusion.superpos.attn_o.bias").reshape({1, 1, 1, Ds});
+    A = S_tok + A;
+    auto Amean = A.mean(2);
+    auto meta_in = torch::cat({Amean, pbits.reshape({B, T, 32})}, -1);
+    auto meta = torch::tanh(meta_in.matmul(t("fusion.superpos.meta.weight").t()) +
+                            t("fusion.superpos.meta.bias"));
+    // Next word-chain analysis from meta + fused hidden.
+    auto chain_in = torch::cat({meta, uf}, -1);
+    auto chain_hidden = torch::tanh(
+        chain_in.matmul(t("fusion.superpos.chain.weight").t()) +
+        t("fusion.superpos.chain.bias"));
+    auto chain_aux = chain_hidden.matmul(t("fusion.superpos.chain_head.weight").t()) +
+                     t("fusion.superpos.chain_head.bias");
+    // Bit-first reasoning: bit intake + chain analysis, mixed with parallel hex/byte paths.
+    auto bf_in = torch::cat({bit_in, chain_hidden}, -1);
+    auto bit_first = torch::tanh(bf_in.matmul(t("fusion.superpos.bit_first.weight").t()) +
+                                 t("fusion.superpos.bit_first.bias"));
+    auto hex_ctx = torch::tanh(hex_in.matmul(t("fusion.superpos.hex_ctx.weight").t()) +
+                               t("fusion.superpos.hex_ctx.bias"));
+    auto byte_ctx = torch::tanh(byte_in.matmul(t("fusion.superpos.byte_ctx.weight").t()) +
+                                t("fusion.superpos.byte_ctx.bias"));
+    auto bf_mix_in = torch::cat({bit_first, hex_ctx, byte_ctx}, -1);
+    auto bf_state = torch::tanh(bf_mix_in.matmul(t("fusion.superpos.bf_mix.weight").t()) +
+                          t("fusion.superpos.bf_mix.bias"));
+    auto meta_gate = torch::sigmoid(meta.matmul(t("fusion.superpos.bf_gate.weight").t()) +
+                                    t("fusion.superpos.bf_gate.bias"));
+    bf_state = bf_state * meta_gate;
+    auto bit_logits = bf_state.matmul(t("fusion.superpos.bit_head.weight").t()) +
+                      t("fusion.superpos.bit_head.bias");
+    auto ctx_in = torch::cat({bf_state, meta}, -1);
+    auto context = ctx_in.matmul(t("fusion.superpos.context.weight").t()) +
+                   t("fusion.superpos.context.bias");
+    auto hier = meta.matmul(t("fusion.superpos.hier.weight").t()) +
+                t("fusion.superpos.hier.bias");
+    out.bit_logits = bit_logits.to(u.dtype());
+    out.aux_logits = chain_aux.to(u.dtype());
+    out.context = context.to(u.dtype());
+    out.hier = hier.to(u.dtype());
+    return out;
+}
+
 Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           const Tensor& pb, const Tensor& target_bits,
                                           const Tensor& core_logits,
@@ -6226,7 +6374,9 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           const Tensor& long_hidden,
                                           const Tensor& thought_state_in,
                                           Tensor* thought_state_out,
-                                          Tensor* thought_aux_out) const {
+                                          Tensor* thought_aux_out,
+                                          const SuperposOut* superpos_in,
+                                          const Tensor* concept_logits_pre) const {
     int B = pc.size(0), T = pc.size(1);
     int R = cfg.fusion.n_retrieval_channels;
     int h = cfg.fusion.hid;
@@ -6248,7 +6398,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     if (has("fusion.long_proj.weight") && long_hidden.defined())
         u = u + lin_nb(long_hidden.to(u.dtype()), "fusion.long_proj");
     float xscale = training ? 1.0f : inference_expand_scale;
-    Tensor thought_seq, state_h, state_hier, state_head, collapse_logits;
+    Tensor thought_seq, state_h, state_hier, state_head, collapse_logits, thought_aux;
     if (cfg.fusion.deep_expand_thought_dim > 0 &&
         has("fusion.deep_expand_thought.in_proj.weight")) {
         if (thought_state_in.defined()) {
@@ -6263,7 +6413,59 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
             thought_seq = thought_forward_seq(u);
         }
         if (thought_state_out) *thought_state_out = thought_seq;
-        Tensor thought_aux = lin(thought_seq, "fusion.deep_expand_thought.aux_head");
+        thought_aux = lin(thought_seq, "fusion.deep_expand_thought.aux_head");
+        state_h = lin(thought_seq, "fusion.deep_expand_thought.out_proj");
+        state_hier = lin(thought_seq, "fusion.deep_expand_thought.hier_proj");
+        state_head = lin(thought_seq, "fusion.deep_expand_thought.head");
+        if (xscale != 1.0f) {
+            state_h = state_h * xscale;
+            state_hier = state_hier * xscale;
+            state_head = state_head * xscale;
+        }
+    }
+    bool have_sp = false;
+    SuperposOut sp;
+    if (cfg.fusion.deep_expand_superpos_dim > 0 &&
+        has("fusion.superpos.word_chain_table")) {
+        if (superpos_in) {
+            sp = *superpos_in;
+            auto fit_sp = [&](Tensor x) {
+                if (!x.defined()) return x;
+                if (x.dim() >= 3) {
+                    if (x.size(0) == 1 && B > 1)
+                        x = x.expand({B, x.size(1), x.size(2)}).contiguous();
+                    if (x.size(1) == 1 && T > 1)
+                        x = x.expand({B, T, x.size(2)}).contiguous();
+                }
+                return x;
+            };
+            sp.bit_logits = fit_sp(sp.bit_logits);
+            sp.aux_logits = fit_sp(sp.aux_logits);
+            sp.context = fit_sp(sp.context);
+            sp.hier = fit_sp(sp.hier);
+            have_sp = sp.bit_logits.defined();
+        } else {
+            sp = superpos_forward(u, thought_seq, thought_aux, input_bits);
+            have_sp = sp.bit_logits.defined();
+        }
+        if (have_sp) {
+            if (sp.aux_logits.defined()) {
+                if (!thought_aux.defined()) thought_aux = sp.aux_logits;
+                else thought_aux = thought_aux + sp.aux_logits.to(thought_aux.dtype());
+            }
+            if (state_h.defined() && sp.context.defined()) {
+                if (sp.context.size(-1) != state_h.size(-1))
+                    throw std::runtime_error("superpos context width mismatch");
+                state_h = state_h + sp.context.to(state_h.dtype()) * xscale;
+            }
+            if (state_hier.defined() && sp.hier.defined()) {
+                if (sp.hier.size(-1) != state_hier.size(-1))
+                    throw std::runtime_error("superpos hier width mismatch");
+                state_hier = state_hier + sp.hier.to(state_hier.dtype()) * xscale;
+            }
+        }
+    }
+    if (thought_aux.defined()) {
         if (thought_aux_out) *thought_aux_out = thought_aux;
         if (has("fusion.deep_expand_concept.collapse_gate")) {
             auto aux4 = thought_aux.to(torch::kFloat32)
@@ -6272,14 +6474,6 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
             auto cl = (aux4 * cg.reshape({1, 1, V74_THOUGHT_HORIZONS, 8})).sum(2);
             if (xscale != 1.0f) cl = cl * xscale;
             collapse_logits = cl;
-        }
-        state_h = lin(thought_seq, "fusion.deep_expand_thought.out_proj");
-        state_hier = lin(thought_seq, "fusion.deep_expand_thought.hier_proj");
-        state_head = lin(thought_seq, "fusion.deep_expand_thought.head");
-        if (xscale != 1.0f) {
-            state_h = state_h * xscale;
-            state_hier = state_hier * xscale;
-            state_head = state_head * xscale;
         }
     }
     Tensor hier_q = u;
@@ -6292,8 +6486,18 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     if (hier_logits.defined() && xscale != 1.0f)
         hier_logits = hier_logits * xscale;
     Tensor concept_logits;
-    if (cfg.fusion.concept_field_units > 0 &&
-        has("fusion.concept_field.word_keys") &&
+    if (concept_logits_pre && cfg.fusion.concept_field_units > 0) {
+        concept_logits = *concept_logits_pre;
+        if (concept_logits.size(0) == 1 && B > 1)
+            concept_logits = concept_logits.expand({B, concept_logits.size(1),
+                                                    concept_logits.size(2)}).contiguous();
+        if (concept_logits.size(1) == 1 && T > 1)
+            concept_logits = concept_logits.expand({B, T, concept_logits.size(2)}).contiguous();
+    } else if (cfg.fusion.concept_field_units > 0 &&
+        (has("fusion.concept_field.word_keys") ||
+         (concept_param_backed() && has("fusion.param_field.unit_valid") &&
+          has("fusion.param_field.active_rows") &&
+          has("definition_lexicon.member_keys"))) &&
         has("fusion.deep_expand_concept.q_proj.weight"))
         concept_logits = concept_read(hier_q);
     if (concept_logits.defined() && xscale != 1.0f)
@@ -6508,6 +6712,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
             base_b = base_b + collapse_logits.select(2, b).to(base_b.dtype());
         if (state_head.defined())
             base_b = base_b + state_head.select(2, b).to(base_b.dtype());
+        if (have_sp && sp.bit_logits.defined())
+            base_b = base_b + sp.bit_logits.select(2, b).to(base_b.dtype()) * xscale;
         outs.push_back(base_b);
     }
     auto stacked = torch::stack(outs, -1);
@@ -7700,11 +7906,43 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         auto pn = lin_nb(hn, "fusion.nt_proj");
         auto pb = lin_nb(hb, "fusion.bt_proj");
         auto last_bits = bits.slice(1, T - 1, T);
-        if (thought_on && step > 0) {
-            auto u_last = pc + pn + pb;
-            if (has("fusion.long_proj.weight") && branch_h.defined())
-                u_last = u_last + lin_nb(branch_h.to(u_last.dtype()), "fusion.long_proj");
+        auto u_last = pc + pn + pb;
+        if (has("fusion.long_proj.weight") && branch_h.defined())
+            u_last = u_last + lin_nb(branch_h.to(u_last.dtype()), "fusion.long_proj");
+        if (thought_on && step > 0)
             thought_state = thought_step(u_last, thought_state);
+        SuperposOut sp_t;
+        Tensor concept_pre_t;
+        bool have_sp_t = false, have_concept_t = false;
+        Tensor ts_t = thought_state;
+        if (cfg.fusion.deep_expand_superpos_dim > 0 &&
+            has("fusion.superpos.word_chain_table")) {
+            if (!ts_t.defined())
+                ts_t = torch::zeros({1, 1, cfg.fusion.deep_expand_thought_dim}, opts);
+            if (ts_t.dim() == 2) ts_t = ts_t.unsqueeze(1);
+            Tensor ta_t = has("fusion.deep_expand_thought.aux_head.weight")
+                              ? lin(ts_t, "fusion.deep_expand_thought.aux_head")
+                              : torch::zeros({1, 1, V74_THOUGHT_AUX_DIM}, opts);
+            sp_t = superpos_forward(u_last, ts_t, ta_t, last_bits);
+            have_sp_t = sp_t.bit_logits.defined();
+        }
+        bool concept_on =
+            cfg.fusion.concept_field_units > 0 &&
+            (has("fusion.concept_field.word_keys") ||
+             (concept_param_backed() && has("fusion.param_field.unit_valid") &&
+              has("fusion.param_field.active_rows") &&
+              has("definition_lexicon.member_keys"))) &&
+            has("fusion.deep_expand_concept.q_proj.weight");
+        if (concept_on && ts_t.defined() &&
+            has("fusion.deep_expand_thought.hier_proj.weight")) {
+            auto state_hier_t = lin(ts_t, "fusion.deep_expand_thought.hier_proj");
+            float xs = inference_expand_scale;
+            if (xs != 1.0f) state_hier_t = state_hier_t * xs;
+            auto hq = u_last + state_hier_t;
+            if (have_sp_t && sp_t.hier.defined())
+                hq = hq + sp_t.hier * xs;
+            concept_pre_t = concept_read(hq);
+            have_concept_t = concept_pre_t.defined();
         }
         Tensor branch_scale;
         if (branch_h.defined())
@@ -7722,9 +7960,11 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             int byte_val = 0, prefix_val = 0;
             for (int b = 0; b < 8; ++b) {
                 auto cl = bit_head(hc, "bit_core.bit_head", prefix);
-                auto fl = fusion_forward_projected(pc, pn, pb, prefix, cl,
-                                                   Tensor(), Tensor(), last_bits, branch_h,
-                                                   thought_state);
+                auto fl = fusion_forward_projected(
+                    pc, pn, pb, prefix, cl, Tensor(), Tensor(), last_bits,
+                    branch_h, thought_state, nullptr, nullptr,
+                    have_sp_t ? &sp_t : nullptr,
+                    have_concept_t ? &concept_pre_t : nullptr);
                 auto logit_t = fl.slice(2, b, b + 1).reshape({1});
                 if (branch_h.defined()) {
                     auto bl = bit_head(branch_h, "long_branch.bit_head", prefix);
@@ -7774,9 +8014,11 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             if (branch_h.defined())
                 bhK = branch_h.expand({K, 1, branch_h.size(2)}).contiguous();
             auto cl = bit_head(hcK, "bit_core.bit_head", pref);
-            auto fl = fusion_forward_projected(pcK, pnK, pbK, pref, cl,
-                                               Tensor(), Tensor(), lbK, bhK,
-                                               thought_state);
+            auto fl = fusion_forward_projected(
+                pcK, pnK, pbK, pref, cl, Tensor(), Tensor(), lbK, bhK,
+                thought_state, nullptr, nullptr,
+                have_sp_t ? &sp_t : nullptr,
+                have_concept_t ? &concept_pre_t : nullptr);
             auto lg = fl.select(2, b).reshape({K});
             if (branch_h.defined()) {
                 auto bl = bit_head(bhK, "long_branch.bit_head", pref);
@@ -9166,6 +9408,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " lex_concepts=" << model.cfg.lex.concepts
                   << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
                   << " thought_dim=" << model.cfg.fusion.deep_expand_thought_dim
+                  << " superpos_dim=" << model.cfg.fusion.deep_expand_superpos_dim
                   << " concept_units=" << model.cfg.fusion.concept_field_units
                   << " concept_dim=" << model.cfg.fusion.concept_field_dim
                   << " concept_param_backed=" << model.cfg.fusion.concept_field_param_backed
@@ -9339,6 +9582,119 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " headroom=" << (500000000LL - new_params)
                   << " memory_scalars=" << mem_scalars
                   << " memory_mb=" << (double)mem_scalars * 4.0 / (1024.0 * 1024.0)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-add-superpos") {
+        auto& f = model.cfg.fusion;
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-add-superpos requires --out path.raw");
+        if (f.deep_expand_superpos_dim > 0 ||
+            model.has("fusion.superpos.word_chain_table"))
+            throw std::runtime_error("v74-add-superpos: checkpoint already has superposition module");
+        if (!model.concept_param_backed())
+            throw std::runtime_error("v74-add-superpos requires param-backed concept checkpoint");
+        if (f.deep_expand_thought_dim != 64 || f.deep_hid <= 0 ||
+            f.deep_expand_hier_dim != 128)
+            throw std::runtime_error("v74-add-superpos expects thought_dim=64, deep_hid>0, hier_dim=128");
+        int64_t erased = 0;
+        for (const char* nm : {"definition_lexicon.concept_keys",
+                               "definition_lexicon.member_valid",
+                               "definition_lexicon.member_targets"}) {
+            auto it = model.W.find(nm);
+            if (it != model.W.end()) {
+                erased += it->second.numel();
+                model.W.erase(it);
+            }
+        }
+        if (erased <= 0)
+            throw std::runtime_error("v74-add-superpos: no old lexicon tensors to repurpose");
+        torch::NoGradGuard ng;
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        torch::manual_seed(7410);
+        auto mk = [&](const string& n, vector<int64_t> sh, float scale, bool zero) {
+            Tensor x = zero ? torch::zeros(sh, fopts)
+                            : (torch::randn(sh, fopts) * scale);
+            model.W[n] = x;
+        };
+        int64_t Ds = 64, h = f.hid, dh = f.deep_hid, hd = f.deep_expand_hier_dim;
+        int64_t Dtab = 16;
+        const string p = "fusion.superpos.";
+        auto mkw = [&](const string& n, vector<int64_t> sh, bool zero = false) {
+            mk(p + n + ".weight", sh, 0.02f, zero);
+        };
+        auto mkb = [&](const string& n, vector<int64_t> sh) {
+            mk(p + n + ".bias", sh, 0.0f, true);
+        };
+        mkw("slot_u", {Ds, h});
+        mkw("slot_bit", {Ds, V74_BIT_FEAT_DIM});
+        mkw("slot_hex", {Ds, V74_HEX_FEAT_DIM});
+        mkw("slot_byte", {Ds, V74_BYTE_FEAT_DIM});
+        mkw("slot_bits", {Ds, 8});
+        mkw("slot_thought", {Ds, 64});
+        mkw("slot_table", {Ds, Dtab});
+        mk(p + "slot_horizon", {V74_THOUGHT_HORIZONS, Ds}, 0.02f, false);
+        mk(p + "slot_bias", {V74_THOUGHT_HORIZONS, Ds}, 0.0f, true);
+        mkw("gate_x", {Ds, Ds});
+        mkw("gate_h", {Ds, Ds});
+        mk(p + "gate_bias", {V74_THOUGHT_HORIZONS, Ds}, 0.0f, true);
+        mkw("rec_x", {Ds, Ds});
+        mkw("rec_h", {Ds, Ds});
+        mk(p + "rec_bias", {V74_THOUGHT_HORIZONS, Ds}, 0.0f, true);
+        mkw("str_bits", {Ds, 8});
+        mkw("attn_q", {Ds, Ds});
+        mkw("attn_k", {Ds, Ds});
+        mkw("attn_v", {Ds, Ds});
+        mkw("attn_o", {Ds, Ds});
+        mkb("attn_o", {Ds});
+        mk(p + "attn_pos", {V74_THOUGHT_HORIZONS, V74_THOUGHT_HORIZONS}, 0.0f, true);
+        mkw("meta", {Ds, Ds + 32});
+        mkb("meta", {Ds});
+        mkw("chain", {Ds, Ds + h});
+        mkb("chain", {Ds});
+        mkw("chain_head", {V74_THOUGHT_AUX_DIM, Ds}, true);
+        mkb("chain_head", {V74_THOUGHT_AUX_DIM});
+        mkw("bit_first", {32, V74_BIT_FEAT_DIM + Ds});
+        mkb("bit_first", {32});
+        mkw("hex_ctx", {32, V74_HEX_FEAT_DIM});
+        mkb("hex_ctx", {32});
+        mkw("byte_ctx", {32, V74_BYTE_FEAT_DIM});
+        mkb("byte_ctx", {32});
+        mkw("bf_mix", {32, 96});
+        mkb("bf_mix", {32});
+        mkw("bf_gate", {32, Ds});
+        mkb("bf_gate", {32});
+        mkw("bit_head", {8, 32}, true);
+        mkb("bit_head", {8});
+        mkw("context", {dh, 96}, true);
+        mkb("context", {dh});
+        mkw("hier", {hd, Ds}, true);
+        mkb("hier", {hd});
+        if (model.has("fusion.deep_expand_concept.read_gate"))
+            model.W.at("fusion.deep_expand_concept.read_gate").fill_(0.0f);
+        if (model.has("fusion.deep_expand_concept.unk_collapse"))
+            model.W.at("fusion.deep_expand_concept.unk_collapse").fill_(0.0f);
+        int64_t dense_params = v74_param_count(model.W);
+        const int64_t target = 499999968LL;
+        int64_t rows = (target - dense_params) / 64;
+        if (rows < 1)
+            throw std::runtime_error("v74-add-superpos: no parameter room for word-chain table");
+        model.W[p + "word_chain_table"] =
+            torch::randn({rows, 64}, fopts) * 0.01f;
+        f.deep_expand_superpos_dim = (int)Ds;
+        int64_t new_params = v74_param_count(model.W);
+        if (new_params > 500000000LL)
+            throw std::runtime_error("v74-add-superpos would exceed 500M parameters");
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_SUPERPOS_ADDED dim=" << Ds
+                  << " erased_old=" << erased
+                  << " dense_params=" << dense_params
+                  << " table_rows=" << rows << " table_cols=64"
+                  << " table_params=" << rows * 64
+                  << " params=" << new_params
+                  << " headroom=" << (500000000LL - new_params)
                   << " saved=" << out << "\n";
         return 0;
     }
@@ -10330,6 +10686,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"hier_units\": " << model.cfg.fusion.deep_expand_hier_units << ",\n";
             mf << "  \"hier_dim\": " << model.cfg.fusion.deep_expand_hier_dim << ",\n";
             mf << "  \"thought_dim\": " << model.cfg.fusion.deep_expand_thought_dim << ",\n";
+            mf << "  \"superpos_dim\": " << model.cfg.fusion.deep_expand_superpos_dim << ",\n";
             mf << "  \"concept_field_units\": " << model.cfg.fusion.concept_field_units << ",\n";
             mf << "  \"concept_field_dim\": " << model.cfg.fusion.concept_field_dim << ",\n";
             mf << "  \"concept_field_param_backed\": " << model.cfg.fusion.concept_field_param_backed << ",\n";
@@ -10440,6 +10797,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " expand_hex=" << model.cfg.fusion.deep_expand_hex
                   << " hier_units=" << model.cfg.fusion.deep_expand_hier_units
                   << " thought_dim=" << model.cfg.fusion.deep_expand_thought_dim
+                  << " superpos_dim=" << model.cfg.fusion.deep_expand_superpos_dim
                   << " concept_units=" << model.cfg.fusion.concept_field_units
                   << " concept_dim=" << model.cfg.fusion.concept_field_dim
                   << " concept_param_backed=" << model.cfg.fusion.concept_field_param_backed
