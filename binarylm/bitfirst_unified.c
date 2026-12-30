@@ -4596,6 +4596,23 @@ static vector<float> v74_bit_logit_vec(const vector<uint8_t>& s) {
     return outv;
 }
 
+static int64_t v74_concept_semantic_addr(const float* key, int K, int64_t N) {
+    if (N <= 1) return 0;
+    uint64_t code = 1469598103934665603ULL;
+    for (int b = 0; b < 24; ++b) {
+        double dot = 0.0;
+        for (int k = 0; k < K; ++k) {
+            uint64_t h = ((uint64_t)(b + 1) * 0x9e3779b97f4a7c15ULL) ^
+                         ((uint64_t)(k + 1) * 0xbf58476d1ce4e5b9ULL);
+            h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
+            double r = ((double)((h >> 33) & 0xffffULL) / 32767.5) - 1.0;
+            dot += r * (double)key[k];
+        }
+        code = (code << 1) | (dot >= 0.0 ? 1ULL : 0ULL);
+    }
+    return (int64_t)(code % (uint64_t)N);
+}
+
 static vector<string> v74_load_text_lines(const vector<uint8_t>& raw) {
     vector<string> lines;
     string cur;
@@ -7239,7 +7256,8 @@ int64_t V74Model::concept_field_cursor() const {
 }
 
 int64_t V74Model::concept_field_used() const {
-    string bp = concept_param_backed() ? "fusion.param_field" : "fusion.concept_field";
+    if (concept_param_backed()) return concept_field_cursor();
+    string bp = "fusion.concept_field";
     if (!has(bp + ".unit_valid")) return 0;
     return W.at(bp + ".unit_valid").gt(0).sum().item<int64_t>();
 }
@@ -7255,42 +7273,103 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
     if (!has(bp + ".write_cursor") || !has(bp + ".unit_valid")) return 0;
     if (!pb && !has(bp + ".word_keys")) return 0;
     torch::NoGradGuard ng;
+    auto pot = torch::TensorOptions().dtype(torch::kFloat32);
     int64_t cursor = concept_field_cursor();
     cursor = std::max<int64_t>(0, std::min<int64_t>(cursor, N));
+    if (pb) {
+        if (!has(bp + ".active_rows"))
+            throw std::runtime_error("param-backed concept field missing active_rows buffer");
+        auto rows_view = concept_row_view();
+        auto& valid_t = W.at(bp + ".unit_valid");
+        auto& active_t = W.at(bp + ".active_rows");
+        int64_t processed = 0;
+        for (int64_t i = 0; i < count && cursor < N; ++i) {
+            const float* rp = rows.data() + (size_t)(i * rw);
+            int64_t slot = v74_concept_semantic_addr(rp, (int)K, N);
+            int64_t probes = 0;
+            bool placed = false;
+            while (probes < N) {
+                float v = valid_t.select(0, slot).item<float>();
+                if (v <= 0.0f) {
+                    Tensor newrow = torch::from_blob((void*)rp, {rw}, pot)
+                                        .clone().to(dev);
+                    rows_view.select(0, slot).copy_(newrow);
+                    valid_t.select(0, slot).fill_(1.0f);
+                    active_t.select(0, cursor).fill_((float)slot);
+                    ++cursor;
+                    ++processed;
+                    placed = true;
+                    break;
+                }
+                auto oldkey = rows_view.select(0, slot).narrow(0, 0, K)
+                                  .to(torch::kCPU, torch::kFloat32).contiguous();
+                const float* op = oldkey.data_ptr<float>();
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (int64_t k = 0; k < K; ++k) {
+                    dot += (double)op[k] * (double)rp[k];
+                    na += (double)op[k] * (double)op[k];
+                    nb += (double)rp[k] * (double)rp[k];
+                }
+                double sim = dot / (std::sqrt(na * nb) + 1e-12);
+                if (sim >= 0.995) {
+                    auto oldrow = rows_view.select(0, slot)
+                                      .to(torch::kCPU, torch::kFloat32).contiguous();
+                    const float* orp = oldrow.data_ptr<float>();
+                    vector<float> merged((size_t)rw);
+                    const float eta = 0.25f;
+                    for (int64_t c = 0; c < rw; ++c)
+                        merged[(size_t)c] = (1.0f - eta) * orp[c] + eta * rp[c];
+                    for (int layer = 0; layer < 3; ++layer) {
+                        double n2 = 0.0;
+                        size_t off = (size_t)(layer * K);
+                        for (int64_t k = 0; k < K; ++k)
+                            n2 += (double)merged[off + (size_t)k] * merged[off + (size_t)k];
+                        n2 = std::sqrt(n2);
+                        if (n2 > 1e-8)
+                            for (int64_t k = 0; k < K; ++k)
+                                merged[off + (size_t)k] = (float)(merged[off + (size_t)k] / n2);
+                    }
+                    Tensor mr = torch::from_blob(merged.data(), {rw}, pot)
+                                    .clone().to(dev);
+                    rows_view.select(0, slot).copy_(mr);
+                    ++processed;
+                    placed = true;
+                    break;
+                }
+                slot = (slot + 1) % N;
+                ++probes;
+            }
+            if (!placed) break;
+        }
+        W.at(bp + ".write_cursor").fill_((float)cursor);
+        return processed;
+    }
     int64_t cnt = std::min<int64_t>(count, N - cursor);
     if (cnt <= 0) return 0;
-    auto pot = torch::TensorOptions().dtype(torch::kFloat32);
-    if (pb) {
-        auto view = concept_row_view();
-        Tensor batch = torch::from_blob((void*)rows.data(), {cnt, rw}, pot)
-                            .clone().to(dev);
-        view.narrow(0, cursor, cnt).copy_(batch);
-    } else {
-        vector<float> wk((size_t)cnt * K), dk((size_t)cnt * K), mk((size_t)cnt * K);
-        vector<float> wv((size_t)cnt * 8), dv((size_t)cnt * 8), mv((size_t)cnt * 8);
-        for (int64_t i = 0; i < cnt; ++i) {
-            size_t base = (size_t)(i * rw);
-            for (int k = 0; k < K; ++k) {
-                wk[(size_t)i * K + (size_t)k] = rows[base + (size_t)k];
-                dk[(size_t)i * K + (size_t)k] = rows[base + (size_t)K + (size_t)k];
-                mk[(size_t)i * K + (size_t)k] = rows[base + (size_t)(2 * K) + (size_t)k];
-            }
-            for (int b = 0; b < 8; ++b) {
-                wv[(size_t)i * 8 + (size_t)b] = rows[base + (size_t)(3 * K) + (size_t)b];
-                dv[(size_t)i * 8 + (size_t)b] = rows[base + (size_t)(3 * K + 8) + (size_t)b];
-                mv[(size_t)i * 8 + (size_t)b] = rows[base + (size_t)(3 * K + 16) + (size_t)b];
-            }
+    vector<float> wk((size_t)cnt * K), dk((size_t)cnt * K), mk((size_t)cnt * K);
+    vector<float> wv((size_t)cnt * 8), dv((size_t)cnt * 8), mv((size_t)cnt * 8);
+    for (int64_t i = 0; i < cnt; ++i) {
+        size_t base = (size_t)(i * rw);
+        for (int k = 0; k < K; ++k) {
+            wk[(size_t)i * K + (size_t)k] = rows[base + (size_t)k];
+            dk[(size_t)i * K + (size_t)k] = rows[base + (size_t)K + (size_t)k];
+            mk[(size_t)i * K + (size_t)k] = rows[base + (size_t)(2 * K) + (size_t)k];
         }
-        auto make2 = [&](vector<float>& data, int64_t r, int64_t c) {
-            return torch::from_blob(data.data(), {r, c}, pot).clone().to(dev);
-        };
-        W.at(bp + ".word_keys").narrow(0, cursor, cnt).copy_(make2(wk, cnt, K));
-        W.at(bp + ".def_keys").narrow(0, cursor, cnt).copy_(make2(dk, cnt, K));
-        W.at(bp + ".meta_keys").narrow(0, cursor, cnt).copy_(make2(mk, cnt, K));
-        W.at(bp + ".word_values").narrow(0, cursor, cnt).copy_(make2(wv, cnt, 8));
-        W.at(bp + ".def_values").narrow(0, cursor, cnt).copy_(make2(dv, cnt, 8));
-        W.at(bp + ".meta_values").narrow(0, cursor, cnt).copy_(make2(mv, cnt, 8));
+        for (int b = 0; b < 8; ++b) {
+            wv[(size_t)i * 8 + (size_t)b] = rows[base + (size_t)(3 * K) + (size_t)b];
+            dv[(size_t)i * 8 + (size_t)b] = rows[base + (size_t)(3 * K + 8) + (size_t)b];
+            mv[(size_t)i * 8 + (size_t)b] = rows[base + (size_t)(3 * K + 16) + (size_t)b];
+        }
     }
+    auto make2 = [&](vector<float>& data, int64_t r, int64_t c) {
+        return torch::from_blob(data.data(), {r, c}, pot).clone().to(dev);
+    };
+    W.at(bp + ".word_keys").narrow(0, cursor, cnt).copy_(make2(wk, cnt, K));
+    W.at(bp + ".def_keys").narrow(0, cursor, cnt).copy_(make2(dk, cnt, K));
+    W.at(bp + ".meta_keys").narrow(0, cursor, cnt).copy_(make2(mk, cnt, K));
+    W.at(bp + ".word_values").narrow(0, cursor, cnt).copy_(make2(wv, cnt, 8));
+    W.at(bp + ".def_values").narrow(0, cursor, cnt).copy_(make2(dv, cnt, 8));
+    W.at(bp + ".meta_values").narrow(0, cursor, cnt).copy_(make2(mv, cnt, 8));
     W.at(bp + ".unit_valid").narrow(0, cursor, cnt).fill_(1.0f);
     W.at(bp + ".write_cursor").fill_((float)(cursor + cnt));
     return cnt;
@@ -7328,10 +7407,18 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         !has(bp + ".unit_valid"))
         return zero;
     if (!pb && !has(bp + ".word_keys")) return zero;
+    if (pb && !has(bp + ".active_rows")) return zero;
     auto gate = t(r + ".read_gate").to(torch::kFloat32);
     if (!training && gate.abs().max().item<float>() == 0.0f) return zero;
-    auto valid = t(bp + ".unit_valid") > 0;
-    int64_t active = (int64_t)valid.sum().item<int64_t>();
+    int64_t active = 0;
+    Tensor valid;
+    if (pb) {
+        active = concept_field_cursor();
+        active = std::max<int64_t>(0, std::min<int64_t>(active, cfg.fusion.concept_field_units));
+    } else {
+        valid = t(bp + ".unit_valid") > 0;
+        active = (int64_t)valid.sum().item<int64_t>();
+    }
     if (active <= 0) return zero;
     int64_t k_eff = std::min<int64_t>(32, active);
     int64_t K = cfg.fusion.concept_field_dim;
@@ -7340,7 +7427,8 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         auto view = concept_row_view();
         if (3 * K + 24 != view.size(1))
             throw std::runtime_error("concept field row width mismatch");
-        auto rows_a = view.narrow(0, 0, active);
+        auto idx = t(bp + ".active_rows").narrow(0, 0, active).to(torch::kLong);
+        auto rows_a = view.index_select(0, idx);
         wk = rows_a.narrow(1, 0, K);
         dk = rows_a.narrow(1, K, K);
         mk = rows_a.narrow(1, 2 * K, K);
@@ -7359,7 +7447,8 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     int64_t N = active;
     auto temps = torch::exp(t(r + ".log_temps").to(torch::kFloat32).clamp(-2.0f, 5.0f));
     auto mix = torch::softmax(t(r + ".layer_mix").to(torch::kFloat32), 0);
-    auto valid1 = valid.narrow(0, 0, active).reshape({1, N});
+    Tensor valid1;
+    if (!pb) valid1 = valid.narrow(0, 0, active).reshape({1, N});
     auto qall = l2norm(lin(u.to(torch::kFloat32), r + ".q_proj"), -1);
     auto qflat = qall.reshape({-1, K});
     int64_t M = qflat.size(0);
@@ -7376,8 +7465,9 @@ Tensor V74Model::concept_read(const Tensor& u) const {
             {
                 torch::NoGradGuard ng;
                 auto sc = qv.detach().matmul(keys.t()).to(torch::kFloat32);
-                sc = torch::where(valid1.expand({m, N}), sc,
-                                  torch::full_like(sc, -1e9f));
+                if (valid1.defined())
+                    sc = torch::where(valid1.expand({m, N}), sc,
+                                      torch::full_like(sc, -1e9f));
                 topi = std::get<1>(sc.topk(k_eff, -1));
             }
             auto flat = topi.reshape({-1});
@@ -9221,6 +9311,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         }
         used = std::max<int64_t>(0, std::min<int64_t>(used, std::min<int64_t>(f.concept_field_units, N)));
         torch::NoGradGuard ng;
+        Tensor old_rows;
         if (used > 0) {
             auto wk = model.W.at("fusion.concept_field.word_keys").to(torch::kFloat32).narrow(0, 0, used);
             auto dk = model.W.at("fusion.concept_field.def_keys").to(torch::kFloat32).narrow(0, 0, used);
@@ -9228,18 +9319,40 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             auto wv = model.W.at("fusion.concept_field.word_values").to(torch::kFloat32).narrow(0, 0, used);
             auto dv = model.W.at("fusion.concept_field.def_values").to(torch::kFloat32).narrow(0, 0, used);
             auto mv = model.W.at("fusion.concept_field.meta_values").to(torch::kFloat32).narrow(0, 0, used);
-            auto old_rows = torch::cat({wk, dk, mk, wv, dv, mv}, 1).contiguous();
-            auto base = mk_t.reshape({-1});
-            base.narrow(0, 0, used * rw).view({used, rw}).copy_(old_rows);
+            old_rows = torch::cat({wk, dk, mk, wv, dv, mv}, 1).contiguous();
         }
         for (auto it = model.W.begin(); it != model.W.end();) {
             if (it->first.rfind("fusion.concept_field.", 0) == 0)
                 it = model.W.erase(it);
             else ++it;
         }
-        auto valid = torch::zeros({N}, opts).to(dev);
-        if (used > 0) valid.narrow(0, 0, used).fill_(1.0f);
+        // Semantic placement: LSH field address per word/concept key vector,
+        // open-addressed linear probing, compact active slot list.
+        vector<float> valid_cpu((size_t)N, 0.0f), active_cpu((size_t)N, 0.0f);
+        vector<int64_t> slot_idx((size_t)used, 0);
+        if (used > 0) {
+            auto old_rows_cpu = old_rows.detach().to(torch::kCPU, torch::kFloat32).contiguous();
+            const float* op = old_rows_cpu.data_ptr<float>();
+            vector<uint8_t> occ((size_t)N, 0);
+            for (int64_t i = 0; i < used; ++i) {
+                int64_t slot = v74_concept_semantic_addr(op + (size_t)(i * rw), (int)K, N);
+                while (occ[(size_t)slot]) slot = (slot + 1) % N;
+                occ[(size_t)slot] = 1;
+                slot_idx[(size_t)i] = slot;
+                valid_cpu[(size_t)slot] = 1.0f;
+                active_cpu[(size_t)i] = (float)slot;
+            }
+            auto idx_t = torch::from_blob(slot_idx.data(), {used},
+                                          torch::TensorOptions().dtype(torch::kLong))
+                             .clone().to(dev);
+            auto base = mk_t.reshape({-1});
+            base.narrow(0, 0, N * rw).view({N, rw})
+                .index_copy_(0, idx_t, old_rows.contiguous());
+        }
+        auto valid = torch::from_blob(valid_cpu.data(), {N}, opts).clone().to(dev);
+        auto active_rows = torch::from_blob(active_cpu.data(), {N}, opts).clone().to(dev);
         model.W["fusion.param_field.unit_valid"] = valid;
+        model.W["fusion.param_field.active_rows"] = active_rows;
         model.W["fusion.param_field.write_cursor"] =
             torch::full({1}, (float)used, opts).to(dev);
         int64_t added = 0;
