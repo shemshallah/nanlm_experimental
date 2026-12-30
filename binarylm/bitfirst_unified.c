@@ -7523,7 +7523,7 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
             int64_t slot = start;
             int64_t probes = 0;
             bool placed = false;
-            while (probes < 1024) {
+            while (probes < 65536) {
                 if (!pf_occ[(size_t)slot]) {
                     Tensor newrow = torch::from_blob((void*)rp, {rw}, pot)
                                         .clone().to(dev);
@@ -7574,7 +7574,7 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
                     break;
                 }
                 ++probes;
-                slot = (start + probes * probes) % N;
+                slot = (start + probes) % N;
             }
             if (!placed) break;
         }
