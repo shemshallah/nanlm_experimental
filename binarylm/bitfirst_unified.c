@@ -5390,6 +5390,9 @@ struct V74Model {
         return base.narrow(0, 0, N * rw).view({N, rw});
     }
     Tensor concept_read(const Tensor& u) const;
+    mutable vector<uint8_t> pf_occ;
+    mutable vector<float> pf_keys;
+    mutable int64_t pf_cached_cursor = -1;
     int64_t concept_field_append(const vector<string>& lines, size_t& pos,
                                  int64_t max_n);
     int64_t concept_field_apply_rows(int64_t count, const vector<float>& rows);
@@ -7282,6 +7285,31 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
         auto rows_view = concept_row_view();
         auto& valid_t = W.at(bp + ".unit_valid");
         auto& active_t = W.at(bp + ".active_rows");
+        if ((int64_t)pf_occ.size() != N || (int64_t)pf_keys.size() != N * K ||
+            pf_cached_cursor < 0) {
+            pf_occ.assign((size_t)N, 0);
+            pf_keys.assign((size_t)N * (size_t)K, 0.0f);
+            if (cursor > 0) {
+                auto act = active_t.narrow(0, 0, cursor)
+                               .to(torch::kCPU, torch::kFloat32).contiguous();
+                const float* ap = act.data_ptr<float>();
+                auto idx_cpu = torch::from_blob((void*)ap, {cursor}, pot)
+                                   .clone().to(torch::kLong);
+                auto sel = rows_view.index_select(0, idx_cpu.to(dev))
+                               .narrow(1, 0, K)
+                               .to(torch::kCPU, torch::kFloat32).contiguous();
+                const float* kp = sel.data_ptr<float>();
+                for (int64_t i = 0; i < cursor; ++i) {
+                    int64_t sl = (int64_t)std::llround(ap[i]);
+                    if (sl >= 0 && sl < N) {
+                        pf_occ[(size_t)sl] = 1;
+                        std::memcpy(&pf_keys[(size_t)sl * K],
+                                    kp + (size_t)i * K, (size_t)K * sizeof(float));
+                    }
+                }
+            }
+            pf_cached_cursor = cursor;
+        }
         int64_t processed = 0;
         for (int64_t i = 0; i < count && cursor < N; ++i) {
             const float* rp = rows.data() + (size_t)(i * rw);
@@ -7290,21 +7318,21 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
             int64_t probes = 0;
             bool placed = false;
             while (probes < 1024) {
-                float v = valid_t.select(0, slot).item<float>();
-                if (v <= 0.0f) {
+                if (!pf_occ[(size_t)slot]) {
                     Tensor newrow = torch::from_blob((void*)rp, {rw}, pot)
                                         .clone().to(dev);
                     rows_view.select(0, slot).copy_(newrow);
                     valid_t.select(0, slot).fill_(1.0f);
                     active_t.select(0, cursor).fill_((float)slot);
+                    pf_occ[(size_t)slot] = 1;
+                    std::memcpy(&pf_keys[(size_t)slot * K], rp,
+                                (size_t)K * sizeof(float));
                     ++cursor;
                     ++processed;
                     placed = true;
                     break;
                 }
-                auto oldkey = rows_view.select(0, slot).narrow(0, 0, K)
-                                  .to(torch::kCPU, torch::kFloat32).contiguous();
-                const float* op = oldkey.data_ptr<float>();
+                const float* op = &pf_keys[(size_t)slot * K];
                 double dot = 0.0, na = 0.0, nb = 0.0;
                 for (int64_t k = 0; k < K; ++k) {
                     dot += (double)op[k] * (double)rp[k];
@@ -7333,6 +7361,8 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
                     Tensor mr = torch::from_blob(merged.data(), {rw}, pot)
                                     .clone().to(dev);
                     rows_view.select(0, slot).copy_(mr);
+                    std::memcpy(&pf_keys[(size_t)slot * K], merged.data(),
+                                (size_t)K * sizeof(float));
                     ++processed;
                     placed = true;
                     break;
@@ -7343,6 +7373,7 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
             if (!placed) break;
         }
         W.at(bp + ".write_cursor").fill_((float)cursor);
+        pf_cached_cursor = cursor;
         return processed;
     }
     int64_t cnt = std::min<int64_t>(count, N - cursor);
