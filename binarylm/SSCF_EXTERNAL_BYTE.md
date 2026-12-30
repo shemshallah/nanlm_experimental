@@ -1632,3 +1632,13 @@ sparse lookup tables.
   layered concepts can be refreshed from multiple corpora with
   `v74-build-hier-memory --mix "a.raw:w1;b.raw:w2"`. The probe is a private
   session candidate, not promoted; v74 remains current best.
+- Candidate preserved privately (not promoted):
+  `shem42/nanlm-sscf-bitfirst-v74-symb-curated30-cand`
+  (4,316,113,778 bytes private dataset containing both end-of-epoch and
+  best-val checkpoints, manifest, training log, corpus README).
+  - end-of-epoch `v74_symb_curated30.raw` SHA-256
+    `923f3505a1636e1409c70090ad8335f69dd9077f7bc9c12ea5e8f56faaef0e43`
+  - best-val (step 3000) `v74_symb_curated30_best.raw` SHA-256
+    `811eecb128dd3574308e39496fa02fb909fc4e35de829954972b2fdb5d7a2039`
+  - manifest SHA-256
+    `75b204bce3c37b707753ce7ae6a9243a138851898d0a8ba2f46f02921bb54d03`
