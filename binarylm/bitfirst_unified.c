@@ -7826,13 +7826,15 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 }
             } else if (s.kind == "csv_empathetic") {
                 string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
-                std::stringstream ls(text);
-                string line;
-                bool first = true;
-                while (std::getline(ls, line) && used < quota) {
-                    if (first) { first = false; continue; }
-                    auto fs = v74_csv_fields(line);
-                    if (fs.size() < 5) continue;
+                vector<string> fs;
+                string cur;
+                bool inq = false;
+                bool first_row = true;
+                auto process_row = [&]() {
+                    fs.push_back(cur);
+                    cur.clear();
+                    if (first_row) { first_row = false; fs.clear(); return; }
+                    if (fs.size() < 5) { fs.clear(); return; }
                     string sit = v74_trim(fs[1]);
                     string emo = v74_trim(fs[2]);
                     string utt = v74_trim(fs[4]);
@@ -7852,7 +7854,29 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                     string joined = sit;
                     if (!emo.empty()) joined += " (" + emo + ")";
                     if (!utt.empty()) joined += "\n" + utt;
+                    fs.clear();
                     add_entry(joined, s.kind, used, quota);
+                };
+                for (size_t i = 0; i <= text.size() && used < quota; ++i) {
+                    char c = (i < text.size()) ? text[i] : '\n';
+                    if (inq) {
+                        if (c == '"') {
+                            if (i + 1 < text.size() && text[i + 1] == '"') {
+                                cur.push_back('"');
+                                ++i;
+                            } else inq = false;
+                        } else cur.push_back(c);
+                    } else if (c == '"') {
+                        inq = true;
+                    } else if (c == ',') {
+                        fs.push_back(cur);
+                        cur.clear();
+                    } else if (c == '\n') {
+                        if (!cur.empty() && cur.back() == '\r') cur.pop_back();
+                        process_row();
+                    } else if (c != '\r') {
+                        cur.push_back(c);
+                    }
                 }
             } else {
                 throw std::runtime_error("v74-curate-corpus: unknown source kind " + s.kind);
