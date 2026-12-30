@@ -7931,6 +7931,23 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             (chosen == '.' || chosen == '!' || chosen == '?'))
             break;
     }
+    if (gopt.stop_on_sentence && out.size() > (size_t)L) {
+        auto boundary = [](uint8_t c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                   c == '.' || c == '!' || c == '?' || c == ',' || c == ';' ||
+                   c == ':' || c == ')' || c == ']' || c == '}' ||
+                   c == '"' || c == '\'' || c == '`';
+        };
+        if (!boundary(out.back())) {
+            size_t cut = out.size();
+            while (cut > (size_t)L && !boundary(out[cut - 1])) --cut;
+            out.resize(cut);
+            while (out.size() > (size_t)L &&
+                   (out.back() == ' ' || out.back() == '\t' ||
+                    out.back() == '\n' || out.back() == '\r'))
+                out.pop_back();
+        }
+    }
     return out;
 }
 std::pair<Tensor, Tensor> V74Model::long_branch_forward(
