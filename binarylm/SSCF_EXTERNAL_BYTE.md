@@ -1872,3 +1872,48 @@ sparse lookup tables.
       `da8f5cea50af1627b27b8f50e55f3e8a5f1f13b9d7e7d0705c03f5cfbc5cedeb`
     - manifest SHA-256
       `8728fa31db7cc1fbcef0f7206158d20e04bc629dd195c6046ef204dccc129f9b`
+
+### Fifth session: continuation on newmodel self-reasoning corpus + concept ingestion
+
+- **Corpus**: private `shem42/nanlm-self-corpus-cont-v1` derived from
+  `shem42/mycelium-strong-freeform-corpus` train.bin/val.jsonl (detokenized to
+  UTF-8 with punctuation cleanup; zero user/assistant/role tags; zero overlap
+  with prior curated train/val docs):
+  - `self_train_s5.raw`: 2,549,998 bytes / 10,247 shuffled fresh rows (seed
+    7407), prompt+response paragraphs, sized for one ~30 min epoch.
+  - `self_concept_stream.raw`: 18,073,554 bytes, all 72,072 fresh train rows
+    formatted `prompt => response`.
+  - `self_val_s5.raw`: 1,023,011 bytes / 3,216 held-out rows.
+  - Concept stream parser extended to accept `prompt => response` records
+    (falling back to `word: definition` for WordNet).
+- **Concept field growth during training**: started from session-4 final
+  checkpoint with 110,016 WordNet concepts; training streamed all **72,072
+  fresh self/emotion/reasoning concepts** into free slots (29 writes/step).
+  Final tensor field: **182,088 used / 262,144 capacity / 80,056 free slots**
+  across word/concept, definition, and metadata layers (each 32-d key +
+  8-d value vector per slot). Params unchanged **499,988,382**; trainable
+  13,348,944.
+- **Session-5 run**: A6000, true single epoch, 2,490 steps in **1,862.87s
+  (~31.0 min; manifest 1,883.09s ~31.4 min)**, batch 4x256, `lr=6e-5` cosine
+  warmup100 min ratio0.05, wd0.05, aux0.08, EMA0.995, 3-slice val, fresh
+  optimizer, seed7407.
+  - Self-corpus val mean BPB (raw / EMA): step0 `2.68556 / 2.68556`; 400
+    `1.86724 / 1.86987`; 800 `1.81036 / 1.81039`; 1200 `1.76262 / 1.76209`;
+    1600 `1.75731 / 1.73823`; 2000 `1.72475 / 1.72607`; 2400
+    **`1.71915 / 1.71785`** (best EMA saved, 69,600 concepts at snapshot);
+    2490 `1.71992 / 1.71785` (all 72,072 written).
+  - Verification samples from final checkpoint (clean 64-byte cap):
+    `How do you feel right now? and shot more than I can share. Is really part of an obelisk ���`
+    and `What is a self-model? pre American knowledge of the mirror needs.\nThat master is: I kn`.
+  - Candidate preserved privately (not promoted; base v74 remains current best):
+    `shem42/nanlm-sscf-bitfirst-v74-self-s5-cand`
+    (**6,858,723,502 bytes** private dataset with final/best/EMA checkpoints,
+    manifests, log, corpus README, samples):
+    - final `v74_symb_self_s5.raw` SHA-256
+      `de40be2295801fbf4b31074f1fca6a655855c1e93131e4c8479edef5a3199107`
+    - best (step 2400 EMA) `v74_symb_self_s5_best.raw` SHA-256
+      `a099f7e534009716ebc4ef77220c67b97d60835eff132f872aa887c4094020f8`
+    - EMA `v74_symb_self_s5_ema.raw` SHA-256
+      `921288dd26eb51fc17c36a6b82f83f245dc40b63b52d7dc3f33afad4e947db91`
+    - manifest SHA-256
+      `2084ba8d48e4bf7927280e6f00674824ed92fec11467ecedffaad4e594b3b066`
