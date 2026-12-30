@@ -9478,6 +9478,21 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             if (model.has("fusion.deep_expand_concept.read_gate"))
                 model.W.at("fusion.deep_expand_concept.read_gate").fill_(rg);
         }
+        if (args.has("reinit-superpos-out")) {
+            float sc = args.f("reinit-superpos-out", 0.005f);
+            torch::NoGradGuard ng;
+            torch::manual_seed(7411);
+            for (const char* nm : {"bit_head", "context", "hier", "chain_head"}) {
+                string wk = string("fusion.superpos.") + nm + ".weight";
+                string bk = string("fusion.superpos.") + nm + ".bias";
+                if (model.has(wk)) {
+                    auto w = model.W.at(wk);
+                    model.W[wk] = (torch::randn(w.sizes(),
+                        torch::TensorOptions().dtype(torch::kFloat32).device(dev)) * sc);
+                }
+                if (model.has(bk)) model.W.at(bk).fill_(0.0f);
+            }
+        }
         model.opt.clear();
         save_v74_raw(out, model, nullptr);
         std::cout << "V74_SUPERPOS_LOOP_ENABLED dim=" << f.deep_expand_superpos_dim
