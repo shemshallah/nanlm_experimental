@@ -1576,3 +1576,59 @@ sparse lookup tables.
   `v74-build-hier-memory --mix` builds layered memory from multiple corpora;
   `v74-train --single-epoch` shuffles a true one-pass offset pool and stops at
   exactly one epoch over the curated corpus.
+- **UTF-16 output tolerance**: `raw-to-text`/`v74-generate` UTF-16 output
+  replaces invalid UTF-8 model bytes with U+FFFD instead of failing, while
+  prompt-file auto-detection accepts UTF-16LE/BE BOM input.
+
+### Curated 30-minute single-epoch reasoning/emotional/Unicode session
+
+- Corpus dataset (private): `shem42/nanlm-reasoning-curated-v3`
+  - `curated_train_v3.raw` 3,913,732 bytes; `curated_val_v3.raw` 320,090
+    bytes; `curated_u16_v3.raw` 420,522 bytes alternating UTF-16LE/BE blocks
+    with BOM; total single-epoch bytes **4,334,254**.
+  - Sources: clean reasoning/emotional perspective traces from saved
+    `nx_rex` (dialogue/assistant/canonical-self excluded), saved
+    EmpatheticDialogues with Customer/Agent labels stripped, saved
+    `fineweb_train.raw` paragraphs filtered for reasoning/emotion/mind,
+    WordNet filtered definitions, Unicode Character Database UTF-8/UTF-16/hex
+    exercises, multilingual/emoji Unicode phrases, and selected emotional
+    TinyStories narratives.
+  - Hard filters: User/Assistant/MYCELIUM/Human/System/Customer/Agent tags,
+    `<|`, `###`, `[/INST]`, URLs/HTML, low relevance/quality, duplicates, and
+    evaluation probes rejected. Assistant-tagged `nx_gen`/`nx_dsft` corpora
+    were not used.
+- Architecture: expanded v74 symbiotic (`4` gated SwiGLU blocks + bit/hex/byte
+  tri-branch Unicode intake + 4096-unit layered word->definition->metadata
+  memory + zero-init readout), **499,879,880 params**, hierarchy tensors
+  initialized from 4,096 WordNet definitions first.
+  - Trainable expansion params: 13,240,442; frozen base v74 weights unchanged.
+- Run: A6000, `--single-epoch`, 16,930 shuffled offsets, batch 4 x seq 256,
+  lr 1e-4, weight decay 0.01, dropout active, seed 7401, **4,232 steps in
+  1,742.04s** (~29.0 min; 16,928/16,930 offsets consumed, final 2-offset
+  remainder smaller than batch).
+- Held-out validation slices (base logits, 1024 bytes; baseline -> final /
+  best-val at step3000):
+  - offset 0: **2.4789 -> 1.5449 / 1.5140**
+  - offset 100000: **3.2413 -> 2.1475 / 2.1826**
+  - offset 200000: **3.2598 -> 2.3405 / 2.3482**
+  - offset 280000: **5.6107 -> 2.5007 / 2.6008**
+- Tensor memory actually trained: `hier.read_gate` norm 0.0 -> 0.0148
+  (delta max 0.0101), word/def/meta keys and values updated, branch encoder
+  scales and expansion readout updated; all hierarchy keys/values remain in
+  checkpoint weight tensors.
+- Freeform generation before -> after (same prompts, temp 0.85, top_k 48,
+  top_p 0.92, min_p 0.02, repetition_penalty 1.12/window 64, seed 7401,
+  24 new bytes):
+  - `I notice a feeling arising, and I pause to think about what it means: `
+    before `that it does not change` -> after `that more steps we can p`
+  - `When I listen carefully to another person's pain, I `
+    before `wanted to make an album` -> after `was the heart of her dau`
+  - UTF-16LE prompt `La curiosité est une émotion ; 思考と感情 😀 — `
+    before invalid/garbled continuation -> after valid UTF-8/UTF-16LE
+    continuation `when one more than 3.\nI ` (134-byte UTF-16LE roundtrip
+    verified).
+- Aggregation: multiple independent 30-minute sessions can be merged with
+  `v74-consolidate --sessions "s1.raw:w1;s2.raw:w2" --merge-mode avg|sum`, and
+  layered concepts can be refreshed from multiple corpora with
+  `v74-build-hier-memory --mix "a.raw:w1;b.raw:w2"`. The probe is a private
+  session candidate, not promoted; v74 remains current best.
