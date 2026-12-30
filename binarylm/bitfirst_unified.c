@@ -33,14 +33,15 @@
 //        write-lexicon | v74-inspect | v74-convert | v74-export-pt |
 //        v74-expand | v74-parity | v74-eval | v74-write-defmem |
 //        v74-write-lexicon | v74-train | v74-generate | v74-build-retrieval |
-//        v74-build-hier-memory
+//        v74-build-hier-memory | v74-consolidate | v74-curate-corpus |
+//        text-to-raw | raw-to-text
 // (inspect/eval automatically route to v74-inspect/v74-eval when given a .pt
 // checkpoint or a C++ v74 raw checkpoint via --checkpoint or --resume).
 // v74 expansion is budget capped at 500,000,000 parameters.  The default
 // "symbiotic" architecture adds: three parallel intake encoders (bit / hex /
 // byte analytic features -> zero-init gated SwiGLU expansion tower), a layered
 // word->definition->metadata memory bank stored in weight tensors, and a
-// zero-init readout (full v74 -> 499,855,304 params, 144,696 spare).  The
+// zero-init readout (full v74 -> 499,879,880 params, 120,120 spare).  The
 // legacy "gelu" arch fits 6 zero-init residual blocks (499,255,126 params).
 
 #include <torch/torch.h>
@@ -2267,7 +2268,7 @@ static bool is_bool_kv(const string& k) {
         "online-ngram", "online-bayes", "online-mix", "help", "all",
         "shuffle", "no-shuffle", "protect-lines", "dropout", "no-dropout",
         "fresh-optimizer", "no-online-bayes", "no-online-residual", "greedy",
-        "expand-hex", "include-opt"
+        "expand-hex", "include-opt", "single-epoch", "bom", "no-bom"
     };
     return names.count(k) != 0 || k.rfind("no-", 0) == 0;
 }
@@ -4361,8 +4362,8 @@ struct Config {
 
 static const int V74_BIT_FEAT_DIM = 29;
 static const int V74_HEX_FEAT_DIM = 64;
-static const int V74_BYTE_FEAT_DIM = 9;
-static const int V74_ANALYTIC_FDIM = 102;
+static const int V74_BYTE_FEAT_DIM = 33;
+static const int V74_ANALYTIC_FDIM = 126;
 
 struct V74GenOpts {
     int max_new_bytes = 32;
@@ -5943,7 +5944,11 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                     auto bf = byte_hex_features(input_bits, p, b);
                     auto eb = lin(bf[0].to(fd_exp.dtype()), "fusion.deep_expand_enc_bit");
                     auto eh = lin(bf[1].to(fd_exp.dtype()), "fusion.deep_expand_enc_hex");
-                    auto ey = lin(bf[2].to(fd_exp.dtype()), "fusion.deep_expand_enc_byte");
+                    Tensor byte_feat = bf[2];
+                    int64_t bdim = t("fusion.deep_expand_enc_byte.weight").size(1);
+                    if (byte_feat.size(-1) > bdim)
+                        byte_feat = byte_feat.slice(-1, 0, bdim);
+                    auto ey = lin(byte_feat.to(fd_exp.dtype()), "fusion.deep_expand_enc_byte");
                     auto scales = t("fusion.deep_expand_enc_scale");
                     auto sb = scales.select(0, 0).reshape({1, 1, dh}).to(fd_exp.dtype());
                     auto sh = scales.select(0, 1).reshape({1, 1, dh}).to(fd_exp.dtype());
@@ -6561,10 +6566,54 @@ vector<Tensor> V74Model::byte_hex_features(const Tensor& input_bits,
     auto p_pop = f1(pf.sum(-1) / 8.0f);
     auto pos = torch::arange(8, opts.dtype(torch::kLong)).reshape({1, 1, 8});
     auto bit_oh = (pos == (int64_t)bit).to(torch::kFloat32).expand({B, T, 8});
+    auto mf = [&](const Tensor& cond) {
+        return cond.to(torch::kFloat32).unsqueeze(-1);
+    };
+    auto u_ascii = mf(prev_val < 128.0f);
+    auto u_cont = mf((prev_val >= 128.0f) & (prev_val <= 191.0f));
+    auto u_lead2_c = ((prev_val >= 194.0f) & (prev_val <= 223.0f));
+    auto u_lead3_c = ((prev_val >= 224.0f) & (prev_val <= 239.0f));
+    auto u_lead4_c = ((prev_val >= 240.0f) & (prev_val <= 244.0f));
+    auto u_lead2 = mf(u_lead2_c);
+    auto u_lead3 = mf(u_lead3_c);
+    auto u_lead4 = mf(u_lead4_c);
+    auto u_invalid = mf(((prev_val >= 192.0f) & (prev_val <= 193.0f)) |
+                        (prev_val >= 245.0f));
+    auto u_exp = f1((u_lead2_c.to(torch::kFloat32) +
+                     2.0f * u_lead3_c.to(torch::kFloat32) +
+                     3.0f * u_lead4_c.to(torch::kFloat32)) / 3.0f);
+    auto u_nonascii = mf(prev_val >= 128.0f);
+    auto u_nul = mf(prev_val == 0.0f);
+    auto u_bom = mf((prev_val == 239.0f) | (prev_val == 254.0f) |
+                    (prev_val == 255.0f));
+    auto u_c1 = mf((prev_val >= 128.0f) & (prev_val <= 159.0f));
+    auto u_cjk = mf((prev_val >= 227.0f) & (prev_val <= 237.0f));
+    auto u_emoji = mf((prev_val >= 240.0f) & (prev_val <= 244.0f));
+    auto u_latin = mf((prev_val >= 194.0f) & (prev_val <= 203.0f));
+    auto u_comb = mf((prev_val >= 204.0f) & (prev_val <= 205.0f));
+    auto u_semitic = mf((prev_val >= 216.0f) & (prev_val <= 219.0f));
+    auto u_indic = mf(prev_val == 224.0f);
+    auto u_symbol = mf(prev_val == 226.0f);
+    auto u_hex = mf(((prev_val >= 48.0f) & (prev_val <= 57.0f)) |
+                    ((prev_val >= 65.0f) & (prev_val <= 70.0f)) |
+                    ((prev_val >= 97.0f) & (prev_val <= 102.0f)));
+    auto u_ws = mf((prev_val == 9.0f) | (prev_val == 10.0f) |
+                   (prev_val == 13.0f) | (prev_val == 32.0f));
+    auto u_quote = mf((prev_val == 34.0f) | (prev_val == 39.0f) |
+                      (prev_val == 96.0f));
+    auto u_print = mf((prev_val >= 32.0f) & (prev_val <= 126.0f));
+    auto u_nibeq = mf(hi == lo);
+    auto u_struct = mf(u_lead2_c | u_lead3_c | u_lead4_c |
+                       ((prev_val >= 128.0f) & (prev_val <= 191.0f)));
     auto bit_f = torch::cat({ib, pf, popc, parity, hi_pop, lo_pop, trans, bit_oh}, -1);
     auto hex_f = torch::cat({hi_oh, lo_oh, phi_oh, plo_oh}, -1);
     auto byte_f = torch::cat({f1(prev_val / 255.0f), sp, dig, up, low,
-                              punct, ctrl, p_norm, p_pop}, -1);
+                              punct, ctrl, p_norm, p_pop,
+                              u_ascii, u_cont, u_lead2, u_lead3, u_lead4,
+                              u_invalid, u_exp, u_nonascii, u_nul, u_bom,
+                              u_c1, u_cjk, u_emoji, u_latin, u_comb,
+                              u_semitic, u_indic, u_symbol, u_hex, u_ws,
+                              u_quote, u_print, u_nibeq, u_struct}, -1);
     if (bit_f.size(-1) != V74_BIT_FEAT_DIM ||
         hex_f.size(-1) != V74_HEX_FEAT_DIM ||
         byte_f.size(-1) != V74_BYTE_FEAT_DIM)
@@ -7278,6 +7327,249 @@ static void v74_build_retrieval_features(const vector<uint8_t>& segbytes, int N,
     }
 }
 
+static void v74_append_utf8(string& out, uint32_t cp) {
+    if (cp <= 0x7F) out.push_back((char)cp);
+    else if (cp <= 0x7FF) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+static uint32_t v74_utf8_one(const uint8_t* p, size_t n, size_t& i) {
+    if (i >= n) throw std::runtime_error("utf8: truncated");
+    uint8_t b = p[i];
+    if (b < 0x80) { ++i; return b; }
+    int len = 0;
+    uint32_t cp = 0;
+    if (b >= 0xC2 && b <= 0xDF) { len = 2; cp = b & 0x1F; }
+    else if (b >= 0xE0 && b <= 0xEF) { len = 3; cp = b & 0x0F; }
+    else if (b >= 0xF0 && b <= 0xF4) { len = 4; cp = b & 0x07; }
+    else throw std::runtime_error("utf8: invalid lead byte");
+    if (i + (size_t)len > n) throw std::runtime_error("utf8: truncated sequence");
+    for (int j = 1; j < len; ++j) {
+        uint8_t c = p[i + (size_t)j];
+        if ((c & 0xC0) != 0x80) throw std::runtime_error("utf8: bad continuation");
+        cp = (cp << 6) | (c & 0x3F);
+    }
+    if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+        (len == 4 && cp < 0x10000) || cp > 0x10FFFF ||
+        (cp >= 0xD800 && cp <= 0xDFFF))
+        throw std::runtime_error("utf8: invalid codepoint");
+    i += (size_t)len;
+    return cp;
+}
+static string v74_valid_utf8_text(const vector<uint8_t>& raw, size_t off = 0) {
+    size_t i = off;
+    while (i < raw.size()) {
+        size_t before = i;
+        (void)v74_utf8_one(raw.data(), raw.size(), i);
+        (void)before;
+    }
+    return string((const char*)raw.data() + off, raw.size() - off);
+}
+static string v74_decode_text(const vector<uint8_t>& raw, const string& enc_in) {
+    string enc = enc_in;
+    size_t off = 0;
+    if (enc == "auto") {
+        if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+            enc = "utf-8"; off = 3;
+        } else if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+            enc = "utf-16le"; off = 2;
+        } else if (raw.size() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
+            enc = "utf-16be"; off = 2;
+        } else {
+            enc = "utf-8";
+        }
+    } else if (enc == "utf-8" || enc == "utf8") {
+        enc = "utf-8";
+        if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) off = 3;
+    } else if (enc == "utf-16le" || enc == "utf16le") {
+        enc = "utf-16le";
+        if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) off = 2;
+    } else if (enc == "utf-16be" || enc == "utf16be") {
+        enc = "utf-16be";
+        if (raw.size() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) off = 2;
+    } else throw std::runtime_error("unknown encoding: " + enc_in);
+    if (enc == "utf-8") return v74_valid_utf8_text(raw, off);
+    bool le = (enc == "utf-16le");
+    if (((raw.size() - off) & 1) != 0) throw std::runtime_error("utf16: odd byte count");
+    string out;
+    for (size_t i = off; i + 1 < raw.size(); i += 2) {
+        uint16_t u = le ? (uint16_t)(raw[i] | ((uint16_t)raw[i + 1] << 8))
+                        : (uint16_t)(((uint16_t)raw[i] << 8) | raw[i + 1]);
+        uint32_t cp = u;
+        if (u >= 0xD800 && u <= 0xDBFF) {
+            if (i + 3 >= raw.size()) throw std::runtime_error("utf16: truncated surrogate");
+            uint16_t u2 = le ? (uint16_t)(raw[i + 2] | ((uint16_t)raw[i + 3] << 8))
+                             : (uint16_t)(((uint16_t)raw[i + 2] << 8) | raw[i + 3]);
+            if (u2 < 0xDC00 || u2 > 0xDFFF) throw std::runtime_error("utf16: bad surrogate pair");
+            cp = 0x10000 + (((uint32_t)(u - 0xD800) << 10) | (uint32_t)(u2 - 0xDC00));
+            i += 2;
+        } else if (u >= 0xDC00 && u <= 0xDFFF) {
+            throw std::runtime_error("utf16: lone low surrogate");
+        }
+        v74_append_utf8(out, cp);
+    }
+    return out;
+}
+static vector<uint8_t> v74_encode_utf16(const vector<uint8_t>& utf8, bool le, bool bom) {
+    vector<uint8_t> out;
+    auto put16 = [&](uint16_t u) {
+        if (le) { out.push_back((uint8_t)(u & 0xff)); out.push_back((uint8_t)(u >> 8)); }
+        else { out.push_back((uint8_t)(u >> 8)); out.push_back((uint8_t)(u & 0xff)); }
+    };
+    if (bom) put16(0xFEFF);
+    size_t i = 0;
+    while (i < utf8.size()) {
+        uint32_t cp = v74_utf8_one(utf8.data(), utf8.size(), i);
+        if (cp <= 0xFFFF) put16((uint16_t)cp);
+        else {
+            cp -= 0x10000;
+            put16((uint16_t)(0xD800 + (cp >> 10)));
+            put16((uint16_t)(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    return out;
+}
+
+static string v74_lower_ascii(const string& s) {
+    string o = s;
+    for (char& c : o) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    return o;
+}
+static string v74_trim(const string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == string::npos) return "";
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+static bool v74_has_role_marker(const string& s) {
+    string l = v74_lower_ascii(s);
+    static const char* bad[] = {
+        "user:", "assistant:", "mycelium:", "human:", "ai:", "system:",
+        "customer :", "agent :", "<|", "###", "[/inst]", "as an ai",
+        "language model", "i am an assistant", "i'm an assistant"
+    };
+    for (const char* b : bad) if (l.find(b) != string::npos) return true;
+    return false;
+}
+static int v74_relevance_score(const string& s) {
+    string l = v74_lower_ascii(s);
+    static const char* terms[] = {
+        "because", "therefore", "reason", "why", "suppose", "infer", "logic",
+        "evidence", "argument", "consider", "consequence", "if ", "then ",
+        "think", "thought", "believe", "belief", "know", "knowledge", "mind",
+        "conscious", "awareness", "perceive", "perception", "experience",
+        "remember", "memory", "imagine", "understanding", "understand",
+        "decide", "decision", "choose", "choice", "plan", "solve", "problem",
+        "feel", "feeling", "emotion", "emotional", "empathy", "compassion",
+        "grief", "sadness", "joy", "fear", "anxiety", "love", "care",
+        "tender", "pain", "pleasure", "comfort", "lonely", "loneliness",
+        "anger", "shame", "guilt", "hope", "relief", "awe", "wonder",
+        "body", "breath", "heart", "sensation", "embodied", "self", "identity",
+        "other", "relationship", "trust", "kindness", "suffering", "healing"
+    };
+    int score = 0;
+    for (const char* t : terms)
+        if (l.find(t) != string::npos) ++score;
+    return score;
+}
+static bool v74_clean_paragraph(string& s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    // drop control chars except newline/tab, collapse long blank runs
+    string out;
+    out.reserve(s.size());
+    bool ws = false;
+    for (unsigned char c : s) {
+        if (c == 0 || (c < 32 && c != '\n' && c != '\t') || c == 127) continue;
+        if (c == '\t') c = ' ';
+        if (c == ' ' || c == '\n') {
+            if (c == '\n') { if (!out.empty() && out.back() != '\n') out.push_back('\n'); ws = false; continue; }
+            if (ws) continue;
+            ws = true;
+            out.push_back(' ');
+        } else { out.push_back((char)c); ws = false; }
+    }
+    s = v74_trim(out);
+    return !s.empty();
+}
+static bool v74_json_string_field(const string& line, const string& key, string& out) {
+    string pat = "\"" + key + "\"";
+    size_t p = line.find(pat);
+    if (p == string::npos) return false;
+    p = line.find(':', p + pat.size());
+    if (p == string::npos) return false;
+    p = line.find('"', p + 1);
+    if (p == string::npos) return false;
+    ++p;
+    out.clear();
+    while (p < line.size()) {
+        char c = line[(size_t)p++];
+        if (c == '"') return true;
+        if (c != '\\') { out.push_back(c); continue; }
+        if (p >= line.size()) return false;
+        char e = line[(size_t)p++];
+        if (e == 'n') out.push_back('\n');
+        else if (e == 'r') out.push_back('\r');
+        else if (e == 't') out.push_back('\t');
+        else if (e == 'u' && p + 4 <= line.size()) {
+            auto parse_hex4 = [&](size_t pos) -> int {
+                int v = 0;
+                for (int k = 0; k < 4; ++k) {
+                    char h = line[pos + (size_t)k];
+                    v <<= 4;
+                    if (h >= '0' && h <= '9') v += h - '0';
+                    else if (h >= 'a' && h <= 'f') v += h - 'a' + 10;
+                    else if (h >= 'A' && h <= 'F') v += h - 'A' + 10;
+                    else return -1;
+                }
+                return v;
+            };
+            int hv = parse_hex4(p);
+            if (hv < 0) return false;
+            p += 4;
+            uint32_t cp = (uint32_t)hv;
+            if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= line.size() &&
+                line[(size_t)p] == '\\' && line[(size_t)p + 1] == 'u') {
+                int lv = parse_hex4(p + 2);
+                if (lv >= 0xDC00 && lv <= 0xDFFF) {
+                    cp = 0x10000 + (((cp - 0xD800) << 10) |
+                                    ((uint32_t)lv - 0xDC00));
+                    p += 6;
+                }
+            }
+            v74_append_utf8(out, cp);
+        } else out.push_back(e);
+    }
+    return false;
+}
+static vector<string> v74_csv_fields(const string& line) {
+    vector<string> fs;
+    string cur;
+    bool q = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+        if (q) {
+            if (c == '"') {
+                if (i + 1 < line.size() && line[i + 1] == '"') { cur.push_back('"'); ++i; }
+                else q = false;
+            } else cur.push_back(c);
+        } else if (c == '"') q = true;
+        else if (c == ',') { fs.push_back(cur); cur.clear(); }
+        else cur.push_back(c);
+    }
+    fs.push_back(cur);
+    return fs;
+}
+
 static double v74_eval_raw_slice(V74Model& model, const vector<uint8_t>& raw,
                                  int64_t off, int64_t len, torch::Device dev) {
     if (len < 2) throw std::runtime_error("v74 eval slice too short");
@@ -7294,6 +7586,297 @@ static double v74_eval_raw_slice(V74Model& model, const vector<uint8_t>& raw,
 }
 
 static int run_v74_mode(const string& mode, const Args& args, torch::Device dev) {
+    if (mode == "text-to-raw" || mode == "raw-to-text") {
+        string in = args.get("in", args.get("raw", ""));
+        string out = args.get("out", "");
+        if (in.empty() || out.empty())
+            throw std::runtime_error(mode + " requires --in and --out");
+        auto raw = v74_read_file_bytes(in);
+        if (mode == "text-to-raw") {
+            string text = v74_decode_text(raw, args.get("encoding", "auto"));
+            vector<uint8_t> b(text.begin(), text.end());
+            write_bytes_file(out, b);
+            std::cout << "TEXT_TO_RAW bytes=" << b.size() << " out=" << out << "\n";
+        } else {
+            string text = v74_decode_text(raw, args.get("in-encoding", "auto"));
+            vector<uint8_t> utf8(text.begin(), text.end());
+            string enc = args.get("encoding", "utf-8");
+            vector<uint8_t> res;
+            if (enc == "utf-16le" || enc == "utf16le")
+                res = v74_encode_utf16(utf8, true, !args.has("no-bom"));
+            else if (enc == "utf-16be" || enc == "utf16be")
+                res = v74_encode_utf16(utf8, false, !args.has("no-bom"));
+            else res = utf8;
+            write_bytes_file(out, res);
+            std::cout << "RAW_TO_TEXT bytes=" << res.size() << " encoding=" << enc
+                      << " out=" << out << "\n";
+        }
+        return 0;
+    }
+    if (mode == "v74-curate-corpus") {
+        string sources = args.get("sources", "");
+        if (sources.empty())
+            throw std::runtime_error("v74-curate-corpus requires --sources \"kind|path|weight[|encoding];...\"");
+        string out_train = args.get("out-train", "");
+        if (out_train.empty())
+            throw std::runtime_error("v74-curate-corpus requires --out-train");
+        string out_val = args.get("out-val", out_train + ".val");
+        string out_utf16 = args.get("out-utf16", "");
+        int64_t target_bytes = args.i("target-bytes", 4800000);
+        double val_frac = args.f("val-frac", 0.08);
+        int64_t utf16_stride = args.i("utf16-stride", 25);
+        uint64_t seed = (uint64_t)args.i("seed", 7401);
+        struct CurSrc { string kind, path, enc; double weight = 1.0; };
+        vector<CurSrc> srcs;
+        double total_weight = 0.0;
+        {
+            std::stringstream ss(sources);
+            string tok;
+            while (std::getline(ss, tok, ';')) {
+                tok = v74_trim(tok);
+                if (tok.empty()) continue;
+                vector<string> fs;
+                size_t st = 0;
+                for (size_t i = 0; i <= tok.size(); ++i) {
+                    if (i == tok.size() || tok[i] == '|') {
+                        fs.push_back(v74_trim(tok.substr(st, i - st)));
+                        st = i + 1;
+                    }
+                }
+                if (fs.size() < 2) continue;
+                CurSrc s;
+                s.kind = fs[0];
+                s.path = fs[1];
+                if (fs.size() >= 3 && !fs[2].empty()) s.weight = std::stod(fs[2]);
+                if (fs.size() >= 4 && !fs[3].empty()) s.enc = fs[3];
+                if (s.weight <= 0.0) continue;
+                total_weight += s.weight;
+                srcs.push_back(s);
+            }
+        }
+        if (srcs.empty() || total_weight <= 0.0)
+            throw std::runtime_error("v74-curate-corpus: no valid sources");
+        int64_t val_target = (int64_t)((double)target_bytes * val_frac);
+        int64_t total_quota = target_bytes + val_target;
+        vector<uint8_t> train_out, val_out, utf16_out;
+        size_t train_bytes = 0, val_bytes = 0, accepted = 0, rejected = 0, duplicates = 0;
+        std::unordered_set<uint64_t> seen;
+        auto hash64 = [&](const string& s) {
+            uint64_t h = 1469598103934665603ULL;
+            for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+            h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+            return h;
+        };
+        auto hex_bytes = [](const vector<uint8_t>& b) {
+            static const char* hx = "0123456789ABCDEF";
+            string o;
+            for (size_t i = 0; i < b.size(); ++i) {
+                if (i) o.push_back(' ');
+                o.push_back(hx[b[i] >> 4]);
+                o.push_back(hx[b[i] & 15]);
+            }
+            return o;
+        };
+        auto add_entry = [&](string text, const string& kind, int64_t& src_used,
+                             int64_t src_quota) -> bool {
+            if (src_used >= src_quota) return false;
+            if (!v74_clean_paragraph(text)) { ++rejected; return false; }
+            int64_t len = (int64_t)text.size();
+            int64_t minlen = (kind == "ucd" || kind == "wordnet") ? 30 : 80;
+            int64_t maxlen = 1800;
+            if (len < minlen || len > maxlen) { ++rejected; return false; }
+            if (v74_has_role_marker(text)) { ++rejected; return false; }
+            string lt = v74_lower_ascii(text);
+            if (lt.find("http://") != string::npos || lt.find("https://") != string::npos ||
+                lt.find("www.") != string::npos || lt.find("<div") != string::npos ||
+                lt.find("<span") != string::npos || lt.find("</") != string::npos ||
+                lt.find("javascript:") != string::npos) { ++rejected; return false; }
+            int score = v74_relevance_score(text);
+            int need = (kind == "jsonl_qa" || kind == "ucd") ? 0 : 2;
+            if (kind == "wordnet") need = 1;
+            if (kind == "csv_empathetic") need = 2;
+            if (kind == "text") need = 3;
+            if (score < need) { ++rejected; return false; }
+            // letter / printable sanity
+            int letters = 0, nonspace = 0;
+            for (unsigned char c : text) {
+                if (c == ' ' || c == '\n' || c == '\t') continue;
+                ++nonspace;
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0xC0) ++letters;
+            }
+            if (nonspace < 20 || letters * 100 < nonspace * 55) { ++rejected; return false; }
+            uint64_t h = hash64(text);
+            if (!seen.insert(h).second) { ++duplicates; return false; }
+            bool to_val = val_bytes < (size_t)val_target &&
+                          (int)(h % 100) < (int)std::round(val_frac * 100.0);
+            vector<uint8_t>& dest = to_val ? val_out : train_out;
+            dest.insert(dest.end(), text.begin(), text.end());
+            dest.push_back('\n');
+            dest.push_back('\n');
+            if (to_val) val_bytes += len + 2;
+            else train_bytes += len + 2;
+            src_used += len + 2;
+            ++accepted;
+            if (!out_utf16.empty() && utf16_stride > 0 && (accepted % (size_t)utf16_stride) == 0) {
+                bool le = (accepted / (size_t)utf16_stride) % 2 == 0;
+                vector<uint8_t> utf8(text.begin(), text.end());
+                utf8.push_back('\n');
+                auto encb = v74_encode_utf16(utf8, le, true);
+                utf16_out.insert(utf16_out.end(), encb.begin(), encb.end());
+            }
+            return true;
+        };
+        for (auto& s : srcs) {
+            int64_t quota = (int64_t)((double)total_quota * s.weight / total_weight);
+            int64_t used = 0;
+            auto raw = v74_read_file_bytes(s.path);
+            if (s.kind == "text" || s.kind == "wordnet") {
+                string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
+                std::stringstream ls(text);
+                string line;
+                while (std::getline(ls, line) && used < quota) {
+                    if (s.kind == "wordnet") {
+                        line = v74_trim(line);
+                        if (line.size() < 24) continue;
+                        add_entry(line, s.kind, used, quota);
+                    } else {
+                        // split long lines on blank-ish boundaries already; keep line
+                        add_entry(line, s.kind, used, quota);
+                    }
+                }
+            } else if (s.kind == "ucd") {
+                string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
+                std::stringstream ls(text);
+                string line;
+                while (std::getline(ls, line) && used < quota) {
+                    if (line.empty()) continue;
+                    vector<string> f;
+                    size_t st = 0;
+                    for (size_t i = 0; i <= line.size() && f.size() < 4; ++i) {
+                        if (i == line.size() || line[i] == ';') {
+                            f.push_back(line.substr(st, i - st));
+                            st = i + 1;
+                        }
+                    }
+                    if (f.size() < 3) continue;
+                    uint32_t cp = 0;
+                    bool ok = true;
+                    for (char c : f[0]) {
+                        int v = -1;
+                        if (c >= '0' && c <= '9') v = c - '0';
+                        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+                        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+                        else { ok = false; break; }
+                        cp = (cp << 4) | (uint32_t)v;
+                    }
+                    if (!ok || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) continue;
+                    string cat = f[2];
+                    if (cat.empty() || cat[0] == 'C' || cat[0] == 'Z') continue;
+                    string name = f[1];
+                    if (name.empty() || name[0] == '<') continue;
+                    string glyph;
+                    if (cp != 0) v74_append_utf8(glyph, cp);
+                    string gb = glyph;
+                    if (gb.empty()) continue;
+                    vector<uint8_t> u8(gb.begin(), gb.end());
+                    auto le = v74_encode_utf16(u8, true, false);
+                    auto be = v74_encode_utf16(u8, false, false);
+                    char codebuf[16];
+                    std::snprintf(codebuf, sizeof(codebuf), "%04X", cp);
+                    string lineout;
+                    lineout += "Unicode U+";
+                    lineout += codebuf;
+                    lineout += " ";
+                    lineout += name;
+                    lineout += " is a ";
+                    lineout += cat;
+                    lineout += " character. UTF-8 bytes: ";
+                    lineout += hex_bytes(u8);
+                    lineout += ". UTF-16LE bytes: ";
+                    lineout += hex_bytes(le);
+                    lineout += ". UTF-16BE bytes: ";
+                    lineout += hex_bytes(be);
+                    lineout += ". Glyph: ";
+                    lineout += glyph;
+                    lineout += ".";
+                    add_entry(lineout, s.kind, used, quota);
+                }
+            } else if (s.kind == "jsonl_text" || s.kind == "jsonl_qa") {
+                string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
+                std::stringstream ls(text);
+                string line;
+                while (std::getline(ls, line) && used < quota) {
+                    if (line.empty()) continue;
+                    if (s.kind == "jsonl_text") {
+                        string t;
+                        if (!v74_json_string_field(line, "text", t)) continue;
+                        add_entry(t, s.kind, used, quota);
+                    } else {
+                        string task, p, r;
+                        v74_json_string_field(line, "task", task);
+                        string tl = v74_lower_ascii(task);
+                        if (tl.find("canonical_self") != string::npos ||
+                            tl.find("dialogue") != string::npos ||
+                            tl.find("dialog") != string::npos) continue;
+                        if (!v74_json_string_field(line, "prompt", p)) p.clear();
+                        if (!v74_json_string_field(line, "response", r)) continue;
+                        string joined = p.empty() ? r : (p + "\n" + r);
+                        add_entry(joined, s.kind, used, quota);
+                    }
+                }
+            } else if (s.kind == "csv_empathetic") {
+                string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
+                std::stringstream ls(text);
+                string line;
+                bool first = true;
+                while (std::getline(ls, line) && used < quota) {
+                    if (first) { first = false; continue; }
+                    auto fs = v74_csv_fields(line);
+                    if (fs.size() < 5) continue;
+                    string sit = v74_trim(fs[1]);
+                    string emo = v74_trim(fs[2]);
+                    string utt = v74_trim(fs[4]);
+                    auto clean_roles = [](string x) {
+                        for (const char* tag : {"Customer :", "Customer:", "Agent :", "Agent:"}) {
+                            size_t pos;
+                            while ((pos = x.find(tag)) != string::npos)
+                                x.erase(pos, std::strlen(tag));
+                        }
+                        return x;
+                    };
+                    utt = clean_roles(utt);
+                    for (size_t p = 0; (p = sit.find("_comma_", p)) != string::npos;)
+                        sit.replace(p, 7, ",");
+                    for (size_t p = 0; (p = utt.find("_comma_", p)) != string::npos;)
+                        utt.replace(p, 7, ",");
+                    string joined = sit;
+                    if (!emo.empty()) joined += " (" + emo + ")";
+                    if (!utt.empty()) joined += "\n" + utt;
+                    add_entry(joined, s.kind, used, quota);
+                }
+            } else {
+                throw std::runtime_error("v74-curate-corpus: unknown source kind " + s.kind);
+            }
+            std::cout << "CURATE_SOURCE kind=" << s.kind << " path=" << s.path
+                      << " weight=" << s.weight << " quota=" << quota
+                      << " used=" << used << "\n";
+        }
+        write_bytes_file(out_train, train_out);
+        write_bytes_file(out_val, val_out);
+        if (!out_utf16.empty()) write_bytes_file(out_utf16, utf16_out);
+        std::cout << "V74_CURATED train_bytes=" << train_bytes
+                  << " val_bytes=" << val_bytes
+                  << " accepted=" << accepted
+                  << " rejected=" << rejected
+                  << " duplicates=" << duplicates
+                  << " sources=" << srcs.size()
+                  << " train=" << out_train
+                  << " val=" << out_val;
+        if (!out_utf16.empty())
+            std::cout << " utf16=" << out_utf16 << " utf16_bytes=" << utf16_out.size();
+        std::cout << "\n";
+        return 0;
+    }
     if (mode == "v74-build-retrieval") {
         string mask_path = args.get("mask-corpus", args.get("corpus", ""));
         if (mask_path.empty())
@@ -7378,6 +7961,87 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " tensor_numel=" << model.declared_params
                   << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
                   << " saved=" << out << " cap=500000000\n";
+        return 0;
+    }
+    if (mode == "v74-consolidate") {
+        string sessions = args.get("sessions", "");
+        string out = args.get("out", "");
+        if (sessions.empty() || out.empty())
+            throw std::runtime_error("v74-consolidate requires --sessions and --out");
+        string merge_mode = args.get("merge-mode", "avg");
+        if (merge_mode != "avg" && merge_mode != "sum")
+            throw std::runtime_error("v74-consolidate: --merge-mode must be avg|sum");
+        vector<std::pair<string, double>> specs;
+        double total_w = 0.0;
+        {
+            std::stringstream ss(sessions);
+            string tok;
+            while (std::getline(ss, tok, ';')) {
+                tok = v74_trim(tok);
+                if (tok.empty()) continue;
+                string path = tok;
+                double w = 1.0;
+                auto colon = tok.rfind(':');
+                if (colon != string::npos && colon + 1 < tok.size()) {
+                    try {
+                        size_t ep = 0;
+                        double v = std::stod(tok.substr(colon + 1), &ep);
+                        if (ep == tok.size() - colon - 1) { path = tok.substr(0, colon); w = v; }
+                    } catch (...) {}
+                }
+                if (w <= 0.0) throw std::runtime_error("v74-consolidate: session weight must be >0");
+                specs.push_back({path, w});
+                total_w += w;
+            }
+        }
+        if (specs.empty()) throw std::runtime_error("v74-consolidate: no sessions");
+        auto base_cfg_bits = encode_v74_cfg(model.cfg);
+        std::map<string, Tensor> delta;
+        Tensor uv;
+        if (model.has("fusion.deep_expand_hier.unit_valid"))
+            uv = model.W.at("fusion.deep_expand_hier.unit_valid").to(torch::kFloat32);
+        int64_t merged_params = 0;
+        for (auto& sp : specs) {
+            auto sck = load_v74_any(sp.first, dev);
+            if (encode_v74_cfg(sck.cfg) != base_cfg_bits)
+                throw std::runtime_error("v74-consolidate: config mismatch for " + sp.first);
+            for (auto& kv : model.W) {
+                const string& k = kv.first;
+                if (!v74_is_expand_key(k) || v74_is_buffer_key(k)) continue;
+                auto it = sck.W.find(k);
+                if (it == sck.W.end() || it->second.sizes() != kv.second.sizes())
+                    throw std::runtime_error("v74-consolidate: shape/key mismatch " + k);
+                Tensor d = (it->second.to(torch::kFloat32) -
+                            kv.second.to(torch::kFloat32)) * (float)sp.second;
+                auto dit = delta.find(k);
+                if (dit == delta.end()) delta[k] = d;
+                else dit->second = dit->second + d;
+                merged_params += kv.second.numel();
+            }
+            auto uit = sck.W.find("fusion.deep_expand_hier.unit_valid");
+            if (uit != sck.W.end()) {
+                Tensor su = uit->second.to(torch::kFloat32);
+                uv = uv.defined() ? torch::maximum(uv, su) : su;
+            }
+        }
+        float scale = (merge_mode == "avg") ? (float)(1.0 / total_w) : 1.0f;
+        int64_t nkeys = 0;
+        for (auto& kv : delta) {
+            Tensor base = model.W.at(kv.first).to(torch::kFloat32);
+            model.W[kv.first] = (base + kv.second * scale).contiguous();
+            ++nkeys;
+        }
+        if (uv.defined())
+            model.W["fusion.deep_expand_hier.unit_valid"] =
+                (uv > 0).to(torch::kFloat32).to(dev);
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_CONSOLIDATED sessions=" << specs.size()
+                  << " mode=" << merge_mode
+                  << " merged_keys=" << nkeys
+                  << " merged_param_touches=" << merged_params
+                  << " params=" << v74_param_count(model.W)
+                  << " saved=" << out << "\n";
         return 0;
     }
     if (mode == "v74-export-pt") {
@@ -7586,6 +8250,53 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         auto raw = v74_read_file_bytes(corpus);
         auto lines = v74_split_lines(raw, 2, 0);
         int64_t want = std::min<int64_t>(args.i("n-units", N), N);
+        if (args.has("mix") && !args.get("mix", "").empty()) {
+            struct HierSrc { vector<vector<uint8_t>> ls; double weight = 1.0; };
+            vector<HierSrc> hs;
+            hs.push_back({std::move(lines), 1.0});
+            std::stringstream ms(args.get("mix", ""));
+            string tok;
+            while (std::getline(ms, tok, ';')) {
+                tok = v74_trim(tok);
+                if (tok.empty()) continue;
+                string path = tok;
+                double w = 1.0;
+                auto colon = tok.rfind(':');
+                if (colon != string::npos && colon + 1 < tok.size()) {
+                    try {
+                        size_t ep = 0;
+                        double v = std::stod(tok.substr(colon + 1), &ep);
+                        if (ep == tok.size() - colon - 1) { path = tok.substr(0, colon); w = v; }
+                    } catch (...) {}
+                }
+                auto rr = v74_read_file_bytes(path);
+                auto ll = v74_split_lines(rr, 2, 0);
+                if (w > 0.0) hs.push_back({std::move(ll), w});
+            }
+            double tw = 0.0;
+            for (auto& s : hs) tw += s.weight;
+            vector<vector<uint8_t>> combined;
+            combined.reserve((size_t)N);
+            vector<size_t> pos(hs.size(), 0);
+            int64_t remaining = want;
+            for (size_t i = 0; i < hs.size() && remaining > 0; ++i) {
+                int64_t quota = (i + 1 == hs.size())
+                                    ? remaining
+                                    : (int64_t)std::floor((double)want * hs[i].weight / tw);
+                quota = std::min<int64_t>(quota, remaining);
+                while (quota > 0 && pos[i] < hs[i].ls.size()) {
+                    combined.push_back(hs[i].ls[pos[i]++]);
+                    --quota;
+                    --remaining;
+                }
+            }
+            for (size_t i = 0; i < hs.size() && remaining > 0; ++i)
+                while (remaining > 0 && pos[i] < hs[i].ls.size()) {
+                    combined.push_back(hs[i].ls[pos[i]++]);
+                    --remaining;
+                }
+            lines.swap(combined);
+        }
         int64_t used = std::min<int64_t>(want, (int64_t)lines.size());
         int64_t D = model.cfg.core.d_model;
         auto pot = torch::TensorOptions().dtype(torch::kFloat32);
@@ -8036,6 +8747,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         int64_t best_step = opt.step;
         bool early_stop = false;
         int64_t bad_evals = 0;
+        bool single_epoch = args.has("single-epoch");
+        vector<std::pair<size_t, int64_t>> epoch_pool;
+        size_t epoch_pos = 0;
         double t0 = now_s();
         auto write_manifest = [&](const string& mpath, const string& ckpt_path,
                                   int64_t step, double cur_val, double best_val_) {
@@ -8116,7 +8830,21 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " corpora=" << sources.size()
                   << " offsets=" << total_offsets << "\n" << std::flush;
         std::mt19937_64 rng((uint64_t)seed + (uint64_t)opt.step * 1000003ULL);
+        if (single_epoch) {
+            for (size_t si = 0; si < sources.size(); ++si)
+                for (auto& r : sources[si].ranges)
+                    for (int64_t off = r.first; off < r.second; off += seq)
+                        epoch_pool.push_back({si, off});
+            std::shuffle(epoch_pool.begin(), epoch_pool.end(), rng);
+            std::cout << "V74_TRAIN_EPOCH offsets=" << epoch_pool.size()
+                      << " batch=" << batch
+                      << " seq=" << seq << "\n" << std::flush;
+        }
         auto sample_ref = [&]() -> std::pair<size_t, int64_t> {
+            if (single_epoch) {
+                auto r = epoch_pool[epoch_pos++];
+                return r;
+            }
             std::uniform_real_distribution<double> wd(0.0, total_weight);
             double pick = wd(rng);
             size_t si = 0;
@@ -8142,8 +8870,12 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         std::cout << std::setprecision(8);
         t0 = now_s();
         for (int64_t step = 1;; ++step) {
-            if (!time_mode && step > steps) break;
-            if (time_mode && step > 1 && (now_s() - t0) >= duration) break;
+            if (single_epoch) {
+                if (epoch_pos + (size_t)batch > epoch_pool.size()) break;
+            } else {
+                if (!time_mode && step > steps) break;
+                if (time_mode && step > 1 && (now_s() - t0) >= duration) break;
+            }
             vector<float> iv((size_t)batch * (size_t)seq * 8);
             vector<float> tv((size_t)batch * (size_t)seq * 8);
             for (int64_t bi = 0; bi < batch; ++bi) {
@@ -8171,7 +8903,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             double loss_bpb = loss.item<double>() * 8.0 / std::log(2.0);
             double gnorm = opt.update(model.W, grad_clip);
             double elapsed = now_s() - t0;
-            bool stop = time_mode ? (elapsed >= duration) : (step >= steps);
+            bool stop = single_epoch ? (epoch_pos + (size_t)batch > epoch_pool.size())
+                                     : (time_mode ? (elapsed >= duration) : (step >= steps));
             if (step == 1 || stop || (log_every > 0 && step % log_every == 0))
                 std::cout << "V74_TRAIN step=" << opt.step
                           << " loss_bpb=" << loss_bpb
@@ -8195,6 +8928,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " final_val_bpb=" << final_val
                   << " best_val_bpb=" << (val_raw.empty() ? -1.0 : best_val)
                   << " best_val_step=" << best_step
+                  << " epoch_offsets=" << epoch_pool.size()
+                  << " epoch_consumed=" << epoch_pos
                   << " saved=" << out;
         if (!best_out.empty()) std::cout << " best_out=" << best_out;
         if (!manifest_path.empty()) std::cout << " manifest=" << manifest_path;
@@ -8206,7 +8941,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         torch::NoGradGuard ng;
         vector<uint8_t> prompt;
         if (args.has("prompt-file")) {
-            prompt = v74_read_file_bytes(args.get("prompt-file"));
+            auto praw = v74_read_file_bytes(args.get("prompt-file"));
+            string ptext = v74_decode_text(praw, args.get("prompt-encoding", "auto"));
+            prompt.assign(ptext.begin(), ptext.end());
         } else {
             string ps = args.get("prompt", "The meaning of");
             prompt.assign(ps.begin(), ps.end());
@@ -8235,10 +8972,19 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             throw std::runtime_error("v74-generate: invalid decoding parameters");
         auto out = model.generate_bytes(prompt, gopt);
         string outpath = args.get("out", "");
+        string outenc = args.get("out-encoding", "utf-8");
+        vector<uint8_t> outbytes = out;
+        if (outenc == "utf-16le" || outenc == "utf16le") {
+            outbytes = v74_encode_utf16(out, true, !args.has("no-bom"));
+        } else if (outenc == "utf-16be" || outenc == "utf16be") {
+            outbytes = v74_encode_utf16(out, false, !args.has("no-bom"));
+        } else if (outenc != "utf-8" && outenc != "utf8") {
+            throw std::runtime_error("v74-generate: unsupported --out-encoding " + outenc);
+        }
         if (!outpath.empty()) {
             std::ofstream f(outpath, std::ios::binary);
             if (!f) throw std::runtime_error("cannot write " + outpath);
-            f.write((const char*)out.data(), (std::streamsize)out.size());
+            f.write((const char*)outbytes.data(), (std::streamsize)outbytes.size());
         }
         std::cout << "V74_GENERATE_BEGIN\n";
         std::cout.write((const char*)out.data(), (std::streamsize)out.size());
@@ -8255,7 +9001,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " repetition_window=" << gopt.repetition_window
                   << " frequency_penalty=" << gopt.frequency_penalty
                   << " presence_penalty=" << gopt.presence_penalty
-                  << " seed=" << gopt.seed;
+                  << " seed=" << gopt.seed
+                  << " out_encoding=" << outenc
+                  << " out_bytes=" << outbytes.size();
         if (!outpath.empty()) std::cout << " out=" << outpath;
         std::cout << "\n";
         return 0;
@@ -8524,7 +9272,8 @@ static int run_main(int argc, char** argv) {
             string m2 = (mode == "inspect") ? "v74-inspect" : "v74-eval";
             return v74::run_v74_mode(m2, a2, dev);
         }
-        if (mode.rfind("v74-", 0) == 0)
+        if (mode.rfind("v74-", 0) == 0 || mode == "text-to-raw" ||
+            mode == "raw-to-text")
             return v74::run_v74_mode(mode, args, dev);
         if (mode == "prepare-wordnet") {
             string dir = args.get("wordnet-dir", "");

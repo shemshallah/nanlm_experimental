@@ -1557,3 +1557,22 @@ sparse lookup tables.
   `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty`,
   `--repetition-window`, `--frequency-penalty`, `--presence-penalty`, and
   reproducible `--seed`; greedy remains exact against the Python reference.
+- **UTF-8 / UTF-16 / Unicode intake and output**: byte branch extended with 24
+  codec/Unicode features (UTF-8 lead/continuation classes, expected continuation
+  count, BOM/NUL, CJK/emoji/Latin/combining/semitic/Indic/symbol leads, ASCII
+  hex/whitespace/quote/printable, nibble equality, structural flags). Added
+  `text-to-raw` and `raw-to-text` UTF-8/UTF-16LE/UTF-16BE conversion utilities,
+  UTF-16 prompt auto-detection and `--out-encoding utf-16le|utf-16be` for
+  `v74-generate`. Full v74 symbiotic expansion = **499,879,880 params**
+  (120,120 headroom).
+- **Selective corpus curator**: `v74-curate-corpus` accepts weighted sources
+  (`text`, `wordnet`, `ucd`, `jsonl_text`, `jsonl_qa`, `csv_empathetic`),
+  filters assistant/role tags, URLs/HTML, low-relevance or low-quality text,
+  deduplicates, deterministically splits train/val, and optionally emits a
+  UTF-16LE/BE codec mix.
+- **Multi-session memory/consolidation**: `v74-consolidate` merges expansion
+  deltas from many session checkpoints (`--sessions "a.raw:w;b.raw:w"`,
+  `avg|sum`) while preserving base weights and unioning hierarchy `unit_valid`;
+  `v74-build-hier-memory --mix` builds layered memory from multiple corpora;
+  `v74-train --single-epoch` shuffles a true one-pass offset pool and stops at
+  exactly one epoch over the curated corpus.
