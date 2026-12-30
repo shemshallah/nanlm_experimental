@@ -4315,6 +4315,7 @@ struct FusionCfg {
     string deep_expand_arch = "gelu";
     int deep_expand_hex = 0;
     int deep_expand_hier_units = 0, deep_expand_hier_dim = 0;
+    int deep_expand_thought_dim = 0;
     int rich_head_hid = 0, rich_channels = 0;
     int long_dim = 0;
     bool hidden_dilation = false;
@@ -4366,17 +4367,18 @@ static const int V74_BYTE_FEAT_DIM = 33;
 static const int V74_ANALYTIC_FDIM = 126;
 
 struct V74GenOpts {
-    int max_new_bytes = 32;
+    int max_new_bytes = 160;
     bool greedy = false;
     bool byte_decode = true;
-    float temperature = 0.8f;
-    int top_k = 0;
-    float top_p = 1.0f;
-    float min_p = 0.0f;
-    float repetition_penalty = 1.0f;
-    int repetition_window = 0;
+    float temperature = 0.85f;
+    int top_k = 64;
+    float top_p = 0.92f;
+    float min_p = 0.02f;
+    float repetition_penalty = 1.1f;
+    int repetition_window = 128;
     float frequency_penalty = 0.0f;
     float presence_penalty = 0.0f;
+    int no_repeat_ngram = 4;
     uint64_t seed = 7401;
 };
 
@@ -4397,7 +4399,19 @@ static bool v74_is_expand_key(const string& n) {
            n.rfind("fusion.deep_expand_out.", 0) == 0 ||
            n.rfind("fusion.deep_expand_analytic.", 0) == 0 ||
            n.rfind("fusion.deep_expand_enc_", 0) == 0 ||
-           n.rfind("fusion.deep_expand_hier.", 0) == 0;
+           n.rfind("fusion.deep_expand_hier.", 0) == 0 ||
+           n.rfind("fusion.deep_expand_thought.", 0) == 0;
+}
+
+static const int V74_THOUGHT_HORIZONS = 4;
+static const int V74_THOUGHT_AUX_DIM = V74_THOUGHT_HORIZONS * 8;
+static int64_t v74_expand_thought_cost(int64_t D, int64_t h, int64_t H) {
+    // Gated recurrent byte-level thought state:
+    // in_proj (h->D), 4 x D*D recurrence/gate matrices, 3 x D biases,
+    // out_proj (D->H), hier_proj (D->h), direct head (D->8),
+    // auxiliary multi-horizon head (D->32).
+    return D * h + 4 * D * D + 3 * D + H * D + H + h * D + h +
+           8 * D + 8 + V74_THOUGHT_AUX_DIM * D + V74_THOUGHT_AUX_DIM;
 }
 
 static Config parse_config(const IValue& root) {
@@ -4480,6 +4494,9 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_hex = cfg_b(root, "fusion_deep_expand_hex", false) ? 1 : 0;
     f.deep_expand_hier_units = (int)cfg_i(root, "fusion_deep_expand_hier_units", 0);
     f.deep_expand_hier_dim = (int)cfg_i(root, "fusion_deep_expand_hier_dim", 0);
+    f.deep_expand_thought_dim = (int)cfg_i(root, "fusion_deep_expand_thought_dim", 0);
+    if (f.deep_expand_thought_dim < 0)
+        throw std::runtime_error("v74 fusion_deep_expand_thought_dim must be >= 0");
     if ((f.deep_expand_hier_units > 0) != (f.deep_expand_hier_dim > 0))
         throw std::runtime_error("v74 deep expansion hierarchy units/dim must both be set");
     if (f.deep_expand_arch != "gelu" && f.deep_expand_arch != "symbiotic")
@@ -4667,7 +4684,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7404);
+    e.put_i(7405);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -4722,6 +4739,7 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.lex.concepts); e.put_i(c.lex.members); e.put_i(c.lex.key_dim);
     e.put_i(c.lex.top_concepts); e.put_i(c.lex.top_members); e.put_i(c.lex.chunk);
     e.put_i(c.n_retrieval_channels);
+    e.put_i(c.fusion.deep_expand_thought_dim);
     return e.v;
 }
 
@@ -4729,7 +4747,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     CfgCodec d;
     d.v = vec;
     int64_t ver = d.get_i();
-    if (ver != 7401 && ver != 7402 && ver != 7403 && ver != 7404)
+    if (ver != 7401 && ver != 7402 && ver != 7403 && ver != 7404 && ver != 7405)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -4811,6 +4829,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     c.lex.key_dim = (int)d.get_i(); c.lex.top_concepts = (int)d.get_i();
     c.lex.top_members = (int)d.get_i(); c.lex.chunk = (int)d.get_i();
     c.n_retrieval_channels = (int)d.get_i();
+    if (ver >= 7405) c.fusion.deep_expand_thought_dim = (int)d.get_i();
     return c;
 }
 
@@ -4970,11 +4989,23 @@ struct V74Model {
                                     const Tensor& retr_logits,
                                     const Tensor& retr_mask,
                                     const Tensor& input_bits,
-                                    const Tensor& long_hidden) const;
+                                    const Tensor& long_hidden,
+                                    const Tensor& thought_state_in = Tensor(),
+                                    Tensor* thought_state_out = nullptr,
+                                    Tensor* thought_aux_out = nullptr) const;
 
     Tensor defmem_read(const Tensor& h_core, const Tensor& target_bits,
                        const string& p, const DefMemCfg& dc) const;
     Tensor lex_read(const Tensor& h_core, const Tensor& target_bits) const;
+
+    Tensor thought_step(const Tensor& u, const Tensor& state) const;
+    Tensor thought_forward_seq(const Tensor& u) const;
+    vector<std::pair<Tensor, Tensor>> defmem_prepare_single(
+        const Tensor& h_core, const string& p, const DefMemCfg& dc) const;
+    vector<std::pair<Tensor, Tensor>> lex_prepare_single(const Tensor& h_core) const;
+    vector<std::pair<Tensor, Tensor>> prepare_generation_reads(const Tensor& h_core) const;
+    Tensor eval_read_components(const vector<std::pair<Tensor, Tensor>>& comps,
+                                const Tensor& prefix_bits) const;
 
     int64_t defmem_evict_unprotected_slots(const string& p, const DefMemCfg& dc,
                                            int64_t count, int64_t max_writes = -1);
@@ -5006,7 +5037,9 @@ struct V74Model {
     std::pair<Tensor, Tensor> forward_components(const Tensor& input_bits,
                                                  const Tensor& target_bits,
                                                  const Tensor& retr_logits,
-                                                 const Tensor& retr_mask) const;
+                                                 const Tensor& retr_mask,
+                                                 Tensor* thought_aux_out = nullptr,
+                                                 Tensor* thought_state_out = nullptr) const;
     Tensor forward_bits(const Tensor& input_bits, const Tensor& target_bits,
                         const Tensor& retr_logits = Tensor(),
                         const Tensor& retr_mask = Tensor()) const {
@@ -5123,6 +5156,7 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_hex", f.deep_expand_hex);
     put_i("fusion_deep_expand_hier_units", f.deep_expand_hier_units);
     put_i("fusion_deep_expand_hier_dim", f.deep_expand_hier_dim);
+    put_i("fusion_deep_expand_thought_dim", f.deep_expand_thought_dim);
     put_i("fusion_rich_head_hid", f.rich_head_hid);
     put_i("fusion_rich_channels", f.rich_channels);
     const auto& l = c.lb;
@@ -5768,13 +5802,52 @@ Tensor V74Model::temporal_features(const Tensor& retr, const Tensor& core_logits
     return x.reshape({B, T, 8, dim});
 }
 
+Tensor V74Model::thought_step(const Tensor& u, const Tensor& state) const {
+    const string p = "fusion.deep_expand_thought";
+    auto u2 = u.dim() == 3 ? u.squeeze(1) : u;
+    auto x = torch::tanh(lin(u2.to(torch::kFloat32), p + ".in_proj"));
+    auto s0 = state.to(x.dtype());
+    auto cand = torch::tanh(lin(x, p + ".rec_x") +
+                            lin_nb(s0, p + ".rec_h"));
+    auto gate = torch::sigmoid(lin(x, p + ".gate_x") +
+                               lin_nb(s0, p + ".gate_h"));
+    return s0 + gate * (cand - s0);
+}
+
+Tensor V74Model::thought_forward_seq(const Tensor& u) const {
+    const string p = "fusion.deep_expand_thought";
+    int B = u.size(0), T = u.size(1);
+    int D = cfg.fusion.deep_expand_thought_dim;
+    if (D <= 0 || !has(p + ".in_proj.weight"))
+        return torch::zeros({B, T, 1}, u.options());
+    auto x = torch::tanh(lin(u.to(torch::kFloat32), p + ".in_proj"));
+    auto gx = lin(x, p + ".gate_x");
+    auto cx = lin(x, p + ".rec_x");
+    auto state = torch::zeros({B, D}, x.options());
+    vector<Tensor> outs;
+    outs.reserve((size_t)T);
+    for (int t = 0; t < T; ++t) {
+        auto gt = gx.select(1, t) + lin_nb(state, p + ".gate_h");
+        auto ct = cx.select(1, t) + lin_nb(state, p + ".rec_h");
+        auto gate = torch::sigmoid(gt);
+        auto cand = torch::tanh(ct);
+        state = state + gate * (cand - state);
+        outs.push_back(state.unsqueeze(1));
+    }
+    if (outs.empty()) return torch::zeros({B, 0, D}, x.options());
+    return torch::cat(outs, 1);
+}
+
 Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           const Tensor& pb, const Tensor& target_bits,
                                           const Tensor& core_logits,
                                           const Tensor& retr_logits,
                                           const Tensor& retr_mask,
                                           const Tensor& input_bits,
-                                          const Tensor& long_hidden) const {
+                                          const Tensor& long_hidden,
+                                          const Tensor& thought_state_in,
+                                          Tensor* thought_state_out,
+                                          Tensor* thought_aux_out) const {
     int B = pc.size(0), T = pc.size(1);
     int R = cfg.fusion.n_retrieval_channels;
     int h = cfg.fusion.hid;
@@ -5795,11 +5868,34 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     auto u = pc + pn + pb;
     if (has("fusion.long_proj.weight") && long_hidden.defined())
         u = u + lin_nb(long_hidden.to(u.dtype()), "fusion.long_proj");
+    Tensor thought_seq, state_h, state_hier, state_head;
+    if (cfg.fusion.deep_expand_thought_dim > 0 &&
+        has("fusion.deep_expand_thought.in_proj.weight")) {
+        if (thought_state_in.defined()) {
+            thought_seq = thought_state_in.to(u.dtype());
+            if (thought_seq.dim() == 2) thought_seq = thought_seq.unsqueeze(1);
+            if (thought_seq.size(0) == 1 && B > 1)
+                thought_seq = thought_seq.expand({B, thought_seq.size(1),
+                                                  thought_seq.size(2)}).contiguous();
+            if (thought_seq.size(1) == 1 && T > 1)
+                thought_seq = thought_seq.expand({B, T, thought_seq.size(2)}).contiguous();
+        } else {
+            thought_seq = thought_forward_seq(u);
+        }
+        if (thought_state_out) *thought_state_out = thought_seq;
+        if (thought_aux_out)
+            *thought_aux_out = lin(thought_seq, "fusion.deep_expand_thought.aux_head");
+        state_h = lin(thought_seq, "fusion.deep_expand_thought.out_proj");
+        state_hier = lin(thought_seq, "fusion.deep_expand_thought.hier_proj");
+        state_head = lin(thought_seq, "fusion.deep_expand_thought.head");
+    }
+    Tensor hier_q = u;
+    if (state_hier.defined()) hier_q = u + state_hier.to(u.dtype());
     Tensor hier_logits;
     if (cfg.fusion.deep_expand_hier_units > 0 &&
         has("fusion.deep_expand_hier.word_keys") &&
         has("fusion.deep_expand_hier.read_gate"))
-        hier_logits = hier_read(u);
+        hier_logits = hier_read(hier_q);
     Tensor temp_ctx, temp_wide_ctx, temp_ultra_ctx;
     if (cfg.fusion.temporal_dim > 0)
         temp_ctx = temporal_features(retr, core_logits, target_bits, mask,
@@ -5955,6 +6051,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                     auto sy = scales.select(0, 2).reshape({1, 1, dh}).to(fd_exp.dtype());
                     fd_exp = fd_exp + (eb * sb + eh * sh + ey * sy).to(fd_exp.dtype());
                 }
+                if (state_h.defined())
+                    fd_exp = fd_exp + state_h.to(fd_exp.dtype());
                 for (int bi = 0; bi < cfg.fusion.deep_expand_blocks; ++bi) {
                     string ep = "fusion.deep_expand." + std::to_string(bi);
                     if (cfg.fusion.deep_expand_arch == "symbiotic") {
@@ -6002,6 +6100,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         if (expand_b.defined()) base_b = base_b + expand_b.to(base_b.dtype());
         if (hier_logits.defined())
             base_b = base_b + hier_logits.select(2, b).to(base_b.dtype());
+        if (state_head.defined())
+            base_b = base_b + state_head.select(2, b).to(base_b.dtype());
         outs.push_back(base_b);
     }
     auto stacked = torch::stack(outs, -1);
@@ -6214,6 +6314,224 @@ Tensor V74Model::lex_read(const Tensor& h_core, const Tensor& target_bits) const
     }
     if (outs.empty()) return torch::zeros({B, T, 8}, h_core.options());
     return torch::cat(outs, 1).to(h_core.dtype());
+}
+
+vector<std::pair<Tensor, Tensor>> V74Model::defmem_prepare_single(
+    const Tensor& h_core, const string& p, const DefMemCfg& dc) const {
+    vector<std::pair<Tensor, Tensor>> comps;
+    if (dc.slots <= 0) return comps;
+    auto valid = t(p + ".slot_used") > 0;
+    int k_valid = (int)valid.sum().item<int64_t>();
+    if (k_valid <= 0) return comps;
+    int k_eff = std::min(dc.topk, std::min(dc.slots, k_valid));
+    auto hf = h_core.to(torch::kFloat32);
+    if (hf.dim() == 2) hf = hf.unsqueeze(1);
+    if (hf.size(0) != 1 || hf.size(1) != 1)
+        throw std::runtime_error("defmem_prepare_single expects [1,1,D]");
+    auto q_raw = l2norm(lin_nb(hf, p + ".query_proj"), -1);
+    auto q_all = q_raw;
+    auto sg = t(p + ".superpos_gates");
+    auto cs = q_raw.cumsum(1);
+    auto pos = torch::arange(1, 2, q_raw.options()).reshape({1, 1, 1});
+    for (int gi = 0; gi < 3; ++gi) {
+        int w = (gi == 0 ? 8 : (gi == 1 ? 32 : 128));
+        Tensor ma = (1 <= w) ? (cs / pos) : cs;
+        q_all = q_all + sg.select(0, gi) * ma;
+    }
+    if (sg.abs().sum().item<float>() > 0.0f) q_all = l2norm(q_all, -1);
+    auto keys = l2norm(t(p + ".keys").to(torch::kFloat32), -1);
+    auto vals = t(p + ".values").to(torch::kFloat32);
+    auto temp = torch::exp(t(p + ".log_temp").clamp(-2.0f, 5.0f));
+    auto gate = t(p + ".read_gate").reshape({1, 1, 8}).to(torch::kFloat32);
+    auto u_scale = t(p + ".unknown_mix");
+    int concept_count = dc.concept_capacity > 0
+                            ? (int)(t(p + ".concept_used") > 0).sum().item<int64_t>()
+                            : 0;
+    bool concept_on = dc.concept_capacity > 0 && concept_count > 0;
+    int C = dc.concept_capacity;
+    auto scores = torch::matmul(q_all, keys.t()).to(torch::kFloat32) * temp;
+    if (k_eff < dc.slots) {
+        auto ok = valid.reshape({1, 1, dc.slots});
+        scores = torch::where(ok, scores, torch::full_like(scores, -1e9f));
+    }
+    auto top = scores.topk(k_eff, -1);
+    auto topv = std::get<0>(top);
+    auto topi = std::get<1>(top);
+    auto w = torch::softmax(topv.to(torch::kFloat32), -1);
+    auto selected = vals.index_select(0, topi.reshape({-1}))
+                        .reshape({1, 1, k_eff, dc.value_dim});
+    auto bl = (w.unsqueeze(-1) * selected).sum(-2);
+    auto conf = std::get<0>(w.max(-1));
+    auto ent = -(w.clamp_min(1e-12f) * w.clamp_min(1e-12f).log()).sum(-1) /
+               (float)std::log((double)std::max(1, k_eff));
+    Tensor margin;
+    if (k_eff > 1) {
+        auto top2 = std::get<0>(w.topk(2, -1));
+        margin = top2.select(2, 0) - top2.select(2, 1);
+    } else margin = conf;
+    auto rawsim_top = topv.select(2, 0).to(torch::kFloat32) / temp;
+    Tensor pknown, punk;
+    if (concept_on) {
+        auto cvalid = t(p + ".concept_used") > 0;
+        auto ck = l2norm(t(p + ".concept_keys").to(torch::kFloat32), -1);
+        auto temp_c = torch::exp(t(p + ".concept_log_temp").clamp(-2.0f, 5.0f));
+        auto csco = torch::matmul(q_all, ck.t()).to(torch::kFloat32) * temp_c;
+        csco = torch::where(cvalid.reshape({1, 1, C}), csco,
+                            torch::full_like(csco, -1e9f));
+        auto cu = lin(hf, p + ".concept_unknown_proj").squeeze(-1) +
+                  t(p + ".concept_unknown_logit");
+        auto pcat = torch::softmax(torch::cat({csco, cu.unsqueeze(-1)}, -1), -1);
+        pknown = pcat.slice(2, 0, C);
+        punk = pcat.select(2, C);
+    }
+    auto u_scale_raw = u_scale + (u_scale.clamp(0.0f, 1.0f) - u_scale);
+    auto nov = t(p + ".novelty_conf_scale") * (conf - 0.25f) +
+               t(p + ".novelty_sim_scale") * (topv.select(2, 0).to(torch::kFloat32) - 0.5f) +
+               t(p + ".novelty_entropy_scale") * (ent - 0.5f) +
+               t(p + ".novelty_margin_scale") * (margin - 0.25f) +
+               t(p + ".novelty_rawsim_scale") * (rawsim_top - 0.5f);
+    if (concept_on) nov = nov + t(p + ".novelty_concept_scale") * (punk - 0.5f);
+    auto u = u_scale_raw * torch::sigmoid(lin(hf, p + ".unknown_proj").squeeze(-1) + nov);
+    auto ubyte = t(p + ".unknown_value").to(torch::kFloat32)
+                     .reshape({1, 1, dc.value_dim});
+    auto trust_logit = lin(hf, p + ".trust_proj").squeeze(-1) +
+                       topv.select(2, 0).to(torch::kFloat32) * t(p + ".sim_scale") +
+                       t(p + ".sim_bias");
+    auto trust = torch::sigmoid(trust_logit).unsqueeze(-1);
+    auto gt = (gate * trust).to(torch::kFloat32);
+    comps.push_back({bl.to(torch::kFloat32),
+                     ((1.0f - u).unsqueeze(-1) * gt).to(torch::kFloat32)});
+    comps.push_back({ubyte.to(torch::kFloat32),
+                     (u.unsqueeze(-1) * gt).to(torch::kFloat32)});
+    if (concept_on) {
+        auto cgate = t(p + ".concept_gate").reshape({1, 1, 8}).to(torch::kFloat32);
+        auto cid = t(p + ".slot_concept")
+                       .index_select(0, topi.reshape({-1}))
+                       .reshape({1, 1, k_eff}).to(torch::kLong);
+        auto validc = (cid >= 0) & (cid < C);
+        auto cid_safe = cid.clamp(0, std::max(0, C - 1));
+        auto pc = pknown.gather(2, cid_safe);
+        auto wc = w * pc * validc.to(w.dtype());
+        auto denom = wc.sum(-1, true).clamp_min(1e-9f);
+        auto wcn = wc / denom;
+        auto blc = (wcn.unsqueeze(-1) * selected).sum(-2);
+        auto cconf_raw = std::get<0>(pknown.max(-1));
+        auto tc = std::get<0>(pknown.topk(std::min(4, C), -1));
+        auto cconf = tc.select(2, 0) / tc.sum(-1).clamp_min(1e-12f);
+        auto ctrust_logit = lin(hf, p + ".concept_trust_proj").squeeze(-1) +
+                            cconf_raw * t(p + ".concept_sim_scale") +
+                            t(p + ".concept_sim_bias");
+        auto ctrust = torch::sigmoid(ctrust_logit).unsqueeze(-1);
+        comps.push_back({blc.to(torch::kFloat32),
+                         ((1.0f - punk).unsqueeze(-1) *
+                          (cgate * ctrust).to(torch::kFloat32)).to(torch::kFloat32)});
+    }
+    return comps;
+}
+
+vector<std::pair<Tensor, Tensor>> V74Model::lex_prepare_single(
+    const Tensor& h_core) const {
+    vector<std::pair<Tensor, Tensor>> comps;
+    if (cfg.lex.concepts <= 0) return comps;
+    const string p = "definition_lexicon";
+    int C = cfg.lex.concepts, P = cfg.lex.members, K = cfg.lex.key_dim;
+    auto used = t(p + ".concept_used") > 0;
+    int n_used = (int)used.sum().item<int64_t>();
+    if (n_used <= 0) return comps;
+    auto gate = t(p + ".read_gate").reshape({1, 1, 8}).to(torch::kFloat32);
+    if (gate.abs().max().item<float>() == 0.0f) return comps;
+    auto hf = h_core.to(torch::kFloat32);
+    if (hf.dim() == 2) hf = hf.unsqueeze(1);
+    if (hf.size(0) != 1 || hf.size(1) != 1)
+        throw std::runtime_error("lex_prepare_single expects [1,1,D]");
+    auto q = l2norm(lin_nb(hf, p + ".query_proj"), -1);
+    auto ck = l2norm(t(p + ".concept_keys").to(torch::kFloat32), -1);
+    auto temp_c = torch::exp(t(p + ".log_temp").clamp(-2.0f, 5.0f));
+    auto temp_m = torch::exp(t(p + ".member_log_temp").clamp(-2.0f, 5.0f));
+    int top_c_k = std::min(cfg.lex.top_concepts, std::max(1, n_used));
+    int top_m_k = std::max(1, cfg.lex.top_members);
+    auto cs = torch::matmul(q, ck.t()).to(torch::kFloat32) * temp_c;
+    if (n_used < C)
+        cs = torch::where(used.reshape({1, 1, C}), cs, torch::full_like(cs, -1e9f));
+    auto cu = lin(hf, p + ".concept_unknown_proj").squeeze(-1) +
+              t(p + ".concept_unknown_logit");
+    auto topc = cs.topk(top_c_k, -1);
+    auto top_cs = std::get<0>(topc);
+    auto top_ci = std::get<1>(topc);
+    auto lse_c = logsumexp_last(cs);
+    auto lda = torch::stack(vector<Tensor>{lse_c, cu}, -1);
+    auto log_denom = logsumexp_last(lda);
+    auto top_pc = torch::exp(top_cs - log_denom.unsqueeze(-1));
+    auto punk = torch::exp(cu - log_denom);
+    auto cconf_raw = top_pc.select(2, 0);
+    auto flat_ti = top_ci.reshape({-1});
+    auto mk = t(p + ".member_keys").index_select(0, flat_ti)
+                  .reshape({1, 1, top_c_k, P, K}).to(torch::kFloat32);
+    mk = l2norm(mk, -1);
+    auto mv = t(p + ".member_valid").index_select(0, flat_ti)
+                  .reshape({1, 1, top_c_k, P}) > 0;
+    auto ms = (mk * q.unsqueeze(2).unsqueeze(3)).sum(-1) * temp_m;
+    ms = torch::where(mv, ms, torch::full_like(ms, -1e9f));
+    int flat_n = top_c_k * P;
+    auto flat_scores = ms.reshape({1, 1, flat_n});
+    int km = std::min(top_m_k, flat_n);
+    auto mtop = flat_scores.topk(km, -1);
+    auto top_ms = std::get<0>(mtop);
+    auto top_idx = std::get<1>(mtop);
+    auto w = torch::softmax(top_ms.to(torch::kFloat32), -1);
+    auto flat_targets = t(p + ".member_targets").index_select(0, flat_ti)
+                            .reshape({1, 1, top_c_k, P}).to(torch::kFloat32)
+                            .reshape({1, 1, flat_n});
+    auto flat_valid = mv.reshape({1, 1, flat_n});
+    auto sel_target = flat_targets.gather(2, top_idx);
+    auto sel_valid = flat_valid.gather(2, top_idx).to(torch::kFloat32);
+    auto sel_k = (top_idx.to(torch::kFloat32) / (float)P).to(torch::kLong);
+    auto sel_pc = top_pc.gather(2, sel_k);
+    auto wc = w * sel_pc * sel_valid;
+    auto denom = wc.sum(-1, true).clamp_min(1e-9f);
+    auto wcn = wc / denom;
+    auto bl = torch::zeros({1, 1, 256}, hf.options());
+    auto tgt_idx = sel_target.clamp(0, 255).to(torch::kLong);
+    bl.scatter_add_(2, tgt_idx, (wcn * 4.0f).to(bl.dtype()));
+    auto trust_logit = lin(hf, p + ".trust_proj").squeeze(-1) +
+                       cconf_raw * t(p + ".sim_scale") + t(p + ".sim_bias");
+    auto trust = torch::sigmoid(trust_logit).unsqueeze(-1);
+    auto scale = ((1.0f - punk).unsqueeze(-1) *
+                  (gate * trust).to(torch::kFloat32)).to(torch::kFloat32);
+    comps.push_back({bl.to(torch::kFloat32), scale});
+    return comps;
+}
+
+vector<std::pair<Tensor, Tensor>> V74Model::prepare_generation_reads(
+    const Tensor& h_core) const {
+    vector<std::pair<Tensor, Tensor>> comps;
+    auto add = [&](vector<std::pair<Tensor, Tensor>> c) {
+        for (auto& x : c) comps.push_back(std::move(x));
+    };
+    add(defmem_prepare_single(h_core, "definition_memory", cfg.dm1));
+    add(defmem_prepare_single(h_core, "definition_memory2", cfg.dm2));
+    add(lex_prepare_single(h_core));
+    return comps;
+}
+
+Tensor V74Model::eval_read_components(
+    const vector<std::pair<Tensor, Tensor>>& comps,
+    const Tensor& prefix_bits) const {
+    int K = (int)prefix_bits.size(0);
+    auto acc = torch::zeros({K, 1, 8},
+                            torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    if (comps.empty()) return acc;
+    for (const auto& c : comps) {
+        auto bl = c.first.to(torch::kFloat32);
+        auto sc = c.second.to(torch::kFloat32);
+        if (bl.size(0) == 1 && K > 1)
+            bl = bl.expand({K, bl.size(1), bl.size(2)}).contiguous();
+        if (sc.size(0) == 1 && K > 1)
+            sc = sc.expand({K, sc.size(1), sc.size(2)}).contiguous();
+        auto bit = byte_logits_to_bit_logits(bl, prefix_bits.to(torch::kFloat32));
+        acc = acc + bit * sc.to(bit.device());
+    }
+    return acc;
 }
 
 static Tensor v74_stable_sort_by_writes(const Tensor& slot_writes,
@@ -6638,6 +6956,43 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
     std::uniform_real_distribution<double> urd(0.0, 1.0);
     vector<uint8_t> out = prompt;
     float temp = std::max(gopt.temperature, 1e-5f);
+    // All 255 internal bit-tree nodes: rows ordered by depth b then prefix p.
+    vector<float> allprefv((size_t)255 * 8, 0.0f);
+    {
+        int row = 0;
+        for (int b = 0; b < 8; ++b) {
+            int K = 1 << b;
+            for (int p = 0; p < K; ++p) {
+                for (int j = 0; j < b; ++j)
+                    allprefv[(size_t)row * 8 + (size_t)j] =
+                        (float)((p >> (b - 1 - j)) & 1);
+                ++row;
+            }
+        }
+    }
+    auto all_pref = torch::from_blob(allprefv.data(), {255, 1, 8},
+                                     torch::TensorOptions().dtype(torch::kFloat32))
+                        .clone().to(dev);
+    bool thought_on = cfg.fusion.deep_expand_thought_dim > 0 &&
+                      has("fusion.deep_expand_thought.in_proj.weight");
+    Tensor thought_state;
+    if (thought_on) {
+        auto hc_full = bit_core_encode(bits);
+        Tensor bh_full;
+        if (cfg.lb.dim > 0) {
+            auto dummy_tgt = torch::zeros({1, L, 8}, opts);
+            auto lbr = long_branch_forward(bits, dummy_tgt, Tensor(), Tensor());
+            bh_full = lbr.second;
+        }
+        auto hn_full = nt_forward(bits);
+        auto hb_full = bt_forward(bits);
+        auto u_full = lin_nb(hc_full, "fusion.core_proj") +
+                      lin_nb(hn_full, "fusion.nt_proj") +
+                      lin_nb(hb_full, "fusion.bt_proj");
+        if (has("fusion.long_proj.weight") && bh_full.defined())
+            u_full = u_full + lin_nb(bh_full.to(u_full.dtype()), "fusion.long_proj");
+        thought_state = thought_forward_seq(u_full).slice(1, L - 1, L);
+    }
     for (int step = 0; step < gopt.max_new_bytes; ++step) {
         int64_t T = bits.size(1);
         auto hc = bit_core_encode(bits).slice(1, T - 1, T);
@@ -6653,24 +7008,40 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         auto pn = lin_nb(hn, "fusion.nt_proj");
         auto pb = lin_nb(hb, "fusion.bt_proj");
         auto last_bits = bits.slice(1, T - 1, T);
+        if (thought_on && step > 0) {
+            auto u_last = pc + pn + pb;
+            if (has("fusion.long_proj.weight") && branch_h.defined())
+                u_last = u_last + lin_nb(branch_h.to(u_last.dtype()), "fusion.long_proj");
+            thought_state = thought_step(u_last, thought_state);
+        }
         Tensor branch_scale;
         if (branch_h.defined())
             branch_scale = t("long_branch.out_alpha") * t("long_branch.res_gate");
+        // Trained base read systems (definition memories + 262k concept lexicon)
+        // were omitted from earlier generation; evaluate them once per byte and
+        // add their exact conditional bit-tree contributions.
+        auto read_comps = prepare_generation_reads(hc);
+        auto extra_all_gpu = eval_read_components(read_comps, all_pref);
+        auto extra_all = extra_all_gpu.to(torch::kCPU, torch::kFloat32).contiguous();
+        const float* xe = extra_all.data_ptr<float>();
         if (gopt.greedy || !gopt.byte_decode) {
             auto prefix = torch::zeros({1, 1, 8}, opts);
             auto nxt = torch::zeros({1, 1, 8}, opts);
-            int byte_val = 0;
+            int byte_val = 0, prefix_val = 0;
             for (int b = 0; b < 8; ++b) {
                 auto cl = bit_head(hc, "bit_core.bit_head", prefix);
                 auto fl = fusion_forward_projected(pc, pn, pb, prefix, cl,
-                                                   Tensor(), Tensor(), last_bits, branch_h);
+                                                   Tensor(), Tensor(), last_bits, branch_h,
+                                                   thought_state);
                 auto logit_t = fl.slice(2, b, b + 1).reshape({1});
                 if (branch_h.defined()) {
                     auto bl = bit_head(branch_h, "long_branch.bit_head", prefix);
                     logit_t = logit_t + bl.slice(2, b, b + 1).reshape({1}) *
                                             branch_scale.to(logit_t.dtype());
                 }
-                float logit = logit_t.item<float>();
+                size_t node = (size_t)(((1 << b) - 1) + prefix_val);
+                float logit = logit_t.item<float>() +
+                              xe[node * 8 + (size_t)b];
                 float bitv = 0.0f;
                 if (gopt.greedy) {
                     bitv = logit > 0.0f ? 1.0f : 0.0f;
@@ -6679,6 +7050,7 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                     bitv = ((float)urd(rng) < prob) ? 1.0f : 0.0f;
                 }
                 byte_val = (byte_val << 1) | (bitv > 0.5f ? 1 : 0);
+                prefix_val = (prefix_val << 1) | (bitv > 0.5f ? 1 : 0);
                 prefix.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
                 nxt.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
             }
@@ -6707,7 +7079,8 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                 bhK = branch_h.expand({K, 1, branch_h.size(2)}).contiguous();
             auto cl = bit_head(hcK, "bit_core.bit_head", pref);
             auto fl = fusion_forward_projected(pcK, pnK, pbK, pref, cl,
-                                               Tensor(), Tensor(), lbK, bhK);
+                                               Tensor(), Tensor(), lbK, bhK,
+                                               thought_state);
             auto lg = fl.select(2, b).reshape({K});
             if (branch_h.defined()) {
                 auto bl = bit_head(bhK, "long_branch.bit_head", pref);
@@ -6715,9 +7088,11 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             }
             auto lgc = lg.to(torch::kCPU, torch::kFloat32).contiguous();
             const float* lp = lgc.data_ptr<float>();
+            size_t offset = (size_t)((1 << b) - 1);
             vector<double> nl(2 * (size_t)K);
             for (int64_t k = 0; k < K; ++k) {
-                double z = (double)lp[k];
+                double z = (double)lp[k] +
+                           (double)xe[(offset + (size_t)k) * 8 + (size_t)b];
                 if (!std::isfinite(z)) z = 0.0;
                 double p1 = 1.0 / (1.0 + std::exp(-z));
                 p1 = std::max(1e-12, std::min(1.0 - 1e-12, p1));
@@ -6783,6 +7158,30 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             }
             for (int v = 0; v < 256; ++v) if (!keep[v]) prob[v] = 0.0;
         }
+        if (gopt.no_repeat_ngram > 1 &&
+            out.size() >= (size_t)(gopt.no_repeat_ngram - 1)) {
+            int n = gopt.no_repeat_ngram;
+            vector<double> saved = prob;
+            bool any = false;
+            for (int v = 0; v < 256; ++v) {
+                if (prob[v] <= 0.0) continue;
+                bool seen = false;
+                for (size_t end = (size_t)n; end <= out.size() && !seen; ++end) {
+                    bool match = true;
+                    for (int j = 0; j < n - 1; ++j) {
+                        if (out[end - (size_t)n + (size_t)j] !=
+                            out[out.size() - (size_t)(n - 1) + (size_t)j]) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match && out[end - 1] == (uint8_t)v) seen = true;
+                }
+                if (seen) prob[v] = 0.0;
+                else any = true;
+            }
+            if (!any) prob = saved;
+        }
         sum = 0.0;
         for (double p : prob) sum += p;
         int chosen = 0;
@@ -6807,7 +7206,6 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
     }
     return out;
 }
-
 std::pair<Tensor, Tensor> V74Model::long_branch_forward(
     const Tensor& input_bits, const Tensor& target_bits,
     const Tensor& retr_logits, const Tensor& retr_mask) const {
@@ -6880,7 +7278,8 @@ std::pair<Tensor, Tensor> V74Model::long_branch_forward(
 
 std::pair<Tensor, Tensor> V74Model::forward_components(
     const Tensor& input_bits, const Tensor& target_bits,
-    const Tensor& retr_logits, const Tensor& retr_mask) const {
+    const Tensor& retr_logits, const Tensor& retr_mask,
+    Tensor* thought_aux_out, Tensor* thought_state_out) const {
     auto core = bit_core_forward(input_bits, target_bits);
     auto h_core = core.first;
     auto core_logits = core.second;
@@ -6906,7 +7305,7 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
     }
     auto final_logits = fusion_forward_projected(
         pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
-        input_bits, long_hidden);
+        input_bits, long_hidden, Tensor(), thought_state_out, thought_aux_out);
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory", cfg.dm1);
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory2", cfg.dm2);
     final_logits = final_logits + lex_read(h_core, target_bits);
@@ -7689,9 +8088,19 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             if (src_used >= src_quota) return false;
             if (!v74_clean_paragraph(text)) { ++rejected; return false; }
             int64_t len = (int64_t)text.size();
-            int64_t minlen = (kind == "ucd" || kind == "wordnet") ? 30 : 80;
-            int64_t maxlen = 1800;
+            int64_t minlen = (kind == "ucd" || kind == "wordnet") ? 30
+                             : (kind == "prose" ? 160 : 80);
+            int64_t maxlen = (kind == "prose") ? 1200 : 1800;
             if (len < minlen || len > maxlen) { ++rejected; return false; }
+            if (kind == "prose") {
+                unsigned char c0 = (unsigned char)text[0];
+                unsigned char cl = (unsigned char)text.back();
+                bool ok0 = (c0 >= 'A' && c0 <= 'Z') || c0 == '"' ||
+                           c0 == '\'' || c0 >= 0x80;
+                bool ok1 = cl == '.' || cl == '!' || cl == '?' || cl == '"' ||
+                           cl == '\'' || cl == ')' || cl >= 0x80;
+                if (!ok0 || !ok1) { ++rejected; return false; }
+            }
             if (v74_has_role_marker(text)) { ++rejected; return false; }
             string lt = v74_lower_ascii(text);
             if (lt.find("http://") != string::npos || lt.find("https://") != string::npos ||
@@ -7699,7 +8108,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 lt.find("<span") != string::npos || lt.find("</") != string::npos ||
                 lt.find("javascript:") != string::npos) { ++rejected; return false; }
             int score = v74_relevance_score(text);
-            int need = (kind == "jsonl_qa" || kind == "ucd") ? 0 : 2;
+            int need = (kind == "jsonl_qa" || kind == "ucd" ||
+                        kind == "prose") ? 0 : 2;
             if (kind == "wordnet") need = 1;
             if (kind == "csv_empathetic") need = 2;
             if (kind == "text") need = 3;
@@ -7737,7 +8147,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             int64_t quota = (int64_t)((double)total_quota * s.weight / total_weight);
             int64_t used = 0;
             auto raw = v74_read_file_bytes(s.path);
-            if (s.kind == "text" || s.kind == "wordnet") {
+            if (s.kind == "text" || s.kind == "wordnet" || s.kind == "prose") {
                 string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
                 std::stringstream ls(text);
                 string line;
@@ -7978,6 +8388,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " dm2_slots=" << model.cfg.dm2.slots
                   << " lex_concepts=" << model.cfg.lex.concepts
                   << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
+                  << " thought_dim=" << model.cfg.fusion.deep_expand_thought_dim
                   << " opt_state=" << kind << "\n";
         for (auto& kv : model.W) {
             std::cout << kv.first << " shape=" << kv.second.sizes() << "\n";
@@ -8072,6 +8483,64 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " merged_keys=" << nkeys
                   << " merged_param_touches=" << merged_params
                   << " params=" << v74_param_count(model.W)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-add-thought") {
+        auto& f = model.cfg.fusion;
+        string out = args.get("out", "");
+        if (out.empty()) throw std::runtime_error("v74-add-thought requires --out path.raw");
+        if (f.deep_expand_thought_dim > 0 ||
+            model.has("fusion.deep_expand_thought.in_proj.weight"))
+            throw std::runtime_error("v74-add-thought: checkpoint already has thought state");
+        int64_t D = args.i("thought-dim", 64);
+        if (D <= 0 || D > 512)
+            throw std::runtime_error("v74-add-thought: --thought-dim must be 1..512");
+        int64_t h = f.hid, H = f.deep_hid;
+        if (h <= 0 || H <= 0)
+            throw std::runtime_error("v74-add-thought: invalid fusion hidden dims");
+        int64_t cost = v74_expand_thought_cost(D, h, H);
+        if (params + cost > 500000000LL)
+            throw std::runtime_error("v74-add-thought would exceed 500M parameter budget");
+        int64_t seed = args.i("seed", 7401);
+        torch::manual_seed(seed);
+        auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+        const string p = "fusion.deep_expand_thought";
+        auto rnd = [&](int64_t rows, int64_t cols, float scale) {
+            return (torch::randn({rows, cols}, opts) * scale).to(dev);
+        };
+        float sd = 1.0f / std::sqrt((float)D);
+        float sh = 1.0f / std::sqrt((float)h);
+        model.W[p + ".in_proj.weight"] = rnd(D, h, sh);
+        model.W[p + ".in_proj.bias"] = torch::zeros({D}, opts).to(dev);
+        model.W[p + ".rec_x.weight"] = rnd(D, D, sd);
+        model.W[p + ".rec_x.bias"] = torch::zeros({D}, opts).to(dev);
+        model.W[p + ".rec_h.weight"] = rnd(D, D, sd);
+        model.W[p + ".gate_x.weight"] = rnd(D, D, sd);
+        model.W[p + ".gate_x.bias"] = torch::zeros({D}, opts).to(dev);
+        model.W[p + ".gate_h.weight"] = rnd(D, D, sd);
+        // Zero-init output paths preserve the previous checkpoint's logits exactly.
+        model.W[p + ".out_proj.weight"] = torch::zeros({H, D}, opts).to(dev);
+        model.W[p + ".out_proj.bias"] = torch::zeros({H}, opts).to(dev);
+        model.W[p + ".hier_proj.weight"] = torch::zeros({h, D}, opts).to(dev);
+        model.W[p + ".hier_proj.bias"] = torch::zeros({h}, opts).to(dev);
+        model.W[p + ".head.weight"] = torch::zeros({8, D}, opts).to(dev);
+        model.W[p + ".head.bias"] = torch::zeros({8}, opts).to(dev);
+        model.W[p + ".aux_head.weight"] = rnd(V74_THOUGHT_AUX_DIM, D, sd);
+        model.W[p + ".aux_head.bias"] =
+            torch::zeros({V74_THOUGHT_AUX_DIM}, opts).to(dev);
+        f.deep_expand_thought_dim = (int)D;
+        int64_t new_params = v74_param_count(model.W);
+        if (new_params != params + cost)
+            throw std::runtime_error("v74-add-thought parameter accounting mismatch");
+        if (new_params > 500000000LL)
+            throw std::runtime_error("v74-add-thought would exceed 500M parameter budget");
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_THOUGHT_ADDED dim=" << D
+                  << " cost=" << cost
+                  << " params=" << new_params
+                  << " headroom=" << (500000000LL - new_params)
                   << " saved=" << out << "\n";
         return 0;
     }
@@ -8741,6 +9210,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         float lr = args.f("lr", 1e-4f);
         float wd = args.f("weight-decay", args.f("wd", 0.0f));
         float grad_clip = args.f("grad-clip", 1.0f);
+        float aux_weight = args.f("aux-weight", 0.2f);
+        if (aux_weight < 0.0f)
+            throw std::runtime_error("v74-train: --aux-weight must be >=0");
         int64_t steps = args.i("steps", 10);
         double duration = args.f("duration-seconds", 0.0);
         bool time_mode = duration > 0.0;
@@ -8801,6 +9273,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"expand_hex\": " << model.cfg.fusion.deep_expand_hex << ",\n";
             mf << "  \"hier_units\": " << model.cfg.fusion.deep_expand_hier_units << ",\n";
             mf << "  \"hier_dim\": " << model.cfg.fusion.deep_expand_hier_dim << ",\n";
+            mf << "  \"thought_dim\": " << model.cfg.fusion.deep_expand_thought_dim << ",\n";
+            mf << "  \"train_scope\": \"" << scope << "\",\n";
+            mf << "  \"aux_weight\": " << aux_weight << ",\n";
             mf << "  \"lr\": " << lr << ",\n";
             mf << "  \"weight_decay\": " << wd << ",\n";
             mf << "  \"batch\": " << batch << ",\n";
@@ -8854,6 +9329,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " expand_arch=" << model.cfg.fusion.deep_expand_arch
                   << " expand_hex=" << model.cfg.fusion.deep_expand_hex
                   << " hier_units=" << model.cfg.fusion.deep_expand_hier_units
+                  << " thought_dim=" << model.cfg.fusion.deep_expand_thought_dim
+                  << " aux_weight=" << aux_weight
                   << " steps=" << steps
                   << " duration_seconds=" << duration
                   << " batch=" << batch
@@ -8923,24 +9400,55 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             auto opts = torch::TensorOptions().dtype(torch::kFloat32);
             auto inp = torch::from_blob(iv.data(), {batch, seq, 8}, opts).clone().to(dev);
             auto tgt = torch::from_blob(tv.data(), {batch, seq, 8}, opts).clone().to(dev);
-            auto out_full = model.forward_components(inp, tgt, Tensor(), Tensor());
+            Tensor aux_logits;
+            auto out_full = model.forward_components(inp, tgt, Tensor(), Tensor(),
+                                                     &aux_logits, nullptr);
             auto lf = out_full.first.to(torch::kFloat32);
             auto yf = tgt.to(torch::kFloat32);
             auto maxv = torch::maximum(lf, torch::zeros_like(lf));
             auto bce = maxv - lf * yf + torch::log1p(torch::exp(-lf.abs()));
-            auto loss = bce.mean();
+            auto main_loss = bce.mean();
+            auto loss = main_loss;
+            double loss_bpb = main_loss.item<double>() * 8.0 / std::log(2.0);
+            double aux_loss_val = -1.0;
+            if (aux_logits.defined() && aux_weight > 0.0f) {
+                auto ah = aux_logits.to(torch::kFloat32)
+                              .reshape({batch, seq, V74_THOUGHT_HORIZONS, 8});
+                const int offsets[V74_THOUGHT_HORIZONS] = {1, 3, 7, 15};
+                Tensor sum_loss;
+                int used = 0;
+                for (int k = 0; k < V74_THOUGHT_HORIZONS; ++k) {
+                    int off = offsets[k];
+                    if (seq <= off) continue;
+                    int64_t L = seq - off;
+                    auto al = ah.slice(1, 0, L).select(2, k);
+                    auto yt = tgt.slice(1, off, seq).to(torch::kFloat32);
+                    auto amv = torch::maximum(al, torch::zeros_like(al));
+                    auto abce = amv - al * yt + torch::log1p(torch::exp(-al.abs()));
+                    auto aloss = abce.mean();
+                    sum_loss = used == 0 ? aloss : sum_loss + aloss;
+                    ++used;
+                }
+                if (used > 0) {
+                    auto aux_loss = sum_loss / (float)used;
+                    aux_loss_val = aux_loss.item<double>();
+                    loss = loss + aux_weight * aux_loss;
+                }
+            }
             opt.zero_grad(model.W);
             loss.backward();
-            double loss_bpb = loss.item<double>() * 8.0 / std::log(2.0);
             double gnorm = opt.update(model.W, grad_clip);
             double elapsed = now_s() - t0;
             bool stop = single_epoch ? (epoch_pos + (size_t)batch > epoch_pool.size())
                                      : (time_mode ? (elapsed >= duration) : (step >= steps));
-            if (step == 1 || stop || (log_every > 0 && step % log_every == 0))
+            if (step == 1 || stop || (log_every > 0 && step % log_every == 0)) {
                 std::cout << "V74_TRAIN step=" << opt.step
-                          << " loss_bpb=" << loss_bpb
-                          << " grad_norm=" << gnorm
+                          << " loss_bpb=" << loss_bpb;
+                if (aux_loss_val >= 0.0)
+                    std::cout << " aux_loss=" << aux_loss_val;
+                std::cout << " grad_norm=" << gnorm
                           << " elapsed=" << elapsed << "\n" << std::flush;
+            }
             if (eval_every > 0 && step % eval_every == 0) eval_now(opt.step);
             if (save_every > 0 && step % save_every == 0) {
                 save_v74_raw(out, model, &opt);
@@ -8980,26 +9488,27 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             prompt.assign(ps.begin(), ps.end());
         }
         V74GenOpts gopt;
-        gopt.max_new_bytes = (int)args.i("max-new-bytes", 32);
+        gopt.max_new_bytes = (int)args.i("max-new-bytes", 160);
         if (gopt.max_new_bytes < 0)
             throw std::runtime_error("v74-generate: --max-new-bytes must be >= 0");
         gopt.greedy = args.has("greedy") || args.b("greedy", false);
-        gopt.temperature = args.f("temperature", 0.8f);
+        gopt.temperature = args.f("temperature", 0.85f);
         gopt.seed = (uint64_t)args.i("seed", 7401);
         string decode = args.get("decode", "byte");
         if (decode != "byte" && decode != "bit")
             throw std::runtime_error("v74-generate: --decode must be byte|bit");
         gopt.byte_decode = (decode == "byte") && !gopt.greedy;
-        gopt.top_k = (int)args.i("top-k", 0);
-        gopt.top_p = args.f("top-p", 1.0f);
-        gopt.min_p = args.f("min-p", 0.0f);
-        gopt.repetition_penalty = args.f("repetition-penalty", 1.0f);
-        gopt.repetition_window = (int)args.i("repetition-window", 0);
+        gopt.top_k = (int)args.i("top-k", 64);
+        gopt.top_p = args.f("top-p", 0.92f);
+        gopt.min_p = args.f("min-p", 0.02f);
+        gopt.repetition_penalty = args.f("repetition-penalty", 1.1f);
+        gopt.repetition_window = (int)args.i("repetition-window", 128);
         gopt.frequency_penalty = args.f("frequency-penalty", 0.0f);
         gopt.presence_penalty = args.f("presence-penalty", 0.0f);
+        gopt.no_repeat_ngram = (int)args.i("block-ngram", 4);
         if (gopt.top_k < 0 || gopt.top_p <= 0.0f || gopt.top_p > 1.0f ||
             gopt.min_p < 0.0f || gopt.min_p >= 1.0f ||
-            gopt.repetition_penalty <= 0.0f)
+            gopt.repetition_penalty <= 0.0f || gopt.no_repeat_ngram < 0)
             throw std::runtime_error("v74-generate: invalid decoding parameters");
         auto out = model.generate_bytes(prompt, gopt);
         string outpath = args.get("out", "");
@@ -9032,6 +9541,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " repetition_window=" << gopt.repetition_window
                   << " frequency_penalty=" << gopt.frequency_penalty
                   << " presence_penalty=" << gopt.presence_penalty
+                  << " no_repeat_ngram=" << gopt.no_repeat_ngram
                   << " seed=" << gopt.seed
                   << " out_encoding=" << outenc
                   << " out_bytes=" << outbytes.size();
