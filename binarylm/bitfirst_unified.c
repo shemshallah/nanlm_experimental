@@ -4972,6 +4972,7 @@ struct V74Model {
     std::map<string, Tensor> opt;
     torch::Device dev;
     bool training = false;
+    mutable float inference_expand_scale = 1.0f;
     int64_t declared_params = 0;
 
     V74Model(Checkpoint&& ck, torch::Device d)
@@ -5919,6 +5920,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     auto u = pc + pn + pb;
     if (has("fusion.long_proj.weight") && long_hidden.defined())
         u = u + lin_nb(long_hidden.to(u.dtype()), "fusion.long_proj");
+    float xscale = training ? 1.0f : inference_expand_scale;
     Tensor thought_seq, state_h, state_hier, state_head;
     if (cfg.fusion.deep_expand_thought_dim > 0 &&
         has("fusion.deep_expand_thought.in_proj.weight")) {
@@ -5939,6 +5941,11 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         state_h = lin(thought_seq, "fusion.deep_expand_thought.out_proj");
         state_hier = lin(thought_seq, "fusion.deep_expand_thought.hier_proj");
         state_head = lin(thought_seq, "fusion.deep_expand_thought.head");
+        if (xscale != 1.0f) {
+            state_h = state_h * xscale;
+            state_hier = state_hier * xscale;
+            state_head = state_head * xscale;
+        }
     }
     Tensor hier_q = u;
     if (state_hier.defined()) hier_q = u + state_hier.to(u.dtype());
@@ -5947,6 +5954,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         has("fusion.deep_expand_hier.word_keys") &&
         has("fusion.deep_expand_hier.read_gate"))
         hier_logits = hier_read(hier_q);
+    if (hier_logits.defined() && xscale != 1.0f)
+        hier_logits = hier_logits * xscale;
     Tensor temp_ctx, temp_wide_ctx, temp_ultra_ctx;
     if (cfg.fusion.temporal_dim > 0)
         temp_ctx = temporal_features(retr, core_logits, target_bits, mask,
@@ -6148,7 +6157,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
             base_b = base_b + t("fusion.bayes_alpha").select(0, b).to(torch::kFloat32) *
                                   (lb - base_b.to(torch::kFloat32));
         }
-        if (expand_b.defined()) base_b = base_b + expand_b.to(base_b.dtype());
+        if (expand_b.defined()) base_b = base_b + expand_b.to(base_b.dtype()) * xscale;
         if (hier_logits.defined())
             base_b = base_b + hier_logits.select(2, b).to(base_b.dtype());
         if (state_head.defined())
@@ -9610,6 +9619,10 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             gopt.min_p < 0.0f || gopt.min_p >= 1.0f ||
             gopt.repetition_penalty <= 0.0f || gopt.no_repeat_ngram < 0)
             throw std::runtime_error("v74-generate: invalid decoding parameters");
+        float expand_scale = args.f("expand-scale", 1.0f);
+        if (expand_scale < 0.0f || expand_scale > 4.0f)
+            throw std::runtime_error("v74-generate: --expand-scale must be 0..4");
+        model.inference_expand_scale = expand_scale;
         auto out = model.generate_bytes(prompt, gopt);
         string outpath = args.get("out", "");
         string outenc = args.get("out-encoding", "utf-8");
@@ -9646,6 +9659,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " presence_penalty=" << gopt.presence_penalty
                   << " no_repeat_ngram=" << gopt.no_repeat_ngram
                   << " utf8_clean=" << (gopt.utf8_clean ? 1 : 0)
+                  << " expand_scale=" << expand_scale
                   << " seed=" << gopt.seed
                   << " out_encoding=" << outenc
                   << " out_bytes=" << outbytes.size();
