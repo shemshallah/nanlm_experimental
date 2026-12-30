@@ -1519,3 +1519,41 @@ sparse lookup tables.
 - Native `v74-generate` greedy output matched the Python reference exactly on
   the tiny v74 fixture. The expansion probe is not promoted; v74 remains
   current best and was left untouched.
+
+### C++ v74 symbiotic expansion, `.pt` export, retrieval builder, and decoding
+
+- **Symbiotic expansion architecture** (`v74-expand --expand-arch symbiotic`,
+  default): budget-capped at 500,000,000 params. Full v74 fits 4 zero-init
+  gated SwiGLU blocks (3,149,825 params each, hidden 1024), a zero-init
+  per-bit expansion readout (8,200), a three-branch parallel analytic intake
+  (bit 29 / hex 64 / byte 9 dims = 102 -> three H-width projections plus
+  learned branch scales, 110,592), and a layered word->definition->metadata
+  memory bank (4096 units x dim 32, three key/value tiers + query/transition
+  projections, 497,774 params) = **499,855,304 params** (144,696 spare).
+  Base v74 logits stay bit-identical at init because the readout is zero.
+- **Layered memory builder**: `v74-build-hier-memory` derives word, definition
+  and metadata vectors from WordNet lines (frozen core hidden-state means
+  projected into unit keys; byte/hex/ASCII/nibble statistics for metadata;
+  bit-logit statistics for tier values) and stores them directly in
+  `fusion.deep_expand_hier.*` checkpoint tensors with `unit_valid` masking.
+- **Native `.pt` export**: `v74-export-pt` writes an eager `torch.save`-format
+  zip (`data.pkl` protocol 2 + storages) with standard v74 config/weights/meta
+  and a `cpp_extension` section for expansion weights/optimizer state. Base
+  weights load cleanly with the existing Python `load_unified_checkpoint`;
+  C++ round-trips the full extended model.
+- **Native arbitrary-segment retrieval builder**: `v74-build-retrieval`
+  ports the v7d 40-channel static/adaptive/local/online stack and optional v8
+  16-channel rich stack into the single C++ file and writes a BFCU2 cache
+  (`bytes`, `feats`) that `v74-eval` accepts alongside `.npz` caches
+  (including 56-channel caches usable for `[6,43,45]` residual extras).
+  Synthetic v7d/v8 feature parity with Python: **max diff 0**.
+- **Candidate persistence + balanced training**: `v74-train` now supports
+  weighted multi-corpus `--raw` + `--mix "path:weight;path:weight"`,
+  per-corpus holdout/exclude spans, `--duration-seconds`, `--best-out`
+  (auto best-val raw checkpoint + `.json` manifest), `--best-min-delta`,
+  `--manifest`, and `--early-stop-patience`.
+- **Non-greedy decoding**: `v74-generate` now builds the exact 256-way byte
+  distribution from the conditional bit tree and supports `--decode byte|bit`,
+  `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty`,
+  `--repetition-window`, `--frequency-penalty`, `--presence-penalty`, and
+  reproducible `--seed`; greedy remains exact against the Python reference.

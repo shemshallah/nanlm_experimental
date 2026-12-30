@@ -30,15 +30,18 @@
 // with -L/usr/lib/x86_64-linux-gnu -Wl,-l:libz.so.1 instead of -lz.
 //
 // Modes: selftest | prepare-self | prepare-wordnet | inspect | train | eval |
-//        write-lexicon | v74-inspect | v74-convert | v74-expand | v74-parity |
-//        v74-eval | v74-write-defmem | v74-write-lexicon | v74-train |
-//        v74-generate
+//        write-lexicon | v74-inspect | v74-convert | v74-export-pt |
+//        v74-expand | v74-parity | v74-eval | v74-write-defmem |
+//        v74-write-lexicon | v74-train | v74-generate | v74-build-retrieval |
+//        v74-build-hier-memory
 // (inspect/eval automatically route to v74-inspect/v74-eval when given a .pt
 // checkpoint or a C++ v74 raw checkpoint via --checkpoint or --resume).
-// v74 expansion (fusion.deep_expand.* zero-init residual blocks plus a shared
-// zero-init fusion.deep_expand_out readout) is budget capped at 500,000,000
-// parameters; full v74 (486,639,438 params) fits 6 blocks of hidden 1024
-// (2,101,248 params each + 8,200 readout -> 499,255,126 total, 744,874 spare).
+// v74 expansion is budget capped at 500,000,000 parameters.  The default
+// "symbiotic" architecture adds: three parallel intake encoders (bit / hex /
+// byte analytic features -> zero-init gated SwiGLU expansion tower), a layered
+// word->definition->metadata memory bank stored in weight tensors, and a
+// zero-init readout (full v74 -> 499,855,304 params, 144,696 spare).  The
+// legacy "gelu" arch fits 6 zero-init residual blocks (499,255,126 params).
 
 #include <torch/torch.h>
 #include <torch/csrc/jit/serialization/import_read.h>
@@ -49,6 +52,7 @@
 #include <ATen/ops/layer_norm.h>
 #include <ATen/ops/softplus.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -72,6 +76,2004 @@
 using torch::Tensor;
 using std::string;
 using std::vector;
+
+// ---- embedded retrieval kernel: v74retr_corpus ----
+namespace v74retr_corpus {
+
+using namespace std;
+using u8 = uint8_t; using u16 = uint16_t; using u32 = uint32_t; using u64 = uint64_t;
+static int sscf_corpus_context_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries,
+    int n_orders, const int* orders,
+    int n_alphas, const double* alphas,
+    float* out_bits, int* out_meta) {
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<uint8_t> corpus(clen);
+    fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    vector<uint8_t> calib(queries, queries + (size_t)N * T);
+    long long NB = (long long)N * T;
+    vector<vector<float>> probs(n_alphas, vector<float>((size_t)NB * 256, 1.0f / 256.0f));
+    vector<int32_t> meta((size_t)NB, 0);
+    vector<uint64_t> pow257(256); pow257[0] = 1;
+    for (int i = 1; i < 256; i++) pow257[i] = pow257[i-1] * 257ULL;
+    long long limit = clen - holdout;
+    struct OrderData {
+        int L = 0, nk = 0;
+        vector<int> qid;
+        vector<uint32_t> counts;
+        vector<int> tot, dist;
+    };
+    vector<OrderData> OD(n_orders);
+    for (int oi = 0; oi < n_orders; oi++) {
+        int L = orders[oi];
+        OrderData od; od.L = L;
+        if (L <= 0 || L >= T) { OD[oi] = std::move(od); continue; }
+        od.qid.assign((size_t)NB, -1);
+        unordered_map<uint64_t, int> mp; mp.reserve((size_t)N * (T - L) + 10);
+        for (int b = 0; b < N; b++) {
+            uint64_t h = 0; const uint8_t* s = &calib[(size_t)b * T];
+            for (int i = 0; i < L; i++) h = h * 257ULL + s[i];
+            for (int i = L; i < T; i++) {
+                auto it = mp.find(h); int id;
+                if (it == mp.end()) { id = (int)mp.size(); mp.emplace(h, id); } else id = it->second;
+                od.qid[(size_t)b * T + i] = id;
+                if (i + 1 < T) h = (h - (uint64_t)s[i-L] * pow257[L-1]) * 257ULL + s[i];
+            }
+        }
+        int nk = (int)mp.size(); od.nk = nk;
+        if (nk > 0) {
+            const uint32_t BM = (1u << 23);
+            vector<uint64_t> bloom((BM + 63) / 64, 0);
+            auto bh = [&](uint64_t x) { return (uint32_t)((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL & (BM - 1)); };
+            for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+            od.counts.assign((size_t)nk * 256, 0);
+            if (limit > L) {
+                uint64_t h = 0; for (int i = 0; i < L; i++) h = h * 257ULL + corpus[i];
+                for (long long pos = L; pos < limit; pos++) {
+                    bool bad = (pos >= ex_lo && (pos - L) < ex_hi);
+                    if (!bad) {
+                        uint32_t x = bh(h);
+                        if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                            auto it = mp.find(h);
+                            if (it != mp.end()) od.counts[(size_t)it->second * 256 + corpus[pos]]++;
+                        }
+                    }
+                    if (pos + 1 < limit) h = (h - (uint64_t)corpus[pos-L] * pow257[L-1]) * 257ULL + corpus[pos];
+                }
+            }
+            od.tot.assign(nk, 0); od.dist.assign(nk, 0);
+            for (int id = 0; id < nk; id++) {
+                uint32_t* cnt = &od.counts[(size_t)id * 256];
+                uint32_t tot = 0; int dist = 0;
+                for (int k = 0; k < 256; k++) { tot += cnt[k]; if (cnt[k]) dist++; }
+                od.tot[id] = (int)tot; od.dist[id] = dist;
+            }
+        }
+        OD[oi] = std::move(od);
+    }
+    for (int oi = 0; oi < n_orders; oi++) {
+        OrderData& od = OD[oi];
+        int L = od.L; if (od.nk == 0) continue;
+        for (long long idx = 0; idx < NB; idx++) {
+            int id = od.qid[idx]; if (id < 0) continue;
+            uint32_t* cnt = &od.counts[(size_t)id * 256];
+            uint32_t tot = (uint32_t)od.tot[id]; if (tot == 0) continue;
+            int dist = od.dist[id];
+            for (int c = 0; c < n_alphas; c++) {
+                float* p = &probs[c][idx * 256];
+                double al = alphas[c] < 0.0 ? (-alphas[c]) * (double)dist : alphas[c];
+                double inv = 1.0 / ((double)tot + al);
+                for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + al * (double)p[v]) * inv);
+            }
+            uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
+            meta[idx] = (int32_t)((L << 24) | cval);
+        }
+    }
+    size_t ob = 0;
+    for (int c = 0; c < n_alphas; c++) {
+        for (int b = 0; b < N; b++) {
+            for (int i = 0; i < T; i++) {
+                size_t idx = (size_t)b * T + i;
+                if (i == 0) { for (int bit = 0; bit < 8; bit++) out_bits[ob + idx*8 + bit] = 0.0f; continue; }
+                const float* p = &probs[c][idx * 256];
+                double cs[257]; cs[0] = 0; for (int v = 0; v < 256; v++) cs[v+1] = cs[v] + (double)p[v];
+                int y = calib[idx]; int pfx = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int width = 1 << (8 - bit); int lo = pfx * width; int mid = lo + (width >> 1); int hi = lo + width;
+                    double m0 = cs[mid] - cs[lo], m1 = cs[hi] - cs[mid];
+                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1 - 1e-7) p1 = 1 - 1e-7;
+                    double full = log(p1 / (1 - p1)); if (full < -8) full = -8; if (full > 8) full = 8;
+                    out_bits[ob + idx * 8 + bit] = (float)full;
+                    pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+        }
+        ob += (size_t)NB * 8;
+    }
+    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
+    return 0;
+}
+
+static inline bool sscf_is_bnd(unsigned char c) {
+    return c==' '||c=='\n'||c=='\r'||c=='\t'||c=='.'||c==','||c==';'||c==':'||c=='!'||c=='?'||c=='('||c==')'||c=='['||c==']'||c=='{'||c=='}'||c=='<'||c=='>'||c=='"';
+}
+static inline uint64_t sscf_hash_range(const uint8_t* s, int a, int b) {
+    uint64_t h = 0; for (int i = a; i < b; i++) h = h * 257ULL + (uint64_t)s[i] + 1ULL; return h;
+}
+static int sscf_corpus_word_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries, int K,
+    int n_betas, const double* betas, float* out_bits, int* out_meta) {
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<uint8_t> corpus(clen); fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    vector<uint8_t> calib(queries, queries + (size_t)N * T);
+    long long NB = (long long)N * T;
+    unordered_map<uint64_t, int> mp; mp.reserve((size_t)N * T + 10);
+    vector<int> qid((size_t)NB, -1);
+    vector<uint8_t> q_lens((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        const uint8_t* s = &calib[(size_t)b * T];
+        for (int i = 1; i < T; i++) {
+            int a = i;
+            while (a > 0 && i - a < K && !sscf_is_bnd(s[a-1])) a--;
+            if (a == i) continue;
+            uint64_t h = sscf_hash_range(s, a, i);
+            auto it = mp.find(h); int id;
+            if (it == mp.end()) { id = (int)mp.size(); mp.emplace(h, id); } else id = it->second;
+            qid[(size_t)b * T + i] = id;
+            q_lens[(size_t)b * T + i] = (uint8_t)min(K, i - a);
+        }
+    }
+    int nk = (int)mp.size();
+    if (nk == 0) return 3;
+    const uint32_t BM = (1u << 23); vector<uint64_t> bloom((BM + 63) / 64, 0);
+    auto bh = [&](uint64_t x) { return (uint32_t)((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL & (BM - 1)); };
+    for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+    vector<uint32_t> counts((size_t)nk * 256, 0);
+    long long limit = clen - holdout;
+    long long word_start = 0;
+    for (long long pos = 0; pos < limit; pos++) {
+        int a = (int)max<long long>(word_start, pos - K);
+        if (a < (int)pos) {
+            bool bad = (pos >= ex_lo && word_start < ex_hi) || (word_start >= ex_lo && word_start < ex_hi);
+            if (!bad) {
+                uint64_t h = sscf_hash_range(corpus.data(), a, (int)pos);
+                uint32_t x = bh(h);
+                if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                    auto it = mp.find(h);
+                    if (it != mp.end()) counts[(size_t)it->second * 256 + corpus[pos]]++;
+                }
+            }
+        }
+        if (sscf_is_bnd(corpus[pos])) word_start = pos + 1;
+    }
+    vector<int32_t> meta((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        for (int i = 1; i < T; i++) {
+            int id = qid[(size_t)b * T + i]; if (id < 0) continue;
+            uint32_t* cnt = &counts[(size_t)id * 256];
+            uint32_t tot = 0; for (int k = 0; k < 256; k++) tot += cnt[k];
+            if (tot == 0) continue;
+            uint64_t cum[257]; cum[0] = 0; for (int k = 0; k < 256; k++) cum[k+1] = cum[k] + cnt[k];
+            int y = calib[(size_t)b * T + i]; int pfx = 0; double m0s[8], m1s[8];
+            for (int bit = 0; bit < 8; bit++) {
+                int width = 1 << (8 - bit); int lo = pfx * width; int mid = lo + (width >> 1); int hi = lo + width;
+                m0s[bit] = (double)(cum[mid] - cum[lo]); m1s[bit] = (double)(cum[hi] - cum[mid]);
+                pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+            }
+            for (int bi = 0; bi < n_betas; bi++) {
+                double beta = betas[bi]; int pf = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    double p1 = (m1s[bit] + beta) / (m0s[bit] + m1s[bit] + 2.0 * beta);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1 - 1e-7) p1 = 1 - 1e-7;
+                    double full = log(p1 / (1 - p1)); if (full < -8) full = -8; if (full > 8) full = 8;
+                    out_bits[(size_t)bi * NB * 8 + ((size_t)b * T + i) * 8 + bit] = (float)full;
+                    pf = (pf << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+            uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
+            meta[(size_t)b * T + i] = (int32_t)(((int)q_lens[(size_t)b * T + i] << 24) | cval);
+        }
+    }
+    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
+    return 0;
+}
+
+static inline uint64_t sscf_mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL; return x ^ (x >> 31);
+}
+struct SscfWBState {
+    uint64_t prev_hash = 0, cur_hash = 0;
+    int cur_len = 0, ring_pos = 0;
+    long long cur_start = 0, prev_start = 0, prev_end = 0;
+    bool active = false;
+    uint8_t ring[64];
+};
+static inline void sscf_wb_advance(SscfWBState& st, uint8_t c, long long pos, int K, uint64_t powK1) {
+    if (sscf_is_bnd(c)) {
+        if (st.active) { st.prev_hash = st.cur_hash; st.prev_start = st.cur_start; st.prev_end = pos; }
+        st.active = false; st.cur_hash = 0; st.cur_len = 0; st.ring_pos = 0;
+    } else {
+        if (!st.active) { st.active = true; st.cur_hash = 0; st.cur_len = 0; st.ring_pos = 0; st.cur_start = pos; }
+        if (st.cur_len < K) {
+            st.ring[st.ring_pos] = c; st.ring_pos = (st.ring_pos + 1) % K; st.cur_len++;
+            st.cur_hash = st.cur_hash * 257ULL + (uint64_t)c + 1ULL;
+        } else {
+            uint8_t old = st.ring[st.ring_pos];
+            st.ring[st.ring_pos] = c; st.ring_pos = (st.ring_pos + 1) % K;
+            st.cur_hash = (st.cur_hash - (uint64_t)(old + 1) * powK1) * 257ULL + (uint64_t)c + 1ULL;
+        }
+    }
+}
+static inline uint64_t sscf_wb_key(const SscfWBState& st) {
+    return sscf_mix64(st.prev_hash) ^ (sscf_mix64(st.cur_hash + 0x517cc1b727220a95ULL) +
+           0x9e3779b97f4a7c15ULL + ((st.prev_hash << 6) ^ (st.cur_hash >> 2)));
+}
+static int sscf_corpus_word_bigram_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries, int K,
+    int n_betas, const double* betas, float* out_bits, int* out_meta) {
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<uint8_t> corpus(clen); fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    vector<uint8_t> calib(queries, queries + (size_t)N * T);
+    long long NB = (long long)N * T;
+    uint64_t powK1 = 1; for (int i = 0; i < K - 1; i++) powK1 *= 257ULL;
+    unordered_map<uint64_t, int> mp; mp.reserve((size_t)N * T + 10);
+    vector<int> qid((size_t)NB, -1);
+    vector<uint8_t> q_plen((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        SscfWBState st;
+        const uint8_t* s = &calib[(size_t)b * T];
+        if (T > 0) sscf_wb_advance(st, s[0], 0, K, powK1);
+        for (int i = 1; i < T; i++) {
+            if (st.prev_hash != 0 || st.cur_hash != 0) {
+                uint64_t key = sscf_wb_key(st);
+                auto it = mp.find(key); int id;
+                if (it == mp.end()) { id = (int)mp.size(); mp.emplace(key, id); } else id = it->second;
+                qid[(size_t)b * T + i] = id;
+                q_plen[(size_t)b * T + i] = (uint8_t)min(16, st.cur_len);
+            }
+            sscf_wb_advance(st, s[i], i, K, powK1);
+        }
+    }
+    int nk = (int)mp.size();
+    if (nk == 0) return 3;
+    const uint32_t BM = (1u << 23); vector<uint64_t> bloom((BM + 63) / 64, 0);
+    auto bh = [&](uint64_t x) { return (uint32_t)(sscf_mix64(x) & (BM - 1)); };
+    for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+    vector<uint32_t> counts((size_t)nk * 256, 0);
+    long long limit = clen - holdout;
+    {
+        SscfWBState st;
+        for (long long pos = 0; pos < limit; pos++) {
+            if ((st.prev_hash != 0 || st.cur_hash != 0) && pos >= 1) {
+                long long a = st.active ? max<long long>(st.cur_start, pos - (long long)K) : pos;
+                bool bad = (pos >= ex_lo && pos < ex_hi)
+                    || (pos > ex_lo && a < ex_hi && st.active)
+                    || (st.prev_end > ex_lo && st.prev_start < ex_hi);
+                if (!bad) {
+                    uint64_t key = sscf_wb_key(st);
+                    uint32_t x = bh(key);
+                    if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                        auto it = mp.find(key);
+                        if (it != mp.end()) counts[(size_t)it->second * 256 + corpus[pos]]++;
+                    }
+                }
+            }
+            sscf_wb_advance(st, corpus[pos], pos, K, powK1);
+        }
+    }
+    vector<int32_t> meta((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        for (int i = 1; i < T; i++) {
+            int id = qid[(size_t)b * T + i]; if (id < 0) continue;
+            uint32_t* cnt = &counts[(size_t)id * 256];
+            uint32_t tot = 0; for (int k = 0; k < 256; k++) tot += cnt[k];
+            if (tot == 0) continue;
+            uint64_t cum[257]; cum[0] = 0; for (int k = 0; k < 256; k++) cum[k+1] = cum[k] + cnt[k];
+            int y = calib[(size_t)b * T + i]; int pfx = 0; double m0s[8], m1s[8];
+            for (int bit = 0; bit < 8; bit++) {
+                int width = 1 << (8 - bit); int lo = pfx * width; int mid = lo + (width >> 1); int hi = lo + width;
+                m0s[bit] = (double)(cum[mid] - cum[lo]); m1s[bit] = (double)(cum[hi] - cum[mid]);
+                pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+            }
+            for (int bi = 0; bi < n_betas; bi++) {
+                double beta = betas[bi];
+                for (int bit = 0; bit < 8; bit++) {
+                    double p1 = (m1s[bit] + beta) / (m0s[bit] + m1s[bit] + 2.0 * beta);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1 - 1e-7) p1 = 1 - 1e-7;
+                    double full = log(p1 / (1 - p1)); if (full < -8) full = -8; if (full > 8) full = 8;
+                    out_bits[(size_t)bi * NB * 8 + ((size_t)b * T + i) * 8 + bit] = (float)full;
+                }
+            }
+            uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
+            meta[(size_t)b * T + i] = (int32_t)(((int)q_plen[(size_t)b * T + i] << 24) | cval);
+        }
+    }
+    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
+    return 0;
+}
+
+// ---------- word prefix / bigram / trigram hierarchical scanner (v2) ----------
+static inline uint64_t sscf_v2_mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+static inline bool sscf_v2_is_sep(uint8_t c) {
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+}
+struct SscfV2WState {
+    uint64_t cur = 0, prev1 = 0, prev2 = 0, prev3 = 0;
+    int tok_len = 0;
+    long long cur_start = 0, prev1_start = 0, prev2_start = 0, prev3_start = 0;
+    bool has_prev1 = false, has_prev2 = false, has_prev3 = false;
+    void step(uint8_t c, long long pos, int K) {
+        if (sscf_v2_is_sep(c)) {
+            if (tok_len > 0) {
+                prev3 = prev2; prev3_start = prev2_start; has_prev3 = has_prev2;
+                prev2 = prev1; prev2_start = prev1_start; has_prev2 = has_prev1;
+                prev1 = cur; prev1_start = cur_start; has_prev1 = true;
+                cur = 0; tok_len = 0;
+            }
+        } else {
+            if (tok_len == 0) cur_start = pos;
+            if (tok_len < K) {
+                cur = cur * 257ULL + (uint64_t)c + 1ULL;
+                tok_len++;
+            }
+        }
+    }
+    bool key_prefix(uint64_t& key, long long& start) const {
+        if (tok_len == 0) return false;
+        key = cur; start = cur_start; return true;
+    }
+    bool key_bigram(uint64_t& key, long long& start) const {
+        if (tok_len == 0 && !has_prev1) return false;
+        key = sscf_v2_mix64(prev1 + 0x517cc1b727220a95ULL) ^
+              (sscf_v2_mix64(cur + 0x9e3779b97f4a7c15ULL) + ((prev1 << 6) ^ (cur >> 2)));
+        start = has_prev1 ? prev1_start : cur_start;
+        return true;
+    }
+    bool key_trigram(uint64_t& key, long long& start) const {
+        if (tok_len == 0 && !has_prev1 && !has_prev2) return false;
+        uint64_t h2 = sscf_v2_mix64(prev2 + 0x2545f4914f6cdd1dULL);
+        uint64_t h1 = sscf_v2_mix64(prev1 + 0x517cc1b727220a95ULL);
+        uint64_t h0 = sscf_v2_mix64(cur + 0x9e3779b97f4a7c15ULL);
+        key = sscf_v2_mix64(h2 ^ (h1 * 0x9e3779b97f4a7c15ULL) ^ (h0 + ((h2 << 7) ^ (h1 >> 3))));
+        start = has_prev2 ? prev2_start : (has_prev1 ? prev1_start : cur_start);
+        return true;
+    }
+    bool key_fourgram(uint64_t& key, long long& start) const {
+        if (tok_len == 0 && !has_prev1 && !has_prev2 && !has_prev3) return false;
+        uint64_t h3 = sscf_v2_mix64(prev3 + 0x369dea0f31a53f85ULL);
+        uint64_t h2 = sscf_v2_mix64(prev2 + 0x2545f4914f6cdd1dULL);
+        uint64_t h1 = sscf_v2_mix64(prev1 + 0x517cc1b727220a95ULL);
+        uint64_t h0 = sscf_v2_mix64(cur + 0x9e3779b97f4a7c15ULL);
+        key = sscf_v2_mix64(h3 ^ (h2 * 0x9e3779b97f4a7c15ULL) ^
+                            (h1 + ((h3 << 5) ^ (h2 >> 3))) ^ (h0 + ((h1 << 7) ^ (h3 >> 2))));
+        start = has_prev3 ? prev3_start : (has_prev2 ? prev2_start : (has_prev1 ? prev1_start : cur_start));
+        return true;
+    }
+};
+struct SscfV2Counts {
+    vector<int> qid;
+    vector<uint32_t> counts;
+    vector<int> tot, dist;
+    int nk = 0;
+};
+static int sscf_corpus_wordngram_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries, int K,
+    int n_models, const double* model_params,
+    float* out_bits, int* out_meta) {
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<uint8_t> corpus(clen);
+    fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    vector<uint8_t> calib(queries, queries + (size_t)N * T);
+    long long NB = (long long)N * T;
+    long long limit = clen - holdout;
+    if (K <= 0) K = 1; if (K > 64) K = 64;
+    vector<vector<uint64_t>> qkeys(4, vector<uint64_t>(NB, 0));
+    vector<vector<uint8_t>> qvalid(4, vector<uint8_t>(NB, 0));
+    vector<uint8_t> q_len((size_t)NB, 0);
+    for (int b = 0; b < N; b++) {
+        SscfV2WState st;
+        const uint8_t* s = &calib[(size_t)b * T];
+        for (int i = 0; i < T; i++) {
+            size_t idx = (size_t)b * T + i;
+            uint64_t key; long long start;
+            if (st.key_prefix(key, start)) { qkeys[0][idx] = key; qvalid[0][idx] = 1; }
+            if (st.key_bigram(key, start)) { qkeys[1][idx] = key; qvalid[1][idx] = 1; }
+            if (st.key_trigram(key, start)) { qkeys[2][idx] = key; qvalid[2][idx] = 1; }
+            if (st.key_fourgram(key, start)) { qkeys[3][idx] = key; qvalid[3][idx] = 1; }
+            q_len[idx] = (uint8_t)min(K, st.tok_len);
+            st.step(s[i], i, K);
+        }
+    }
+    vector<SscfV2Counts> CT(4);
+    for (int ti = 0; ti < 4; ti++) {
+        SscfV2Counts ct;
+        ct.qid.assign(NB, -1);
+        unordered_map<uint64_t, int> mp; mp.reserve((size_t)NB * 2);
+        for (long long idx = 0; idx < NB; idx++) {
+            if (!qvalid[ti][idx]) continue;
+            uint64_t key = qkeys[ti][idx];
+            auto it = mp.find(key); int id;
+            if (it == mp.end()) { id = (int)mp.size(); mp.emplace(key, id); } else id = it->second;
+            ct.qid[idx] = id;
+        }
+        int nk = (int)mp.size(); ct.nk = nk;
+        ct.counts.assign((size_t)nk * 256, 0);
+        if (nk > 0) {
+            const uint32_t BM = (1u << 23);
+            vector<uint64_t> bloom((BM + 63) / 64, 0);
+            auto bh = [&](uint64_t x) { return (uint32_t)(sscf_v2_mix64(x) & (BM - 1)); };
+            for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+            SscfV2WState st;
+            for (long long pos = 0; pos < limit; pos++) {
+                uint64_t key; long long start = pos; bool valid = false;
+                if (ti == 0) valid = st.key_prefix(key, start);
+                else if (ti == 1) valid = st.key_bigram(key, start);
+                else if (ti == 2) valid = st.key_trigram(key, start);
+                else valid = st.key_fourgram(key, start);
+                if (valid) {
+                    bool bad = (pos >= ex_lo && pos < ex_hi) || (pos > ex_lo && start < ex_hi);
+                    if (!bad) {
+                        uint32_t x = bh(key);
+                        if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                            auto it = mp.find(key);
+                            if (it != mp.end()) ct.counts[(size_t)it->second * 256 + corpus[pos]]++;
+                        }
+                    }
+                }
+                st.step(corpus[pos], pos, K);
+            }
+        }
+        ct.tot.assign(nk, 0); ct.dist.assign(nk, 0);
+        for (int id = 0; id < nk; id++) {
+            uint32_t* cnt = &ct.counts[(size_t)id * 256];
+            uint32_t tot = 0; int dist = 0;
+            for (int k = 0; k < 256; k++) { tot += cnt[k]; if (cnt[k]) dist++; }
+            ct.tot[id] = (int)tot; ct.dist[id] = dist;
+        }
+        CT[ti] = std::move(ct);
+    }
+    vector<float> unigram(256);
+    {
+        vector<double> ug(256, 0.5);
+        for (long long pos = 0; pos < limit; pos++) {
+            bool bad = (pos >= ex_lo && pos < ex_hi);
+            if (!bad) ug[corpus[pos]] += 1.0;
+        }
+        double s = 0; for (double v : ug) s += v;
+        for (int v = 0; v < 256; v++) unigram[v] = (float)(ug[v] / s);
+    }
+    vector<int32_t> meta((size_t)NB, 0);
+    vector<float> p(256);
+    for (int b = 0; b < N; b++) {
+        for (int i = 0; i < T; i++) {
+            size_t idx = (size_t)b * T + i;
+            if (i == 0) {
+                for (int mi = 0; mi < n_models; mi++)
+                    for (int bit = 0; bit < 8; bit++)
+                        out_bits[(size_t)mi * NB * 8 + idx * 8 + bit] = 0.0f;
+                continue;
+            }
+            for (int v = 0; v < 256; v++) p[v] = unigram[v];
+            uint32_t best_cnt = 0;
+            int nsnap = min(4, max(1, n_models));
+            vector<vector<float>> snap(nsnap, vector<float>(256));
+            for (int mi = 0; mi < nsnap; mi++) for (int v = 0; v < 256; v++) snap[mi][v] = p[v];
+            for (int ti = 0; ti < 4; ti++) {
+                const SscfV2Counts& ct = CT[ti];
+                int id = ct.qid[idx];
+                if (id >= 0) {
+                    int tot = ct.tot[id];
+                    if (tot > 0) {
+                        int dist = ct.dist[id];
+                        const uint32_t* cnt = &ct.counts[(size_t)id * 256];
+                        double prm = (model_params && ti < n_models) ? model_params[ti] : -4.0;
+                        double al = prm < 0.0 ? (-prm) * (double)dist : prm;
+                        double inv = 1.0 / ((double)tot + al);
+                        for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + al * (double)p[v]) * inv);
+                        best_cnt = (uint32_t)tot;
+                    }
+                }
+                if (ti < nsnap) for (int v = 0; v < 256; v++) snap[ti][v] = p[v];
+            }
+            int y = calib[idx];
+            for (int mi = 0; mi < n_models; mi++) {
+                const vector<float>& q = snap[min(mi, nsnap - 1)];
+                double cs[257]; cs[0] = 0; for (int v = 0; v < 256; v++) cs[v + 1] = cs[v] + (double)q[v];
+                int pfx = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int width = 1 << (8 - bit); int lo = pfx * width;
+                    int mid = lo + (width >> 1), hi = lo + width;
+                    double m0 = cs[mid] - cs[lo], m1 = cs[hi] - cs[mid];
+                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1.0 - 1e-7) p1 = 1.0 - 1e-7;
+                    double full = log(p1 / (1.0 - p1));
+                    if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
+                    out_bits[(size_t)mi * NB * 8 + idx * 8 + bit] = (float)full;
+                    pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+            uint32_t cval = best_cnt > 0xffffff ? 0xffffff : best_cnt;
+            meta[idx] = (int32_t)(((int)q_len[idx] << 24) | cval);
+        }
+    }
+    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
+    return 0;
+}
+
+
+static int sscf_corpus_context_matrix_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries,
+    int n_orders, const int* orders,
+    int n_channels, const double* alpha_matrix,
+    float* out_bits, int* out_meta) {
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<uint8_t> corpus(clen);
+    fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    vector<uint8_t> calib(queries, queries + (size_t)N * T);
+    long long NB = (long long)N * T;
+    vector<vector<float>> probs(n_channels, vector<float>((size_t)NB * 256, 1.0f / 256.0f));
+    vector<int32_t> meta((size_t)NB, 0);
+    int max_order = 1;
+    for (int oi = 0; oi < n_orders; oi++) if (orders[oi] > max_order) max_order = orders[oi];
+    if (max_order < 256) max_order = 256; else max_order = min(max_order + 1, 4096);
+    vector<uint64_t> pow257(max_order); pow257[0] = 1;
+    for (int i = 1; i < max_order; i++) pow257[i] = pow257[i-1] * 257ULL;
+    long long limit = clen - holdout;
+    struct OrderData {
+        int L = 0, nk = 0;
+        vector<int> qid;
+        vector<uint32_t> counts;
+        vector<int> tot, dist;
+    };
+    vector<OrderData> OD(n_orders);
+    for (int oi = 0; oi < n_orders; oi++) {
+        int L = orders[oi];
+        OrderData od; od.L = L;
+        if (L <= 0 || L >= T || L >= max_order) { OD[oi] = std::move(od); continue; }
+        od.qid.assign((size_t)NB, -1);
+        unordered_map<uint64_t, int> mp; mp.reserve((size_t)N * (T - L) + 10);
+        for (int b = 0; b < N; b++) {
+            uint64_t h = 0; const uint8_t* s = &calib[(size_t)b * T];
+            for (int i = 0; i < L; i++) h = h * 257ULL + s[i];
+            for (int i = L; i < T; i++) {
+                auto it = mp.find(h); int id;
+                if (it == mp.end()) { id = (int)mp.size(); mp.emplace(h, id); } else id = it->second;
+                od.qid[(size_t)b * T + i] = id;
+                if (i + 1 < T) h = (h - (uint64_t)s[i-L] * pow257[L-1]) * 257ULL + s[i];
+            }
+        }
+        int nk = (int)mp.size(); od.nk = nk;
+        if (nk > 0) {
+            const uint32_t BM = (1u << 23);
+            vector<uint64_t> bloom((BM + 63) / 64, 0);
+            auto bh = [&](uint64_t x) { return (uint32_t)((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL & (BM - 1)); };
+            for (auto &kv : mp) { uint32_t x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+            od.counts.assign((size_t)nk * 256, 0);
+            if (limit > L) {
+                uint64_t h = 0; for (int i = 0; i < L; i++) h = h * 257ULL + corpus[i];
+                for (long long pos = L; pos < limit; pos++) {
+                    bool bad = (pos >= ex_lo && (pos - L) < ex_hi);
+                    if (!bad) {
+                        uint32_t x = bh(h);
+                        if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                            auto it = mp.find(h);
+                            if (it != mp.end()) od.counts[(size_t)it->second * 256 + corpus[pos]]++;
+                        }
+                    }
+                    if (pos + 1 < limit) h = (h - (uint64_t)corpus[pos-L] * pow257[L-1]) * 257ULL + corpus[pos];
+                }
+            }
+            od.tot.assign(nk, 0); od.dist.assign(nk, 0);
+            for (int id = 0; id < nk; id++) {
+                uint32_t* cnt = &od.counts[(size_t)id * 256];
+                uint32_t tot = 0; int dist = 0;
+                for (int k = 0; k < 256; k++) { tot += cnt[k]; if (cnt[k]) dist++; }
+                od.tot[id] = (int)tot; od.dist[id] = dist;
+            }
+        }
+        OD[oi] = std::move(od);
+    }
+    for (int oi = 0; oi < n_orders; oi++) {
+        OrderData& od = OD[oi];
+        int L = od.L; if (od.nk == 0) continue;
+        for (long long idx = 0; idx < NB; idx++) {
+            int id = od.qid[idx]; if (id < 0) continue;
+            uint32_t* cnt = &od.counts[(size_t)id * 256];
+            uint32_t tot = (uint32_t)od.tot[id]; if (tot == 0) continue;
+            int dist = od.dist[id];
+            for (int c = 0; c < n_channels; c++) {
+                double raw = alpha_matrix[(size_t)c * n_orders + oi];
+                double al = raw < 0.0 ? (-raw) * (double)dist : raw;
+                if (al < 0.0) al = 0.0;
+                double inv = 1.0 / ((double)tot + al);
+                float* p = &probs[c][(size_t)idx * 256];
+                for (int v = 0; v < 256; v++) p[v] = (float)(((double)cnt[v] + al * (double)p[v]) * inv);
+            }
+            uint32_t cval = tot > 0xffffff ? 0xffffff : tot;
+            meta[idx] = (int32_t)((L << 24) | cval);
+        }
+    }
+    size_t ob = 0;
+    for (int c = 0; c < n_channels; c++) {
+        for (long long idx = 0; idx < NB; idx++) {
+            if ((idx % T) == 0) { for (int bit = 0; bit < 8; bit++) out_bits[ob + (size_t)idx*8 + bit] = 0.0f; continue; }
+            const float* p = &probs[c][(size_t)idx * 256];
+            double cs[257]; cs[0] = 0; for (int v = 0; v < 256; v++) cs[v+1] = cs[v] + (double)p[v];
+            int y = calib[idx]; int pfx = 0;
+            for (int bit = 0; bit < 8; bit++) {
+                int width = 1 << (8 - bit); int lo = pfx * width; int mid = lo + (width >> 1); int hi = lo + width;
+                double m0 = cs[mid] - cs[lo], m1 = cs[hi] - cs[mid];
+                double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1.0 - 1e-7) p1 = 1.0 - 1e-7;
+                double full = log(p1 / (1.0 - p1)); if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
+                out_bits[ob + (size_t)idx * 8 + bit] = (float)full;
+                pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+            }
+        }
+        ob += (size_t)NB * 8;
+    }
+    for (long long i = 0; i < NB; i++) out_meta[i] = meta[i];
+    return 0;
+}
+
+
+// ---------- causal BM25 passage retrieval + local word/char retrieval model ----------
+static inline bool sscf_rag_sep(u8 c) { return c <= 32; }
+static inline u64 sscf_rag_mix(u64 x) { x += 0x9e3779b97f4a7c15ULL; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL; x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL; return x ^ (x >> 31); }
+static inline u64 sscf_rag_thash(const u8* p, int a, int b) {
+    u64 h = 1469598103934665603ULL;
+    for (int i = a; i < b; i++) { h ^= (u64)p[i]; h *= 1099511628211ULL; }
+    return h ? h : 1ULL;
+}
+static int sscf_corpus_rag_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries,
+    int group_rows, int chunk_bytes, int win_bytes, int topk, double neg_word,
+    float* out_bits, int* out_meta) {
+    const int NCH = 3;
+    long long NB = (long long)N * T;
+    for (long long i = 0; i < (long long)NCH * NB * 8; i++) out_bits[i] = 0.0f;
+    for (long long i = 0; i < NB; i++) out_meta[i] = 0;
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<u8> corpus(clen); fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    const int P = 512, STRIDE = 512;
+    long long n_docs_total = clen / STRIDE;
+    long long limit = clen - holdout;
+    auto is_sep_r = [](u8 c) { return sscf_rag_sep(c); };
+    auto thash = [](const u8* p, int a, int b) -> u64 { return sscf_rag_thash(p, a, b); };
+    auto mix = [](u64 x) -> u64 { return sscf_rag_mix(x); };
+    struct WSt {
+        u64 cur = 0, prev1 = 0, prev2 = 0; int tok_len = 0; bool h1 = false, h2 = false;
+        void step(u8 c, int K) {
+            if (sscf_rag_sep(c)) {
+                if (tok_len > 0) { prev2 = prev1; h2 = h1; prev1 = cur; h1 = true; cur = 0; tok_len = 0; }
+            } else { if (tok_len < K) { cur = cur * 257ULL + (u64)c + 1ULL; tok_len++; } }
+        }
+        bool kp(u64& k) const { if (tok_len == 0) return false; k = cur; return true; }
+        bool kb(u64& k) const { if (tok_len == 0 && !h1) return false; k = sscf_rag_mix(prev1 + 0x517cc1b727220a95ULL) ^ (sscf_rag_mix(cur + 0x9e3779b97f4a7c15ULL) + ((prev1 << 6) ^ (cur >> 2))); return true; }
+        bool kt(u64& k) const {
+            if (tok_len == 0 && !h1 && !h2) return false;
+            u64 a = sscf_rag_mix(prev2 + 0x2545f4914f6cdd1dULL), b = sscf_rag_mix(prev1 + 0x517cc1b727220a95ULL), c0 = sscf_rag_mix(cur + 0x9e3779b97f4a7c15ULL);
+            k = sscf_rag_mix(a ^ (b * 0x9e3779b97f4a7c15ULL) ^ (c0 + ((a << 7) ^ (b >> 3)))); return true;
+        }
+    };
+    struct CM {
+        unordered_map<u64, int> mp; vector<u32> cnt; vector<int> tot, dist;
+        int get(u64 h) { auto it = mp.find(h); if (it != mp.end()) return it->second; int id = (int)mp.size(); mp.emplace(h, id); cnt.resize((size_t)(id + 1) * 256, 0); tot.push_back(0); dist.push_back(0); return id; }
+        void add(u64 h, u8 b) { int id = get(h); u32* c = &cnt[(size_t)id * 256]; if (c[b]++ == 0) dist[id]++; tot[id]++; }
+        int find(u64 h) const { auto it = mp.find(h); return it == mp.end() ? -1 : it->second; }
+    };
+    int maxdf = 20000;
+    unordered_map<u64, int> vocab; int V = 0;
+    for (long long idx = 0; idx < NB; idx++) { /* tokens gathered per row below */ }
+    for (int r = 0; r < N; r++) {
+        const u8* s = queries + (size_t)r * T; int i = 0;
+        while (i < T) {
+            if (is_sep_r(s[i])) { i++; continue; }
+            int a = i; while (i < T && !is_sep_r(s[i])) i++;
+            if (i - a >= 3) { u64 h = thash(s, a, i); if (!vocab.count(h)) { vocab[h] = V++; } }
+        }
+    }
+    vector<int> df(V, 0), keep(V, 0);
+    {
+        vector<int> loc; loc.reserve(256);
+        for (long long d = 0; d < n_docs_total; d++) {
+            long long off = d * STRIDE;
+            if (off + P > limit) break;
+            if (ex_hi > ex_lo && off + P > ex_lo && off < ex_hi) continue;
+            const u8* s = &corpus[(size_t)off];
+            loc.clear(); int i = 0;
+            while (i < P) {
+                if (is_sep_r(s[i])) { i++; continue; }
+                int a = i; while (i < P && !is_sep_r(s[i])) i++;
+                if (i - a >= 3) { u64 h = thash(s, a, i); auto it = vocab.find(h); if (it != vocab.end()) loc.push_back(it->second); }
+            }
+            sort(loc.begin(), loc.end()); loc.erase(unique(loc.begin(), loc.end()), loc.end());
+            for (int id : loc) df[id]++;
+        }
+    }
+    for (int i = 0; i < V; i++) if (df[i] > 0 && df[i] <= maxdf) keep[i] = 1;
+    long long Ndocs = 0;
+    for (long long d = 0; d < n_docs_total; d++) {
+        long long off = d * STRIDE;
+        if (off + P > limit) break;
+        if (ex_hi > ex_lo && off + P > ex_lo && off < ex_hi) continue;
+        Ndocs++;
+    }
+    struct Post { int doc; u16 tf; };
+    vector<vector<Post>> postings(V);
+    {
+        vector<pair<int, int>> loc; loc.reserve(256);
+        for (long long d = 0; d < n_docs_total; d++) {
+            long long off = d * STRIDE;
+            if (off + P > limit) break;
+            if (ex_hi > ex_lo && off + P > ex_lo && off < ex_hi) continue;
+            const u8* s = &corpus[(size_t)off];
+            loc.clear(); int i = 0;
+            while (i < P) {
+                if (is_sep_r(s[i])) { i++; continue; }
+                int a = i; while (i < P && !is_sep_r(s[i])) i++;
+                if (i - a >= 3) { u64 h = thash(s, a, i); auto it = vocab.find(h); if (it != vocab.end() && keep[it->second]) loc.push_back({it->second, 0}); }
+            }
+            sort(loc.begin(), loc.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (size_t j = 0; j < loc.size();) {
+                size_t k = j; while (k < loc.size() && loc[k].first == loc[j].first) k++;
+                int tf = (int)(k - j); if (tf > 65535) tf = 65535;
+                postings[loc[j].first].push_back({(int)d, (u16)tf}); j = k;
+            }
+        }
+    }
+    vector<double> idf(V, 0.0);
+    for (int i = 0; i < V; i++) if (!postings[i].empty()) idf[i] = log((double)(Ndocs - postings[i].size() + 0.5) / (postings[i].size() + 0.5) + 1.0);
+    array<double, 256> ug; ug.fill(0.5);
+    for (long long i = 0; i < limit; i++) {
+        if (ex_hi > ex_lo && i >= ex_lo && i < ex_hi) continue;
+        ug[corpus[i]] += 1.0;
+    }
+    double us = 0; for (double x : ug) us += x;
+    vector<float> unigram(256); for (int v = 0; v < 256; v++) unigram[v] = (float)(ug[v] / us);
+    const int ORDS[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
+    const int NORD = 10;
+    vector<float> scores(Ndocs, 0.0f); vector<int> touched;
+    vector<u8> locbuf; locbuf.reserve(topk * P);
+    int grp = max(1, group_rows);
+    for (int gr = 0; gr < N; gr += grp) {
+        int g = min(grp, N - gr);
+        int Lstream = g * T;
+        const u8* qstr = queries + (size_t)gr * T;
+        WSt qstate;
+        for (int cs = 0; cs < Lstream; cs += chunk_bytes) {
+            int ce = min(Lstream, cs + chunk_bytes);
+            vector<int> qterms;
+            int qs = max(0, cs - win_bytes);
+            {
+                unordered_map<int, int> tfm; int i = qs;
+                while (i < cs) {
+                    if (is_sep_r(qstr[i])) { i++; continue; }
+                    int a = i; while (i < cs && !is_sep_r(qstr[i])) i++;
+                    if (i - a >= 3) {
+                        u64 h = thash(qstr, a, i); auto it = vocab.find(h);
+                        if (it != vocab.end() && !postings[it->second].empty()) { int id = it->second; auto jt = tfm.find(id); if (jt == tfm.end()) tfm[id] = 1; else jt->second++; }
+                    }
+                }
+                for (auto& kv : tfm) qterms.push_back(kv.first);
+            }
+            touched.clear();
+            for (int id : qterms) {
+                double w = idf[id];
+                for (const auto& po : postings[id]) {
+                    int d = po.doc; double tf = po.tf; double sc = w * (tf * 2.2) / (tf + 1.2);
+                    if (scores[d] == 0.0f) touched.push_back(d);
+                    scores[d] += (float)sc;
+                }
+            }
+            vector<pair<float, int>> cand; cand.reserve(touched.size());
+            for (int d : touched) cand.push_back({scores[d], d});
+            for (int d : touched) scores[d] = 0.0f;
+            int K = topk;
+            if ((int)cand.size() > K) { nth_element(cand.begin(), cand.begin() + K, cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; }); cand.resize(K); }
+            sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            locbuf.clear();
+            for (auto& pr : cand) { long long off = (long long)pr.second * STRIDE; locbuf.insert(locbuf.end(), corpus.begin() + off, corpus.begin() + off + P); }
+            CM wpre, wbig, wtri, cctx[NORD];
+            {
+                WSt st; int i = 0; int n = (int)locbuf.size();
+                while (i < n) {
+                    u64 k;
+                    if (st.kp(k)) wpre.add(k, locbuf[i]);
+                    if (st.kb(k)) wbig.add(k, locbuf[i]);
+                    if (st.kt(k)) wtri.add(k, locbuf[i]);
+                    for (int oi = 0; oi < NORD; oi++) { int Lc = ORDS[oi]; if (i >= Lc) { u64 h = 0; for (int j = i - Lc; j < i; j++) h = h * 257ULL + (u64)locbuf[j]; cctx[oi].add(h, locbuf[i]); } }
+                    st.step(locbuf[i], 16); i++;
+                }
+            }
+            for (int t = cs; t < ce; t++) {
+                vector<float> p0 = unigram, p1 = unigram, p2 = unigram;
+                int cov = 0, bestord = 0;
+                for (int oi = 0; oi < NORD; oi++) {
+                    int Lc = ORDS[oi]; if (t < Lc) continue;
+                    u64 h = 0; for (int j = t - Lc; j < t; j++) h = h * 257ULL + (u64)qstr[j];
+                    int id = cctx[oi].find(h); if (id < 0) continue;
+                    int tot = cctx[oi].tot[id]; if (tot <= 0) continue;
+                    int dist = cctx[oi].dist[id]; double al = 32.0 * (double)dist; double inv = 1.0 / ((double)tot + al);
+                    const u32* cnt = &cctx[oi].cnt[(size_t)id * 256];
+                    for (int v = 0; v < 256; v++) p1[v] = (float)(((double)cnt[v] + al * (double)p1[v]) * inv);
+                    cov += tot; if (Lc > bestord) bestord = Lc;
+                }
+                double alw = fabs((double)neg_word);
+                auto apply_word = [&](const CM& cm, u64 key, bool ok, vector<float>& dst) -> int {
+                    if (!ok) return 0;
+                    int id = cm.find(key); if (id < 0) return 0;
+                    int tot = cm.tot[id]; if (tot <= 0) return 0;
+                    double al = alw * (double)cm.dist[id]; double inv = 1.0 / ((double)tot + al);
+                    const u32* cnt = &cm.cnt[(size_t)id * 256];
+                    for (int v = 0; v < 256; v++) dst[v] = (float)(((double)cnt[v] + al * (double)dst[v]) * inv);
+                    return tot;
+                };
+                u64 kp_key = 0, kb_key = 0, kt_key = 0;
+                bool okp = qstate.kp(kp_key), okb = qstate.kb(kb_key), okt = qstate.kt(kt_key);
+                int tpre = apply_word(wpre, kp_key, okp, p0);
+                int tbig = apply_word(wbig, kb_key, okb, p0);
+                int ttri = apply_word(wtri, kt_key, okt, p0);
+                cov += tpre + tbig + ttri;
+                if (okp && tpre > 0 && qstate.tok_len > bestord) bestord = qstate.tok_len;
+                // combined p2: char then word
+                {
+                    for (int oi = 0; oi < NORD; oi++) {
+                        int Lc = ORDS[oi]; if (t < Lc) continue;
+                        u64 h = 0; for (int j = t - Lc; j < t; j++) h = h * 257ULL + (u64)qstr[j];
+                        int id = cctx[oi].find(h); if (id < 0) continue;
+                        int tot = cctx[oi].tot[id]; if (tot <= 0) continue;
+                        int dist = cctx[oi].dist[id]; double al = 32.0 * (double)dist; double inv = 1.0 / ((double)tot + al);
+                        const u32* cnt = &cctx[oi].cnt[(size_t)id * 256];
+                        for (int v = 0; v < 256; v++) p2[v] = (float)(((double)cnt[v] + al * (double)p2[v]) * inv);
+                    }
+                    apply_word(wpre, kp_key, okp, p2);
+                    apply_word(wbig, kb_key, okb, p2);
+                    apply_word(wtri, kt_key, okt, p2);
+                }
+                int y = qstr[t];
+                vector<float>* ps[3] = {&p0, &p1, &p2};
+                for (int ch = 0; ch < 3; ch++) {
+                    double cs257[257]; cs257[0] = 0.0;
+                    for (int v = 0; v < 256; v++) cs257[v + 1] = cs257[v] + (double)(*ps[ch])[v];
+                    int pfx = 0;
+                    for (int bit = 0; bit < 8; bit++) {
+                        int width = 1 << (8 - bit), lo = pfx * width, mid = lo + (width >> 1), hi = lo + width;
+                        double m0 = cs257[mid] - cs257[lo], m1 = cs257[hi] - cs257[mid];
+                        double p1v = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                        if (p1v < 1e-7) p1v = 1e-7; if (p1v > 1.0 - 1e-7) p1v = 1.0 - 1e-7;
+                        double full = log(p1v / (1.0 - p1v)); if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
+                        out_bits[(((size_t)ch * NB + (size_t)gr * T + t) * 8) + bit] = (float)full;
+                        pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                    }
+                }
+                out_meta[(size_t)gr * T + t] = (bestord << 24) | min(cov, 0xffffff);
+                qstate.step(qstr[t], 16);
+            }
+        }
+    }
+    return 0;
+}
+
+static int sscf_corpus_adaptive_scan(
+    int N, int T, const unsigned char* queries,
+    int n_orders, const int* orders,
+    int n_alphas, const double* alphas,
+    float* out_bits, int* out_meta) {
+    if (N <= 0 || T <= 0 || n_orders <= 0) return 1;
+    long long NB = (long long)N * T;
+    for (long long i = 0; i < NB * 8; i++) out_bits[i] = 0.0f;
+    for (long long i = 0; i < NB; i++) out_meta[i] = 0;
+    int maxT = T + 2;
+    vector<uint64_t> pow257(maxT + 1); pow257[0] = 1;
+    for (int i = 1; i <= maxT; i++) pow257[i] = pow257[i-1] * 257ULL;
+    vector<double> p((size_t)n_alphas * 256);
+    vector<double> cum(257);
+    for (int b = 0; b < N; b++) {
+        const uint8_t* s = queries + (size_t)b * T;
+        vector<vector<int>> qid(n_orders, vector<int>(T, -1));
+        vector<int> nk(n_orders, 0);
+        for (int oi = 0; oi < n_orders; oi++) {
+            int L = orders[oi];
+            if (L <= 0 || L >= T) continue;
+            unordered_map<uint64_t, int> mp; mp.reserve((size_t)T * 2 + 10);
+            auto get_id = [&](uint64_t h) -> int {
+                auto it = mp.find(h);
+                if (it != mp.end()) return it->second;
+                int id = (int)mp.size(); mp.emplace(h, id); return id;
+            };
+            uint64_t h = 0;
+            for (int i = 0; i < L; i++) h = h * 257ULL + (uint64_t)s[i] + 1ULL;
+            for (int i = L; i < T; i++) {
+                qid[oi][i] = get_id(h);
+                if (i + 1 < T) {
+                    h = (h - ((uint64_t)s[i - L] + 1ULL) * pow257[L - 1]) * 257ULL + (uint64_t)s[i] + 1ULL;
+                }
+            }
+            nk[oi] = (int)mp.size();
+        }
+        vector<vector<uint32_t>> counts(n_orders), tots(n_orders);
+        vector<vector<uint16_t>> dists(n_orders);
+        for (int oi = 0; oi < n_orders; oi++) {
+            counts[oi].assign((size_t)nk[oi] * 256, 0);
+            tots[oi].assign((size_t)nk[oi], 0);
+            dists[oi].assign((size_t)nk[oi], 0);
+        }
+        for (int i = 0; i < T; i++) {
+            for (int c = 0; c < n_alphas; c++)
+                for (int v = 0; v < 256; v++) p[(size_t)c * 256 + v] = 1.0 / 256.0;
+            int maxL = 0; uint32_t maxcov = 0;
+            for (int oi = 0; oi < n_orders; oi++) {
+                int id = qid[oi][i]; if (id < 0) continue;
+                uint32_t* cnt = &counts[oi][(size_t)id * 256];
+                uint32_t tot = tots[oi][id];
+                if (tot == 0) continue;
+                int dist = (int)dists[oi][id];
+                int L = orders[oi]; if (L > maxL) maxL = L; if (tot > maxcov) maxcov = tot;
+                for (int c = 0; c < n_alphas; c++) {
+                    double alpha = alphas[c];
+                    if (alpha < 0.0) alpha = (-alpha) * (double)dist;
+                    double inv = 1.0 / ((double)tot + alpha);
+                    double* pp = &p[(size_t)c * 256];
+                    for (int v = 0; v < 256; v++) pp[v] = ((double)cnt[v] + alpha * pp[v]) * inv;
+                }
+            }
+            int y = s[i];
+            for (int c = 0; c < n_alphas; c++) {
+                const double* pp = &p[(size_t)c * 256];
+                cum[0] = 0.0;
+                for (int v = 0; v < 256; v++) cum[v + 1] = cum[v] + pp[v];
+                int pfx = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int width = 1 << (8 - bit); int lo = pfx * width; int mid = lo + (width >> 1); int hi = lo + width;
+                    double m0 = cum[mid] - cum[lo], m1 = cum[hi] - cum[mid];
+                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1.0 - 1e-7) p1 = 1.0 - 1e-7;
+                    double full = log(p1 / (1.0 - p1));
+                    if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
+                    out_bits[((size_t)c * NB + (size_t)b * T + i) * 8 + bit] = (float)full;
+                    pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+            uint32_t cval = maxcov > 0xffffffu ? 0xffffffu : maxcov;
+            out_meta[(size_t)b * T + i] = (int32_t)((maxL << 24) | (int)cval);
+            for (int oi = 0; oi < n_orders; oi++) {
+                int id = qid[oi][i]; if (id < 0) continue;
+                uint32_t& cv = counts[oi][(size_t)id * 256 + s[i]];
+                if (cv == 0) dists[oi][id]++;
+                cv++;
+                tots[oi][id]++;
+            }
+        }
+    }
+    return 0;
+}
+} // namespace v74retr_corpus
+
+// ---- embedded retrieval kernel: v74retr_online ----
+namespace v74retr_online {
+
+using namespace std;
+using u8 = uint8_t; using u32 = uint32_t; using u64 = uint64_t;
+
+static inline u64 mix64(u64 x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+static inline u8 lower_ascii(u8 c) { return (c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; }
+
+struct SmallCounts {
+    vector<pair<u8, u32>> v;
+    void add(u8 c) {
+        for (auto &p : v) if (p.first == c) { if (p.second < 1000000000u) p.second++; return; }
+        if (v.size() < 256) v.push_back({c, 1});
+    }
+};
+
+static inline void byte_expert_logits(const SmallCounts& sc, u8 y, double beta,
+                                      float* out8) {
+    // Conditional bit logits from sparse byte counts + symmetric beta prior.
+    // y supplies only prefix bits < b, so each output bit is causal.
+    for (int b = 0; b < 8; b++) {
+        int width = 1 << (8 - b);
+        int pfx = (b == 0) ? 0 : ((int)y >> (8 - b));
+        int lo = pfx * width, mid = lo + (width >> 1), hi = lo + width;
+        double m0 = 0.0, m1 = 0.0;
+        for (const auto& p : sc.v) {
+            int v = (int)p.first;
+            if (v >= lo && v < hi) {
+                if (v < mid) m0 += (double)p.second; else m1 += (double)p.second;
+            }
+        }
+        double tot = m0 + m1;
+        double logit = 0.0;
+        if (tot > 0.0) {
+            double p1 = (m1 + beta) / (tot + 2.0 * beta);
+            if (p1 < 1e-6) p1 = 1e-6; if (p1 > 1.0 - 1e-6) p1 = 1.0 - 1e-6;
+            logit = log(p1 / (1.0 - p1));
+            if (logit < -6.0) logit = -6.0; if (logit > 6.0) logit = 6.0;
+        }
+        out8[b] = (float)logit;
+    }
+}
+
+static inline int byte_class(u8 c) {
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') return 0;
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 2;
+    if (c >= '0' && c <= '9') return 3;
+    return 4;
+}
+
+static const int N_BYTE_EXP = 8;
+static const int N_BIT_EXP = 4;
+static const int N_LOCAL_EXPERTS = 14; // 8 byte + 4 bit + 1 match + 1 bias
+static const int BYTE_OFF[8][4] = {
+    {1, 2, 3, 5}, {1, 3, 5, 7}, {2, 3, 4, 0}, {1, 4, 8, 0},
+    {1, 2, 4, 8}, {1, 2, 3, 0}, {1, 0, 0, 0}, {1, 2, 0, 0}
+};
+static const int BYTE_LEN[8] = {4, 4, 3, 3, 4, 3, 1, 2};
+static const int BYTE_LOWER[8] = {0, 0, 0, 0, 0, 1, 0, 0};
+static const double BYTE_BETA[8] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+static const int BIT_ORDERS[4] = {0, 1, 2, 3};
+static const int MATCH_CANDS = 8;
+
+static inline u64 bit_ctx_key(int om, int ord, int b, int pfx,
+                              const u8* s, int t) {
+    u64 h = (u64)((b << 8) | pfx);
+    for (int j = 1; j <= ord; j++)
+        h = h * 1000003ULL + (u64)s[t - j] + 1ULL;
+    return mix64(h ^ ((u64)(om + 1) << 56));
+}
+
+static inline float bit_ctx_logit(
+    const unordered_map<u64, pair<u32, u32>>& bm, int om, int ord,
+    int b, int pfx, const u8* s, int t) {
+    if (t < ord) return 0.0f;
+    u64 h = bit_ctx_key(om, ord, b, pfx, s, t);
+    auto it = bm.find(h);
+    if (it == bm.end()) return 0.0f;
+    double n0 = (double)it->second.first, n1 = (double)it->second.second;
+    double p1 = (n1 + 0.5) / (n0 + n1 + 1.0);
+    double lg = log(p1 / (1.0 - p1));
+    if (lg < -5.0) lg = -5.0; if (lg > 5.0) lg = 5.0;
+    return (float)lg;
+}
+
+struct MatchCands { int p[MATCH_CANDS]; int n = 0; };
+
+static int sscf_online_mixer_scan(
+    int N, int T, const unsigned char* queries,
+    int n_base, const float* base_logits, const int* base_mask,
+    int n_modes, const int* mode_buckets, const int* mode_bucket_kind,
+    const double* mode_lr, const float* init_w,
+    float* out_bits, int* out_meta) {
+    if (N <= 0 || T <= 1 || n_modes <= 0) return 1;
+    const int n_experts = n_base + N_LOCAL_EXPERTS;
+    const int old_byte_base = n_base;
+    const int old_bit_base = n_base + 6;
+    const int match_expert_idx = n_base + 10;
+    const int bias_expert_idx = n_base + 11;
+    const int new_byte_base = n_base + 12;
+    const double eps = 1e-5;
+
+    for (int row = 0; row < N; row++) {
+        const u8* s = queries + (size_t)row * T;
+        const float* brow = base_logits ? (base_logits + (size_t)row * T * n_base * 8) : nullptr;
+        // Per-mode weight and AdaGrad accumulators:
+        // [8 bits][bucket][n_experts]
+        vector<vector<double>> W(n_modes), G2(n_modes);
+        vector<int> WB(n_modes);
+        for (int mi = 0; mi < n_modes; mi++) {
+            if (mode_bucket_kind[mi] >= 100) { WB[mi] = 0; continue; }
+            int B = max(1, min(32, mode_buckets[mi]));
+            WB[mi] = B;
+            size_t sz = (size_t)8 * B * n_experts;
+            W[mi].assign(sz, 0.0);
+            G2[mi].assign(sz, 1e-6);
+            if (init_w) {
+                for (int b = 0; b < 8; b++)
+                    for (int bk = 0; bk < B; bk++)
+                        for (int e = 0; e < n_experts; e++)
+                            W[mi][((size_t)b * B + bk) * n_experts + e] =
+                                (double)init_w[(size_t)b * n_experts + e];
+            }
+        }
+        // Online local models
+        vector<unordered_map<u64, SmallCounts>> byte_maps(N_BYTE_EXP);
+        for (int m = 0; m < N_BYTE_EXP; m++) byte_maps[m].reserve(2048);
+        vector<unordered_map<u64, pair<u32, u32>>> bit_maps(N_BIT_EXP);
+        for (int m = 0; m < N_BIT_EXP; m++) bit_maps[m].reserve(4096);
+        unordered_map<u64, MatchCands> match_map;
+        match_map.reserve(2048);
+        vector<float> x(n_experts);
+        vector<float> byte_logit((size_t)N_BYTE_EXP * 8);
+        int match_len_cur = 0;
+
+        for (int t = 0; t < T; t++) {
+            u8 y = s[t];
+            // Compute local byte-context keys for this position (history only).
+            u64 bkeys[N_BYTE_EXP];
+            bool bvalid[N_BYTE_EXP];
+            for (int m = 0; m < N_BYTE_EXP; m++) {
+                int maxoff = 0;
+                for (int j = 0; j < BYTE_LEN[m]; j++)
+                    maxoff = max(maxoff, BYTE_OFF[m][j]);
+                bvalid[m] = (t >= maxoff);
+                u64 h = 0;
+                if (bvalid[m]) {
+                    for (int j = 0; j < BYTE_LEN[m]; j++) {
+                        u8 c = s[t - BYTE_OFF[m][j]];
+                        if (BYTE_LOWER[m]) c = lower_ascii(c);
+                        h = h * 1000003ULL + (u64)c + 17ULL;
+                    }
+                    h = mix64(h ^ (u64)(m + 1) * 0x9e3779b97f4a7c15ULL);
+                } else h = 0;
+                bkeys[m] = h;
+                if (bvalid[m]) {
+                    auto it = byte_maps[m].find(h);
+                    if (it != byte_maps[m].end())
+                        byte_expert_logits(it->second, y, BYTE_BETA[m], &byte_logit[(size_t)m * 8]);
+                    else
+                        for (int b = 0; b < 8; b++) byte_logit[(size_t)m * 8 + b] = 0.0f;
+                } else
+                    for (int b = 0; b < 8; b++) byte_logit[(size_t)m * 8 + b] = 0.0f;
+            }
+            // Match model state from history only (pick longest of recent candidates).
+            int match_pred = -1;
+            match_len_cur = 0;
+            if (t >= 4) {
+                u64 h = 0;
+                for (int j = 4; j >= 1; j--) h = h * 1315423911ULL + (u64)s[t - j] + 1ULL;
+                auto it = match_map.find(h);
+                if (it != match_map.end()) {
+                    int best_p = -1, best_len = 0;
+                    for (int ci = 0; ci < it->second.n; ci++) {
+                        int p = it->second.p[ci];
+                        if (p <= 0 || p >= t) continue;
+                        int len = 4;
+                        while (len < 128 && t - 1 - len >= 0 && p - 1 - len >= 0 &&
+                               s[t - 1 - len] == s[p - 1 - len]) len++;
+                        if (len > best_len) { best_len = len; best_p = p; }
+                    }
+                    if (best_p >= 0 && best_p < T) {
+                        match_len_cur = best_len;
+                        match_pred = (int)s[best_p];
+                    }
+                }
+                MatchCands &mc = match_map[h];
+                if (mc.n < MATCH_CANDS) mc.p[mc.n++] = t;
+                else {
+                    for (int ci = 1; ci < MATCH_CANDS; ci++) mc.p[ci - 1] = mc.p[ci];
+                    mc.p[MATCH_CANDS - 1] = t;
+                }
+            }
+            int pfx = 0;
+            for (int b = 0; b < 8; b++) {
+                int ybit = (y >> (7 - b)) & 1;
+                // base experts
+                int e = 0;
+                for (int c = 0; c < n_base; c++, e++) {
+                    float v = 0.0f;
+                    if (brow && (!base_mask || base_mask[c])) {
+                        v = brow[((size_t)t * n_base + c) * 8 + b];
+                        if (!isfinite(v)) v = 0.0f;
+                        if (v < -30.0f) v = -30.0f; if (v > 30.0f) v = 30.0f;
+                    }
+                    x[e] = v;
+                }
+                // original 6 local byte-context experts
+                for (int m = 0; m < 6; m++) x[e++] = byte_logit[(size_t)m * 8 + b];
+                // local bit-context experts (orders 0..3)
+                for (int om = 0; om < N_BIT_EXP; om++, e++)
+                    x[e] = bit_ctx_logit(bit_maps[om], om, BIT_ORDERS[om],
+                                         b, pfx, s, t);
+                // match expert
+                if (match_pred >= 0) {
+                    int pred = match_pred;
+                    bool pref_ok = true;
+                    for (int pb = 0; pb < b; pb++) {
+                        int want = (pred >> (7 - pb)) & 1;
+                        int got = (y >> (7 - pb)) & 1;
+                        if (want != got) { pref_ok = false; break; }
+                    }
+                    if (pref_ok) {
+                        double strength = min(6.0, 1.25 + 0.45 * (double)match_len_cur);
+                        int pbit = (pred >> (7 - b)) & 1;
+                        x[e++] = (float)(pbit ? strength : -strength);
+                    } else x[e++] = 0.0f;
+                } else x[e++] = 0.0f;
+                // bias (kept at its historical index)
+                x[e++] = 1.0f;
+                // additional contiguous byte-context experts: order 1, order 2
+                for (int m = 6; m < N_BYTE_EXP; m++)
+                    x[e++] = byte_logit[(size_t)m * 8 + b];
+                // prediction and causal update for every mode
+                for (int mi = 0; mi < n_modes; mi++) {
+                    int kind = mode_bucket_kind[mi];
+                    if (kind >= 100) {
+                        int ee = kind - 100;
+                        if (ee < 0) ee = 0; if (ee >= n_experts) ee = n_experts - 1;
+                        out_bits[(((size_t)mi * N + row) * T + t) * 8 + b] = x[ee];
+                        continue;
+                    }
+                    int B = WB[mi];
+                    int bk = 0;
+                    if (kind == 1) {
+                        int cls = (t > 0) ? byte_class(s[t - 1]) : 0;
+                        bk = cls % B;
+                    } else if (kind == 2) {
+                        int cls = 0;
+                        if (match_len_cur >= 4) cls = (match_len_cur < 7) ? 1 : ((match_len_cur < 13) ? 2 : 3);
+                        bk = cls % B;
+                    } else if (kind == 3) {
+                        bk = ((t > 0) ? (byte_class(s[t - 1]) & 1) : 0) % B;
+                    } else if (kind == 4) {
+                        bk = ((t > 0) ? ((int)s[t - 1] & (B - 1)) : 0) % B;
+                    } else if (kind == 5) {
+                        int cls = (t > 0) ? byte_class(s[t - 1]) : 0;
+                        int mt = (match_len_cur >= 4) ? 1 : 0;
+                        bk = (cls + mt * 5) % B;
+                    } else if (kind == 6) {
+                        bk = ((t > 0) ? (((int)s[t - 1] >> 4) & 15) : 0) % B;
+                    } else if (kind == 7) {
+                        int cls = (t > 0) ? (byte_class(s[t - 1]) & 1) : 0;
+                        int mt = (match_len_cur >= 4) ? 1 : 0;
+                        bk = (cls + mt * 2) % B;
+                    } else if (kind == 8) {
+                        bk = pfx % B;
+                    }
+                    size_t base_idx = ((size_t)b * B + bk) * n_experts;
+                    double* w = &W[mi][base_idx];
+                    double* g2 = &G2[mi][base_idx];
+                    double z = 0.0;
+                    for (int ee = 0; ee < n_experts; ee++) z += w[ee] * (double)x[ee];
+                    if (z > 15.0) z = 15.0; if (z < -15.0) z = -15.0;
+                    out_bits[(((size_t)mi * N + row) * T + t) * 8 + b] = (float)z;
+                    double p = 1.0 / (1.0 + exp(-z));
+                    double err = (double)ybit - p;
+                    double lr = mode_lr[mi];
+                    for (int ee = 0; ee < n_experts; ee++) {
+                        double xe = (double)x[ee];
+                        g2[ee] += xe * xe;
+                        double upd = lr * err * xe / sqrt(g2[ee] + eps);
+                        double nw = w[ee] + upd;
+                        if (nw > 12.0) nw = 12.0; if (nw < -12.0) nw = -12.0;
+                        w[ee] = nw;
+                    }
+                }
+                // Update bit-level context maps after predicting this bit.
+                for (int om = 0; om < N_BIT_EXP; om++) {
+                    int ord = BIT_ORDERS[om];
+                    if (t < ord) continue;
+                    u64 h = bit_ctx_key(om, ord, b, pfx, s, t);
+                    auto &ab = bit_maps[om][h];
+                    if (ybit) { if (ab.second < 1000000000u) ab.second++; }
+                    else { if (ab.first < 1000000000u) ab.first++; }
+                }
+                pfx = (pfx << 1) | ybit;
+            }
+            // Update local byte context counts after observing full byte.
+            for (int m = 0; m < N_BYTE_EXP; m++)
+                if (bvalid[m]) byte_maps[m][bkeys[m]].add(y);
+            if (out_meta) out_meta[(size_t)row * T + t] = match_len_cur;
+        }
+    }
+    return 0;
+}
+} // namespace v74retr_online
+
+// ---- embedded retrieval kernel: v74retr_rich ----
+namespace v74retr_rich {
+
+using namespace std;
+using u8 = uint8_t; using u32 = uint32_t; using u64 = uint64_t;
+
+static inline u64 mix64(u64 x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+static inline u8 lower_ascii(u8 c) { return (c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; }
+static inline int byte_class(u8 c) {
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') return 0;
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 2;
+    if (c >= '0' && c <= '9') return 3;
+    return 4;
+}
+struct SmallCounts {
+    vector<pair<u8, u32>> v;
+    void add(u8 c) {
+        for (auto &p : v) if (p.first == c) { if (p.second < 1000000000u) p.second++; return; }
+        if (v.size() < 256) v.push_back({c, 1});
+    }
+};
+static inline void byte_expert_logits(const SmallCounts& sc, u8 y, double beta,
+                                      float* out8) {
+    for (int b = 0; b < 8; b++) {
+        int width = 1 << (8 - b);
+        int pfx = (b == 0) ? 0 : ((int)y >> (8 - b));
+        int lo = pfx * width, mid = lo + (width >> 1), hi = lo + width;
+        double m0 = 0.0, m1 = 0.0;
+        for (const auto& p : sc.v) {
+            int v = (int)p.first;
+            if (v >= lo && v < hi) {
+                if (v < mid) m0 += (double)p.second; else m1 += (double)p.second;
+            }
+        }
+        double tot = m0 + m1;
+        double logit = 0.0;
+        if (tot > 0.0) {
+            double p1 = (m1 + beta) / (tot + 2.0 * beta);
+            if (p1 < 1e-6) p1 = 1e-6; if (p1 > 1.0 - 1e-6) p1 = 1.0 - 1e-6;
+            logit = log(p1 / (1.0 - p1));
+            if (logit < -6.0) logit = -6.0; if (logit > 6.0) logit = 6.0;
+        }
+        out8[b] = (float)logit;
+    }
+}
+
+static const int N_BYTE_R = 16;
+static const int BR_OFF[16][12] = {
+    {1,0,0,0,0,0,0,0,0,0,0,0},
+    {1,2,0,0,0,0,0,0,0,0,0,0},
+    {1,2,3,0,0,0,0,0,0,0,0,0},
+    {1,3,5,0,0,0,0,0,0,0,0,0},
+    {1,2,4,8,0,0,0,0,0,0,0,0},
+    {1,2,3,4,0,0,0,0,0,0,0,0},
+    {1,0,0,0,0,0,0,0,0,0,0,0},
+    {1,2,3,4,5,6,0,0,0,0,0,0},
+    {1,2,3,4,5,6,7,8,0,0,0,0},
+    {1,2,4,6,8,12,0,0,0,0,0,0},
+    {2,3,4,0,0,0,0,0,0,0,0,0},
+    {1,2,3,4,5,0,0,0,0,0,0,0},
+    {1,2,3,4,5,6,7,8,10,12,0,0},
+    {1,2,0,0,0,0,0,0,0,0,0,0},
+    {1,2,3,0,0,0,0,0,0,0,0,0},
+    {1,2,3,4,5,6,7,8,9,10,11,12}
+};
+static const int BR_LEN[16] = {1,2,3,3,4,4,1,6,8,6,3,5,10,2,3,12};
+static const int BR_LOWER[16] = {1,1,1,1,1,1,0,1,1,1,1,1,1,0,0,1};
+static const double BR_BETA[16] = {
+    0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5
+};
+static const int BR_MAXOFF[16] = {1,2,3,5,8,4,1,6,8,12,4,5,12,2,3,12};
+
+static const int N_BIT_R = 9;
+static const int BIT_ORD_R[9] = {0,1,2,3,4,5,6,8,12};
+static inline u64 rich_bit_key(int om, int ord, int b, int pfx,
+                               const u8* s, int t) {
+    u64 h = (u64)(((b & 7) << 8) | (pfx & 255));
+    for (int j = 1; j <= ord; j++)
+        h = h * 1000003ULL + (u64)s[t - j] + 1ULL;
+    return mix64(h ^ ((u64)(om + 1) << 56));
+}
+static inline float rich_bit_logit(
+    const unordered_map<u64, pair<u32, u32>>& bm, int om, int ord,
+    int b, int pfx, const u8* s, int t) {
+    if (t < ord) return 0.0f;
+    u64 h = rich_bit_key(om, ord, b, pfx, s, t);
+    auto it = bm.find(h);
+    if (it == bm.end()) return 0.0f;
+    double n0 = (double)it->second.first, n1 = (double)it->second.second;
+    double p1 = (n1 + 0.5) / (n0 + n1 + 1.0);
+    double lg = log(p1 / (1.0 - p1));
+    if (lg < -5.0) lg = -5.0; if (lg > 5.0) lg = 5.0;
+    return (float)lg;
+}
+static inline u64 rich_byte_key(int m, const u8* s, int t) {
+    u64 h = (u64)(m + 1) * 0x9e3779b97f4a7c15ULL + 17ULL;
+    int len = BR_LEN[m];
+    for (int j = 0; j < len; j++) {
+        u8 c = s[t - BR_OFF[m][j]];
+        if (BR_LOWER[m]) c = lower_ascii(c);
+        h = h * 1000003ULL + (u64)c + 17ULL + (u64)j * 131ULL;
+    }
+    return mix64(h ^ ((u64)(m + 1) << 52));
+}
+static inline u64 rich_ppm_key(int ord, const u8* s, int t) {
+    u64 h = 1000003ULL + (u64)ord * 9176ULL;
+    for (int j = 1; j <= ord; j++)
+        h = h * 1000003ULL + (u64)s[t - j] + 1ULL;
+    return mix64(h ^ ((u64)ord << 56));
+}
+struct MatchList { int p[16]; int n = 0; };
+static inline void add_match(MatchList &ml, int pos, int cap) {
+    if (ml.n < cap) ml.p[ml.n++] = pos;
+    else {
+        for (int i = 1; i < ml.n; i++) ml.p[i - 1] = ml.p[i];
+        ml.p[ml.n - 1] = pos;
+    }
+}
+struct MatchCand { int pred; int len; double w; };
+
+static int sscf_rich_retrieval_scan(
+    int N, int T, const unsigned char* queries,
+    int R_base, const float* base_logits, const int* base_mask,
+    int n_modes, const int* mode_buckets, const int* mode_kind,
+    const double* mode_lr, const float* init_w,
+    float* out_bits) {
+    if (N <= 0 || T <= 1 || R_base <= 0 || n_modes <= 0) return 1;
+    const int E_BYTE = R_base;
+    const int E_BIT = E_BYTE + N_BYTE_R;
+    const int E_PPM = E_BIT + N_BIT_R;
+    const int E_MATCH = E_PPM + 1;
+    const int E_MATCH_PROB = E_PPM + 2;
+    const int E_BIAS = E_PPM + 3;
+    const int n_experts = E_PPM + 4;
+    const double eps = 1e-5;
+    int active_base = 0;
+    for (int c = 0; c < R_base; c++) if (!base_mask || base_mask[c]) active_base++;
+    if (active_base <= 0) active_base = 1;
+
+    for (int row = 0; row < N; row++) {
+        const u8* s = queries + (size_t)row * T;
+        const float* brow = base_logits
+            ? base_logits + (size_t)row * T * R_base * 8 : nullptr;
+        vector<unordered_map<u64, SmallCounts>> byte_maps(N_BYTE_R);
+        for (int m = 0; m < N_BYTE_R; m++) byte_maps[m].reserve(768);
+        vector<unordered_map<u64, SmallCounts>> ppm_maps(9);
+        for (int o = 1; o <= 8; o++) ppm_maps[o].reserve(1024);
+        vector<unordered_map<u64, pair<u32, u32>>> bit_maps(N_BIT_R);
+        for (int m = 0; m < N_BIT_R; m++) bit_maps[m].reserve(2048);
+        unordered_map<u64, MatchList> match4_map, match8_map;
+        match4_map.reserve(1024); match8_map.reserve(1024);
+
+        vector<int> WB(n_modes, 0);
+        vector<vector<double>> W(n_modes), G2(n_modes);
+        for (int mi = 0; mi < n_modes; mi++) {
+            if (mode_kind[mi] >= 100) continue;
+            int B = max(1, min(32, mode_buckets[mi]));
+            WB[mi] = B;
+            size_t sz = (size_t)8 * B * n_experts;
+            W[mi].assign(sz, 0.0);
+            G2[mi].assign(sz, 1e-6);
+            float *iw = init_w ? nullptr : nullptr;
+            if (init_w) {
+                for (int b = 0; b < 8; b++)
+                    for (int bk = 0; bk < B; bk++)
+                        for (int e = 0; e < n_experts; e++)
+                            W[mi][((size_t)b * B + bk) * n_experts + e] =
+                                (double)init_w[(size_t)b * n_experts + e];
+            } else {
+                for (int b = 0; b < 8; b++)
+                    for (int bk = 0; bk < B; bk++)
+                        for (int c = 0; c < R_base; c++)
+                            if (!base_mask || base_mask[c])
+                                W[mi][((size_t)b * B + bk) * n_experts + c] =
+                                    1.0 / (double)active_base;
+            }
+        }
+        vector<float> x(n_experts);
+        vector<float> byte_logit((size_t)N_BYTE_R * 8);
+        int match_len_cur = 0;
+
+        for (int t = 0; t < T; t++) {
+            u8 y = s[t];
+            // Build history byte context keys for this position.
+            u64 bkeys[N_BYTE_R];
+            bool bvalid[N_BYTE_R];
+            for (int m = 0; m < N_BYTE_R; m++) {
+                bvalid[m] = (t >= BR_MAXOFF[m]);
+                bkeys[m] = bvalid[m] ? rich_byte_key(m, s, t) : 0ULL;
+                if (bvalid[m]) {
+                    auto it = byte_maps[m].find(bkeys[m]);
+                    if (it != byte_maps[m].end())
+                        byte_expert_logits(it->second, y, BR_BETA[m],
+                                           &byte_logit[(size_t)m * 8]);
+                    else
+                        for (int b = 0; b < 8; b++)
+                            byte_logit[(size_t)m * 8 + b] = 0.0f;
+                } else
+                    for (int b = 0; b < 8; b++)
+                        byte_logit[(size_t)m * 8 + b] = 0.0f;
+            }
+            // PPM history map pointers (orders 1..8).
+            const SmallCounts* ppm_ptr[9] = {nullptr};
+            for (int o = 1; o <= 8; o++) {
+                if (t < o) continue;
+                u64 k = rich_ppm_key(o, s, t);
+                auto it = ppm_maps[o].find(k);
+                if (it != ppm_maps[o].end()) ppm_ptr[o] = &it->second;
+            }
+            // Match candidates from hash-4 and hash-8 history maps.
+            MatchCand cands[32];
+            int nc = 0;
+            int best_len = 0, best_pred = -1;
+            double best_w = 0.0;
+            auto collect_match = [&](unordered_map<u64, MatchList>& mp,
+                                     u64 key, int base_len, int max_len) {
+                auto it = mp.find(key);
+                if (it == mp.end()) return;
+                for (int ci = 0; ci < it->second.n; ci++) {
+                    int p = it->second.p[ci];
+                    if (p <= 0 || p >= t) continue;
+                    int len = base_len;
+                    while (len < max_len && t - 1 - len >= 0 &&
+                           p - 1 - len >= 0 &&
+                           s[t - 1 - len] == s[p - 1 - len]) len++;
+                    if (len < base_len) continue;
+                    int pred = (int)s[p];
+                    double w = exp(0.16 * (double)min(len, 80));
+                    bool dup = false;
+                    for (int q = 0; q < nc; q++)
+                        if (cands[q].pred == pred) { dup = true;
+                            if (w > cands[q].w) cands[q].w = w;
+                            if (len > cands[q].len) cands[q].len = len;
+                            break; }
+                    if (!dup && nc < 32) cands[nc++] = {pred, len, w};
+                    if (len > best_len || (len == best_len && w > best_w)) {
+                        best_len = len; best_pred = pred; best_w = w;
+                    }
+                }
+            };
+            u64 h4 = 0ULL, h8 = 0ULL;
+            if (t >= 4) {
+                for (int j = 4; j >= 1; j--)
+                    h4 = h4 * 1315423911ULL + (u64)s[t - j] + 1ULL;
+                h4 = mix64(h4 ^ 0x9e3779b97f4a7c15ULL);
+                collect_match(match4_map, h4, 4, 256);
+            }
+            if (t >= 8) {
+                for (int j = 8; j >= 1; j--)
+                    h8 = h8 * 1315423911ULL + (u64)s[t - j] + 1ULL;
+                h8 = mix64(h8 ^ 0xd6e8feb86659fd93ULL);
+                collect_match(match8_map, h8, 8, 256);
+            }
+            match_len_cur = best_len;
+            int pfx = 0;
+            for (int b = 0; b < 8; b++) {
+                int ybit = (y >> (7 - b)) & 1;
+                int e = 0;
+                for (int c = 0; c < R_base; c++, e++) {
+                    float v = 0.0f;
+                    if (brow && (!base_mask || base_mask[c])) {
+                        v = brow[((size_t)t * R_base + c) * 8 + b];
+                        if (!isfinite(v)) v = 0.0f;
+                        if (v < -30.0f) v = -30.0f;
+                        if (v > 30.0f) v = 30.0f;
+                    }
+                    x[e] = v;
+                }
+                for (int m = 0; m < N_BYTE_R; m++, e++)
+                    x[e] = byte_logit[(size_t)m * 8 + b];
+                for (int om = 0; om < N_BIT_R; om++, e++)
+                    x[e] = rich_bit_logit(bit_maps[om], om, BIT_ORD_R[om],
+                                          b, pfx, s, t);
+                // Hierarchical PPM-bit interpolated expert.
+                double ppm_p = 0.5;
+                int width = 1 << (8 - b);
+                int lo = pfx * width, mid = lo + (width >> 1), hi = lo + width;
+                for (int o = 1; o <= 8; o++) {
+                    if (!ppm_ptr[o]) continue;
+                    double m0 = 0.0, m1 = 0.0;
+                    for (const auto& pr : ppm_ptr[o]->v) {
+                        int v = (int)pr.first;
+                        if (v >= lo && v < hi) {
+                            if (v < mid) m0 += (double)pr.second;
+                            else m1 += (double)pr.second;
+                        }
+                    }
+                    double alpha = 1.5;
+                    ppm_p = (m1 + alpha * ppm_p) / (m0 + m1 + alpha);
+                }
+                if (ppm_p < 1e-5) ppm_p = 1e-5;
+                if (ppm_p > 1.0 - 1e-5) ppm_p = 1.0 - 1e-5;
+                double ppm_lg = log(ppm_p / (1.0 - ppm_p));
+                if (ppm_lg < -6.0) ppm_lg = -6.0;
+                if (ppm_lg > 6.0) ppm_lg = 6.0;
+                x[e++] = (float)ppm_lg;
+                // Single best match expert.
+                float ms = 0.0f;
+                if (best_pred >= 0) {
+                    bool ok = true;
+                    for (int pb = 0; pb < b; pb++) {
+                        int want = (best_pred >> (7 - pb)) & 1;
+                        int got = (y >> (7 - pb)) & 1;
+                        if (want != got) { ok = false; break; }
+                    }
+                    if (ok) {
+                        double strength = min(8.0, 1.0 + 0.42 * (double)best_len);
+                        int pbit = (best_pred >> (7 - b)) & 1;
+                        ms = (float)(pbit ? strength : -strength);
+                    }
+                }
+                x[e++] = ms;
+                // Multi-candidate weighted match expert.
+                double mw0 = 0.0, mw1 = 0.0;
+                for (int q = 0; q < nc; q++) {
+                    bool ok = true;
+                    for (int pb = 0; pb < b; pb++) {
+                        int want = (cands[q].pred >> (7 - pb)) & 1;
+                        int got = (y >> (7 - pb)) & 1;
+                        if (want != got) { ok = false; break; }
+                    }
+                    if (!ok) continue;
+                    int pbit = (cands[q].pred >> (7 - b)) & 1;
+                    if (pbit) mw1 += cands[q].w; else mw0 += cands[q].w;
+                }
+                double mp_lg = 0.0;
+                if (mw0 + mw1 > 0.0) {
+                    double p1 = (mw1 + 0.5) / (mw0 + mw1 + 1.0);
+                    if (p1 < 1e-5) p1 = 1e-5;
+                    if (p1 > 1.0 - 1e-5) p1 = 1.0 - 1e-5;
+                    mp_lg = log(p1 / (1.0 - p1));
+                    if (mp_lg < -6.0) mp_lg = -6.0;
+                    if (mp_lg > 6.0) mp_lg = 6.0;
+                }
+                x[e++] = (float)mp_lg;
+                x[e++] = 1.0f;
+                // Every mode predicts from x, then updates causally.
+                for (int mi = 0; mi < n_modes; mi++) {
+                    int kind = mode_kind[mi];
+                    if (kind >= 100) {
+                        int ee = kind - 100;
+                        if (ee < 0) ee = 0;
+                        if (ee >= n_experts) ee = n_experts - 1;
+                        out_bits[(((size_t)mi * N + row) * T + t) * 8 + b] = x[ee];
+                        continue;
+                    }
+                    int B = WB[mi];
+                    int bk = 0;
+                    int cls = (t > 0) ? byte_class(s[t - 1]) : 0;
+                    if (kind == 1) {
+                        bk = cls % B;
+                    } else if (kind == 2) {
+                        int mc = 0;
+                        if (match_len_cur >= 4)
+                            mc = (match_len_cur < 7) ? 1 :
+                                 ((match_len_cur < 13) ? 2 : 3);
+                        bk = mc % B;
+                    } else if (kind == 5) {
+                        int mt = (match_len_cur >= 4) ? 1 : 0;
+                        bk = (cls + mt * 5) % B;
+                    } else if (kind == 8) {
+                        bk = pfx % B;
+                    } else if (kind == 9) {
+                        bk = (cls + (pfx & 7) * 5) % B;
+                    } else {
+                        bk = 0;
+                    }
+                    size_t si = ((size_t)b * B + bk) * n_experts;
+                    double* w = &W[mi][si];
+                    double* g2 = &G2[mi][si];
+                    double z = 0.0;
+                    for (int ee = 0; ee < n_experts; ee++) z += w[ee] * (double)x[ee];
+                    if (z > 15.0) z = 15.0;
+                    if (z < -15.0) z = -15.0;
+                    out_bits[(((size_t)mi * N + row) * T + t) * 8 + b] = (float)z;
+                    double p = 1.0 / (1.0 + exp(-z));
+                    double err = (double)ybit - p;
+                    double lr = mode_lr[mi];
+                    for (int ee = 0; ee < n_experts; ee++) {
+                        double xe = (double)x[ee];
+                        g2[ee] += xe * xe;
+                        double nw = w[ee] + lr * err * xe / sqrt(g2[ee] + eps);
+                        if (nw > 12.0) nw = 12.0;
+                        if (nw < -12.0) nw = -12.0;
+                        w[ee] = nw;
+                    }
+                }
+                // Update bit-context maps after observing this bit.
+                for (int om = 0; om < N_BIT_R; om++) {
+                    int ord = BIT_ORD_R[om];
+                    if (t < ord) continue;
+                    u64 k = rich_bit_key(om, ord, b, pfx, s, t);
+                    auto &ab = bit_maps[om][k];
+                    if (ybit) { if (ab.second < 1000000000u) ab.second++; }
+                    else { if (ab.first < 1000000000u) ab.first++; }
+                }
+                pfx = (pfx << 1) | ybit;
+            }
+            // Update byte/PPM/match maps after observing the full byte.
+            for (int m = 0; m < N_BYTE_R; m++)
+                if (bvalid[m]) byte_maps[m][bkeys[m]].add(y);
+            for (int o = 1; o <= 8; o++)
+                if (t >= o) ppm_maps[o][rich_ppm_key(o, s, t)].add(y);
+            if (t >= 4) add_match(match4_map[h4], t, 16);
+            if (t >= 8) add_match(match8_map[h8], t, 16);
+        }
+    }
+    return 0;
+}
+} // namespace v74retr_rich
+
+// ---- embedded retrieval kernel: v74retr_local ----
+namespace v74retr_local {
+
+using namespace std;
+using u8 = uint8_t; using u16 = uint16_t; using u32 = uint32_t; using u64 = uint64_t;
+
+struct SmallCounts {
+    vector<pair<u8, u32>> v; // byte -> count (sorted after corpus build)
+    inline void add(u8 c) {
+        for (auto& p : v) if (p.first == c) { if (p.second < 1000000000u) p.second++; return; }
+        if (v.size() < 256) {
+            if (v.empty()) v.reserve(4);
+            v.push_back({c, 1});
+        }
+    }
+};
+
+static inline bool has_byte(const SmallCounts& sc, u8 b) {
+    auto it = lower_bound(sc.v.begin(), sc.v.end(), b,
+        [](const pair<u8, u32>& p, u8 val) { return p.first < val; });
+    return it != sc.v.end() && it->first == b;
+}
+
+struct OrderData {
+    int L = 0, nk = 0;
+    vector<int> qid;
+    vector<SmallCounts> dists; // sparse corpus next-byte distributions by id
+    vector<u32> dtot;
+    vector<int> ddist;
+};
+
+struct PresentRef {
+    int oi, id;
+    u32 totc;
+    int distc;
+    const SmallCounts* dc;
+    const SmallCounts* lc;
+};
+
+static int sscf_corpus_local_mix_scan(
+    const char* corpus_path, long long ex_lo, long long ex_hi, long long holdout,
+    int N, int T, const unsigned char* queries,
+    int n_orders, const int* orders,
+    int n_ch, const double* alphas, const double* wlocals,
+    float* out_bits, int* out_meta) {
+    if (N <= 0 || T <= 1 || n_orders <= 0 || n_ch <= 0) return 1;
+    ifstream fc(corpus_path, ios::binary | ios::ate);
+    if (!fc) return 1;
+    long long clen = fc.tellg(); fc.seekg(0);
+    vector<u8> corpus((size_t)clen);
+    fc.read((char*)corpus.data(), clen);
+    if (!fc) return 2;
+    long long limit = clen - holdout;
+    int max_order = 1;
+    for (int i = 0; i < n_orders; i++) max_order = max(max_order, orders[i]);
+    vector<u64> pow257((size_t)max(max_order + 2, 512));
+    pow257[0] = 1;
+    for (int i = 1; i < (int)pow257.size(); i++) pow257[i] = pow257[i-1] * 257ULL;
+    const long long NB = (long long)N * T;
+    vector<u8> calib(queries, queries + (size_t)NB);
+    vector<OrderData> OD(n_orders);
+    const bool prof = getenv("CLMIX_PROFILE") != nullptr;
+    double t_start = prof ? 0.0 : 0.0;
+
+    for (int oi = 0; oi < n_orders; oi++) {
+        int L = orders[oi];
+        OrderData od; od.L = L;
+        if (L <= 0 || L >= T) { OD[oi] = std::move(od); continue; }
+        od.qid.assign((size_t)NB, -1);
+        unordered_map<u64, int> mp;
+        mp.reserve((size_t)N * (T - L) + 10);
+        for (int b = 0; b < N; b++) {
+            u64 h = 0; const u8* s = &calib[(size_t)b * T];
+            for (int i = 0; i < L; i++) h = h * 257ULL + s[i];
+            for (int i = L; i < T; i++) {
+                auto it = mp.find(h); int id;
+                if (it == mp.end()) { id = (int)mp.size(); mp.emplace(h, id); }
+                else id = it->second;
+                od.qid[(size_t)b * T + i] = id;
+                if (i + 1 < T)
+                    h = (h - (u64)s[i-L] * pow257[L-1]) * 257ULL + s[i];
+            }
+        }
+        int nk = (int)mp.size(); od.nk = nk;
+        if (nk > 0) {
+            u32 BM = (1u << 23);
+            while (BM < (u32)nk * 32u && BM < (1u << 28)) BM <<= 1;
+            vector<u64> bloom((BM + 63) / 64, 0);
+            auto bh = [&](u64 x) -> u32 {
+                return (u32)((((x ^ (x >> 33) ^ (x >> 17)) * 0x9E3779B97F4A7C15ULL)) & (u64)(BM - 1));
+            };
+            for (auto& kv : mp) { u32 x = bh(kv.first); bloom[x >> 6] |= (1ULL << (x & 63)); }
+            od.dists.resize(nk);
+            od.dtot.assign(nk, 0);
+            const bool use_dense = (nk <= 65536) || (L <= 4 && nk <= 1000000);
+            vector<u32> dense;
+            if (use_dense) dense.assign((size_t)nk * 256, 0);
+            if (limit > L) {
+                u64 h = 0; for (int i = 0; i < L; i++) h = h * 257ULL + corpus[i];
+                for (long long pos = L; pos < limit; pos++) {
+                    bool bad = (pos >= ex_lo && (pos - L) < ex_hi);
+                    if (!bad) {
+                        u32 x = bh(h);
+                        if (bloom[x >> 6] & (1ULL << (x & 63))) {
+                            auto it = mp.find(h);
+                            if (it != mp.end()) {
+                                int id = it->second;
+                                if (use_dense) {
+                                    u32& cell = dense[(size_t)id * 256 + corpus[(size_t)pos]];
+                                    if (cell < 0xffffffffu) cell++;
+                                } else {
+                                    od.dists[id].add(corpus[(size_t)pos]);
+                                    if (od.dtot[id] < 0xffffffffu) od.dtot[id]++;
+                                }
+                            }
+                        }
+                    }
+                    if (pos + 1 < limit)
+                        h = (h - (u64)corpus[(size_t)(pos-L)] * pow257[L-1]) * 257ULL + corpus[(size_t)pos];
+                }
+            }
+            od.ddist.assign(nk, 0);
+            if (use_dense) {
+                for (int id = 0; id < nk; id++) {
+                    u32 tot = 0;
+                    auto& v = od.dists[id].v;
+                    const u32* rowc = &dense[(size_t)id * 256];
+                    for (int c = 0; c < 256; c++) {
+                        u32 cnt = rowc[c];
+                        if (cnt) { v.push_back({(u8)c, cnt}); tot += cnt; }
+                    }
+                    od.dtot[id] = tot;
+                    od.ddist[id] = (int)v.size();
+                }
+            } else {
+                for (int id = 0; id < nk; id++) {
+                    auto& v = od.dists[id].v;
+                    if (v.empty()) continue;
+                    sort(v.begin(), v.end(),
+                         [](const pair<u8, u32>& a, const pair<u8, u32>& b) { return a.first < b.first; });
+                    od.ddist[id] = (int)v.size();
+                }
+            }
+        }
+        OD[oi] = std::move(od);
+    }
+    double t_orders = prof ? 0.0 : 0.0;
+    if (prof) fprintf(stderr, "[clmix] corpus_orders_sec %.3f\\n", t_orders - t_start);
+
+    for (int row = 0; row < N; row++) {
+        const u8* s = &calib[(size_t)row * T];
+        vector<unordered_map<int, SmallCounts>> local(n_orders);
+        for (int oi = 0; oi < n_orders; oi++) local[oi].reserve(T / 4 + 16);
+        vector<double> acc((size_t)n_ch * 256, 0.0);
+        vector<double> suffix((size_t)n_ch, 1.0);
+        PresentRef present[128];
+        double local_totl[128];
+        int local_new[128];
+        vector<double> cum(257);
+        for (int i = 0; i < T; i++) {
+            int maxL_used = 0; u32 maxcov = 0;
+            int np = 0;
+            for (int oi = 0; oi < n_orders && np < 128; oi++) {
+                OrderData& od = OD[oi];
+                int id = od.qid[(size_t)row * T + i];
+                if (id < 0) continue;
+                const SmallCounts* dc = od.ddist[id] ? &od.dists[id] : nullptr;
+                auto lit = local[oi].find(id);
+                const SmallCounts* lc = (lit != local[oi].end() && !lit->second.v.empty())
+                                        ? &lit->second : nullptr;
+                if (!dc && !lc) continue;
+                PresentRef& rf = present[np];
+                rf.oi = oi; rf.id = id;
+                rf.totc = od.dtot[id]; rf.distc = od.ddist[id];
+                rf.dc = dc; rf.lc = lc;
+                if (od.L > maxL_used) maxL_used = od.L;
+                if (rf.totc > maxcov) maxcov = rf.totc;
+                double totl = 0.0; int lnew = 0;
+                if (lc) {
+                    for (const auto& pr : lc->v) {
+                        totl += (double)pr.second;
+                        if (dc) {
+                            auto it = lower_bound(dc->v.begin(), dc->v.end(), pr.first,
+                                [](const pair<u8, u32>& p, u8 val) { return p.first < val; });
+                            if (it == dc->v.end() || it->first != pr.first) lnew++;
+                        } else lnew++;
+                    }
+                }
+                local_totl[np] = totl; local_new[np] = lnew;
+                np++;
+            }
+            fill(acc.begin(), acc.end(), 0.0);
+            fill(suffix.begin(), suffix.end(), 1.0);
+            for (int p = np - 1; p >= 0; p--) {
+                PresentRef& rf = present[p];
+                double totl = local_totl[p];
+                int lnew = local_new[p];
+                for (int c = 0; c < n_ch; c++) {
+                    double tot = (double)rf.totc;
+                    int dist = rf.distc;
+                    double wl = wlocals[c];
+                    if (wl != 0.0 && rf.lc) {
+                        tot += wl * totl;
+                        dist += lnew;
+                    }
+                    double alpha = alphas[c];
+                    if (alpha < 0.0) alpha = (-alpha) * (double)dist;
+                    if (alpha < 1e-9) alpha = 1e-9;
+                    double inv = 1.0 / (tot + alpha);
+                    double a = alpha * inv, b = inv;
+                    double weight = b * suffix[c];
+                    double* ac = &acc[(size_t)c * 256];
+                    if (rf.dc) {
+                        for (const auto& pr : rf.dc->v)
+                            ac[pr.first] += weight * (double)pr.second;
+                    }
+                    if (wl != 0.0 && rf.lc) {
+                        double wwl = weight * wl;
+                        for (const auto& pr : rf.lc->v)
+                            ac[pr.first] += wwl * (double)pr.second;
+                    }
+                    suffix[c] *= a;
+                }
+            }
+            int y = s[i];
+            for (int c = 0; c < n_ch; c++) {
+                double* ac = &acc[(size_t)c * 256];
+                double init = suffix[c] * (1.0 / 256.0);
+                cum[0] = 0.0;
+                for (int v = 0; v < 256; v++) {
+                    double pv = ac[v] + init;
+                    ac[v] = pv;
+                    cum[v+1] = cum[v] + pv;
+                }
+                int pfx = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int width = 1 << (8 - bit); int lo = pfx * width;
+                    int mid = lo + (width >> 1), hi = lo + width;
+                    double m0 = cum[mid] - cum[lo], m1 = cum[hi] - cum[mid];
+                    double p1 = (m1 + 1e-9) / (m0 + m1 + 2e-9);
+                    if (p1 < 1e-7) p1 = 1e-7; if (p1 > 1.0 - 1e-7) p1 = 1.0 - 1e-7;
+                    double full = log(p1 / (1.0 - p1));
+                    if (full < -8.0) full = -8.0; if (full > 8.0) full = 8.0;
+                    out_bits[(((size_t)c * N + row) * T + i) * 8 + bit] = (float)full;
+                    pfx = (pfx << 1) | ((y >> (7 - bit)) & 1);
+                }
+            }
+            if (out_meta) out_meta[(size_t)row * T + i] = (int32_t)((min(maxL_used, 255) << 24) |
+                (maxcov > 0xffffff ? 0xffffff : maxcov));
+            for (int oi = 0; oi < n_orders; oi++) {
+                OrderData& od = OD[oi];
+                int id = od.qid[(size_t)row * T + i];
+                if (id >= 0) local[oi][id].add((u8)y);
+            }
+        }
+    }
+    if (prof) fprintf(stderr, "[clmix] row_phase_sec %.3f\\n", 0.0 - t_orders);
+    return 0;
+}
+} // namespace v74retr_local
+
 
 static const char* RAW_MAGIC = "BFCU2\n";
 static const int CFG_VERSION = 2;
@@ -264,7 +2266,8 @@ static bool is_bool_kv(const string& k) {
         "amp", "no-amp", "no-lexicon", "lexicon", "with-text", "no-text",
         "online-ngram", "online-bayes", "online-mix", "help", "all",
         "shuffle", "no-shuffle", "protect-lines", "dropout", "no-dropout",
-        "fresh-optimizer", "no-online-bayes", "no-online-residual", "greedy"
+        "fresh-optimizer", "no-online-bayes", "no-online-residual", "greedy",
+        "expand-hex", "include-opt"
     };
     return names.count(k) != 0 || k.rfind("no-", 0) == 0;
 }
@@ -2308,6 +4311,9 @@ struct FusionCfg {
     vector<int> temporal_ultra_dilations, temporal_ultra_windows;
     int deep_hid = 0, deep_extra_layers = 0;
     int deep_expand_blocks = 0, deep_expand_hid = 0;
+    string deep_expand_arch = "gelu";
+    int deep_expand_hex = 0;
+    int deep_expand_hier_units = 0, deep_expand_hier_dim = 0;
     int rich_head_hid = 0, rich_channels = 0;
     int long_dim = 0;
     bool hidden_dilation = false;
@@ -2352,6 +4358,46 @@ struct Config {
     int n_retrieval_channels = 40;
     int64_t declared_params = 0;
 };
+
+static const int V74_BIT_FEAT_DIM = 29;
+static const int V74_HEX_FEAT_DIM = 64;
+static const int V74_BYTE_FEAT_DIM = 9;
+static const int V74_ANALYTIC_FDIM = 102;
+
+struct V74GenOpts {
+    int max_new_bytes = 32;
+    bool greedy = false;
+    bool byte_decode = true;
+    float temperature = 0.8f;
+    int top_k = 0;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float repetition_penalty = 1.0f;
+    int repetition_window = 0;
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    uint64_t seed = 7401;
+};
+
+static int64_t v74_expand_block_cost(const string& arch, int64_t H) {
+    if (arch == "symbiotic") return 3 * H * H + 4 * H + 1;
+    return 2 * H * H + 4 * H;
+}
+static int64_t v74_expand_analytic_cost(int64_t H) {
+    // Three parallel projections (bit 29 / hex 64 / byte 9 = 102) plus
+    // 3 output biases and 3 learned branch scales (3H).
+    return H * V74_ANALYTIC_FDIM + 6 * H;
+}
+static int64_t v74_expand_hier_cost(int64_t N, int64_t K, int64_t h) {
+    return 3 * N * K + 3 * N * 8 + (K * h + K) + 2 * (K * K + K) + 8 + 3 + 3;
+}
+static bool v74_is_expand_key(const string& n) {
+    return n.rfind("fusion.deep_expand.", 0) == 0 ||
+           n.rfind("fusion.deep_expand_out.", 0) == 0 ||
+           n.rfind("fusion.deep_expand_analytic.", 0) == 0 ||
+           n.rfind("fusion.deep_expand_enc_", 0) == 0 ||
+           n.rfind("fusion.deep_expand_hier.", 0) == 0;
+}
 
 static Config parse_config(const IValue& root) {
     Config c;
@@ -2427,6 +4473,16 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_blocks = (int)cfg_i(root, "fusion_deep_expand_blocks", 0);
     f.deep_expand_hid = (int)cfg_i(root, "fusion_deep_expand_hid",
                                    f.deep_expand_blocks > 0 ? f.deep_hid : 0);
+    f.deep_expand_arch = cfg_s(root, "fusion_deep_expand_arch", "gelu");
+    if (f.deep_expand_arch == "swiglu" || f.deep_expand_arch == "gated_swiglu")
+        f.deep_expand_arch = "symbiotic";
+    f.deep_expand_hex = cfg_b(root, "fusion_deep_expand_hex", false) ? 1 : 0;
+    f.deep_expand_hier_units = (int)cfg_i(root, "fusion_deep_expand_hier_units", 0);
+    f.deep_expand_hier_dim = (int)cfg_i(root, "fusion_deep_expand_hier_dim", 0);
+    if ((f.deep_expand_hier_units > 0) != (f.deep_expand_hier_dim > 0))
+        throw std::runtime_error("v74 deep expansion hierarchy units/dim must both be set");
+    if (f.deep_expand_arch != "gelu" && f.deep_expand_arch != "symbiotic")
+        throw std::runtime_error("v74 deep expansion unknown arch: " + f.deep_expand_arch);
     if (f.deep_expand_blocks > 0) {
         if (f.deep_hid <= 0)
             throw std::runtime_error("v74 deep expansion requires fusion_deep_hid>0");
@@ -2440,7 +4496,13 @@ static Config parse_config(const IValue& root) {
     f.use_bayes_fusion = cfg_b(root, "use_bayes_fusion", true);
     f.fusion_hash_enabled = cfg_b(root, "fusion_hash_enabled", false);
     f.include_hash_memory = cfg_b(root, "include_hash_memory", false);
-    f.retrieval_channel_mask = cfg_fl(root, "retrieval_channel_mask", vector<float>(c.n_retrieval_channels, 1.0f));
+    {
+        auto rmv = idict_get(root, "retrieval_channel_mask", false);
+        if (rmv.isList() || rmv.isTuple())
+            f.retrieval_channel_mask = ival_float_list(rmv);
+        else
+            f.retrieval_channel_mask.assign(c.n_retrieval_channels, 1.0f);
+    }
     if ((int)f.retrieval_channel_mask.size() != c.n_retrieval_channels)
         throw std::runtime_error("v74 retrieval mask length mismatch");
     if (f.fusion_hash_enabled || f.include_hash_memory)
@@ -2535,6 +4597,31 @@ static Checkpoint load_checkpoint_pt(const string& path, torch::Device dev) {
         total += t.numel();
         ck.W[name] = t;
     }
+    auto ext = idict_get(iv, "cpp_extension", false);
+    if (ext.isGenericDict()) {
+        auto ew = idict_get(ext, "weights", false);
+        if (ew.isGenericDict()) {
+            for (const auto& kv : ew.toGenericDict()) {
+                if (!kv.key().isString() || !kv.value().isTensor())
+                    throw std::runtime_error("v74 cpp_extension weights malformed");
+                string name = string(kv.key().toStringRef());
+                Tensor t = kv.value().toTensor();
+                if (t.scalar_type() != torch::kFloat32) t = t.to(torch::kFloat32);
+                t = t.detach().contiguous().to(dev);
+                total += t.numel();
+                ck.W[name] = t;
+            }
+        }
+        auto eo = idict_get(ext, "opt", false);
+        if (eo.isGenericDict()) {
+            for (const auto& kv : eo.toGenericDict()) {
+                if (!kv.key().isString() || !kv.value().isTensor())
+                    throw std::runtime_error("v74 cpp_extension opt malformed");
+                ck.opt[string(kv.key().toStringRef())] =
+                    kv.value().toTensor().detach().to(dev);
+            }
+        }
+    }
     ck.declared_params = total;
     return ck;
 }
@@ -2579,7 +4666,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7402);
+    e.put_i(7404);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -2607,6 +4694,9 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_vi(f.temporal_ultra_windows);
     e.put_i(f.deep_hid); e.put_i(f.deep_extra_layers);
     e.put_i(f.deep_expand_blocks); e.put_i(f.deep_expand_hid);
+    e.put_i(f.deep_expand_arch == "symbiotic" ? 1 : 0);
+    e.put_i(f.deep_expand_hex);
+    e.put_i(f.deep_expand_hier_units); e.put_i(f.deep_expand_hier_dim);
     e.put_i(f.rich_head_hid); e.put_i(f.rich_channels); e.put_i(f.long_dim);
     e.put_b(f.hidden_dilation); e.put_b(f.use_bayes_fusion);
     e.put_b(f.fusion_hash_enabled); e.put_b(f.include_hash_memory);
@@ -2638,7 +4728,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     CfgCodec d;
     d.v = vec;
     int64_t ver = d.get_i();
-    if (ver != 7401 && ver != 7402)
+    if (ver != 7401 && ver != 7402 && ver != 7403 && ver != 7404)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -2681,6 +4771,14 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
         f.deep_expand_blocks = (int)d.get_i();
         f.deep_expand_hid = (int)d.get_i();
     }
+    if (ver >= 7403) {
+        f.deep_expand_arch = d.get_i() == 1 ? "symbiotic" : "gelu";
+        f.deep_expand_hex = (int)d.get_i();
+    }
+    if (ver >= 7404) {
+        f.deep_expand_hier_units = (int)d.get_i();
+        f.deep_expand_hier_dim = (int)d.get_i();
+    }
     f.rich_head_hid = (int)d.get_i(); f.rich_channels = (int)d.get_i();
     f.long_dim = (int)d.get_i();
     f.hidden_dilation = d.get_b(); f.use_bayes_fusion = d.get_b();
@@ -2718,7 +4816,8 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
 static bool v74_is_buffer_key(const string& n) {
     static const char* suffixes[] = {
         ".slot_used", ".slot_writes", ".slot_protected", ".concept_used",
-        ".slot_concept", ".member_targets", ".member_valid", ".collapse_threshold"
+        ".slot_concept", ".member_targets", ".member_valid", ".collapse_threshold",
+        ".unit_valid"
     };
     for (const char* s : suffixes) {
         size_t sl = std::strlen(s);
@@ -2894,9 +4993,11 @@ struct V74Model {
     std::pair<vector<int64_t>, int64_t> lex_write_full_definition(
         const Tensor& h_core, const Tensor& targets,
         const string& policy = "reject", int64_t max_concepts = -1);
+    vector<Tensor> byte_hex_features(const Tensor& input_bits,
+                                     const Tensor& prefix, int bit) const;
+    Tensor hier_read(const Tensor& u) const;
     vector<uint8_t> generate_bytes(const vector<uint8_t>& prompt,
-                                   int max_new_bytes, bool greedy,
-                                   float temperature, uint64_t seed) const;
+                                   const V74GenOpts& gopt) const;
     std::pair<Tensor, Tensor> long_branch_forward(const Tensor& input_bits,
                                                   const Tensor& target_bits,
                                                   const Tensor& retr_logits,
@@ -2922,6 +5023,400 @@ static void save_v74_raw(const string& path, const V74Model& model,
     for (auto& kv : model.opt) snap[kv.first] = kv.second;
     if (opt) opt->save_to_map(snap);
     write_raw_file(path, snap);
+}
+
+static c10::impl::GenericDict v74_gdict() {
+    return c10::impl::GenericDict(c10::StringType::get(), c10::AnyType::get());
+}
+static IValue v74_ilist(const vector<int>& v) {
+    vector<int64_t> a(v.begin(), v.end());
+    return IValue(a);
+}
+static IValue v74_flist(const vector<float>& v) {
+    vector<double> a(v.begin(), v.end());
+    return IValue(a);
+}
+static IValue v74_config_to_ivalue(const Config& c) {
+    auto root = v74_gdict();
+    auto put_i = [&](const char* k, int64_t v) { root.insert(k, IValue(v)); };
+    auto put_b = [&](const char* k, bool v) { root.insert(k, IValue(v)); };
+    auto put_f = [&](const char* k, double v) { root.insert(k, IValue(v)); };
+    auto put_s = [&](const char* k, const string& v) { root.insert(k, IValue(v)); };
+    auto put_il = [&](const char* k, const vector<int>& v) { root.insert(k, v74_ilist(v)); };
+    auto put_fl = [&](const char* k, const vector<float>& v) { root.insert(k, v74_flist(v)); };
+    put_s("architecture", "bitfirst_unified_gla_v5_symbiotic_300m_distributed");
+    auto cc = v74_gdict();
+    cc.insert("d_model", IValue((int64_t)c.core.d_model));
+    cc.insert("n_layers", IValue((int64_t)c.core.n_layers));
+    cc.insert("n_heads", IValue((int64_t)c.core.n_heads));
+    cc.insert("head_dim", IValue((int64_t)c.core.head_dim));
+    cc.insert("mlp_hidden", IValue((int64_t)c.core.mlp_hidden));
+    cc.insert("conv_kernel", IValue((int64_t)c.core.conv_kernel));
+    cc.insert("head_hid", IValue((int64_t)c.core.head_hid));
+    cc.insert("chunk", IValue((int64_t)c.core.chunk));
+    cc.insert("hash_buckets", IValue((int64_t)0));
+    cc.insert("long_mem_buckets", IValue((int64_t)0));
+    cc.insert("use_frontier", IValue(c.core.use_frontier));
+    cc.insert("core_dilation_residual", IValue(c.core.core_dilation_residual));
+    cc.insert("core_dilation_mode", IValue(c.core.core_dilation_mode));
+    root.insert("core_config", IValue(cc));
+    auto nc = v74_gdict();
+    nc.insert("d_model", IValue((int64_t)c.nt.d_model));
+    nc.insert("n_layers", IValue((int64_t)c.nt.n_layers));
+    nc.insert("n_heads", IValue((int64_t)c.nt.n_heads));
+    nc.insert("head_dim", IValue((int64_t)c.nt.head_dim));
+    nc.insert("mlp_hidden", IValue((int64_t)c.nt.mlp_hidden));
+    nc.insert("conv_kernel", IValue((int64_t)c.nt.conv_kernel));
+    nc.insert("patch_sizes", v74_ilist(c.nt.patch_sizes));
+    nc.insert("chunk", IValue((int64_t)c.nt.chunk));
+    nc.insert("hash_buckets", IValue((int64_t)0));
+    nc.insert("use_frontier", IValue(c.nt.use_frontier));
+    root.insert("notokenlm_config", IValue(nc));
+    auto bc = v74_gdict();
+    bc.insert("d_model", IValue((int64_t)c.bt.d_model));
+    bc.insert("n_layers", IValue((int64_t)c.bt.n_layers));
+    bc.insert("n_heads", IValue((int64_t)c.bt.n_heads));
+    bc.insert("head_dim", IValue((int64_t)c.bt.head_dim));
+    bc.insert("mlp_hidden", IValue((int64_t)c.bt.mlp_hidden));
+    bc.insert("conv_kernel", IValue((int64_t)c.bt.conv_kernel));
+    bc.insert("dilations", v74_ilist(c.bt.dilations));
+    bc.insert("patch_size", IValue((int64_t)c.bt.patch_size));
+    bc.insert("chunk", IValue((int64_t)c.bt.chunk));
+    bc.insert("hash_buckets", IValue((int64_t)0));
+    bc.insert("use_frontier", IValue(c.bt.use_frontier));
+    root.insert("bytelm_config", IValue(bc));
+    const auto& f = c.fusion;
+    put_i("fusion_hid", f.hid);
+    put_i("n_retrieval_channels", c.n_retrieval_channels);
+    put_i("fusion_hash_buckets", 9100000);
+    put_i("fusion_hash_dim", 8);
+    put_il("fusion_hash_offsets", {0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15});
+    put_i("fusion_hash_views", 4);
+    put_b("use_bayes_fusion", f.use_bayes_fusion);
+    put_fl("retrieval_channel_mask", f.retrieval_channel_mask);
+    put_b("fusion_hash_enabled", f.fusion_hash_enabled);
+    put_b("include_hash_memory", f.include_hash_memory);
+    put_i("fusion_wide_hid", f.wide_hid);
+    put_i("fusion_temporal_dim", f.temporal_dim);
+    put_i("fusion_temporal_layers", f.temporal_layers);
+    put_il("fusion_temporal_dilations", f.temporal_dilations);
+    put_i("fusion_temporal_kernel", f.temporal_kernel);
+    put_il("fusion_temporal_long_dilations", f.temporal_long_dilations);
+    put_i("fusion_temporal_long_layers", f.temporal_long_layers);
+    put_i("fusion_temporal_wide_dim", f.temporal_wide_dim);
+    put_i("fusion_temporal_wide_layers", f.temporal_wide_layers);
+    put_il("fusion_temporal_wide_dilations", f.temporal_wide_dilations);
+    put_il("fusion_temporal_wide_long_dilations", f.temporal_wide_long_dilations);
+    put_i("fusion_temporal_wide_long_layers", f.temporal_wide_long_layers);
+    put_i("fusion_temporal_wide_kernel", f.temporal_wide_kernel);
+    put_i("fusion_temporal_ultra_dim", f.temporal_ultra_dim);
+    put_i("fusion_temporal_ultra_layers", f.temporal_ultra_layers);
+    put_il("fusion_temporal_ultra_dilations", f.temporal_ultra_dilations);
+    put_i("fusion_temporal_ultra_kernel", f.temporal_ultra_kernel);
+    put_il("fusion_temporal_ultra_windows", f.temporal_ultra_windows);
+    put_i("fusion_deep_hid", f.deep_hid);
+    put_i("fusion_deep_extra_layers", f.deep_extra_layers);
+    put_i("fusion_deep_expand_blocks", f.deep_expand_blocks);
+    put_i("fusion_deep_expand_hid", f.deep_expand_hid);
+    put_s("fusion_deep_expand_arch", f.deep_expand_arch);
+    put_i("fusion_deep_expand_hex", f.deep_expand_hex);
+    put_i("fusion_deep_expand_hier_units", f.deep_expand_hier_units);
+    put_i("fusion_deep_expand_hier_dim", f.deep_expand_hier_dim);
+    put_i("fusion_rich_head_hid", f.rich_head_hid);
+    put_i("fusion_rich_channels", f.rich_channels);
+    const auto& l = c.lb;
+    put_i("long_branch_dim", l.dim);
+    put_i("long_branch_layers", l.n_layers);
+    put_i("long_branch_heads", l.n_heads);
+    put_i("long_branch_head_dim", l.head_dim);
+    put_i("long_branch_mlp_hidden", l.mlp_hidden);
+    put_i("long_branch_conv_kernel", l.conv_kernel);
+    put_i("long_branch_chunk", l.chunk);
+    put_b("long_branch_use_frontier", false);
+    put_f("long_branch_gate_init", 0.1);
+    put_s("long_branch_mode", l.mode);
+    put_i("long_branch_head_hid", l.head_hid);
+    put_f("long_branch_dropout", l.dropout);
+    put_i("long_branch_long_ctx_layers", l.long_ctx_layers);
+    put_i("long_branch_long_ctx_mlp_hidden", l.long_ctx_mlp_hidden);
+    put_f("long_branch_long_ctx_decay_bias", l.long_ctx_decay_bias);
+    put_b("long_branch_retrieval_inject", l.retrieval_inject);
+    put_b("long_branch_fuse_hidden",
+          f.long_dim > 0 && l.dim > 0 && l.mode == "logits");
+    put_i("long_branch_retrieval_hist_lags", l.retrieval_hist_lags);
+    put_b("long_branch_per_bit_gate", l.per_bit_gate);
+    put_i("long_branch_dilation_residual_layers", l.dilation_residual_layers);
+    put_il("long_branch_dilation_residual_windows", l.dilation_residual_windows);
+    put_i("long_branch_dilation_residual_mlp_hidden", l.dilation_residual_mlp_hidden);
+    put_b("long_branch_dilation_retr_film", l.dilation_retr_film);
+    put_b("long_branch_inblock_dilation", l.inblock_dilation);
+    put_b("fusion_hidden_dilation", f.hidden_dilation);
+    put_b("long_branch_core_inject", l.core_inject);
+    put_i("lora_rank", 0);
+    put_f("lora_alpha", 1.0);
+    put_s("lora_targets", "long_branch.blocks,long_branch.long_blocks,bit_core.blocks,fusion");
+    put_i("definition_memory_slots", c.dm1.slots);
+    put_i("definition_memory_key_dim", c.dm1.key_dim);
+    put_i("definition_memory_topk", c.dm1.topk);
+    put_i("definition_memory_value_dim", c.dm1.value_dim);
+    put_i("definition_memory_chunk", c.dm1.chunk);
+    put_i("definition_memory2_slots", c.dm2.slots);
+    put_i("definition_memory2_key_dim", c.dm2.key_dim);
+    put_i("definition_memory2_topk", c.dm2.topk);
+    put_i("definition_memory2_value_dim", c.dm2.value_dim);
+    put_i("definition_memory2_chunk", c.dm2.chunk);
+    put_i("definition_memory_concept_capacity", c.dm1.concept_capacity);
+    put_i("definition_memory2_concept_capacity", c.dm2.concept_capacity);
+    put_i("definition_lexicon_concepts", c.lex.concepts);
+    put_i("definition_lexicon_members", c.lex.members);
+    put_i("definition_lexicon_key_dim", c.lex.key_dim);
+    put_i("definition_lexicon_top_concepts", c.lex.top_concepts);
+    put_i("definition_lexicon_top_members", c.lex.top_members);
+    put_i("definition_lexicon_chunk", c.lex.chunk);
+    return IValue(root);
+}
+
+struct V74EagerPickle {
+    vector<char> buf;
+    vector<Tensor> tensors;
+    void raw_bytes(const void* p, size_t n) {
+        const char* b = (const char*)p;
+        buf.insert(buf.end(), b, b + n);
+    }
+    void op(char c) { buf.push_back(c); }
+    void cstr(const string& s) { raw_bytes(s.data(), s.size()); op('\n'); }
+    void global(const char* mod, const char* name) { op('c'); cstr(mod); cstr(name); }
+    void binunicode(const string& s) {
+        op('X');
+        uint32_t n = (uint32_t)s.size();
+        raw_bytes(&n, 4);
+        raw_bytes(s.data(), s.size());
+    }
+    void op_int(int64_t v) {
+        if (v >= 0 && v <= 255) {
+            op('K'); uint8_t b = (uint8_t)v; raw_bytes(&b, 1);
+        } else if (v >= -2147483648LL && v <= 2147483647LL) {
+            op('J'); int32_t b = (int32_t)v; raw_bytes(&b, 4);
+        } else {
+            op('\x8a');
+            vector<uint8_t> bytes;
+            uint64_t u = (uint64_t)v;
+            if (v >= 0) {
+                while (u) { bytes.push_back((uint8_t)(u & 0xff)); u >>= 8; }
+            } else {
+                int64_t x = v;
+                while (!(x == 0 || x == -1)) {
+                    bytes.push_back((uint8_t)(x & 0xff));
+                    x >>= 8;
+                }
+                if (bytes.empty() || (bytes.back() & 0x80) == 0) bytes.push_back(0xff);
+            }
+            uint8_t n = (uint8_t)bytes.size();
+            raw_bytes(&n, 1);
+            raw_bytes(bytes.data(), bytes.size());
+        }
+    }
+    void op_double(double d) {
+        op('G');
+        uint64_t u = 0;
+        std::memcpy(&u, &d, 8);
+        for (int i = 0; i < 8; ++i) op((char)((u >> (56 - 8 * i)) & 0xff));
+    }
+    void op_list_begin() { op(']'); }
+    void op_list_items(const vector<IValue>& items) {
+        if (items.empty()) return;
+        op('(');
+        for (auto& e : items) write_value(e);
+        op('e');
+    }
+    void write_tensor_placeholder() {}
+    void write_tensor(const Tensor& tin) {
+        Tensor t = tin.detach().to(torch::kCPU).contiguous();
+        auto st = t.scalar_type();
+        const char* storage_cls = "FloatStorage";
+        if (st == torch::kFloat64) storage_cls = "DoubleStorage";
+        else if (st == torch::kInt64) storage_cls = "LongStorage";
+        else if (st == torch::kInt32) storage_cls = "IntStorage";
+        else if (st == torch::kBool) storage_cls = "BoolStorage";
+        else if (st == torch::kUInt8) storage_cls = "ByteStorage";
+        else if (st != torch::kFloat32) {
+            t = t.to(torch::kFloat32);
+            st = torch::kFloat32;
+        }
+        int64_t sid = (int64_t)tensors.size();
+        tensors.push_back(t);
+        global("torch._utils", "_rebuild_tensor_v2");
+        op('(');
+        op('(');
+        binunicode("storage");
+        global("torch", storage_cls);
+        binunicode(std::to_string(sid));
+        binunicode("cpu");
+        op_int(t.numel());
+        op('t');
+        op('Q');
+        op_int(0);
+        auto shape = t.sizes();
+        if (shape.size() == 0) op(')');
+        else {
+            op('(');
+            for (auto d : shape) op_int(d);
+            op('t');
+        }
+        auto stride = t.strides();
+        if (stride.size() == 0) op(')');
+        else {
+            op('(');
+            for (auto s : stride) op_int(s);
+            op('t');
+        }
+        op('\x89');
+        global("collections", "OrderedDict");
+        op(')');
+        op('R');
+        op('t');
+        op('R');
+    }
+    void write_value(const IValue& v) {
+        if (v.isNone()) { op('N'); return; }
+        if (v.isBool()) { op(v.toBool() ? '\x88' : '\x89'); return; }
+        if (v.isInt()) { op_int(v.toInt()); return; }
+        if (v.isDouble()) { op_double(v.toDouble()); return; }
+        if (v.isString()) { binunicode(string(v.toStringRef())); return; }
+        if (v.isTensor()) { write_tensor(v.toTensor()); return; }
+        if (v.isTuple()) {
+            auto& el = v.toTuple()->elements();
+            if (el.empty()) { op(')'); return; }
+            op('(');
+            for (auto& e : el) write_value(e);
+            op('t');
+            return;
+        }
+        if (v.isGenericDict()) {
+            op('}');
+            auto d = v.toGenericDict();
+            bool any = false;
+            for (const auto& kv : d) {
+                if (!any) { op('('); any = true; }
+                write_value(kv.key());
+                write_value(kv.value());
+            }
+            if (any) op('u');
+            return;
+        }
+        if (v.isIntList()) {
+            op_list_begin();
+            vector<IValue> items;
+            for (auto x : v.toIntList()) items.push_back(IValue(x));
+            op_list_items(items);
+            return;
+        }
+        if (v.isDoubleList()) {
+            op_list_begin();
+            vector<IValue> items;
+            for (auto x : v.toDoubleList()) items.push_back(IValue(x));
+            op_list_items(items);
+            return;
+        }
+        if (v.isBoolList()) {
+            op_list_begin();
+            vector<IValue> items;
+            for (auto x : v.toBoolList()) items.push_back(IValue(x));
+            op_list_items(items);
+            return;
+        }
+        if (v.isTensorList()) {
+            op_list_begin();
+            vector<IValue> items;
+            for (auto x : v.toTensorList()) items.push_back(IValue(x));
+            op_list_items(items);
+            return;
+        }
+        if (v.isList()) {
+            op_list_begin();
+            vector<IValue> items;
+            for (auto x : v.toList()) items.push_back(x);
+            op_list_items(items);
+            return;
+        }
+        throw std::runtime_error("v74 pickle: unsupported IValue type");
+    }
+};
+
+static void save_v74_pt(const string& path, const V74Model& model, bool include_opt) {
+    auto root = v74_gdict();
+    root.insert("format", IValue(string("sscf-bitfirst-unified-v5")));
+    root.insert("config", v74_config_to_ivalue(model.cfg));
+    auto wd = v74_gdict();
+    auto extw = v74_gdict();
+    bool any_extw = false;
+    for (auto& kv : model.W) {
+        if (kv.first.rfind("__", 0) == 0) continue;
+        Tensor t = kv.second.detach().to(torch::kCPU, torch::kFloat32).contiguous();
+        if (v74_is_expand_key(kv.first)) {
+            extw.insert(kv.first, IValue(t));
+            any_extw = true;
+        } else {
+            wd.insert(kv.first, IValue(t));
+        }
+    }
+    root.insert("weights", IValue(wd));
+    bool any_ext = any_extw;
+    auto ext = v74_gdict();
+    ext.insert("version", IValue((int64_t)1));
+    ext.insert("expand_arch", IValue(model.cfg.fusion.deep_expand_arch));
+    ext.insert("expand_hex", IValue((int64_t)model.cfg.fusion.deep_expand_hex));
+    if (any_extw) ext.insert("weights", IValue(extw));
+    if (include_opt && !model.opt.empty()) {
+        auto od = v74_gdict();
+        for (auto& kv : model.opt) {
+            od.insert(kv.first, IValue(kv.second.detach().to(torch::kCPU).contiguous()));
+        }
+        ext.insert("opt", IValue(od));
+        any_ext = true;
+    }
+    if (any_ext) root.insert("cpp_extension", IValue(ext));
+    auto meta = v74_gdict();
+    meta.insert("eval_units", IValue(string("bits_per_byte")));
+    auto ep = v74_gdict();
+    ep.insert("online_bayes", IValue(true));
+    ep.insert("bayes_prior_full", IValue(100.0));
+    ep.insert("bayes_alpha", IValue(0.4));
+    ep.insert("bayes_gamma", IValue(1.0));
+    ep.insert("online_residual", IValue(true));
+    ep.insert("online_residual_lr", IValue(0.025));
+    ep.insert("online_residual_buckets", IValue((int64_t)5));
+    ep.insert("online_residual_extra_channels", IValue(std::vector<int64_t>{6, 43, 45}));
+    ep.insert("online_residual_base_lr_mult", IValue(0.0));
+    ep.insert("online_residual_bias_lr_mult", IValue(1.25));
+    ep.insert("online_residual_grad_decay", IValue(0.995));
+    meta.insert("eval_postprocess", IValue(ep));
+    auto cx = v74_gdict();
+    cx.insert("engine", IValue(string("bitfirst_unified.c")));
+    cx.insert("params", IValue(v74_param_count(model.W)));
+    cx.insert("tensor_numel", IValue(model.declared_params));
+    cx.insert("expand_blocks", IValue((int64_t)model.cfg.fusion.deep_expand_blocks));
+    cx.insert("expand_arch", IValue(model.cfg.fusion.deep_expand_arch));
+    cx.insert("expand_hex", IValue((int64_t)model.cfg.fusion.deep_expand_hex));
+    meta.insert("cpp_export", IValue(cx));
+    root.insert("meta", IValue(meta));
+    V74EagerPickle pw;
+    pw.op('\x80');
+    pw.op('\x02');
+    pw.write_value(IValue(root));
+    pw.op('.');
+    caffe2::serialize::PyTorchStreamWriter writer(path);
+    writer.writeRecord("data.pkl", pw.buf.data(), pw.buf.size());
+    writer.writeRecord(".format_version", "1", 1);
+    writer.writeRecord(".storage_alignment", "64", 2);
+    writer.writeRecord("byteorder", "little", 6);
+    for (size_t i = 0; i < pw.tensors.size(); ++i) {
+        const auto& t = pw.tensors[i];
+        size_t nb = (size_t)t.numel() * (size_t)t.element_size();
+        writer.writeRecord("data/" + std::to_string(i), t.data_ptr(), nb);
+    }
+    writer.writeRecord("version", "3\n", 2);
+    writer.writeEndOfFile();
 }
 
 Tensor V74Model::bit_encoder(const Tensor& bits, const string& p) const {
@@ -3299,6 +5794,11 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     auto u = pc + pn + pb;
     if (has("fusion.long_proj.weight") && long_hidden.defined())
         u = u + lin_nb(long_hidden.to(u.dtype()), "fusion.long_proj");
+    Tensor hier_logits;
+    if (cfg.fusion.deep_expand_hier_units > 0 &&
+        has("fusion.deep_expand_hier.word_keys") &&
+        has("fusion.deep_expand_hier.read_gate"))
+        hier_logits = hier_read(u);
     Tensor temp_ctx, temp_wide_ctx, temp_ultra_ctx;
     if (cfg.fusion.temporal_dim > 0)
         temp_ctx = temporal_features(retr, core_logits, target_bits, mask,
@@ -3425,30 +5925,55 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
             if (ctxw_b.defined()) parts.push_back(ctxw_b.to(z.dtype()));
             if (ctxu_b.defined()) parts.push_back(ctxu_b.to(z.dtype()));
             if (has("fusion.deep_long_proj.weight")) parts.push_back(deep_long.to(z.dtype()));
-            auto fd = ln(torch::cat(parts, -1), "fusion.deep_net.0");
-            fd = torch::gelu(lin(fd, "fusion.deep_net.1"));
-            fd = torch::gelu(lin(fd, "fusion.deep_net.3"));
-            fd = torch::gelu(lin(fd, "fusion.deep_net.5"));
-            for (int bi = 0; bi < cfg.fusion.deep_expand_blocks; ++bi) {
-                string ep = "fusion.deep_expand." + std::to_string(bi);
-                auto y = ln(fd, ep + ".norm");
-                y = torch::gelu(lin(y, ep + ".fc1"));
-                y = lin(y, ep + ".fc2");
-                fd = fd + y;
-            }
-            auto dd = (fd * t("fusion.deep_out_w").select(0, b).to(fd.dtype())
+            auto fd_base = ln(torch::cat(parts, -1), "fusion.deep_net.0");
+            fd_base = torch::gelu(lin(fd_base, "fusion.deep_net.1"));
+            fd_base = torch::gelu(lin(fd_base, "fusion.deep_net.3"));
+            fd_base = torch::gelu(lin(fd_base, "fusion.deep_net.5"));
+            auto dd = (fd_base * t("fusion.deep_out_w").select(0, b).to(fd_base.dtype())
                                   .reshape({1, 1, dh})).sum(-1) +
-                      t("fusion.deep_out_b").select(0, b).to(fd.dtype());
+                      t("fusion.deep_out_b").select(0, b).to(fd_base.dtype());
             dd = 4.0f * torch::tanh(dd.to(torch::kFloat32) / 4.0f);
             base_b = base_b + t("fusion.deep_alpha").to(base_b.dtype()) *
                                   dd.to(base_b.dtype());
-            if (cfg.fusion.deep_expand_blocks > 0 &&
+            if (cfg.fusion.deep_expand_blocks > 0 ||
                 has("fusion.deep_expand_out.weight")) {
-                auto eb = (fd * t("fusion.deep_expand_out.weight")
-                                    .select(0, b).reshape({1, 1, dh})
-                                    .to(fd.dtype())).sum(-1) +
-                          t("fusion.deep_expand_out.bias").select(0, b).to(fd.dtype());
-                expand_b = eb.to(torch::kFloat32);
+                auto fd_exp = fd_base;
+                if (cfg.fusion.deep_expand_hex > 0 &&
+                    has("fusion.deep_expand_enc_bit.weight")) {
+                    auto bf = byte_hex_features(input_bits, p, b);
+                    auto eb = lin(bf[0].to(fd_exp.dtype()), "fusion.deep_expand_enc_bit");
+                    auto eh = lin(bf[1].to(fd_exp.dtype()), "fusion.deep_expand_enc_hex");
+                    auto ey = lin(bf[2].to(fd_exp.dtype()), "fusion.deep_expand_enc_byte");
+                    auto scales = t("fusion.deep_expand_enc_scale");
+                    auto sb = scales.select(0, 0).reshape({1, 1, dh}).to(fd_exp.dtype());
+                    auto sh = scales.select(0, 1).reshape({1, 1, dh}).to(fd_exp.dtype());
+                    auto sy = scales.select(0, 2).reshape({1, 1, dh}).to(fd_exp.dtype());
+                    fd_exp = fd_exp + (eb * sb + eh * sh + ey * sy).to(fd_exp.dtype());
+                }
+                for (int bi = 0; bi < cfg.fusion.deep_expand_blocks; ++bi) {
+                    string ep = "fusion.deep_expand." + std::to_string(bi);
+                    if (cfg.fusion.deep_expand_arch == "symbiotic") {
+                        auto x = ln(fd_exp, ep + ".norm");
+                        auto gate = torch::sigmoid(lin(x, ep + ".gate"));
+                        auto v = lin_nb(x, ep + ".w13");
+                        auto vparts = v.chunk(2, -1);
+                        auto h = lin_nb(torch::silu(vparts[0]) * vparts[1], ep + ".w2");
+                        auto sc = t(ep + ".layer_scale").reshape({1, 1, dh}).to(h.dtype());
+                        fd_exp = fd_exp + gate.to(h.dtype()) * sc * h;
+                    } else {
+                        auto y = ln(fd_exp, ep + ".norm");
+                        y = torch::gelu(lin(y, ep + ".fc1"));
+                        y = lin(y, ep + ".fc2");
+                        fd_exp = fd_exp + y;
+                    }
+                }
+                if (has("fusion.deep_expand_out.weight")) {
+                    auto eb = (fd_exp * t("fusion.deep_expand_out.weight")
+                                         .select(0, b).reshape({1, 1, dh})
+                                         .to(fd_exp.dtype())).sum(-1) +
+                              t("fusion.deep_expand_out.bias").select(0, b).to(fd_exp.dtype());
+                    expand_b = eb.to(torch::kFloat32);
+                }
             }
         }
         if (cfg.fusion.use_bayes_fusion) {
@@ -3470,6 +5995,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                   (lb - base_b.to(torch::kFloat32));
         }
         if (expand_b.defined()) base_b = base_b + expand_b.to(base_b.dtype());
+        if (hier_logits.defined())
+            base_b = base_b + hier_logits.select(2, b).to(base_b.dtype());
         outs.push_back(base_b);
     }
     auto stacked = torch::stack(outs, -1);
@@ -3943,9 +6470,110 @@ std::pair<vector<int64_t>, int64_t> V74Model::lex_write_full_definition(
     return {out, used_n};
 }
 
+Tensor V74Model::hier_read(const Tensor& u) const {
+    int B = u.size(0), T = u.size(1);
+    auto zero = torch::zeros({B, T, 8}, u.options().dtype(torch::kFloat32));
+    if (cfg.fusion.deep_expand_hier_units <= 0 ||
+        !has("fusion.deep_expand_hier.word_keys") ||
+        !has("fusion.deep_expand_hier.read_gate"))
+        return zero;
+    auto gate = t("fusion.deep_expand_hier.read_gate").to(torch::kFloat32);
+    if (!training && gate.abs().max().item<float>() == 0.0f) return zero;
+    auto wk = l2norm(t("fusion.deep_expand_hier.word_keys").to(torch::kFloat32), -1);
+    auto dk = l2norm(t("fusion.deep_expand_hier.def_keys").to(torch::kFloat32), -1);
+    auto mk = l2norm(t("fusion.deep_expand_hier.meta_keys").to(torch::kFloat32), -1);
+    auto wv = t("fusion.deep_expand_hier.word_values").to(torch::kFloat32);
+    auto dv = t("fusion.deep_expand_hier.def_values").to(torch::kFloat32);
+    auto mv = t("fusion.deep_expand_hier.meta_values").to(torch::kFloat32);
+    auto temps = torch::exp(t("fusion.deep_expand_hier.log_temps")
+                                .to(torch::kFloat32).clamp(-2.0f, 5.0f));
+    auto mix = torch::softmax(t("fusion.deep_expand_hier.layer_mix")
+                                  .to(torch::kFloat32), 0);
+    bool have_valid = has("fusion.deep_expand_hier.unit_valid");
+    auto hv = have_valid ? (t("fusion.deep_expand_hier.unit_valid") > 0) : Tensor();
+    int64_t N = wk.size(0);
+    auto mask_scores = [&](Tensor sc) {
+        if (!have_valid) return sc;
+        return torch::where(hv.reshape({1, 1, N}), sc, torch::full_like(sc, -1e9f));
+    };
+    vector<Tensor> outs;
+    int chunk = 128;
+    for (int s = 0; s < T; s += chunk) {
+        int e = std::min(T, s + chunk);
+        int64_t tlen = e - s;
+        auto uc = u.slice(1, s, e).to(torch::kFloat32);
+        auto q = l2norm(lin(uc, "fusion.deep_expand_hier.q_proj"), -1);
+        auto pw = torch::softmax(mask_scores(torch::matmul(q, wk.t()) * temps.select(0, 0)), -1);
+        auto cw = torch::matmul(pw, wk);
+        auto qd = l2norm(q + lin(cw, "fusion.deep_expand_hier.wd"), -1);
+        auto pd = torch::softmax(mask_scores(torch::matmul(qd, dk.t()) * temps.select(0, 1)), -1);
+        auto cdk = torch::matmul(pd, dk);
+        auto qm = l2norm(qd + lin(cdk, "fusion.deep_expand_hier.dm"), -1);
+        auto pm = torch::softmax(mask_scores(torch::matmul(qm, mk.t()) * temps.select(0, 2)), -1);
+        auto ow = torch::matmul(pw, wv);
+        auto od = torch::matmul(pd, dv);
+        auto om = torch::matmul(pm, mv);
+        auto res = mix.select(0, 0) * ow + mix.select(0, 1) * od +
+                   mix.select(0, 2) * om;
+        res = res * gate.reshape({1, 1, 8});
+        outs.push_back(res);
+    }
+    if (outs.empty()) return zero;
+    return torch::cat(outs, 1);
+}
+
+vector<Tensor> V74Model::byte_hex_features(const Tensor& input_bits,
+                                           const Tensor& prefix, int bit) const {
+    auto ib = input_bits.to(torch::kFloat32);
+    auto pf = prefix.to(torch::kFloat32);
+    int64_t B = ib.size(0), T = ib.size(1);
+    auto opts = ib.options();
+    auto w = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f}, opts);
+    auto ar = torch::arange(16, opts.dtype(torch::kLong));
+    auto prev_val = (ib * w).sum(-1);
+    auto hi = torch::floor(prev_val / 16.0f);
+    auto lo = prev_val - 16.0f * hi;
+    auto hi_oh = (hi.to(torch::kLong).unsqueeze(-1) == ar).to(torch::kFloat32);
+    auto lo_oh = (lo.to(torch::kLong).unsqueeze(-1) == ar).to(torch::kFloat32);
+    auto f1 = [&](const Tensor& x) { return x.to(torch::kFloat32).unsqueeze(-1); };
+    auto sp = f1((prev_val == 9.0f) | (prev_val == 10.0f) |
+                 (prev_val == 13.0f) | (prev_val == 32.0f));
+    auto dig = f1((prev_val >= 48.0f) & (prev_val <= 57.0f));
+    auto up = f1((prev_val >= 65.0f) & (prev_val <= 90.0f));
+    auto low = f1((prev_val >= 97.0f) & (prev_val <= 122.0f));
+    auto punct = f1(((prev_val >= 33.0f) & (prev_val <= 47.0f)) |
+                    ((prev_val >= 58.0f) & (prev_val <= 64.0f)) |
+                    ((prev_val >= 91.0f) & (prev_val <= 96.0f)) |
+                    ((prev_val >= 123.0f) & (prev_val <= 126.0f)));
+    auto ctrl = f1((prev_val < 32.0f) | (prev_val == 127.0f));
+    auto bit_sum = ib.sum(-1);
+    auto popc = f1(bit_sum / 8.0f);
+    auto parity = f1(bit_sum - 2.0f * torch::floor(bit_sum / 2.0f));
+    auto hi_pop = f1(ib.slice(-1, 0, 4).sum(-1) / 4.0f);
+    auto lo_pop = f1(ib.slice(-1, 4, 8).sum(-1) / 4.0f);
+    auto trans = f1((ib.slice(-1, 1, 8) - ib.slice(-1, 0, 7)).abs().sum(-1) / 7.0f);
+    auto pval = (pf * w).sum(-1);
+    auto phi = torch::floor(pval / 16.0f);
+    auto plo = pval - 16.0f * phi;
+    auto phi_oh = (phi.to(torch::kLong).unsqueeze(-1) == ar).to(torch::kFloat32);
+    auto plo_oh = (plo.to(torch::kLong).unsqueeze(-1) == ar).to(torch::kFloat32);
+    auto p_norm = f1(pval / 255.0f);
+    auto p_pop = f1(pf.sum(-1) / 8.0f);
+    auto pos = torch::arange(8, opts.dtype(torch::kLong)).reshape({1, 1, 8});
+    auto bit_oh = (pos == (int64_t)bit).to(torch::kFloat32).expand({B, T, 8});
+    auto bit_f = torch::cat({ib, pf, popc, parity, hi_pop, lo_pop, trans, bit_oh}, -1);
+    auto hex_f = torch::cat({hi_oh, lo_oh, phi_oh, plo_oh}, -1);
+    auto byte_f = torch::cat({f1(prev_val / 255.0f), sp, dig, up, low,
+                              punct, ctrl, p_norm, p_pop}, -1);
+    if (bit_f.size(-1) != V74_BIT_FEAT_DIM ||
+        hex_f.size(-1) != V74_HEX_FEAT_DIM ||
+        byte_f.size(-1) != V74_BYTE_FEAT_DIM)
+        throw std::runtime_error("internal tri-branch feature width mismatch");
+    return {bit_f, hex_f, byte_f};
+}
+
 vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
-                                         int max_new_bytes, bool greedy,
-                                         float temperature, uint64_t seed) const {
+                                         const V74GenOpts& gopt) const {
     if (prompt.empty()) throw std::runtime_error("v74-generate requires a non-empty prompt");
     if (cfg.lb.dim > 0 && cfg.lb.mode != "logits")
         throw std::runtime_error("v74-generate: only logits-mode long branch is supported");
@@ -3957,11 +6585,11 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
     auto bits = torch::from_blob(pv.data(), {1, L, 8},
                                  torch::TensorOptions().dtype(torch::kFloat32))
                     .clone().to(dev);
-    std::mt19937_64 rng(seed);
+    std::mt19937_64 rng(gopt.seed);
     std::uniform_real_distribution<double> urd(0.0, 1.0);
     vector<uint8_t> out = prompt;
-    float temp = std::max(temperature, 1e-5f);
-    for (int step = 0; step < max_new_bytes; ++step) {
+    float temp = std::max(gopt.temperature, 1e-5f);
+    for (int step = 0; step < gopt.max_new_bytes; ++step) {
         int64_t T = bits.size(1);
         auto hc = bit_core_encode(bits).slice(1, T - 1, T);
         Tensor branch_h;
@@ -3975,36 +6603,157 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         auto pc = lin_nb(hc, "fusion.core_proj");
         auto pn = lin_nb(hn, "fusion.nt_proj");
         auto pb = lin_nb(hb, "fusion.bt_proj");
-        auto prefix = torch::zeros({1, 1, 8}, opts);
-        auto nxt = torch::zeros({1, 1, 8}, opts);
         auto last_bits = bits.slice(1, T - 1, T);
         Tensor branch_scale;
         if (branch_h.defined())
             branch_scale = t("long_branch.out_alpha") * t("long_branch.res_gate");
-        int byte_val = 0;
-        for (int b = 0; b < 8; ++b) {
-            auto cl = bit_head(hc, "bit_core.bit_head", prefix);
-            auto fl = fusion_forward_projected(pc, pn, pb, prefix, cl,
-                                               Tensor(), Tensor(), last_bits, branch_h);
-            auto logit_t = fl.slice(2, b, b + 1).reshape({1});
-            if (branch_h.defined()) {
-                auto bl = bit_head(branch_h, "long_branch.bit_head", prefix);
-                logit_t = logit_t + bl.slice(2, b, b + 1).reshape({1}) * branch_scale;
+        if (gopt.greedy || !gopt.byte_decode) {
+            auto prefix = torch::zeros({1, 1, 8}, opts);
+            auto nxt = torch::zeros({1, 1, 8}, opts);
+            int byte_val = 0;
+            for (int b = 0; b < 8; ++b) {
+                auto cl = bit_head(hc, "bit_core.bit_head", prefix);
+                auto fl = fusion_forward_projected(pc, pn, pb, prefix, cl,
+                                                   Tensor(), Tensor(), last_bits, branch_h);
+                auto logit_t = fl.slice(2, b, b + 1).reshape({1});
+                if (branch_h.defined()) {
+                    auto bl = bit_head(branch_h, "long_branch.bit_head", prefix);
+                    logit_t = logit_t + bl.slice(2, b, b + 1).reshape({1}) *
+                                            branch_scale.to(logit_t.dtype());
+                }
+                float logit = logit_t.item<float>();
+                float bitv = 0.0f;
+                if (gopt.greedy) {
+                    bitv = logit > 0.0f ? 1.0f : 0.0f;
+                } else {
+                    float prob = 1.0f / (1.0f + std::exp(-logit / temp));
+                    bitv = ((float)urd(rng) < prob) ? 1.0f : 0.0f;
+                }
+                byte_val = (byte_val << 1) | (bitv > 0.5f ? 1 : 0);
+                prefix.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
+                nxt.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
             }
-            float logit = logit_t.item<float>();
-            float bitv = 0.0f;
-            if (greedy) {
-                bitv = logit > 0.0f ? 1.0f : 0.0f;
-            } else {
-                float prob = 1.0f / (1.0f + std::exp(-logit / temp));
-                bitv = ((float)urd(rng) < prob) ? 1.0f : 0.0f;
-            }
-            int ib = bitv > 0.5f ? 1 : 0;
-            byte_val = (byte_val << 1) | ib;
-            prefix.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
-            nxt.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
+            out.push_back((uint8_t)byte_val);
+            bits = torch::cat({bits, nxt}, 1);
+            continue;
         }
-        out.push_back((uint8_t)byte_val);
+        // Exact 256-way byte distribution from the conditional bit tree.
+        vector<double> logp(1, 0.0);
+        for (int b = 0; b < 8; ++b) {
+            int64_t K = 1LL << b;
+            vector<float> prefv((size_t)K * 8, 0.0f);
+            for (int64_t p = 0; p < K; ++p)
+                for (int j = 0; j < b; ++j)
+                    prefv[(size_t)p * 8 + j] = (float)((p >> (b - 1 - j)) & 1);
+            auto pref = torch::from_blob(prefv.data(), {K, 1, 8},
+                                         torch::TensorOptions().dtype(torch::kFloat32))
+                            .clone().to(dev);
+            auto hcK = hc.expand({K, 1, hc.size(2)}).contiguous();
+            auto pcK = pc.expand({K, 1, pc.size(2)}).contiguous();
+            auto pnK = pn.expand({K, 1, pn.size(2)}).contiguous();
+            auto pbK = pb.expand({K, 1, pb.size(2)}).contiguous();
+            auto lbK = last_bits.expand({K, 1, 8}).contiguous();
+            Tensor bhK;
+            if (branch_h.defined())
+                bhK = branch_h.expand({K, 1, branch_h.size(2)}).contiguous();
+            auto cl = bit_head(hcK, "bit_core.bit_head", pref);
+            auto fl = fusion_forward_projected(pcK, pnK, pbK, pref, cl,
+                                               Tensor(), Tensor(), lbK, bhK);
+            auto lg = fl.select(2, b).reshape({K});
+            if (branch_h.defined()) {
+                auto bl = bit_head(bhK, "long_branch.bit_head", pref);
+                lg = lg + bl.select(2, b).reshape({K}) * branch_scale.to(lg.dtype());
+            }
+            auto lgc = lg.to(torch::kCPU, torch::kFloat32).contiguous();
+            const float* lp = lgc.data_ptr<float>();
+            vector<double> nl(2 * (size_t)K);
+            for (int64_t k = 0; k < K; ++k) {
+                double z = (double)lp[k];
+                if (!std::isfinite(z)) z = 0.0;
+                double p1 = 1.0 / (1.0 + std::exp(-z));
+                p1 = std::max(1e-12, std::min(1.0 - 1e-12, p1));
+                nl[2 * (size_t)k] = logp[(size_t)k] + std::log(1.0 - p1);
+                nl[2 * (size_t)k + 1] = logp[(size_t)k] + std::log(p1);
+            }
+            logp.swap(nl);
+        }
+        vector<int> counts(256, 0);
+        size_t start_count = 0;
+        if (gopt.repetition_window > 0 && out.size() > (size_t)gopt.repetition_window)
+            start_count = out.size() - (size_t)gopt.repetition_window;
+        for (size_t i = start_count; i < out.size(); ++i) counts[out[i]]++;
+        vector<double> z(256, 0.0);
+        double mx = -1e300;
+        for (int v = 0; v < 256; ++v) {
+            double s = logp[(size_t)v];
+            if (counts[v] > 0) {
+                if (gopt.repetition_penalty != 1.0f)
+                    s = (s > 0.0) ? (s / gopt.repetition_penalty)
+                                  : (s * gopt.repetition_penalty);
+                s -= (double)gopt.frequency_penalty * counts[v];
+                s -= (double)gopt.presence_penalty;
+            }
+            z[v] = s / (double)temp;
+            if (z[v] > mx) mx = z[v];
+        }
+        vector<double> prob(256, 0.0);
+        double sum = 0.0;
+        for (int v = 0; v < 256; ++v) {
+            prob[v] = std::exp(z[v] - mx);
+            sum += prob[v];
+        }
+        if (sum <= 0.0 || !std::isfinite(sum)) {
+            for (int v = 0; v < 256; ++v) prob[v] = 1.0 / 256.0;
+        } else {
+            for (int v = 0; v < 256; ++v) prob[v] /= sum;
+        }
+        if (gopt.min_p > 0.0f) {
+            double mp = *std::max_element(prob.begin(), prob.end());
+            double thr = (double)gopt.min_p * mp;
+            for (int v = 0; v < 256; ++v) if (prob[v] < thr) prob[v] = 0.0;
+        }
+        if (gopt.top_k > 0 && gopt.top_k < 256) {
+            vector<int> idx(256);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::stable_sort(idx.begin(), idx.end(),
+                             [&](int a, int b) { return prob[a] > prob[b]; });
+            for (int i = gopt.top_k; i < 256; ++i) prob[idx[(size_t)i]] = 0.0;
+        }
+        if (gopt.top_p < 1.0f && gopt.top_p > 0.0f) {
+            vector<int> idx(256);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::stable_sort(idx.begin(), idx.end(),
+                             [&](int a, int b) { return prob[a] > prob[b]; });
+            vector<char> keep(256, 0);
+            double cum = 0.0;
+            for (int v : idx) {
+                if (prob[v] <= 0.0) continue;
+                keep[v] = 1;
+                cum += prob[v];
+                if (cum >= (double)gopt.top_p) break;
+            }
+            for (int v = 0; v < 256; ++v) if (!keep[v]) prob[v] = 0.0;
+        }
+        sum = 0.0;
+        for (double p : prob) sum += p;
+        int chosen = 0;
+        if (sum <= 0.0 || !std::isfinite(sum)) {
+            chosen = (int)(std::max_element(prob.begin(), prob.end()) - prob.begin());
+        } else {
+            double target = urd(rng) * sum;
+            double acc = 0.0;
+            for (int v = 0; v < 256; ++v) {
+                acc += prob[v];
+                if (target <= acc) { chosen = v; break; }
+            }
+            if (target > acc) chosen = 255;
+        }
+        out.push_back((uint8_t)chosen);
+        vector<float> nb(8);
+        for (int k = 0; k < 8; ++k) nb[(size_t)k] = BIT_VAL[chosen][k];
+        auto nxt = torch::from_blob(nb.data(), {1, 1, 8},
+                                    torch::TensorOptions().dtype(torch::kFloat32))
+                       .clone().to(dev);
         bits = torch::cat({bits, nxt}, 1);
     }
     return out;
@@ -4368,6 +7117,167 @@ static void v74_make_bit_tensors(const vector<uint8_t>& raw, int64_t off, int64_
     tgt = float_vec_tensor(tv, 1, (int)T, dev);
 }
 
+static Tensor v74_cache_tensor(const string& path, const string& key,
+                               torch::Device dev) {
+    if (file_is_zip(path)) return npz_load_tensor(path, key, dev);
+    Cfg dummy;
+    std::map<string, Tensor> raw;
+    read_raw_file(path, raw, dummy);
+    auto it = raw.find(key);
+    if (it == raw.end())
+        throw std::runtime_error("retrieval cache missing key: " + key);
+    return it->second.to(dev);
+}
+
+static void v74_build_retrieval_features(const vector<uint8_t>& segbytes, int N, int T,
+                                         const string& mask_path, long long cal_lo,
+                                         long long cal_hi, long long holdout,
+                                         int channels, vector<float>& out_feats) {
+    if (N <= 0 || T <= 1 || (int)segbytes.size() != N * T)
+        throw std::runtime_error("v74-build-retrieval: invalid segment shape");
+    if (channels != 40 && channels != 56)
+        throw std::runtime_error("v74-build-retrieval: --channels must be 40 or 56");
+    long long NB = (long long)N * T;
+    const unsigned char* q = segbytes.data();
+    vector<int> meta((size_t)NB, 0);
+    auto check_rc = [&](int rc, const char* what) {
+        if (rc != 0) throw std::runtime_error(string("retrieval kernel failed: ") + what +
+                                              " rc=" + std::to_string(rc));
+    };
+    const int legacy_orders[7] = {2, 4, 6, 8, 10, 12, 16};
+    const int char_orders[12] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32};
+    const double legacy_alpha[14] = {1,1,1,1,1,1,1, 2,2,2,2,2,2,2};
+    const double char_alpha[36] = {-8,-8,-8,-8,-8,-8,-8,-8,-8,-8,-8,-8,
+                                   -16,-16,-16,-16,-16,-16,-16,-16,-16,-16,-16,-16,
+                                   4,4,4,4,4,4,4,4,4,4,4,4};
+    const double word4[4] = {-4.0, -4.0, -2.0, -4.0};
+    vector<float> old_ctx((size_t)(2 * NB * 8), 0.0f);
+    vector<float> old_wb((size_t)(NB * 8), 0.0f);
+    vector<float> new_ctx((size_t)(3 * NB * 8), 0.0f);
+    vector<float> wbits((size_t)(4 * NB * 8), 0.0f);
+    check_rc(v74retr_corpus::sscf_corpus_context_matrix_scan(
+                 mask_path.c_str(), cal_lo, cal_hi, holdout, N, T, q,
+                 7, legacy_orders, 2, legacy_alpha,
+                 old_ctx.data(), meta.data()), "context_matrix(legacy)");
+    check_rc(v74retr_corpus::sscf_corpus_context_matrix_scan(
+                 mask_path.c_str(), cal_lo, cal_hi, holdout, N, T, q,
+                 12, char_orders, 3, char_alpha,
+                 new_ctx.data(), meta.data()), "context_matrix(char)");
+    const double wb_beta[1] = {0.02};
+    int rc = v74retr_corpus::sscf_corpus_word_bigram_scan(
+        mask_path.c_str(), cal_lo, cal_hi, holdout, N, T, q, 16,
+        1, wb_beta, old_wb.data(), meta.data());
+    if (rc != 0 && rc != 3 && rc != 5)
+        throw std::runtime_error("retrieval kernel failed: word_bigram rc=" + std::to_string(rc));
+    check_rc(v74retr_corpus::sscf_corpus_wordngram_scan(
+                 mask_path.c_str(), cal_lo, cal_hi, holdout, N, T, q, 16,
+                 4, word4, wbits.data(), meta.data()), "wordngram");
+    const int adapt_orders_1[12] = {1,2,3,4,5,6,8,10,12,16,24,32};
+    const double adapt_alphas_1[3] = {-4.0, -8.0, -16.0};
+    const int adapt_orders_2[12] = {1,2,3,4,5,6,8,10,12,16,24,32};
+    const double adapt_alphas_2[4] = {-2.0, -3.0, -6.0, -12.0};
+    const int adapt_orders_3[8] = {1,2,3,4,6,8,12,16};
+    const double adapt_alphas_3[3] = {-2.0, -4.0, -8.0};
+    vector<float> adapt((size_t)(10 * NB * 8), 0.0f);
+    check_rc(v74retr_corpus::sscf_corpus_adaptive_scan(
+                 1, (int)NB, q, 12, adapt_orders_1, 3, adapt_alphas_1,
+                 adapt.data(), meta.data()), "adaptive1");
+    check_rc(v74retr_corpus::sscf_corpus_adaptive_scan(
+                 1, (int)NB, q, 12, adapt_orders_2, 4, adapt_alphas_2,
+                 adapt.data() + (size_t)3 * NB * 8, meta.data()), "adaptive2");
+    check_rc(v74retr_corpus::sscf_corpus_adaptive_scan(
+                 1, (int)NB, q, 8, adapt_orders_3, 3, adapt_alphas_3,
+                 adapt.data() + (size_t)7 * NB * 8, meta.data()), "adaptive3");
+    const double local_alphas[12] = {-4,-6,-8,-4,-6,-8,-4,-6,-8,-4,-6,-8};
+    const double local_wlocals[12] = {0,0,0, 1,1,1, 2,2,2, 4,4,4};
+    vector<float> local((size_t)(12 * NB * 8), 0.0f);
+    check_rc(v74retr_local::sscf_corpus_local_mix_scan(
+                 mask_path.c_str(), cal_lo, cal_hi, holdout, 1, (int)NB, q,
+                 12, char_orders, 12, local_alphas, local_wlocals,
+                 local.data(), meta.data()), "corpus_local_mix");
+    auto channel_ptr40 = [&](int ch) -> const float* {
+        if (ch < 2) return old_ctx.data() + (size_t)ch * NB * 8;
+        if (ch < 3) return old_wb.data();
+        if (ch < 6) return new_ctx.data() + (size_t)(ch - 3) * NB * 8;
+        if (ch < 10) return wbits.data() + (size_t)(ch - 6) * NB * 8;
+        if (ch < 20) return adapt.data() + (size_t)(ch - 10) * NB * 8;
+        return local.data() + (size_t)(ch - 20) * NB * 8;
+    };
+    vector<float> base_in((size_t)(NB * 32 * 8), 0.0f);
+    for (long long pos = 0; pos < NB; ++pos)
+        for (int ch = 0; ch < 32; ++ch) {
+            const float* src = channel_ptr40(ch);
+            for (int bit = 0; bit < 8; ++bit)
+                base_in[((size_t)pos * 32 + (size_t)ch) * 8 + (size_t)bit] =
+                    src[(size_t)pos * 8 + (size_t)bit];
+        }
+    int base_mask32[32];
+    for (int i = 0; i < 32; ++i) base_mask32[i] = (i == 5) ? 0 : 1;
+    const int mix_buckets[8] = {5, 2, 5, 4, 1, 1, 1, 1};
+    const int mix_kinds[8] = {1, 3, 1, 2, 142, 137, 144, 145};
+    const double mix_lrs[8] = {0.04, 0.05, 0.07, 0.04, 0, 0, 0, 0};
+    vector<float> mix_init((size_t)(8 * (32 + 14)), 0.0f);
+    for (int b = 0; b < 8; ++b)
+        for (int c = 0; c < 32; ++c)
+            mix_init[(size_t)b * (32 + 14) + (size_t)c] = 1.0f / 32.0f;
+    vector<float> online((size_t)(8 * NB * 8), 0.0f);
+    check_rc(v74retr_online::sscf_online_mixer_scan(
+                 1, (int)NB, q, 32, base_in.data(), base_mask32, 8,
+                 mix_buckets, mix_kinds, mix_lrs, mix_init.data(),
+                 online.data(), meta.data()), "online_mixer");
+    vector<float> feats40((size_t)(NB * 40 * 8), 0.0f);
+    for (long long pos = 0; pos < NB; ++pos) {
+        for (int ch = 0; ch < 32; ++ch) {
+            const float* src = channel_ptr40(ch);
+            for (int bit = 0; bit < 8; ++bit)
+                feats40[((size_t)pos * 40 + (size_t)ch) * 8 + (size_t)bit] =
+                    src[(size_t)pos * 8 + (size_t)bit];
+        }
+        for (int m = 0; m < 8; ++m) {
+            const float* src = online.data() + (size_t)m * NB * 8;
+            for (int bit = 0; bit < 8; ++bit)
+                feats40[((size_t)pos * 40 + (size_t)(32 + m)) * 8 + (size_t)bit] =
+                    src[(size_t)pos * 8 + (size_t)bit];
+        }
+    }
+    if (channels == 40) {
+        out_feats.swap(feats40);
+        return;
+    }
+    int base_mask40[40];
+    for (int i = 0; i < 40; ++i) base_mask40[i] = (i == 5) ? 0 : 1;
+    const int rich_buckets[16] = {1,1,1,1,1,1,5,5,8,4,8,8,8,10,12,8};
+    const int rich_kinds[16] = {165,166,167,148,152,154,1,1,1,2,5,8,9,1,5,2};
+    const double rich_lrs[16] = {0,0,0,0,0,0,0.03,0.05,0.04,0.05,0.05,0.04,0.04,0.04,0.03,0.07};
+    const int rich_experts = 40 + 29;
+    vector<float> rich_init((size_t)(8 * rich_experts), 0.0f);
+    int active = 0;
+    for (int c = 0; c < 40; ++c) if (base_mask40[c]) ++active;
+    if (active <= 0) active = 1;
+    for (int b = 0; b < 8; ++b)
+        for (int c = 0; c < 40; ++c)
+            if (base_mask40[c])
+                rich_init[(size_t)b * rich_experts + (size_t)c] = 1.0f / (float)active;
+    vector<float> rich16((size_t)(16 * NB * 8), 0.0f);
+    check_rc(v74retr_rich::sscf_rich_retrieval_scan(
+                 1, (int)NB, q, 40, feats40.data(), base_mask40, 16,
+                 rich_buckets, rich_kinds, rich_lrs, rich_init.data(),
+                 rich16.data()), "rich_retrieval");
+    out_feats.assign((size_t)(NB * 56 * 8), 0.0f);
+    for (long long pos = 0; pos < NB; ++pos) {
+        for (int ch = 0; ch < 40; ++ch)
+            for (int bit = 0; bit < 8; ++bit)
+                out_feats[((size_t)pos * 56 + (size_t)ch) * 8 + (size_t)bit] =
+                    feats40[((size_t)pos * 40 + (size_t)ch) * 8 + (size_t)bit];
+        for (int ch = 0; ch < 16; ++ch) {
+            const float* src = rich16.data() + (size_t)ch * NB * 8;
+            for (int bit = 0; bit < 8; ++bit)
+                out_feats[((size_t)pos * 56 + (size_t)(40 + ch)) * 8 + (size_t)bit] =
+                    src[(size_t)pos * 8 + (size_t)bit];
+        }
+    }
+}
+
 static double v74_eval_raw_slice(V74Model& model, const vector<uint8_t>& raw,
                                  int64_t off, int64_t len, torch::Device dev) {
     if (len < 2) throw std::runtime_error("v74 eval slice too short");
@@ -4384,6 +7294,59 @@ static double v74_eval_raw_slice(V74Model& model, const vector<uint8_t>& raw,
 }
 
 static int run_v74_mode(const string& mode, const Args& args, torch::Device dev) {
+    if (mode == "v74-build-retrieval") {
+        string mask_path = args.get("mask-corpus", args.get("corpus", ""));
+        if (mask_path.empty())
+            throw std::runtime_error("v74-build-retrieval requires --mask-corpus");
+        vector<uint8_t> segbytes;
+        if (args.has("segments-file")) {
+            segbytes = v74_read_file_bytes(args.get("segments-file"));
+        } else {
+            string rawpath = args.get("raw", "");
+            if (rawpath.empty())
+                throw std::runtime_error("v74-build-retrieval requires --raw or --segments-file");
+            std::ifstream f(rawpath, std::ios::binary | std::ios::ate);
+            if (!f) throw std::runtime_error("cannot open " + rawpath);
+            int64_t sz = (int64_t)f.tellg();
+            int64_t off = args.i("offset", 0);
+            int64_t len = args.i("length", sz - off);
+            if (off < 0 || len <= 0 || off + len > sz)
+                throw std::runtime_error("v74-build-retrieval: invalid raw slice");
+            f.seekg((std::streamoff)off);
+            segbytes.resize((size_t)len);
+            f.read((char*)segbytes.data(), (std::streamsize)len);
+            if (!f) throw std::runtime_error("read failed for " + rawpath);
+        }
+        int64_t seglen = args.i("segment-bytes", 2048);
+        if (seglen <= 1 || (int64_t)segbytes.size() % seglen != 0)
+            throw std::runtime_error("v74-build-retrieval: segment bytes must divide length");
+        int N = (int)((int64_t)segbytes.size() / seglen);
+        int T = (int)seglen;
+        int channels = (int)args.i("channels", 56);
+        long long cal_lo = args.i("cal-lo", 17500000);
+        long long cal_hi = args.i("cal-hi", 17508192);
+        long long holdout = args.i("holdout-bytes", 2000000);
+        vector<float> feats;
+        v74_build_retrieval_features(segbytes, N, T, mask_path, cal_lo, cal_hi,
+                                     holdout, channels, feats);
+        string out = args.get("out", "");
+        if (out.empty()) throw std::runtime_error("v74-build-retrieval requires --out cache.raw");
+        vector<int64_t> bv((size_t)N * T);
+        for (size_t i = 0; i < segbytes.size(); ++i) bv[i] = (int64_t)segbytes[i];
+        auto bopts = torch::TensorOptions().dtype(torch::kInt64);
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32);
+        std::map<string, Tensor> snap;
+        snap["bytes"] = torch::from_blob(bv.data(), {N, T}, bopts).clone();
+        snap["feats"] = torch::from_blob(feats.data(), {N, T, channels, 8}, fopts).clone();
+        snap["channels"] = torch::tensor({(int64_t)channels}, bopts);
+        snap["segment_bytes"] = torch::tensor({seglen}, bopts);
+        write_raw_file(out, snap);
+        std::cout << "V74_RETRIEVAL_BUILT segments=" << N
+                  << " seg_len=" << T << " channels=" << channels
+                  << " mask_corpus=" << mask_path
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     string ckpt = args.get("checkpoint", "");
     if (ckpt.empty()) throw std::runtime_error("v74 mode requires --checkpoint path.pt|raw");
     auto ck = load_v74_any(ckpt, dev);
@@ -4417,15 +7380,65 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " saved=" << out << " cap=500000000\n";
         return 0;
     }
+    if (mode == "v74-export-pt") {
+        string out = args.get("out", "");
+        if (out.empty()) throw std::runtime_error("v74-export-pt requires --out path.pt");
+        bool include_opt = args.has("include-opt");
+        save_v74_pt(out, model, include_opt);
+        std::cout << "V74_EXPORTED_PT params=" << params
+                  << " tensor_numel=" << model.declared_params
+                  << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
+                  << " expand_arch=" << model.cfg.fusion.deep_expand_arch
+                  << " expand_hex=" << model.cfg.fusion.deep_expand_hex
+                  << " include_opt=" << (include_opt ? 1 : 0)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-expand") {
         auto& f = model.cfg.fusion;
         int64_t H = f.deep_hid;
         if (H <= 0) throw std::runtime_error("v74-expand requires fusion_deep_hid>0");
         if (params > 500000000LL) throw std::runtime_error("v74 parameter budget exceeded (>500M)");
-        int64_t block_cost = 2 * H * H + 4 * H;
         int64_t existing = f.deep_expand_blocks;
+        string arch = args.get("expand-arch", existing > 0 ? f.deep_expand_arch : "symbiotic");
+        if (arch == "swiglu" || arch == "gated_swiglu") arch = "symbiotic";
+        if (arch != "gelu" && arch != "symbiotic")
+            throw std::runtime_error("v74-expand: --expand-arch must be gelu|symbiotic");
+        if (existing > 0 && arch != f.deep_expand_arch)
+            throw std::runtime_error("v74-expand: arch mismatch with existing blocks");
+        int want_hex = 0;
+        if (existing > 0) {
+            if (args.has("no-expand-hex") && f.deep_expand_hex)
+                throw std::runtime_error("v74-expand: existing blocks use hex encoder");
+            if (args.has("expand-hex") && args.b("expand-hex", true) && !f.deep_expand_hex)
+                throw std::runtime_error("v74-expand: existing blocks have no hex encoder");
+            want_hex = f.deep_expand_hex;
+        } else if (args.has("no-expand-hex")) {
+            want_hex = 0;
+        } else if (args.has("expand-hex")) {
+            want_hex = args.b("expand-hex", true) ? 1 : 0;
+        } else {
+            want_hex = (arch == "symbiotic") ? 1 : 0;
+        }
+        int64_t block_cost = v74_expand_block_cost(arch, H);
         int64_t out_cost = 8 * H + 8;
-        int64_t first_cost = (existing == 0) ? out_cost : 0;
+        int64_t ana_cost = want_hex ? v74_expand_analytic_cost(H) : 0;
+        int64_t hierN = f.deep_expand_hier_units;
+        int64_t hierK = f.deep_expand_hier_dim;
+        bool add_hier = false;
+        bool want_hier = (arch == "symbiotic" && want_hex &&
+                          !args.has("no-expand-hier"));
+        if (want_hier && !model.has("fusion.deep_expand_hier.word_keys")) {
+            if (existing == 0 || args.has("hier-units") || args.has("hier-dim")) {
+                hierN = args.i("hier-units", hierN > 0 ? hierN : 4096);
+                hierK = args.i("hier-dim", hierK > 0 ? hierK : 32);
+                add_hier = true;
+            }
+        }
+        if (add_hier && (hierN <= 0 || hierK <= 0))
+            throw std::runtime_error("v74-expand: --hier-units and --hier-dim must be >0");
+        int64_t hier_cost = add_hier ? v74_expand_hier_cost(hierN, hierK, f.hid) : 0;
+        int64_t first_cost = ((existing == 0) ? out_cost : 0) + ana_cost + hier_cost;
         int64_t max_new = (params + first_cost <= 500000000LL)
                               ? (500000000LL - params - first_cost) / block_cost
                               : 0;
@@ -4434,37 +7447,107 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             string s = args.get("expand-blocks", "auto");
             blocks = (s == "auto") ? (existing + max_new) : std::stoll(s);
         } else {
-            blocks = existing + std::min<int64_t>(max_new, 6);
+            int64_t cap = (arch == "symbiotic") ? 4 : 6;
+            blocks = existing + std::min<int64_t>(max_new, cap);
         }
-        if (blocks < existing)
-            throw std::runtime_error("v74-expand cannot shrink existing expansion blocks");
+        if (blocks <= existing)
+            throw std::runtime_error("v74-expand requires at least one new block");
         if (blocks - existing > max_new)
             throw std::runtime_error("v74-expand would exceed 500M parameter budget");
         int64_t seed = args.i("seed", 7401);
         torch::manual_seed(seed);
         auto opts = torch::TensorOptions().dtype(torch::kFloat32);
         float stdv = 1.0f / std::sqrt((float)H);
-        bool add_out = existing == 0 && blocks > 0 &&
-                       !model.has("fusion.deep_expand_out.weight");
+        bool add_out = existing == 0 && !model.has("fusion.deep_expand_out.weight");
+        bool add_ana = want_hex && !model.has("fusion.deep_expand_enc_bit.weight");
         if (add_out) {
             model.W["fusion.deep_expand_out.weight"] = torch::zeros({8, H}, opts).to(dev);
             model.W["fusion.deep_expand_out.bias"] = torch::zeros({8}, opts).to(dev);
+        }
+        if (add_ana) {
+            float stda = 1.0f / std::sqrt((float)V74_ANALYTIC_FDIM);
+            model.W["fusion.deep_expand_enc_bit.weight"] =
+                (torch::randn({H, V74_BIT_FEAT_DIM}, opts) * stda).to(dev);
+            model.W["fusion.deep_expand_enc_bit.bias"] = torch::zeros({H}, opts).to(dev);
+            model.W["fusion.deep_expand_enc_hex.weight"] =
+                (torch::randn({H, V74_HEX_FEAT_DIM}, opts) * stda).to(dev);
+            model.W["fusion.deep_expand_enc_hex.bias"] = torch::zeros({H}, opts).to(dev);
+            model.W["fusion.deep_expand_enc_byte.weight"] =
+                (torch::randn({H, V74_BYTE_FEAT_DIM}, opts) * stda).to(dev);
+            model.W["fusion.deep_expand_enc_byte.bias"] = torch::zeros({H}, opts).to(dev);
+            model.W["fusion.deep_expand_enc_scale"] = torch::ones({3, H}, opts).to(dev);
+        }
+        if (add_hier) {
+            int64_t hfu = f.hid;
+            auto norm_rows = [&](int64_t rows, int64_t cols) {
+                Tensor t = torch::randn({rows, cols}, opts);
+                t = t / t.norm(2, 1, true).clamp_min(1e-6f);
+                return t.to(dev);
+            };
+            model.W["fusion.deep_expand_hier.word_keys"] = norm_rows(hierN, hierK);
+            model.W["fusion.deep_expand_hier.def_keys"] = norm_rows(hierN, hierK);
+            model.W["fusion.deep_expand_hier.meta_keys"] = norm_rows(hierN, hierK);
+            model.W["fusion.deep_expand_hier.word_values"] =
+                (torch::randn({hierN, 8}, opts) * 0.02f).to(dev);
+            model.W["fusion.deep_expand_hier.def_values"] =
+                (torch::randn({hierN, 8}, opts) * 0.02f).to(dev);
+            model.W["fusion.deep_expand_hier.meta_values"] =
+                (torch::randn({hierN, 8}, opts) * 0.02f).to(dev);
+            model.W["fusion.deep_expand_hier.q_proj.weight"] =
+                (torch::randn({hierK, hfu}, opts) / std::sqrt((float)hfu)).to(dev);
+            model.W["fusion.deep_expand_hier.q_proj.bias"] =
+                torch::zeros({hierK}, opts).to(dev);
+            model.W["fusion.deep_expand_hier.wd.weight"] =
+                (torch::randn({hierK, hierK}, opts) / std::sqrt((float)hierK)).to(dev);
+            model.W["fusion.deep_expand_hier.wd.bias"] =
+                torch::zeros({hierK}, opts).to(dev);
+            model.W["fusion.deep_expand_hier.dm.weight"] =
+                (torch::randn({hierK, hierK}, opts) / std::sqrt((float)hierK)).to(dev);
+            model.W["fusion.deep_expand_hier.dm.bias"] =
+                torch::zeros({hierK}, opts).to(dev);
+            model.W["fusion.deep_expand_hier.read_gate"] =
+                torch::zeros({8}, opts).to(dev);
+            model.W["fusion.deep_expand_hier.log_temps"] =
+                torch::zeros({3}, opts).to(dev);
+            model.W["fusion.deep_expand_hier.layer_mix"] =
+                torch::zeros({3}, opts).to(dev);
+            model.W["fusion.deep_expand_hier.unit_valid"] =
+                torch::ones({hierN}, opts).to(dev);
         }
         for (int64_t bi = existing; bi < blocks; ++bi) {
             string p = "fusion.deep_expand." + std::to_string(bi);
             model.W[p + ".norm.weight"] = torch::ones({H}, opts).to(dev);
             model.W[p + ".norm.bias"] = torch::zeros({H}, opts).to(dev);
-            model.W[p + ".fc1.weight"] =
-                (torch::randn({H, H}, opts) * stdv).to(dev);
-            model.W[p + ".fc1.bias"] = torch::zeros({H}, opts).to(dev);
-            // Zero-init fc2 keeps the expanded logits bit-identical to the source model.
-            model.W[p + ".fc2.weight"] = torch::zeros({H, H}, opts).to(dev);
-            model.W[p + ".fc2.bias"] = torch::zeros({H}, opts).to(dev);
+            if (arch == "symbiotic") {
+                float std2 = 1.0f / std::sqrt((float)(2 * H));
+                model.W[p + ".gate.weight"] =
+                    (torch::randn({1, H}, opts) * stdv).to(dev);
+                model.W[p + ".gate.bias"] = torch::zeros({1}, opts).to(dev);
+                model.W[p + ".layer_scale"] = torch::full({H}, 0.1f, opts).to(dev);
+                model.W[p + ".w13.weight"] =
+                    (torch::randn({2 * H, H}, opts) * stdv).to(dev);
+                model.W[p + ".w2.weight"] =
+                    (torch::randn({H, H}, opts) * std2).to(dev);
+            } else {
+                model.W[p + ".fc1.weight"] =
+                    (torch::randn({H, H}, opts) * stdv).to(dev);
+                model.W[p + ".fc1.bias"] = torch::zeros({H}, opts).to(dev);
+                model.W[p + ".fc2.weight"] = torch::zeros({H, H}, opts).to(dev);
+                model.W[p + ".fc2.bias"] = torch::zeros({H}, opts).to(dev);
+            }
         }
         f.deep_expand_blocks = (int)blocks;
         f.deep_expand_hid = (int)H;
+        f.deep_expand_arch = arch;
+        f.deep_expand_hex = want_hex;
+        if (add_hier) {
+            f.deep_expand_hier_units = (int)hierN;
+            f.deep_expand_hier_dim = (int)hierK;
+        }
         int64_t new_params = v74_param_count(model.W);
-        int64_t expected = params + (blocks - existing) * block_cost + (add_out ? out_cost : 0);
+        int64_t expected = params + (blocks - existing) * block_cost +
+                           (add_out ? out_cost : 0) + (add_ana ? ana_cost : 0) +
+                           (add_hier ? hier_cost : 0);
         if (new_params != expected)
             throw std::runtime_error("v74-expand parameter accounting mismatch");
         if (new_params > 500000000LL)
@@ -4472,13 +7555,160 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         string out = args.get("out", "");
         if (out.empty()) throw std::runtime_error("v74-expand requires --out path.raw");
         save_v74_raw(out, model, nullptr);
-        std::cout << "V74_EXPANDED blocks=" << blocks
+        std::cout << "V74_EXPANDED arch=" << arch
+                  << " hex=" << want_hex
+                  << " blocks=" << blocks
                   << " added=" << (blocks - existing)
                   << " hidden=" << H
                   << " block_cost=" << block_cost
+                  << " analytic_cost=" << ana_cost
+                  << " hier_units=" << (int)hierN
+                  << " hier_dim=" << (int)hierK
+                  << " hier_cost=" << hier_cost
                   << " old_params=" << params
                   << " params=" << new_params
                   << " budget=500000000 headroom=" << (500000000LL - new_params)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-build-hier-memory") {
+        auto& f = model.cfg.fusion;
+        int64_t N = f.deep_expand_hier_units, K = f.deep_expand_hier_dim;
+        if (N <= 0 || K <= 0 || !model.has("fusion.deep_expand_hier.word_keys"))
+            throw std::runtime_error("v74-build-hier-memory: checkpoint has no hierarchy units; run v74-expand --expand-arch symbiotic first");
+        string corpus = args.get("corpus", args.get("raw", ""));
+        if (corpus.empty()) throw std::runtime_error("v74-build-hier-memory requires --corpus");
+        string out = args.get("out", "");
+        if (out.empty()) {
+            if (file_is_zip(ckpt)) throw std::runtime_error("v74-build-hier-memory requires --out for .pt input");
+            out = ckpt;
+        }
+        auto raw = v74_read_file_bytes(corpus);
+        auto lines = v74_split_lines(raw, 2, 0);
+        int64_t want = std::min<int64_t>(args.i("n-units", N), N);
+        int64_t used = std::min<int64_t>(want, (int64_t)lines.size());
+        int64_t D = model.cfg.core.d_model;
+        auto pot = torch::TensorOptions().dtype(torch::kFloat32);
+        torch::manual_seed((uint64_t)args.i("seed", 7401) ^ 0x9e3779b97f4a7c15ULL);
+        auto P = torch::randn({K, D}, pot) / std::sqrt((float)D);
+        auto encode_mean = [&](const vector<uint8_t>& s) -> Tensor {
+            if (s.empty()) return torch::zeros({K}, pot);
+            vector<float> bv((size_t)s.size() * 8);
+            for (size_t i = 0; i < s.size(); ++i)
+                for (int k = 0; k < 8; ++k) bv[i * 8 + (size_t)k] = BIT_VAL[s[i]][k];
+            auto inp = torch::from_blob(bv.data(), {1, (int64_t)s.size(), 8}, pot)
+                           .clone().to(dev);
+            Tensor h;
+            {
+                torch::NoGradGuard ng;
+                h = model.bit_core_encode(inp);
+            }
+            auto mean = h.mean(1).squeeze(0).to(torch::kCPU, torch::kFloat32).contiguous();
+            auto q = P.matmul(mean);
+            return l2norm(q.unsqueeze(0), -1).squeeze(0);
+        };
+        auto bit_logits_from_bytes = [&](const vector<uint8_t>& s) {
+            vector<float> outv(8, 0.0f);
+            for (int b = 0; b < 8; ++b) {
+                double ones = 0.0, zeros = 0.0;
+                for (uint8_t c : s) { if ((c >> (7 - b)) & 1) ones += 1.0; else zeros += 1.0; }
+                outv[(size_t)b] = (float)std::log((ones + 1.0) / (zeros + 1.0));
+            }
+            return outv;
+        };
+        auto meta_vec = [&](const vector<uint8_t>& word, const vector<uint8_t>& def,
+                            const vector<uint8_t>& full) {
+            vector<float> mv((size_t)K, 0.0f);
+            auto cls = [](uint8_t c) -> int {
+                if (c == 9 || c == 10 || c == 13 || c == 32) return 0;
+                if (c >= 'a' && c <= 'z') return 1;
+                if (c >= 'A' && c <= 'Z') return 2;
+                if (c >= '0' && c <= '9') return 3;
+                if (c >= 33 && c <= 126) return 4;
+                return 5;
+            };
+            auto frac=[&](const vector<uint8_t>& s,int c)->float{
+                if (s.empty()) return 0.0f;
+                size_t n=0; for(uint8_t b:s) if(cls(b)==c) ++n;
+                return (float)((double)n/(double)s.size());
+            };
+            auto setv=[&](int i,float v){ if(i>=0 && i<K) mv[(size_t)i]=v; };
+            setv(0,(float)(std::log1p((double)word.size())/8.0));
+            setv(1,(float)(std::log1p((double)def.size())/8.0));
+            for(int c=0;c<6;++c){ setv(2+c,frac(word,c)); setv(8+c,frac(def,c)); }
+            if(K>14){
+                size_t cnt[16]={0}; size_t tot=0;
+                for(uint8_t b:def){ if(tot<1000000000ULL){ cnt[(b>>4)&15]++; tot++; } }
+                for(int n=0;n<16 && 14+n<K;++n) setv(14+n, tot? (float)((double)cnt[n]/(double)tot):0.0f);
+            }
+            if(K>30) setv(30, frac(full,4)+frac(full,1)+frac(full,2)+frac(full,3));
+            if(K>31) setv(31, (float)((double)full.size()/256.0 > 1.0 ? 1.0 : (double)full.size()/256.0));
+            for(int i=32;i<K;++i){
+                uint64_t h=1469598103934665603ULL ^ (uint64_t)i;
+                for(uint8_t b:full){ h ^= (uint64_t)b; h *= 1099511628211ULL; }
+                h ^= h>>33; h *= 0xff51afd7ed558ccdULL; h ^= h>>33;
+                setv(i, (float)((double)(h & 0xffff) / 32767.5 - 1.0));
+            }
+            double n2=0.0; for(float x:mv) n2+=(double)x*(double)x;
+            n2=std::sqrt(n2); if(n2>1e-8) for(float& x:mv) x=(float)((double)x/n2);
+            return mv;
+        };
+        vector<float> wk((size_t)N*(size_t)K,0.0f), dk((size_t)N*(size_t)K,0.0f);
+        vector<float> mk((size_t)N*(size_t)K,0.0f);
+        vector<float> wv((size_t)N*8,0.0f), dv((size_t)N*8,0.0f), mvv((size_t)N*8,0.0f);
+        vector<float> valid((size_t)N, 0.0f);
+        for (int64_t i = 0; i < used; ++i) {
+            valid[(size_t)i] = 1.0f;
+            const auto& line = lines[(size_t)i];
+            size_t sep = std::string::npos;
+            for (size_t j = 0; j + 1 < line.size(); ++j)
+                if (line[j] == ':' && line[j + 1] == ' ') { sep = j; break; }
+            vector<uint8_t> word, def;
+            if (sep != std::string::npos) {
+                word.assign(line.begin(), line.begin() + (long)sep);
+                def.assign(line.begin() + (long)sep + 2, line.end());
+            } else {
+                word = line;
+                def = line;
+            }
+            auto kw = encode_mean(word);
+            auto kd = encode_mean(def);
+            auto mv = meta_vec(word, def, line);
+            auto kvt = kw.to(torch::kCPU, torch::kFloat32).contiguous();
+            auto dvt = kd.to(torch::kCPU, torch::kFloat32).contiguous();
+            const float* kp = kvt.data_ptr<float>();
+            const float* dp = dvt.data_ptr<float>();
+            for (int64_t k = 0; k < K; ++k) {
+                wk[(size_t)i * (size_t)K + (size_t)k] = kp[k];
+                dk[(size_t)i * (size_t)K + (size_t)k] = dp[k];
+                mk[(size_t)i * (size_t)K + (size_t)k] = mv[(size_t)k];
+            }
+            auto vw = bit_logits_from_bytes(word);
+            auto vd = bit_logits_from_bytes(def);
+            auto vm = bit_logits_from_bytes(line);
+            for (int b = 0; b < 8; ++b) {
+                wv[(size_t)i * 8 + (size_t)b] = vw[(size_t)b];
+                dv[(size_t)i * 8 + (size_t)b] = vd[(size_t)b];
+                mvv[(size_t)i * 8 + (size_t)b] = vm[(size_t)b];
+            }
+            if ((i + 1) % 512 == 0)
+                std::cout << "V74_HIER_BUILD units=" << (i + 1) << "\n" << std::flush;
+        }
+        auto make2 = [&](const vector<float>& data, int64_t r, int64_t c) {
+            return torch::from_blob((void*)data.data(), {r, c}, pot).clone().to(dev);
+        };
+        model.W["fusion.deep_expand_hier.word_keys"] = make2(wk, N, K);
+        model.W["fusion.deep_expand_hier.def_keys"] = make2(dk, N, K);
+        model.W["fusion.deep_expand_hier.meta_keys"] = make2(mk, N, K);
+        model.W["fusion.deep_expand_hier.word_values"] = make2(wv, N, 8);
+        model.W["fusion.deep_expand_hier.def_values"] = make2(dv, N, 8);
+        model.W["fusion.deep_expand_hier.meta_values"] = make2(mvv, N, 8);
+        model.W["fusion.deep_expand_hier.unit_valid"] =
+            torch::from_blob(valid.data(), {N}, pot).clone().to(dev);
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_HIER_MEMORY_BUILT units=" << N
+                  << " used=" << used << " dim=" << K
+                  << " lines_available=" << lines.size()
                   << " saved=" << out << "\n";
         return 0;
     }
@@ -4668,35 +7898,86 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         return 0;
     }
     if (mode == "v74-train") {
-        string train_path = args.get("raw", args.get("train-raw", ""));
-        if (train_path.empty()) throw std::runtime_error("v74-train requires --raw train.raw");
-        auto train_raw = v74_read_file_bytes(train_path);
         int64_t seq = args.i("seq", 256);
         if (seq < 1) throw std::runtime_error("v74-train: --seq must be positive");
-        int64_t n = (int64_t)train_raw.size();
-        int64_t holdout = args.has("holdout-bytes")
-                              ? args.i("holdout-bytes", 2000000)
-                              : (n > 2000000 ? 2000000 : 0);
-        int64_t excl_lo = args.has("exclude-lo")
-                              ? args.i("exclude-lo", 0)
-                              : (n >= 17508192 ? 17500000 : 0);
-        int64_t excl_hi = args.has("exclude-hi")
-                              ? args.i("exclude-hi", 0)
-                              : (n >= 17508192 ? 17508192 : 0);
-        int64_t max_off = n - holdout - seq;
-        if (max_off <= 0) throw std::runtime_error("v74-train: raw too short after holdout");
-        vector<std::pair<int64_t, int64_t>> ranges;
-        int64_t blo = std::max<int64_t>(0, excl_lo - seq);
-        int64_t bhi = std::min<int64_t>(max_off, excl_hi);
-        if (excl_hi > excl_lo && blo < bhi) {
-            if (blo > 0) ranges.push_back({0, blo});
-            if (bhi < max_off) ranges.push_back({bhi, max_off});
-        } else {
-            ranges.push_back({0, max_off});
+        struct TrainSrc {
+            string path;
+            vector<uint8_t> raw;
+            vector<std::pair<int64_t, int64_t>> ranges;
+            int64_t total = 0;
+            double weight = 1.0;
+        };
+        vector<TrainSrc> sources;
+        auto add_source = [&](const string& path, double weight) {
+            if (path.empty()) throw std::runtime_error("v74-train: empty corpus path");
+            if (weight <= 0.0) throw std::runtime_error("v74-train: corpus weight must be >0");
+            TrainSrc s;
+            s.path = path;
+            s.weight = weight;
+            s.raw = v74_read_file_bytes(path);
+            int64_t n = (int64_t)s.raw.size();
+            int64_t holdout = args.has("holdout-bytes")
+                                  ? args.i("holdout-bytes", 2000000)
+                                  : (n > 2000000 ? 2000000 : 0);
+            int64_t excl_lo = args.has("exclude-lo")
+                                  ? args.i("exclude-lo", 0)
+                                  : (n >= 17508192 ? 17500000 : 0);
+            int64_t excl_hi = args.has("exclude-hi")
+                                  ? args.i("exclude-hi", 0)
+                                  : (n >= 17508192 ? 17508192 : 0);
+            int64_t max_off = n - holdout - seq;
+            if (max_off <= 0)
+                throw std::runtime_error("v74-train: raw too short after holdout: " + path);
+            int64_t blo = std::max<int64_t>(0, excl_lo - seq);
+            int64_t bhi = std::min<int64_t>(max_off, excl_hi);
+            if (excl_hi > excl_lo && blo < bhi) {
+                if (blo > 0) s.ranges.push_back({0, blo});
+                if (bhi < max_off) s.ranges.push_back({bhi, max_off});
+            } else {
+                s.ranges.push_back({0, max_off});
+            }
+            for (auto& r : s.ranges) s.total += r.second - r.first;
+            if (s.total <= 0)
+                throw std::runtime_error("v74-train: no allowed offsets in " + path);
+            std::cout << "V74_TRAIN_CORPUS path=" << path
+                      << " bytes=" << n << " offsets=" << s.total
+                      << " weight=" << weight << "\n";
+            sources.push_back(std::move(s));
+        };
+        string train_path = args.get("raw", args.get("train-raw", ""));
+        if (train_path.empty() && !args.has("mix"))
+            throw std::runtime_error("v74-train requires --raw train.raw and/or --mix");
+        if (!train_path.empty())
+            add_source(train_path, (double)args.f("raw-weight", 1.0f));
+        if (args.has("mix")) {
+            string mix = args.get("mix", "");
+            std::stringstream ms(mix);
+            string tok;
+            while (std::getline(ms, tok, ';')) {
+                size_t a = tok.find_first_not_of(" \t\r\n");
+                size_t b = tok.find_last_not_of(" \t\r\n");
+                if (a == string::npos) continue;
+                tok = tok.substr(a, b - a + 1);
+                string path = tok;
+                double w = 1.0;
+                auto colon = tok.rfind(':');
+                if (colon != string::npos && colon + 1 < tok.size()) {
+                    try {
+                        size_t endp = 0;
+                        double val = std::stod(tok.substr(colon + 1), &endp);
+                        if (endp == tok.size() - colon - 1) {
+                            path = tok.substr(0, colon);
+                            w = val;
+                        }
+                    } catch (...) {}
+                }
+                add_source(path, w);
+            }
         }
-        int64_t range_total = 0;
-        for (auto& r : ranges) range_total += r.second - r.first;
-        if (range_total <= 0) throw std::runtime_error("v74-train: no allowed training offsets");
+        if (sources.empty()) throw std::runtime_error("v74-train: no corpora configured");
+        double total_weight = 0.0;
+        int64_t total_offsets = 0;
+        for (auto& s : sources) { total_weight += s.weight; total_offsets += s.total; }
         if (params > 500000000LL)
             throw std::runtime_error("v74-train: parameter budget exceeded (>500M)");
         string scope = args.get("train-scope", "expand");
@@ -4710,9 +7991,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             bool is_param = k.rfind("__", 0) != 0 && !v74_is_buffer_key(k);
             bool tr = is_param &&
                       (scope == "all" ||
-                       (scope == "expand" &&
-                        (k.rfind("fusion.deep_expand.", 0) == 0 ||
-                         k.rfind("fusion.deep_expand_out.", 0) == 0)));
+                       (scope == "expand" && v74_is_expand_key(k)));
             kv.second.requires_grad_(tr);
             if (tr) trainable += kv.second.numel();
         }
@@ -4749,34 +8028,111 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             opt.load_from_map(model.opt, dev);
             std::cout << "V74_TRAIN_RESUME opt_step=" << opt.step << "\n";
         }
+        string best_out = args.get("best-out", "");
+        double best_min_delta = args.f("best-min-delta", 0.0);
+        string manifest_path = args.get("manifest", "");
+        int64_t patience = args.i("early-stop-patience", 0);
         double best_val = 1e9;
         int64_t best_step = opt.step;
-        auto eval_now = [&](int64_t step) {
-            if (val_raw.empty()) return;
+        bool early_stop = false;
+        int64_t bad_evals = 0;
+        double t0 = now_s();
+        auto write_manifest = [&](const string& mpath, const string& ckpt_path,
+                                  int64_t step, double cur_val, double best_val_) {
+            if (mpath.empty()) return;
+            std::ofstream mf(mpath);
+            if (!mf) return;
+            mf << "{\n";
+            mf << "  \"format\": \"sscf-bitfirst-unified-v5\",\n";
+            mf << "  \"checkpoint\": \"" << ckpt_path << "\",\n";
+            mf << "  \"step\": " << step << ",\n";
+            mf << "  \"val_bpb\": " << cur_val << ",\n";
+            mf << "  \"best_val_bpb\": " << best_val_ << ",\n";
+            mf << "  \"best_val_step\": " << best_step << ",\n";
+            mf << "  \"params\": " << v74_param_count(model.W) << ",\n";
+            mf << "  \"trainable_params\": " << trainable << ",\n";
+            mf << "  \"expand_blocks\": " << model.cfg.fusion.deep_expand_blocks << ",\n";
+            mf << "  \"expand_arch\": \"" << model.cfg.fusion.deep_expand_arch << "\",\n";
+            mf << "  \"expand_hex\": " << model.cfg.fusion.deep_expand_hex << ",\n";
+            mf << "  \"hier_units\": " << model.cfg.fusion.deep_expand_hier_units << ",\n";
+            mf << "  \"hier_dim\": " << model.cfg.fusion.deep_expand_hier_dim << ",\n";
+            mf << "  \"lr\": " << lr << ",\n";
+            mf << "  \"weight_decay\": " << wd << ",\n";
+            mf << "  \"batch\": " << batch << ",\n";
+            mf << "  \"seq\": " << seq << ",\n";
+            mf << "  \"seed\": " << seed << ",\n";
+            mf << "  \"elapsed_sec\": " << (now_s() - t0) << ",\n";
+            mf << "  \"corpora\": [";
+            for (size_t i = 0; i < sources.size(); ++i) {
+                if (i) mf << ", ";
+                mf << "{\"path\": \"" << sources[i].path << "\", \"bytes\": "
+                   << sources[i].raw.size() << ", \"offsets\": " << sources[i].total
+                   << ", \"weight\": " << sources[i].weight << "}";
+            }
+            mf << "]\n}\n";
+        };
+        auto eval_now = [&](int64_t step) -> double {
+            if (val_raw.empty()) return -1.0;
             double b = v74_eval_raw_slice(model, val_raw, eval_off, eval_len, dev);
             std::cout << std::setprecision(8) << "V74_TRAIN_EVAL step=" << step
                       << " val_bpb=" << b << "\n" << std::flush;
-            if (b < best_val) { best_val = b; best_step = step; }
+            bool improved = false;
+            if (step == 0) {
+                if (b < best_val) { best_val = b; best_step = 0; }
+                bad_evals = 0;
+            } else if (b < best_val - best_min_delta) {
+                best_val = b;
+                best_step = step;
+                bad_evals = 0;
+                improved = true;
+            } else {
+                ++bad_evals;
+            }
+            if (improved && !best_out.empty()) {
+                save_v74_raw(best_out, model, &opt);
+                write_manifest(best_out + ".json", best_out, opt.step, b, best_val);
+                std::cout << "V74_TRAIN_BEST_SAVED step=" << opt.step
+                          << " val_bpb=" << b << " saved=" << best_out
+                          << "\n" << std::flush;
+            }
+            if (patience > 0 && step > 0 && bad_evals >= patience) {
+                early_stop = true;
+                std::cout << "V74_TRAIN_EARLY_STOP step=" << step
+                          << " bad_evals=" << bad_evals << "\n" << std::flush;
+            }
+            return b;
         };
         std::cout << "V74_TRAIN_START params=" << params
                   << " trainable_params=" << trainable
                   << " scope=" << scope
                   << " expand_blocks=" << model.cfg.fusion.deep_expand_blocks
+                  << " expand_arch=" << model.cfg.fusion.deep_expand_arch
+                  << " expand_hex=" << model.cfg.fusion.deep_expand_hex
+                  << " hier_units=" << model.cfg.fusion.deep_expand_hier_units
                   << " steps=" << steps
                   << " duration_seconds=" << duration
                   << " batch=" << batch
                   << " seq=" << seq << " lr=" << lr
-                  << " offsets=" << range_total << "\n" << std::flush;
+                  << " corpora=" << sources.size()
+                  << " offsets=" << total_offsets << "\n" << std::flush;
         std::mt19937_64 rng((uint64_t)seed + (uint64_t)opt.step * 1000003ULL);
-        auto sample_offset = [&]() -> int64_t {
-            std::uniform_int_distribution<int64_t> dist(0, range_total - 1);
-            int64_t pick = dist(rng);
-            for (auto& r : ranges) {
-                int64_t len = r.second - r.first;
-                if (pick < len) return r.first + pick;
-                pick -= len;
+        auto sample_ref = [&]() -> std::pair<size_t, int64_t> {
+            std::uniform_real_distribution<double> wd(0.0, total_weight);
+            double pick = wd(rng);
+            size_t si = 0;
+            for (; si + 1 < sources.size(); ++si) {
+                if (pick < sources[si].weight) break;
+                pick -= sources[si].weight;
             }
-            return ranges.back().first;
+            auto& s = sources[si];
+            std::uniform_int_distribution<int64_t> dist(0, s.total - 1);
+            int64_t op = dist(rng);
+            for (auto& r : s.ranges) {
+                int64_t len = r.second - r.first;
+                if (op < len) return {si, r.first + op};
+                op -= len;
+            }
+            return {si, s.ranges.back().first};
         };
         torch::manual_seed(seed);
         bool old_training = model.training;
@@ -4784,16 +8140,18 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         eval_now(opt.step);
         opt.zero_grad(model.W);
         std::cout << std::setprecision(8);
-        double t0 = now_s();
+        t0 = now_s();
         for (int64_t step = 1;; ++step) {
             if (!time_mode && step > steps) break;
             if (time_mode && step > 1 && (now_s() - t0) >= duration) break;
             vector<float> iv((size_t)batch * (size_t)seq * 8);
             vector<float> tv((size_t)batch * (size_t)seq * 8);
             for (int64_t bi = 0; bi < batch; ++bi) {
-                int64_t off = sample_offset();
-                vector<uint8_t> seg(train_raw.begin() + off,
-                                    train_raw.begin() + off + seq + 1);
+                auto sr = sample_ref();
+                const auto& craw = sources[sr.first].raw;
+                int64_t off = sr.second;
+                vector<uint8_t> seg(craw.begin() + off,
+                                    craw.begin() + off + seq + 1);
                 vector<float> siv, stv;
                 raw_to_bit_pair(seg, 1, (int)seq, siv, stv);
                 std::copy(siv.begin(), siv.end(), iv.begin() + (size_t)bi * (size_t)seq * 8);
@@ -4824,17 +8182,23 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 save_v74_raw(out, model, &opt);
                 std::cout << "V74_TRAIN_SAVED step=" << opt.step << " saved=" << out << "\n" << std::flush;
             }
-            if (stop) break;
+            if (stop || early_stop) break;
         }
         model.training = false;
-        eval_now(opt.step);
+        double final_val = eval_now(opt.step);
         save_v74_raw(out, model, &opt);
+        if (!manifest_path.empty())
+            write_manifest(manifest_path, out, opt.step, final_val, best_val);
         model.training = old_training;
         std::cout << "V74_TRAIN_DONE opt_step=" << opt.step
                   << " params=" << v74_param_count(model.W)
+                  << " final_val_bpb=" << final_val
                   << " best_val_bpb=" << (val_raw.empty() ? -1.0 : best_val)
                   << " best_val_step=" << best_step
-                  << " saved=" << out << "\n";
+                  << " saved=" << out;
+        if (!best_out.empty()) std::cout << " best_out=" << best_out;
+        if (!manifest_path.empty()) std::cout << " manifest=" << manifest_path;
+        std::cout << "\n";
         return 0;
     }
     if (mode == "v74-generate") {
@@ -4847,12 +8211,29 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             string ps = args.get("prompt", "The meaning of");
             prompt.assign(ps.begin(), ps.end());
         }
-        int max_new = (int)args.i("max-new-bytes", 32);
-        if (max_new < 0) throw std::runtime_error("v74-generate: --max-new-bytes must be >= 0");
-        bool greedy = args.has("greedy") || args.b("greedy", false);
-        float temp = args.f("temperature", 0.8f);
-        uint64_t seed = (uint64_t)args.i("seed", 7401);
-        auto out = model.generate_bytes(prompt, max_new, greedy, temp, seed);
+        V74GenOpts gopt;
+        gopt.max_new_bytes = (int)args.i("max-new-bytes", 32);
+        if (gopt.max_new_bytes < 0)
+            throw std::runtime_error("v74-generate: --max-new-bytes must be >= 0");
+        gopt.greedy = args.has("greedy") || args.b("greedy", false);
+        gopt.temperature = args.f("temperature", 0.8f);
+        gopt.seed = (uint64_t)args.i("seed", 7401);
+        string decode = args.get("decode", "byte");
+        if (decode != "byte" && decode != "bit")
+            throw std::runtime_error("v74-generate: --decode must be byte|bit");
+        gopt.byte_decode = (decode == "byte") && !gopt.greedy;
+        gopt.top_k = (int)args.i("top-k", 0);
+        gopt.top_p = args.f("top-p", 1.0f);
+        gopt.min_p = args.f("min-p", 0.0f);
+        gopt.repetition_penalty = args.f("repetition-penalty", 1.0f);
+        gopt.repetition_window = (int)args.i("repetition-window", 0);
+        gopt.frequency_penalty = args.f("frequency-penalty", 0.0f);
+        gopt.presence_penalty = args.f("presence-penalty", 0.0f);
+        if (gopt.top_k < 0 || gopt.top_p <= 0.0f || gopt.top_p > 1.0f ||
+            gopt.min_p < 0.0f || gopt.min_p >= 1.0f ||
+            gopt.repetition_penalty <= 0.0f)
+            throw std::runtime_error("v74-generate: invalid decoding parameters");
+        auto out = model.generate_bytes(prompt, gopt);
         string outpath = args.get("out", "");
         if (!outpath.empty()) {
             std::ofstream f(outpath, std::ios::binary);
@@ -4863,10 +8244,18 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         std::cout.write((const char*)out.data(), (std::streamsize)out.size());
         std::cout << "\nV74_GENERATE_END\n";
         std::cout << "V74_GENERATE_DONE bytes=" << out.size()
-                  << " new=" << max_new
-                  << " greedy=" << (greedy ? 1 : 0)
-                  << " temperature=" << temp
-                  << " seed=" << seed;
+                  << " new=" << gopt.max_new_bytes
+                  << " greedy=" << (gopt.greedy ? 1 : 0)
+                  << " decode=" << (gopt.byte_decode ? "byte" : "bit")
+                  << " temperature=" << gopt.temperature
+                  << " top_k=" << gopt.top_k
+                  << " top_p=" << gopt.top_p
+                  << " min_p=" << gopt.min_p
+                  << " repetition_penalty=" << gopt.repetition_penalty
+                  << " repetition_window=" << gopt.repetition_window
+                  << " frequency_penalty=" << gopt.frequency_penalty
+                  << " presence_penalty=" << gopt.presence_penalty
+                  << " seed=" << gopt.seed;
         if (!outpath.empty()) std::cout << " out=" << outpath;
         std::cout << "\n";
         return 0;
@@ -4953,19 +8342,28 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             throw std::runtime_error("v74-eval requires --calib-cache or --raw");
         bool have_cache = args.has("calib-cache");
         vector<uint8_t> raw;
-        Tensor retr, retr_full;
+        Tensor retr, retr_full, full_feats_cpu;
+        int64_t cache_channels = 0;
         if (have_cache) {
-            auto b = npz_load_tensor(calib_path, "bytes", torch::Device(torch::kCPU));
+            auto b = v74_cache_tensor(calib_path, "bytes", torch::Device(torch::kCPU));
             b = b.to(torch::kCPU, torch::kUInt8).contiguous();
             if (b.numel() != 8192)
                 throw std::runtime_error("expected 4x2048 calib cache bytes");
             const uint8_t* bp = b.data_ptr<uint8_t>();
             raw.assign(bp, bp + b.numel());
-            auto feats = npz_load_tensor(calib_path, "feats", torch::Device(torch::kCPU));
+            auto feats = v74_cache_tensor(calib_path, "feats", torch::Device(torch::kCPU));
             feats = feats.to(torch::kCPU, torch::kFloat32).contiguous();
             int64_t R = feats.size(2);
+            cache_channels = R;
+            int64_t Rmodel = model.cfg.n_retrieval_channels;
+            if (R < Rmodel)
+                throw std::runtime_error("retrieval cache has too few channels");
             auto flat = feats.reshape({-1, R, 8});
-            retr = flat.slice(0, 1, flat.size(0)).unsqueeze(0).to(dev, torch::kFloat32).contiguous();
+            retr = flat.slice(0, 1, flat.size(0)).slice(1, 0, Rmodel)
+                       .unsqueeze(0).to(dev, torch::kFloat32).contiguous();
+            if (R >= 56)
+                full_feats_cpu = flat.slice(0, 1, flat.size(0)).slice(1, 0, 56)
+                                     .unsqueeze(0).to(torch::kCPU, torch::kFloat32).contiguous();
             retr_full = retr;
         } else {
             std::ifstream f(calib_path, std::ios::binary | std::ios::ate);
@@ -5028,9 +8426,14 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             bool use_extra = !extra.empty();
             if (use_extra) {
                 string rich_path = args.get("rich-cache", "");
-                if (rich_path.empty())
-                    throw std::runtime_error("online residual extra channels require --rich-cache retr_calib_v8.npz");
-                auto r8 = npz_load_tensor(rich_path, "feats", torch::Device(torch::kCPU));
+                Tensor r8;
+                if (!rich_path.empty()) {
+                    r8 = v74_cache_tensor(rich_path, "feats", torch::Device(torch::kCPU));
+                } else if (full_feats_cpu.defined() && cache_channels >= 56) {
+                    r8 = full_feats_cpu;
+                } else {
+                    throw std::runtime_error("online residual extra channels require --rich-cache or a 56-channel --calib-cache");
+                }
                 r8 = r8.to(torch::kCPU, torch::kFloat32).contiguous();
                 int64_t R8 = r8.size(2);
                 if (R8 < 56) throw std::runtime_error("rich cache must have 56 channels");
