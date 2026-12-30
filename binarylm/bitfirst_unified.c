@@ -3162,6 +3162,7 @@ struct BitFirstModel {
 struct AdamW {
     std::map<string, Tensor> m, v;
     float lr, wd, eps = 1e-8f;
+    float module_lr_mult = 1.0f, thought_lr_mult = 1.0f, field_lr_mult = 1.0f;
     int64_t step = 0;
     AdamW(float lr_, float wd_) : lr(lr_), wd(wd_) {}
     double update(std::map<string, Tensor>& W, float clip) {
@@ -3199,8 +3200,16 @@ struct AdamW {
             vt.mul_(b2).addcmul_(g, g, 1.0f - b2);
             auto mhat = mt / bc1;
             auto vhat = vt / bc2;
-            t.data().addcdiv_(mhat, vhat.sqrt() + eps, -lr);
-            if (wd > 0) t.data().mul_(1.0f - lr * wd);
+            float lr_n = lr;
+            if (n.rfind("fusion.superpos.", 0) == 0 ||
+                n.rfind("fusion.deep_expand_concept.", 0) == 0)
+                lr_n = lr * module_lr_mult;
+            else if (n.rfind("fusion.deep_expand_thought.", 0) == 0)
+                lr_n = lr * thought_lr_mult;
+            else if (n == "definition_lexicon.member_keys")
+                lr_n = lr * field_lr_mult;
+            t.data().addcdiv_(mhat, vhat.sqrt() + eps, -lr_n);
+            if (wd > 0) t.data().mul_(1.0f - lr_n * wd);
         }
         return norm;
     }
@@ -9464,6 +9473,11 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             !model.has("fusion.superpos.word_chain_table"))
             throw std::runtime_error("v74-enable-superpos-loop requires superpos module");
         f.deep_expand_superpos_loop = 1;
+        if (args.has("read-gate")) {
+            float rg = args.f("read-gate", 0.05f);
+            if (model.has("fusion.deep_expand_concept.read_gate"))
+                model.W.at("fusion.deep_expand_concept.read_gate").fill_(rg);
+        }
         model.opt.clear();
         save_v74_raw(out, model, nullptr);
         std::cout << "V74_SUPERPOS_LOOP_ENABLED dim=" << f.deep_expand_superpos_dim
@@ -10736,6 +10750,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             }
         }
         AdamW opt(lr, wd);
+        opt.module_lr_mult = args.f("module-lr-mult", 1.0f);
+        opt.thought_lr_mult = args.f("thought-lr-mult", 1.0f);
+        opt.field_lr_mult = args.f("field-lr-mult", 1.0f);
         if (!args.has("fresh-optimizer") && model.opt.count("__opt_step")) {
             opt.load_from_map(model.opt, dev);
             std::cout << "V74_TRAIN_RESUME opt_step=" << opt.step << "\n";
@@ -10794,6 +10811,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"lr_schedule\": \"" << lr_schedule << "\",\n";
             mf << "  \"warmup_steps\": " << warmup_steps << ",\n";
             mf << "  \"min_lr_ratio\": " << min_lr_ratio << ",\n";
+            mf << "  \"module_lr_mult\": " << opt.module_lr_mult << ",\n";
+            mf << "  \"thought_lr_mult\": " << opt.thought_lr_mult << ",\n";
+            mf << "  \"field_lr_mult\": " << opt.field_lr_mult << ",\n";
             mf << "  \"ema_decay\": " << ema_decay << ",\n";
             mf << "  \"eval_slices\": " << eval_slices << ",\n";
             mf << "  \"best_val_kind\": \"" << best_kind << "\",\n";
@@ -10903,6 +10923,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " lr_schedule=" << lr_schedule
                   << " warmup_steps=" << warmup_steps
                   << " min_lr_ratio=" << min_lr_ratio
+                  << " module_lr_mult=" << opt.module_lr_mult
+                  << " thought_lr_mult=" << opt.thought_lr_mult
+                  << " field_lr_mult=" << opt.field_lr_mult
                   << " ema_decay=" << ema_decay
                   << " eval_slices=" << eval_slices
                   << " steps=" << steps
