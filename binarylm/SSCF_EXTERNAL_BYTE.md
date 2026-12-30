@@ -2101,3 +2101,28 @@ sparse lookup tables.
       `671b1875fc8f3566eed9bf3fcd7a95fee1652a166d6de3e3673769cbd354fb62`
     - train log SHA-256
       `2c32468ea9dbb0a796cfe4d2022641e65dac253a9309c070a5e4ba9e5b395855`
+
+#### Session-7 generation completion check and word-safe cap trimming (`3eb2fbaf`)
+
+- **Issue**: earlier start/end samples used a hard 64-new-byte cap without
+  sentence stopping, so outputs cut off mid-word.
+- **Generation test** on session-7 final checkpoint (`v74-generate`, byte
+  decode, T0.85 top-k64 top-p0.92 min-p0.02 rep1.1 window128 block-ngram4
+  seed7401, `--stop-on-sentence --min-new-bytes 48 --max-new-bytes 256`):
+  six prompts (linear equation, syllogism, Python factorial, train word
+  problem, and the two self prompts) all terminated at sentence punctuation
+  with complete words; new bytes generated = 74 / 128 / 157 / 109 / 232 / 77.
+  A training-format math prompt (`--min-new-bytes 128 --max-new-bytes 320`)
+  stopped at 305 new bytes on a period. No output hit the byte cap or cut a
+  word.
+- **Word-safe cap fallback (`3eb2fbaf`)**: when `--stop-on-sentence` is set
+  and the byte cap is reached without punctuation, trailing partial words are
+  trimmed back to the last word boundary and trailing whitespace removed.
+  Deliberately capping the math prompt at 24 new bytes produced
+  `Wait, let me equal` (complete words, no mid-word cut).
+- **Honest caveat**: sentence completion is now clean, but semantic reasoning
+  quality from the 27-minute session-7 checkpoint is still poor/off-topic
+  (the math prompt did not solve `3x + 7 = 22`; outputs mostly mix reasoning
+  fragments with unrelated phrasing). The sample outputs in the session-7
+  candidate were from the original 64-byte capped run; the new test was
+  longer and sentence-stopped.
