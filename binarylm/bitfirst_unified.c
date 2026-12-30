@@ -4381,8 +4381,51 @@ struct V74GenOpts {
     int no_repeat_ngram = 4;
     bool stop_on_sentence = false;
     int stop_min_bytes = 0;
+    bool utf8_clean = true;
     uint64_t seed = 7401;
 };
+
+struct V74Utf8State {
+    int need = 0;
+    int lo = 0x80, hi = 0xBF;
+};
+
+static bool v74_utf8_step(const V74Utf8State& st, uint8_t v, V74Utf8State& nx) {
+    nx = V74Utf8State();
+    if (st.need > 0) {
+        if ((int)v < st.lo || (int)v > st.hi) return false;
+        nx.need = st.need - 1;
+        nx.lo = 0x80;
+        nx.hi = 0xBF;
+        return true;
+    }
+    if (v == '\n' || v == '\t' || (v >= 0x20 && v <= 0x7E)) return true;
+    if (v >= 0xC2 && v <= 0xDF) {
+        nx.need = 1; nx.lo = 0x80; nx.hi = 0xBF; return true;
+    }
+    if (v >= 0xE1 && v <= 0xEC) {
+        nx.need = 2; nx.lo = 0x80; nx.hi = 0xBF; return true;
+    }
+    if (v == 0xE0) {
+        nx.need = 2; nx.lo = 0xA0; nx.hi = 0xBF; return true;
+    }
+    if (v == 0xED) {
+        nx.need = 2; nx.lo = 0x80; nx.hi = 0x9F; return true;
+    }
+    if (v == 0xEE || v == 0xEF) {
+        nx.need = 2; nx.lo = 0x80; nx.hi = 0xBF; return true;
+    }
+    if ((v >= 0xF1 && v <= 0xF3)) {
+        nx.need = 3; nx.lo = 0x80; nx.hi = 0xBF; return true;
+    }
+    if (v == 0xF0) {
+        nx.need = 3; nx.lo = 0x90; nx.hi = 0xBF; return true;
+    }
+    if (v == 0xF4) {
+        nx.need = 3; nx.lo = 0x80; nx.hi = 0x8F; return true;
+    }
+    return false;
+}
 
 static int64_t v74_expand_block_cost(const string& arch, int64_t H) {
     if (arch == "symbiotic") return 3 * H * H + 4 * H + 1;
@@ -6964,6 +7007,14 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
     std::uniform_real_distribution<double> urd(0.0, 1.0);
     vector<uint8_t> out = prompt;
     float temp = std::max(gopt.temperature, 1e-5f);
+    V74Utf8State u8state;
+    if (gopt.utf8_clean) {
+        for (uint8_t b : prompt) {
+            V74Utf8State nx;
+            if (v74_utf8_step(u8state, b, nx)) u8state = nx;
+            else u8state = V74Utf8State();
+        }
+    }
     // All 255 internal bit-tree nodes: rows ordered by depth b then prefix p.
     vector<float> allprefv((size_t)255 * 8, 0.0f);
     {
@@ -7143,6 +7194,28 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         } else {
             for (int v = 0; v < 256; ++v) prob[v] /= sum;
         }
+        if (gopt.utf8_clean) {
+            double ok_sum = 0.0;
+            int ok_n = 0;
+            for (int v = 0; v < 256; ++v) {
+                V74Utf8State nx;
+                if (v74_utf8_step(u8state, (uint8_t)v, nx)) {
+                    ok_sum += prob[v];
+                    ++ok_n;
+                } else {
+                    prob[v] = 0.0;
+                }
+            }
+            if (ok_sum <= 0.0 || !std::isfinite(ok_sum)) {
+                for (int v = 0; v < 256; ++v) {
+                    V74Utf8State nx;
+                    prob[v] = v74_utf8_step(u8state, (uint8_t)v, nx) ? 1.0 : 0.0;
+                }
+                ok_sum = (double)ok_n;
+            }
+            if (ok_sum > 0.0)
+                for (int v = 0; v < 256; ++v) prob[v] /= ok_sum;
+        }
         if (gopt.min_p > 0.0f) {
             double mp = *std::max_element(prob.begin(), prob.end());
             double thr = (double)gopt.min_p * mp;
@@ -7209,6 +7282,11 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             if (target > acc) chosen = 255;
         }
         out.push_back((uint8_t)chosen);
+        if (gopt.utf8_clean) {
+            V74Utf8State nx;
+            if (v74_utf8_step(u8state, (uint8_t)chosen, nx)) u8state = nx;
+            else u8state = V74Utf8State();
+        }
         vector<float> nb(8);
         for (int k = 0; k < 8; ++k) nb[(size_t)k] = BIT_VAL[chosen][k];
         auto nxt = torch::from_blob(nb.data(), {1, 1, 8},
@@ -9525,6 +9603,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         gopt.stop_on_sentence = args.has("stop-on-sentence") ||
                                 args.b("stop-on-sentence", false);
         gopt.stop_min_bytes = (int)args.i("min-new-bytes", 0);
+        gopt.utf8_clean = !(args.has("raw-bytes") || args.b("raw-bytes", false));
         if (gopt.stop_min_bytes < 0)
             throw std::runtime_error("v74-generate: --min-new-bytes must be >=0");
         if (gopt.top_k < 0 || gopt.top_p <= 0.0f || gopt.top_p > 1.0f ||
@@ -9566,6 +9645,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " frequency_penalty=" << gopt.frequency_penalty
                   << " presence_penalty=" << gopt.presence_penalty
                   << " no_repeat_ngram=" << gopt.no_repeat_ngram
+                  << " utf8_clean=" << (gopt.utf8_clean ? 1 : 0)
                   << " seed=" << gopt.seed
                   << " out_encoding=" << outenc
                   << " out_bytes=" << outbytes.size();
