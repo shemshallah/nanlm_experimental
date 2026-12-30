@@ -8135,7 +8135,10 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         double val_frac = args.f("val-frac", 0.08);
         int64_t utf16_stride = args.i("utf16-stride", 25);
         uint64_t seed = (uint64_t)args.i("seed", 7401);
-        struct CurSrc { string kind, path, enc; double weight = 1.0; };
+        double source_skip_frac = args.f("source-skip-frac", 0.0f);
+        if (source_skip_frac < 0.0 || source_skip_frac >= 0.99)
+            throw std::runtime_error("v74-curate-corpus: --source-skip-frac must be 0..<0.99");
+        struct CurSrc { string kind, path, enc; double weight = 1.0; double skip_frac = -1.0; };
         vector<CurSrc> srcs;
         double total_weight = 0.0;
         {
@@ -8158,6 +8161,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 s.path = fs[1];
                 if (fs.size() >= 3 && !fs[2].empty()) s.weight = std::stod(fs[2]);
                 if (fs.size() >= 4 && !fs[3].empty()) s.enc = fs[3];
+                if (fs.size() >= 5 && !fs[4].empty()) s.skip_frac = std::stod(fs[4]);
+                if (s.skip_frac >= 1.0) throw std::runtime_error("v74-curate-corpus: skip frac must be <1");
                 if (s.weight <= 0.0) continue;
                 total_weight += s.weight;
                 srcs.push_back(s);
@@ -8192,7 +8197,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             if (!v74_clean_paragraph(text)) { ++rejected; return false; }
             int64_t len = (int64_t)text.size();
             int64_t minlen = (kind == "ucd" || kind == "wordnet") ? 30
-                             : (kind == "prose" ? 160 : 80);
+                             : (kind == "prose" ? 160 : (kind == "docs" ? 60 : 80));
             int64_t maxlen = (kind == "prose") ? 1200 : 1800;
             if (len < minlen || len > maxlen) { ++rejected; return false; }
             if (kind == "prose") {
@@ -8212,7 +8217,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 lt.find("javascript:") != string::npos) { ++rejected; return false; }
             int score = v74_relevance_score(text);
             int need = (kind == "jsonl_qa" || kind == "ucd" ||
-                        kind == "prose") ? 0 : 2;
+                        kind == "prose" || kind == "docs") ? 0 : 2;
             if (kind == "wordnet") need = 1;
             if (kind == "csv_empathetic") need = 2;
             if (kind == "text") need = 3;
@@ -8250,9 +8255,19 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             int64_t quota = (int64_t)((double)total_quota * s.weight / total_weight);
             int64_t used = 0;
             auto raw = v74_read_file_bytes(s.path);
+            double skip_f = s.skip_frac >= 0.0 ? s.skip_frac : source_skip_frac;
+            if (skip_f < 0.0) skip_f = 0.0;
+            auto line_start_pos = [&](const string& text) -> size_t {
+                if (skip_f <= 0.0) return 0;
+                size_t pos = (size_t)((double)text.size() * skip_f);
+                if (pos >= text.size()) return text.size();
+                size_t nl = text.find('\n', pos);
+                return nl == string::npos ? text.size() : nl + 1;
+            };
             if (s.kind == "text" || s.kind == "wordnet" || s.kind == "prose") {
                 string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
-                std::stringstream ls(text);
+                size_t sp = line_start_pos(text);
+                std::stringstream ls(text.substr(sp));
                 string line;
                 while (std::getline(ls, line) && used < quota) {
                     if (s.kind == "wordnet") {
@@ -8264,9 +8279,21 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                         add_entry(line, s.kind, used, quota);
                     }
                 }
+            } else if (s.kind == "docs") {
+                string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
+                size_t pos = 0;
+                while (pos < text.size() && used < quota) {
+                    size_t sep = text.find("\n\n", pos);
+                    string para = text.substr(pos, sep == string::npos ? string::npos : sep - pos);
+                    para = v74_trim(para);
+                    if (!para.empty()) add_entry(para, s.kind, used, quota);
+                    if (sep == string::npos) break;
+                    pos = sep + 2;
+                }
             } else if (s.kind == "ucd") {
                 string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
-                std::stringstream ls(text);
+                size_t sp = line_start_pos(text);
+                std::stringstream ls(text.substr(sp));
                 string line;
                 while (std::getline(ls, line) && used < quota) {
                     if (line.empty()) continue;
@@ -8323,7 +8350,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 }
             } else if (s.kind == "jsonl_text" || s.kind == "jsonl_qa") {
                 string text = v74_decode_text(raw, s.enc.empty() ? "auto" : s.enc);
-                std::stringstream ls(text);
+                size_t sp = line_start_pos(text);
+                std::stringstream ls(text.substr(sp));
                 string line;
                 while (std::getline(ls, line) && used < quota) {
                     if (line.empty()) continue;
@@ -8350,10 +8378,13 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 string cur;
                 bool inq = false;
                 bool first_row = true;
+                size_t row_start = 0;
+                size_t skip_pos = skip_f > 0.0 ? (size_t)((double)text.size() * skip_f) : 0;
                 auto process_row = [&]() {
                     fs.push_back(cur);
                     cur.clear();
                     if (first_row) { first_row = false; fs.clear(); return; }
+                    if (row_start < skip_pos) { fs.clear(); return; }
                     if (fs.size() < 5) { fs.clear(); return; }
                     string sit = v74_trim(fs[1]);
                     string emo = v74_trim(fs[2]);
@@ -8394,6 +8425,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                     } else if (c == '\n') {
                         if (!cur.empty() && cur.back() == '\r') cur.pop_back();
                         process_row();
+                        row_start = i + 1;
                     } else if (c != '\r') {
                         cur.push_back(c);
                     }
@@ -8402,8 +8434,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 throw std::runtime_error("v74-curate-corpus: unknown source kind " + s.kind);
             }
             std::cout << "CURATE_SOURCE kind=" << s.kind << " path=" << s.path
-                      << " weight=" << s.weight << " quota=" << quota
-                      << " used=" << used << "\n";
+                      << " weight=" << s.weight << " skip_frac=" << skip_f
+                      << " quota=" << quota << " used=" << used << "\n";
         }
         write_bytes_file(out_train, train_out);
         write_bytes_file(out_val, val_out);
@@ -9300,6 +9332,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         if (scope == "expand" && model.cfg.fusion.deep_expand_blocks <= 0)
             throw std::runtime_error("v74-train: no expansion blocks; run v74-expand or use --train-scope all");
         int64_t trainable = 0;
+        vector<string> train_keys;
         for (auto& kv : model.W) {
             const string& k = kv.first;
             bool is_param = k.rfind("__", 0) != 0 && !v74_is_buffer_key(k);
@@ -9307,7 +9340,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                       (scope == "all" ||
                        (scope == "expand" && v74_is_expand_key(k)));
             kv.second.requires_grad_(tr);
-            if (tr) trainable += kv.second.numel();
+            if (tr) { trainable += kv.second.numel(); train_keys.push_back(k); }
         }
         if (trainable <= 0) throw std::runtime_error("v74-train: no trainable parameters selected");
         float lr = args.f("lr", 1e-4f);
@@ -9316,6 +9349,19 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         float aux_weight = args.f("aux-weight", 0.2f);
         if (aux_weight < 0.0f)
             throw std::runtime_error("v74-train: --aux-weight must be >=0");
+        string lr_schedule = args.get("lr-schedule", "constant");
+        if (lr_schedule != "constant" && lr_schedule != "cosine")
+            throw std::runtime_error("v74-train: --lr-schedule must be constant|cosine");
+        int64_t warmup_steps = args.i("warmup-steps", 0);
+        float min_lr_ratio = args.f("min-lr-ratio", 0.05f);
+        if (warmup_steps < 0 || min_lr_ratio < 0.0f || min_lr_ratio > 1.0f)
+            throw std::runtime_error("v74-train: invalid LR schedule parameters");
+        float ema_decay = args.f("ema-decay", 0.0f);
+        if (ema_decay < 0.0f || ema_decay >= 1.0f)
+            throw std::runtime_error("v74-train: --ema-decay must be 0..<1");
+        int64_t eval_slices = args.i("eval-slices", 1);
+        if (eval_slices < 1) throw std::runtime_error("v74-train: --eval-slices must be >=1");
+        string ema_out = args.get("ema-out", "");
         int64_t steps = args.i("steps", 10);
         double duration = args.f("duration-seconds", 0.0);
         bool time_mode = duration > 0.0;
@@ -9334,11 +9380,22 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         string val_path = args.get("val-raw", "");
         vector<uint8_t> val_raw;
         int64_t eval_len = 0, eval_off = args.i("eval-offset", 0);
+        vector<int64_t> eval_offsets;
         if (!val_path.empty()) {
             val_raw = v74_read_file_bytes(val_path);
             eval_len = args.i("eval-len", std::min<int64_t>(1024, (int64_t)val_raw.size() - 1));
             if (eval_off < 0 || eval_off + eval_len > (int64_t)val_raw.size() || eval_len < 2)
                 throw std::runtime_error("v74-train: invalid --val-raw slice");
+            int64_t max_off = (int64_t)val_raw.size() - eval_len;
+            if (eval_slices <= 1) {
+                eval_offsets.push_back(eval_off);
+            } else {
+                for (int64_t i = 0; i < eval_slices; ++i) {
+                    int64_t off = eval_off +
+                                  (max_off - eval_off) * i / (eval_slices - 1);
+                    eval_offsets.push_back(off);
+                }
+            }
         }
         AdamW opt(lr, wd);
         if (!args.has("fresh-optimizer") && model.opt.count("__opt_step")) {
@@ -9351,11 +9408,20 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         int64_t patience = args.i("early-stop-patience", 0);
         double best_val = 1e9;
         int64_t best_step = opt.step;
+        string best_kind = "raw";
+        double last_ema_val = -1.0;
         bool early_stop = false;
         int64_t bad_evals = 0;
         bool single_epoch = args.has("single-epoch");
         vector<std::pair<size_t, int64_t>> epoch_pool;
         size_t epoch_pos = 0;
+        bool use_ema = ema_decay > 0.0f;
+        std::map<string, Tensor> ema;
+        if (use_ema) {
+            torch::NoGradGuard ng;
+            for (auto& k : train_keys)
+                ema[k] = model.W.at(k).detach().clone();
+        }
         double t0 = now_s();
         auto write_manifest = [&](const string& mpath, const string& ckpt_path,
                                   int64_t step, double cur_val, double best_val_) {
@@ -9380,6 +9446,12 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"train_scope\": \"" << scope << "\",\n";
             mf << "  \"aux_weight\": " << aux_weight << ",\n";
             mf << "  \"lr\": " << lr << ",\n";
+            mf << "  \"lr_schedule\": \"" << lr_schedule << "\",\n";
+            mf << "  \"warmup_steps\": " << warmup_steps << ",\n";
+            mf << "  \"min_lr_ratio\": " << min_lr_ratio << ",\n";
+            mf << "  \"ema_decay\": " << ema_decay << ",\n";
+            mf << "  \"eval_slices\": " << eval_slices << ",\n";
+            mf << "  \"best_val_kind\": \"" << best_kind << "\",\n";
             mf << "  \"weight_decay\": " << wd << ",\n";
             mf << "  \"batch\": " << batch << ",\n";
             mf << "  \"seq\": " << seq << ",\n";
@@ -9394,28 +9466,71 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             }
             mf << "]\n}\n";
         };
+        auto eval_slices_raw = [&]() -> double {
+            if (eval_offsets.empty()) return -1.0;
+            double sum = 0.0;
+            for (int64_t off : eval_offsets)
+                sum += v74_eval_raw_slice(model, val_raw, off, eval_len, dev);
+            return sum / (double)eval_offsets.size();
+        };
+        std::map<string, Tensor> saved_for_ema;
+        auto swap_to_ema = [&]() {
+            if (!use_ema) return;
+            saved_for_ema.clear();
+            for (auto& k : train_keys) {
+                saved_for_ema[k] = model.W.at(k);
+                model.W[k] = ema.at(k);
+            }
+        };
+        auto restore_from_ema = [&]() {
+            for (auto& kv : saved_for_ema) model.W[kv.first] = kv.second;
+            saved_for_ema.clear();
+        };
         auto eval_now = [&](int64_t step) -> double {
             if (val_raw.empty()) return -1.0;
-            double b = v74_eval_raw_slice(model, val_raw, eval_off, eval_len, dev);
+            double b_raw = eval_slices_raw();
+            double b_ema = -1.0;
+            if (use_ema) {
+                swap_to_ema();
+                b_ema = eval_slices_raw();
+                restore_from_ema();
+            }
+            last_ema_val = b_ema;
             std::cout << std::setprecision(8) << "V74_TRAIN_EVAL step=" << step
-                      << " val_bpb=" << b << "\n" << std::flush;
+                      << " val_bpb=" << b_raw;
+            if (use_ema) std::cout << " ema_bpb=" << b_ema;
+            std::cout << " slices=" << eval_offsets.size() << "\n" << std::flush;
+            bool cand_is_ema = use_ema && b_ema < b_raw;
+            double cand = cand_is_ema ? b_ema : b_raw;
             bool improved = false;
             if (step == 0) {
-                if (b < best_val) { best_val = b; best_step = 0; }
+                if (cand < best_val) {
+                    best_val = cand; best_step = 0;
+                    best_kind = cand_is_ema ? "ema" : "raw";
+                }
                 bad_evals = 0;
-            } else if (b < best_val - best_min_delta) {
-                best_val = b;
+            } else if (cand < best_val - best_min_delta) {
+                best_val = cand;
                 best_step = step;
+                best_kind = cand_is_ema ? "ema" : "raw";
                 bad_evals = 0;
                 improved = true;
             } else {
                 ++bad_evals;
             }
             if (improved && !best_out.empty()) {
-                save_v74_raw(best_out, model, &opt);
-                write_manifest(best_out + ".json", best_out, opt.step, b, best_val);
+                if (cand_is_ema) {
+                    swap_to_ema();
+                    save_v74_raw(best_out, model, nullptr);
+                    restore_from_ema();
+                } else {
+                    save_v74_raw(best_out, model, &opt);
+                }
+                write_manifest(best_out + ".json", best_out, opt.step, cand, best_val);
                 std::cout << "V74_TRAIN_BEST_SAVED step=" << opt.step
-                          << " val_bpb=" << b << " saved=" << best_out
+                          << " val_bpb=" << cand
+                          << " kind=" << (cand_is_ema ? "ema" : "raw")
+                          << " saved=" << best_out
                           << "\n" << std::flush;
             }
             if (patience > 0 && step > 0 && bad_evals >= patience) {
@@ -9423,7 +9538,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 std::cout << "V74_TRAIN_EARLY_STOP step=" << step
                           << " bad_evals=" << bad_evals << "\n" << std::flush;
             }
-            return b;
+            return b_raw;
         };
         std::cout << "V74_TRAIN_START params=" << params
                   << " trainable_params=" << trainable
@@ -9434,6 +9549,11 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " hier_units=" << model.cfg.fusion.deep_expand_hier_units
                   << " thought_dim=" << model.cfg.fusion.deep_expand_thought_dim
                   << " aux_weight=" << aux_weight
+                  << " lr_schedule=" << lr_schedule
+                  << " warmup_steps=" << warmup_steps
+                  << " min_lr_ratio=" << min_lr_ratio
+                  << " ema_decay=" << ema_decay
+                  << " eval_slices=" << eval_slices
                   << " steps=" << steps
                   << " duration_seconds=" << duration
                   << " batch=" << batch
@@ -9451,6 +9571,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                       << " batch=" << batch
                       << " seq=" << seq << "\n" << std::flush;
         }
+        int64_t planned_steps = 0;
+        if (single_epoch) planned_steps = (int64_t)(epoch_pool.size() / (size_t)batch);
+        else if (!time_mode) planned_steps = steps;
         auto sample_ref = [&]() -> std::pair<size_t, int64_t> {
             if (single_epoch) {
                 auto r = epoch_pool[epoch_pos++];
@@ -9486,6 +9609,25 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             } else {
                 if (!time_mode && step > steps) break;
                 if (time_mode && step > 1 && (now_s() - t0) >= duration) break;
+            }
+            float cur_lr = lr;
+            if (lr_schedule == "cosine") {
+                int64_t si = opt.step;
+                if (warmup_steps > 0 && si < warmup_steps) {
+                    cur_lr = lr * (float)(si + 1) / (float)warmup_steps;
+                } else {
+                    double prog = 0.0;
+                    if (planned_steps > 0)
+                        prog = (double)(si - warmup_steps) /
+                               (double)std::max<int64_t>(1, planned_steps - warmup_steps - 1);
+                    else if (time_mode && duration > 0.0)
+                        prog = (now_s() - t0) / duration;
+                    prog = std::max(0.0, std::min(1.0, prog));
+                    float min_lr = lr * min_lr_ratio;
+                    cur_lr = min_lr + 0.5f * (lr - min_lr) *
+                        (1.0f + (float)std::cos(3.14159265358979323846 * prog));
+                }
+                opt.lr = cur_lr;
             }
             vector<float> iv((size_t)batch * (size_t)seq * 8);
             vector<float> tv((size_t)batch * (size_t)seq * 8);
@@ -9541,6 +9683,15 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             opt.zero_grad(model.W);
             loss.backward();
             double gnorm = opt.update(model.W, grad_clip);
+            if (use_ema) {
+                torch::NoGradGuard ng;
+                float d = std::min(ema_decay,
+                                   (1.0f + (float)opt.step) / (10.0f + (float)opt.step));
+                for (auto& k : train_keys) {
+                    auto& e = ema[k];
+                    e.mul_(d).add_(model.W.at(k).detach(), 1.0f - d);
+                }
+            }
             double elapsed = now_s() - t0;
             bool stop = single_epoch ? (epoch_pos + (size_t)batch > epoch_pool.size())
                                      : (time_mode ? (elapsed >= duration) : (step >= steps));
@@ -9549,7 +9700,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                           << " loss_bpb=" << loss_bpb;
                 if (aux_loss_val >= 0.0)
                     std::cout << " aux_loss=" << aux_loss_val;
-                std::cout << " grad_norm=" << gnorm
+                std::cout << " lr=" << (opt.lr)
+                          << " grad_norm=" << gnorm
                           << " elapsed=" << elapsed << "\n" << std::flush;
             }
             if (eval_every > 0 && step % eval_every == 0) eval_now(opt.step);
@@ -9564,16 +9716,26 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         save_v74_raw(out, model, &opt);
         if (!manifest_path.empty())
             write_manifest(manifest_path, out, opt.step, final_val, best_val);
+        if (use_ema && !ema_out.empty()) {
+            swap_to_ema();
+            save_v74_raw(ema_out, model, nullptr);
+            if (!manifest_path.empty())
+                write_manifest(ema_out + ".json", ema_out, opt.step, last_ema_val, best_val);
+            restore_from_ema();
+        }
         model.training = old_training;
         std::cout << "V74_TRAIN_DONE opt_step=" << opt.step
                   << " params=" << v74_param_count(model.W)
-                  << " final_val_bpb=" << final_val
-                  << " best_val_bpb=" << (val_raw.empty() ? -1.0 : best_val)
+                  << " final_val_bpb=" << final_val;
+        if (use_ema) std::cout << " final_ema_bpb=" << last_ema_val;
+        std::cout << " best_val_bpb=" << (val_raw.empty() ? -1.0 : best_val)
                   << " best_val_step=" << best_step
+                  << " best_val_kind=" << best_kind
                   << " epoch_offsets=" << epoch_pool.size()
                   << " epoch_consumed=" << epoch_pos
                   << " saved=" << out;
         if (!best_out.empty()) std::cout << " best_out=" << best_out;
+        if (use_ema && !ema_out.empty()) std::cout << " ema_out=" << ema_out;
         if (!manifest_path.empty()) std::cout << " manifest=" << manifest_path;
         std::cout << "\n";
         return 0;
