@@ -9595,9 +9595,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             throw std::runtime_error("v74-add-superpos: checkpoint already has superposition module");
         if (!model.concept_param_backed())
             throw std::runtime_error("v74-add-superpos requires param-backed concept checkpoint");
-        if (f.deep_expand_thought_dim != 64 || f.deep_hid <= 0 ||
-            f.deep_expand_hier_dim != 128)
-            throw std::runtime_error("v74-add-superpos expects thought_dim=64, deep_hid>0, hier_dim=128");
+        if (f.deep_expand_thought_dim != 64 || f.deep_hid <= 0 || f.hid <= 0)
+            throw std::runtime_error("v74-add-superpos expects thought_dim=64, deep_hid>0, hid>0");
         int64_t erased = 0;
         for (const char* nm : {"definition_lexicon.concept_keys",
                                "definition_lexicon.member_valid",
@@ -9618,7 +9617,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                             : (torch::randn(sh, fopts) * scale);
             model.W[n] = x;
         };
-        int64_t Ds = 64, h = f.hid, dh = f.deep_hid, hd = f.deep_expand_hier_dim;
+        int64_t Ds = 64, h = f.hid, dh = f.deep_hid, hd = f.hid;
         int64_t Dtab = 16;
         const string p = "fusion.superpos.";
         auto mkw = [&](const string& n, vector<int64_t> sh, bool zero = false) {
