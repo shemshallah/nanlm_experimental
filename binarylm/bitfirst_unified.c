@@ -4379,6 +4379,8 @@ struct V74GenOpts {
     float frequency_penalty = 0.0f;
     float presence_penalty = 0.0f;
     int no_repeat_ngram = 4;
+    bool stop_on_sentence = false;
+    int stop_min_bytes = 0;
     uint64_t seed = 7401;
 };
 
@@ -5807,10 +5809,12 @@ Tensor V74Model::thought_step(const Tensor& u, const Tensor& state) const {
     auto u2 = u.dim() == 3 ? u.squeeze(1) : u;
     auto x = torch::tanh(lin(u2.to(torch::kFloat32), p + ".in_proj"));
     auto s0 = state.to(x.dtype());
-    auto cand = torch::tanh(lin(x, p + ".rec_x") +
-                            lin_nb(s0, p + ".rec_h"));
-    auto gate = torch::sigmoid(lin(x, p + ".gate_x") +
-                               lin_nb(s0, p + ".gate_h"));
+    auto wh = torch::cat({t(p + ".gate_h.weight"), t(p + ".rec_h.weight")}, 0).t()
+                  .contiguous();
+    auto gcx = torch::cat({lin(x, p + ".gate_x"), lin(x, p + ".rec_x")}, -1);
+    auto parts = (s0.matmul(wh) + gcx).chunk(2, -1);
+    auto gate = torch::sigmoid(parts[0]);
+    auto cand = torch::tanh(parts[1]);
     return torch::lerp(s0, cand, gate);
 }
 
@@ -5831,7 +5835,7 @@ Tensor V74Model::thought_forward_seq(const Tensor& u) const {
     vector<Tensor> outs;
     outs.reserve((size_t)T);
     for (int t = 0; t < T; ++t) {
-        auto z = gcx.select(1, t).matmul(wh);
+        auto z = state.matmul(wh) + gcx.select(1, t);
         auto parts = z.chunk(2, -1);
         auto gate = torch::sigmoid(parts[0]);
         auto cand = torch::tanh(parts[1]);
@@ -7060,6 +7064,10 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             }
             out.push_back((uint8_t)byte_val);
             bits = torch::cat({bits, nxt}, 1);
+            if (gopt.stop_on_sentence &&
+                (int)(out.size() - (size_t)L) >= gopt.stop_min_bytes &&
+                (byte_val == '.' || byte_val == '!' || byte_val == '?'))
+                break;
             continue;
         }
         // Exact 256-way byte distribution from the conditional bit tree.
@@ -7207,6 +7215,10 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                                     torch::TensorOptions().dtype(torch::kFloat32))
                        .clone().to(dev);
         bits = torch::cat({bits, nxt}, 1);
+        if (gopt.stop_on_sentence &&
+            (int)(out.size() - (size_t)L) >= gopt.stop_min_bytes &&
+            (chosen == '.' || chosen == '!' || chosen == '?'))
+            break;
     }
     return out;
 }
@@ -9510,6 +9522,11 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         gopt.frequency_penalty = args.f("frequency-penalty", 0.0f);
         gopt.presence_penalty = args.f("presence-penalty", 0.0f);
         gopt.no_repeat_ngram = (int)args.i("block-ngram", 4);
+        gopt.stop_on_sentence = args.has("stop-on-sentence") ||
+                                args.b("stop-on-sentence", false);
+        gopt.stop_min_bytes = (int)args.i("min-new-bytes", 0);
+        if (gopt.stop_min_bytes < 0)
+            throw std::runtime_error("v74-generate: --min-new-bytes must be >=0");
         if (gopt.top_k < 0 || gopt.top_p <= 0.0f || gopt.top_p > 1.0f ||
             gopt.min_p < 0.0f || gopt.min_p >= 1.0f ||
             gopt.repetition_penalty <= 0.0f || gopt.no_repeat_ngram < 0)
@@ -9534,7 +9551,10 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         std::cout.write((const char*)out.data(), (std::streamsize)out.size());
         std::cout << "\nV74_GENERATE_END\n";
         std::cout << "V74_GENERATE_DONE bytes=" << out.size()
-                  << " new=" << gopt.max_new_bytes
+                  << " new=" << (out.size() - prompt.size())
+                  << " cap=" << gopt.max_new_bytes
+                  << " stop_on_sentence=" << (gopt.stop_on_sentence ? 1 : 0)
+                  << " min_new=" << gopt.stop_min_bytes
                   << " greedy=" << (gopt.greedy ? 1 : 0)
                   << " decode=" << (gopt.byte_decode ? "byte" : "bit")
                   << " temperature=" << gopt.temperature
