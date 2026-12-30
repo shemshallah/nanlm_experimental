@@ -2126,3 +2126,78 @@ sparse lookup tables.
   fragments with unrelated phrasing). The sample outputs in the session-7
   candidate were from the original 64-byte capped run; the new test was
   longer and sentence-stopped.
+
+### Eighth session: superposition NOW/+1/+2/+3 reasoning module, restored concept retrieval, linear field placement
+
+- **Architecture (`1da6c4ae`, `d9519b6a`, `68ee7d25`)**:
+  - Repurposed the three dead old lexicon tensors (`definition_lexicon.concept_keys`
+    `[262144,48]`, `member_valid` `[262144,24]`, `member_targets`
+    `[262144,24]` = 25,165,824 storage scalars, 12.58M counted params) into
+    `fusion.superpos.*` dense reasoning weights (~196k) plus a trainable
+    word-chain hash memory table `[193723,64]` (12,398,272 params) indexed
+    deterministically from bit/horizon/thought signatures. Total params
+    **499,999,966** (headroom 34).
+  - **Superposition NOW/+1/+2/+3 `<unk>` slots**: four parallel horizon states
+    `[B,T,4,64]` updated simultaneously by a shared gated cell from bit/hex/byte
+    intake features, thought-aux horizon bit-string beliefs, recurrent thought
+    state, horizon embeddings, and word-chain table rows.
+  - **Meta-reasoning over all 4 as strings**: Q/K/V self-attention with relative
+    horizon position bias over the four horizon states (4-token string),
+    predicted bit-string projection, and meta pooling into a 64-d state; residual
+    next-word-chain analysis head refines the 4×8 aux logits.
+  - **Bit-first reasoning**: `bit_first` state from bit-intake features +
+    next-word-chain analysis, meta-gated and mixed with parallel **hex** and
+    **byte** context paths; outputs direct bit logits, aux logits, a 1024-d
+    deep-expand context injection, and 128-d `hier` conditioning.
+  - **Fixed param-backed concept retrieval bug**: `concept_read` was previously
+    skipped because fusion required `fusion.concept_field.word_keys`, absent in
+    param-backed checkpoints. Fixed to accept param-backed field; migration
+    zero-initialized superpos readouts, `concept.read_gate`, and `unk_collapse`
+    so baseline parity held (val offset0 1.685705691 -> 1.68571411).
+  - **Concept placement (`68ee7d25`)**: switched param-field writes from capped
+    quadratic probing (1024) to linear probing with 65,536-probe cap, accepting
+    clustered reasoning prompt keys instead of dropping batches.
+- **Fresh session-8 corpus** (private `shem42/nanlm-reasoning-grpo70k-fresh-v2`):
+  second disjoint GRPO-70k slice after excluding 45 prior corpus files (722 MB
+  anchors incl. OpenThoughts shards 0/1 first 1536 rows) and all session-7 used
+  prompts (29,118 concept-stream prefixes + 4,125 train/val prompt hashes).
+  Same role-tag sanitizer; zero residual user/assistant/system/human/chat-template
+  tags. Fresh unique rows 13,235 (coding 3,889, math 3,344, creative 4,836,
+  summary 784, science 382); 2,500 rows reserved for val pool.
+  - `reasoning_train_s8.raw`: 818,951 bytes / 275 rows, SHA-256
+    `03f48131235e87cb8af5d1f7fb22febcd7e004022325c5d274a0941d768d236b`
+  - `reasoning_val_s8.raw`: 329,934 bytes / 69 rows, SHA-256
+    `5cbb4827a3588ed1e465d525af705261bbf0965fc31c375f971ab19c04521cc9`
+  - `reasoning_concept_stream_s8.raw`: 10,460 lines / 32,153,070 bytes (all
+    remaining unreserved fresh train rows, disjoint from train/val), SHA-256
+    `acf279e1bc97e266bc4d90c14b9b39d0a99b6841eafc60fe834adebb29aa68fb`
+- **Session-8 run**: A6000, start from session-7 final migrated to superpos
+  (`s7_superpos.raw`, cursor 208,956), `--train-scope all` (all 499,999,966
+  params), fresh AdamW, true single epoch:
+  - **799 steps in 1,199.01s (~20.0 min; manifest ~20.1 min)**, 3,196/3,199
+    offsets, batch 4×seq 256, warmup 100, cosine lr 1e-5 to 5% min, wd 0.01,
+    grad clip 1.0, aux weight 0.08, EMA 0.995, 3-slice eval every 300, seed
+    7410, 14 concept writes/step, save_every 500.
+  - Fresh reasoning val 3-slice mean BPB (raw / EMA): step0
+    `2.1639793 / 2.1639793`; 300 `2.1101777 / 2.1076719`; 600
+    `2.0438856 / 2.0557172`; 799 **`2.0348568 / 2.0382176`** (best raw final).
+  - Concept field: all **10,460** stream rows accepted (written=10,460, cursor
+    208,956 -> **217,016 / 2,500,000**, free 2,282,984; +8,060 net unique slots
+    after semantic merges). Linear probing fix worked.
+  - **Generation check**: sentence-stopped run on final ended cleanly at
+    punctuation with complete words (84 new bytes), but reasoning quality is
+    still poor/off-topic — the math prompt did not solve `3x + 7 = 22` (also the
+    test prompt file accidentally contained literal `\n\n`). Architecture is
+    active/trained but 20 min on 275 rows is insufficient for reliable equation
+    solving; no claim of reasoning correctness.
+  - Candidate preserved privately (not promoted; base v74 remains current best):
+    `shem42/nanlm-sscf-bitfirst-v74-superpos-s8-cand` (weight-only final/best/EMA,
+    train log, manifests, corpus files, generation test, README, SHA256SUMS):
+    - final/best raw `v74_symb_superpos_s8.raw` SHA-256
+      `daff543b4fd0371e2a6400bbba60cd0e25317b1ec5c2257c6a7fc59be12420e4`
+    - EMA `v74_symb_superpos_s8_ema.raw` SHA-256
+      `fe150ac9a73a04eddefa1c9acae4e6ac16df2c7b2e74f17fdeb3b788e98fe445`
+    - final manifest SHA-256
+      `89705605afbdd6ee295332474cdcdab4e030721833d303f978d4e7b4754017af`
+    - train log SHA-256
+      `2b1dd835fb2c8a82b10e0916d13cecd87749fdf1d0cd16aeadfd15e0caba26de`
