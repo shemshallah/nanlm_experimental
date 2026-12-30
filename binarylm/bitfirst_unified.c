@@ -5811,7 +5811,7 @@ Tensor V74Model::thought_step(const Tensor& u, const Tensor& state) const {
                             lin_nb(s0, p + ".rec_h"));
     auto gate = torch::sigmoid(lin(x, p + ".gate_x") +
                                lin_nb(s0, p + ".gate_h"));
-    return s0 + gate * (cand - s0);
+    return torch::lerp(s0, cand, gate);
 }
 
 Tensor V74Model::thought_forward_seq(const Tensor& u) const {
@@ -5823,15 +5823,19 @@ Tensor V74Model::thought_forward_seq(const Tensor& u) const {
     auto x = torch::tanh(lin(u.to(torch::kFloat32), p + ".in_proj"));
     auto gx = lin(x, p + ".gate_x");
     auto cx = lin(x, p + ".rec_x");
+    // One recurrent matmul per byte (concat gate/rec weights), leaky lerp update.
+    auto wh = torch::cat({t(p + ".gate_h.weight"), t(p + ".rec_h.weight")}, 0).t()
+                  .contiguous();
+    auto gcx = torch::cat({gx, cx}, -1);
     auto state = torch::zeros({B, D}, x.options());
     vector<Tensor> outs;
     outs.reserve((size_t)T);
     for (int t = 0; t < T; ++t) {
-        auto gt = gx.select(1, t) + lin_nb(state, p + ".gate_h");
-        auto ct = cx.select(1, t) + lin_nb(state, p + ".rec_h");
-        auto gate = torch::sigmoid(gt);
-        auto cand = torch::tanh(ct);
-        state = state + gate * (cand - state);
+        auto z = gcx.select(1, t).matmul(wh);
+        auto parts = z.chunk(2, -1);
+        auto gate = torch::sigmoid(parts[0]);
+        auto cand = torch::tanh(parts[1]);
+        state = torch::lerp(state, cand, gate);
         outs.push_back(state.unsqueeze(1));
     }
     if (outs.empty()) return torch::zeros({B, 0, D}, x.options());
@@ -9767,6 +9771,42 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 std::cout << (i ? "," : "") << fin.second[i];
         }
         std::cout << "\n";
+        return 0;
+    }
+    if (mode == "v74-check-integration") {
+        string rawp = args.get("raw", "");
+        if (rawp.empty())
+            throw std::runtime_error("v74-check-integration requires --raw");
+        auto raw = v74_read_file_bytes(rawp);
+        int64_t len = args.i("length", std::min<int64_t>(256, (int64_t)raw.size()));
+        if (len < 4 || len > (int64_t)raw.size())
+            throw std::runtime_error("v74-check-integration invalid length");
+        model.training = false;
+        torch::NoGradGuard ng;
+        int T = (int)len - 1;
+        Tensor inp, tgt;
+        v74_make_bit_tensors(raw, 0, T, dev, inp, tgt);
+        auto h_core = model.bit_core_encode(inp);
+        double worst = 0.0;
+        int npos = 0;
+        for (int64_t t : {int64_t(0), (int64_t)T / 2, (int64_t)T - 1}) {
+            if (t < 0 || t >= T) continue;
+            auto hc = h_core.slice(1, t, t + 1);
+            auto tb = tgt.slice(1, t, t + 1);
+            auto ref = model.defmem_read(hc, tb, "definition_memory", model.cfg.dm1) +
+                       model.defmem_read(hc, tb, "definition_memory2", model.cfg.dm2) +
+                       model.lex_read(hc, tb);
+            auto comps = model.prepare_generation_reads(hc);
+            auto got = model.eval_read_components(comps, tb);
+            double md = (ref - got).abs().max().item<double>();
+            if (md > worst) worst = md;
+            ++npos;
+        }
+        std::cout << "V74_INTEGRATION_CHECK read_prepare_maxdiff=" << worst
+                  << " positions=" << npos
+                  << " thought_dim=" << model.cfg.fusion.deep_expand_thought_dim
+                  << " comps=" << model.prepare_generation_reads(
+                         h_core.slice(1, 0, 1)).size() << "\n";
         return 0;
     }
     throw std::runtime_error("unknown v74 mode " + mode);
