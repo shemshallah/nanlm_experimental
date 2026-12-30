@@ -7052,13 +7052,19 @@ int64_t V74Model::concept_field_append(const vector<string>& lines, size_t& pos,
     for (int64_t i = 0; i < cnt; ++i) {
         const string& line = lines[pos + (size_t)i];
         string word_s, def_s;
-        size_t sep = line.find(": ");
+        size_t sep = line.find(" => ");
         if (sep != string::npos) {
             word_s = line.substr(0, sep);
-            def_s = line.substr(sep + 2);
+            def_s = line.substr(sep + 4);
         } else {
-            word_s = line;
-            def_s = line;
+            sep = line.find(": ");
+            if (sep != string::npos) {
+                word_s = line.substr(0, sep);
+                def_s = line.substr(sep + 2);
+            } else {
+                word_s = line;
+                def_s = line;
+            }
         }
         vector<uint8_t> word(word_s.begin(), word_s.end());
         vector<uint8_t> def(def_s.begin(), def_s.end());
