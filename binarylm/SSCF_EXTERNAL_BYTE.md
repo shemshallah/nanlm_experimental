@@ -2584,3 +2584,34 @@ sparse lookup tables.
   trained/evaluated in a new GPU session (next run: migrate session-13 final
   with `v74-add-meta-monitor`/existing meta + `v74-add-reason-gates` already
   present, then `v74-add-freeform-self`, train ~30 min, ablate freeform aux).
+
+### Fourteenth session: logic-constrained freeform self-talk templates + progressive logic curriculum
+
+- **Architecture (`ac6ef251`, `027908e9`, `18fe5bf6`)**: added
+  `deep_expand_freeform_self` + `deep_expand_logic_templates` migrations
+  (member_keys tail, no new counted params; total 499,999,709). Fixed horizon
+  aux template is replaced by 5 logic-constrained templates (DECOMPOSE
+  identity, RELATE adjacent, DEDUCE future->NOW, CONSTRUCT NOW->future, VERIFY
+  consensus) applied in the two-iteration paradoxical self-talk loop over
+  NOW/+1/+2/+3 `<unk>` slots. Controller `pi=softmax(Wctrl R + Wcu mean(U)+b)`
+  dynamically mixes template-specific attention updates and is projected into
+  the 32-d reason channel; gradients from the aux horizon loss teach template
+  responsibility. Freeform aux logits from (U+R) replace fixed lane/meta aux.
+- **Curriculum**: `--curriculum-stages N` splits single-epoch offsets into
+  ordered consecutive chunks (shuffled internally) for easy->hard progression.
+  Fresh synthetic 3-stage logic corpus: stage1 modus ponens/chains/equations,
+  stage2 3-link/nested/order, stage3 knights/liars/construct/4-link; train
+  314,206 bytes (3x~105KB), val 104,871, concept stream 2,500 lines.
+- **Session-14 run** (A100XL): 306 steps in 743.49s (~12.4 min; single epoch
+  finished early), batch2 seq512, seed7440, aux0.12, curriculum-stages 3,
+  module_lr_mult 10. Val BPB raw/EMA: step0 2.3877893; 150 0.5819691/0.5723251;
+  300 0.3924922/0.3918075; 306 0.3918565/0.3913463. Concept cursor 256,805 ->
+  259,302 (2,500 rows accepted). Logic generation on simple modus ponens prompt
+  produced `Tell: Hugo lies, and Ellen confirm that the path is safe.` — clean
+  logic-dialect but wrong conclusion (template adherence strong, premise
+  binding not yet general).
+- Candidate preserved privately (not promoted): `shem42/nanlm-sscf-bitfirst-v74-logic-s14-cand`
+  final `v74_symb_logic_s14.raw` SHA-256
+  `39d12d5811bb985612567d803b16d9fb3a43fadb0001eb68ccf3e5bf3c5c9584`;
+  best EMA step300 `a41de3eee22ba62bcba8605629f1aa5981e81e049028be41202df1e3d544b0cb`;
+  EMA step306 `31cb53bffe42ccd1b0593ef134caa520cca6137546654f25856c3774dc4b43ae`.
