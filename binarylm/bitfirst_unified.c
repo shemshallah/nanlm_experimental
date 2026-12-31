@@ -9586,7 +9586,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         model.W[p + "context_norm.weight"].fill_(1.0f);
         mk(p + "context_norm.bias", {dh}, 0.0f, true);
         mk(p + "context_gate", {dh}, 0.0f, true);
-        model.W[p + "context_gate"].fill_(0.005f);
+        model.W[p + "context_gate"].fill_(0.0f);
         mk(p + "hier1.weight", {Dhier, Rdim}, 0.01f, false);
         mk(p + "hier1.bias", {Dhier}, 0.0f, true);
         mk(p + "hier2.weight", {hd, Dhier}, 0.01f, false);
@@ -9595,7 +9595,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         model.W[p + "hier_norm.weight"].fill_(1.0f);
         mk(p + "hier_norm.bias", {hd}, 0.0f, true);
         mk(p + "hier_gate", {hd}, 0.0f, true);
-        model.W[p + "hier_gate"].fill_(0.005f);
+        model.W[p + "hier_gate"].fill_(0.0f);
         int64_t new_params = v74_param_count(model.W);
         if (new_params > 500000000LL)
             throw std::runtime_error("v74-upgrade-superpos-readout would exceed 500M parameters");
@@ -9607,6 +9607,22 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " params=" << new_params
                   << " headroom=" << (500000000LL - new_params)
                   << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-refine-readout") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-refine-readout requires --out path.raw");
+        if (!model.has("fusion.superpos.read_conf.weight"))
+            throw std::runtime_error("v74-refine-readout requires upgraded superpos readout");
+        if (model.has("fusion.superpos.context_gate"))
+            model.W.at("fusion.superpos.context_gate").fill_(0.0f);
+        if (model.has("fusion.superpos.hier_gate"))
+            model.W.at("fusion.superpos.hier_gate").fill_(0.0f);
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_SUPERPOS_READOUT_REFINED context_gate=0 hier_gate=0 params="
+                  << v74_param_count(model.W) << " saved=" << out << "\n";
         return 0;
     }
     if (mode == "v74-norms") {
