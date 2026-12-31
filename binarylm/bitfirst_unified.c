@@ -4335,6 +4335,7 @@ struct FusionCfg {
     int deep_expand_superpos_dim = 0;
     int deep_expand_superpos_loop = 0;
     int deep_expand_meta_monitor = 0;
+    int deep_expand_reason_gate = 0;
     int concept_field_units = 0, concept_field_dim = 0;
     int concept_field_param_backed = 0;
     int rich_head_hid = 0, rich_channels = 0;
@@ -4852,6 +4853,7 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_superpos_dim = (int)cfg_i(root, "fusion_deep_expand_superpos_dim", 0);
     f.deep_expand_superpos_loop = (int)cfg_i(root, "fusion_deep_expand_superpos_loop", 0);
     f.deep_expand_meta_monitor = (int)cfg_i(root, "fusion_deep_expand_meta_monitor", 0);
+    f.deep_expand_reason_gate = (int)cfg_i(root, "fusion_deep_expand_reason_gate", 0);
     if (f.deep_expand_superpos_dim < 0)
         throw std::runtime_error("v74 fusion_deep_expand_superpos_dim must be >= 0");
     f.concept_field_units = (int)cfg_i(root, "fusion_concept_field_units", 0);
@@ -5051,7 +5053,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7410);
+    e.put_i(7411);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -5113,6 +5115,7 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.fusion.deep_expand_superpos_dim);
     e.put_i(c.fusion.deep_expand_superpos_loop);
     e.put_i(c.fusion.deep_expand_meta_monitor);
+    e.put_i(c.fusion.deep_expand_reason_gate);
     return e.v;
 }
 
@@ -5121,7 +5124,8 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     d.v = vec;
     int64_t ver = d.get_i();
     if (ver != 7401 && ver != 7402 && ver != 7403 && ver != 7404 && ver != 7405 &&
-        ver != 7406 && ver != 7407 && ver != 7408 && ver != 7409 && ver != 7410)
+        ver != 7406 && ver != 7407 && ver != 7408 && ver != 7409 && ver != 7410 &&
+        ver != 7411)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -5212,6 +5216,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     if (ver >= 7408) c.fusion.deep_expand_superpos_dim = (int)d.get_i();
     if (ver >= 7409) c.fusion.deep_expand_superpos_loop = (int)d.get_i();
     if (ver >= 7410) c.fusion.deep_expand_meta_monitor = (int)d.get_i();
+    if (ver >= 7411) c.fusion.deep_expand_reason_gate = (int)d.get_i();
     return c;
 }
 
@@ -5584,6 +5589,7 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_superpos_dim", f.deep_expand_superpos_dim);
     put_i("fusion_deep_expand_superpos_loop", f.deep_expand_superpos_loop);
     put_i("fusion_deep_expand_meta_monitor", f.deep_expand_meta_monitor);
+    put_i("fusion_deep_expand_reason_gate", f.deep_expand_reason_gate);
     put_i("fusion_concept_field_units", f.concept_field_units);
     put_i("fusion_concept_field_dim", f.concept_field_dim);
     put_i("fusion_concept_field_param_backed", f.concept_field_param_backed);
@@ -6600,12 +6606,30 @@ SuperposOut V74Model::superpos_feedback(SuperposOut sp,
     auto Wc = member_tail_view(off, Dctx * Dr, {Dctx, Dr}); off += Dctx * Dr;
     auto Wh = member_tail_view(off, Dhier * Dr, {Dhier, Dr}); off += Dhier * Dr;
     auto Wb = member_tail_view(off, 8 * Dr, {8, Dr});
-    if (sp.context.defined())
-        sp.context = sp.context + rp.matmul(Wc.t()).to(sp.context.dtype());
-    if (sp.hier.defined())
-        sp.hier = sp.hier + rp.matmul(Wh.t()).to(sp.hier.dtype());
-    if (sp.bit_logits.defined())
-        sp.bit_logits = sp.bit_logits + rp.matmul(Wb.t()).to(sp.bit_logits.dtype());
+    Tensor gc, gh, gb;
+    if (cfg.fusion.deep_expand_reason_gate != 0) {
+        int64_t gate_off = 32 * 96 + 32 + (int64_t)cfg.fusion.deep_hid * 32 +
+                           (int64_t)cfg.fusion.hid * 32 + 8 * 32 + 8 * 24 + 8 +
+                           9129;
+        auto gv = member_tail_view(gate_off, 3, {3});
+        auto gt = torch::tanh(gv.to(torch::kFloat32));
+        gc = gt.select(0, 0); gh = gt.select(0, 1); gb = gt.select(0, 2);
+    }
+    if (sp.context.defined()) {
+        auto v = rp.matmul(Wc.t());
+        if (gc.defined()) v = v * gc;
+        sp.context = sp.context + v.to(sp.context.dtype());
+    }
+    if (sp.hier.defined()) {
+        auto v = rp.matmul(Wh.t());
+        if (gh.defined()) v = v * gh;
+        sp.hier = sp.hier + v.to(sp.hier.dtype());
+    }
+    if (sp.bit_logits.defined()) {
+        auto v = rp.matmul(Wb.t());
+        if (gb.defined()) v = v * gb;
+        sp.bit_logits = sp.bit_logits + v.to(sp.bit_logits.dtype());
+    }
     return sp;
 }
 
@@ -10032,6 +10056,33 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " saved=" << out << "\n";
         return 0;
     }
+    if (mode == "v74-add-reason-gates") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-add-reason-gates requires --out path.raw");
+        auto& f = model.cfg.fusion;
+        if (f.deep_expand_reason_gate != 0)
+            throw std::runtime_error("v74-add-reason-gates: already enabled");
+        if (f.deep_expand_meta_monitor == 0)
+            throw std::runtime_error("v74-add-reason-gates requires meta monitor");
+        torch::NoGradGuard ng;
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        int64_t gate_off = 32 * 96 + 32 + (int64_t)f.deep_hid * 32 +
+                           (int64_t)f.hid * 32 + 8 * 32 + 8 * 24 + 8 + 9129;
+        int64_t N = f.concept_field_units, K = f.concept_field_dim;
+        int64_t field_used = N * (3 * K + 24);
+        auto base = model.W.at("definition_lexicon.member_keys").reshape({-1});
+        if (field_used + gate_off + 3 > base.numel())
+            throw std::runtime_error("v74-add-reason-gates: tail too small");
+        base.narrow(0, field_used + gate_off, 3).copy_(torch::zeros({3}, fopts));
+        f.deep_expand_reason_gate = 1;
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_REASON_GATES_ADDED gate_off=" << gate_off
+                  << " init=0 params=" << v74_param_count(model.W)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-norms") {
         string pref = args.get("prefix", "fusion.");
         for (auto& kv : model.W) {
@@ -10067,6 +10118,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " superpos_dim=" << model.cfg.fusion.deep_expand_superpos_dim
                   << " superpos_loop=" << model.cfg.fusion.deep_expand_superpos_loop
                   << " meta_monitor=" << model.cfg.fusion.deep_expand_meta_monitor
+                  << " reason_gate=" << model.cfg.fusion.deep_expand_reason_gate
                   << " concept_units=" << model.cfg.fusion.concept_field_units
                   << " concept_dim=" << model.cfg.fusion.concept_field_dim
                   << " concept_param_backed=" << model.cfg.fusion.concept_field_param_backed
