@@ -6360,8 +6360,6 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
     auto chain_hidden = torch::tanh(
         chain_in.matmul(t("fusion.superpos.chain.weight").t()) +
         t("fusion.superpos.chain.bias"));
-    auto chain_aux = chain_hidden.matmul(t("fusion.superpos.chain_head.weight").t()) +
-                     t("fusion.superpos.chain_head.bias");
     // Bit-first reasoning: bit intake + chain analysis, mixed with parallel hex/byte paths.
     auto bf_in = torch::cat({bit_in, chain_hidden}, -1);
     auto bit_first = torch::tanh(bf_in.matmul(t("fusion.superpos.bit_first.weight").t()) +
@@ -6376,15 +6374,51 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
     auto meta_gate = torch::sigmoid(meta.matmul(t("fusion.superpos.bf_gate.weight").t()) +
                                     t("fusion.superpos.bf_gate.bias"));
     bf_state = bf_state * meta_gate;
-    auto bit_logits = bf_state.matmul(t("fusion.superpos.bit_head.weight").t()) +
-                      t("fusion.superpos.bit_head.bias");
-    auto ctx_in = torch::cat({bf_state, meta}, -1);
-    auto context = ctx_in.matmul(t("fusion.superpos.context.weight").t()) +
-                   t("fusion.superpos.context.bias");
-    auto hier = meta.matmul(t("fusion.superpos.hier.weight").t()) +
-                t("fusion.superpos.hier.bias");
+    Tensor bit_logits, aux_logits, context, hier;
+    if (has("fusion.superpos.read_conf.weight")) {
+        // Refined gated low-rank readout over all superposition/meta/bit-first features.
+        auto pflat = pbits.reshape({B, T, 32});
+        auto read_in = torch::cat({bf_state, meta, Amean, pflat, chain_hidden}, -1);
+        auto conf = torch::sigmoid(
+            read_in.matmul(t("fusion.superpos.read_conf.weight").t()) +
+            t("fusion.superpos.read_conf.bias")).reshape({B, T, 1});
+        bit_logits = (read_in.matmul(t("fusion.superpos.bit_head.weight").t()) +
+                      t("fusion.superpos.bit_head.bias")) *
+                     torch::tanh(t("fusion.superpos.bit_gate")).reshape({1, 1, 8});
+        aux_logits = (read_in.matmul(t("fusion.superpos.aux_head.weight").t()) +
+                      t("fusion.superpos.aux_head.bias")) *
+                     torch::tanh(t("fusion.superpos.aux_gate")).reshape({1, 1, 32});
+        auto c1 = torch::tanh(read_in.matmul(t("fusion.superpos.context1.weight").t()) +
+                              t("fusion.superpos.context1.bias"));
+        auto c2 = c1.matmul(t("fusion.superpos.context2.weight").t()) +
+                  t("fusion.superpos.context2.bias");
+        c2 = layer_norm_t(c2, t("fusion.superpos.context_norm.weight"),
+                          t("fusion.superpos.context_norm.bias"), 1e-5f);
+        context = c2 * torch::tanh(t("fusion.superpos.context_gate")).reshape({1, 1, -1});
+        auto h1 = torch::tanh(read_in.matmul(t("fusion.superpos.hier1.weight").t()) +
+                              t("fusion.superpos.hier1.bias"));
+        auto h2 = h1.matmul(t("fusion.superpos.hier2.weight").t()) +
+                  t("fusion.superpos.hier2.bias");
+        h2 = layer_norm_t(h2, t("fusion.superpos.hier_norm.weight"),
+                          t("fusion.superpos.hier_norm.bias"), 1e-5f);
+        hier = h2 * torch::tanh(t("fusion.superpos.hier_gate")).reshape({1, 1, -1});
+        bit_logits = bit_logits * conf;
+        aux_logits = aux_logits * conf;
+        context = context * conf;
+        hier = hier * conf;
+    } else {
+        aux_logits = chain_hidden.matmul(t("fusion.superpos.chain_head.weight").t()) +
+                     t("fusion.superpos.chain_head.bias");
+        bit_logits = bf_state.matmul(t("fusion.superpos.bit_head.weight").t()) +
+                     t("fusion.superpos.bit_head.bias");
+        auto ctx_in = torch::cat({bf_state, meta}, -1);
+        context = ctx_in.matmul(t("fusion.superpos.context.weight").t()) +
+                  t("fusion.superpos.context.bias");
+        hier = meta.matmul(t("fusion.superpos.hier.weight").t()) +
+               t("fusion.superpos.hier.bias");
+    }
     out.bit_logits = bit_logits.to(u.dtype());
-    out.aux_logits = chain_aux.to(u.dtype());
+    out.aux_logits = aux_logits.to(u.dtype());
     out.context = context.to(u.dtype());
     out.hier = hier.to(u.dtype());
     return out;
@@ -9497,6 +9531,81 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         save_v74_raw(out, model, nullptr);
         std::cout << "V74_SUPERPOS_LOOP_ENABLED dim=" << f.deep_expand_superpos_dim
                   << " params=" << v74_param_count(model.W)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
+    if (mode == "v74-upgrade-superpos-readout") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-upgrade-superpos-readout requires --out path.raw");
+        auto& f = model.cfg.fusion;
+        if (f.deep_expand_superpos_dim != 64 ||
+            !model.has("fusion.superpos.word_chain_table"))
+            throw std::runtime_error("v74-upgrade-superpos-readout requires superpos_dim=64");
+        if (model.has("fusion.superpos.read_conf.weight"))
+            throw std::runtime_error("v74-upgrade-superpos-readout: already upgraded");
+        int64_t erased = 0;
+        for (const char* nm : {
+                "fusion.superpos.bit_head.weight", "fusion.superpos.bit_head.bias",
+                "fusion.superpos.chain_head.weight", "fusion.superpos.chain_head.bias",
+                "fusion.superpos.context.weight", "fusion.superpos.context.bias",
+                "fusion.superpos.hier.weight", "fusion.superpos.hier.bias",
+                "definition_lexicon.query_proj.weight"}) {
+            auto it = model.W.find(nm);
+            if (it != model.W.end()) { erased += it->second.numel(); model.W.erase(it); }
+        }
+        if (erased <= 0)
+            throw std::runtime_error("v74-upgrade-superpos-readout: no old readout tensors found");
+        torch::NoGradGuard ng;
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        torch::manual_seed(7412);
+        auto mk = [&](const string& n, vector<int64_t> sh, float scale, bool zero) {
+            Tensor x = zero ? torch::zeros(sh, fopts)
+                            : (torch::randn(sh, fopts) * scale);
+            model.W[n] = x;
+        };
+        int64_t dh = f.deep_hid, hd = f.hid;
+        const string p = "fusion.superpos.";
+        int64_t Rdim = 256, Dctx = 96, Dhier = 48;
+        mk(p + "read_conf.weight", {1, Rdim}, 0.01f, false);
+        mk(p + "read_conf.bias", {1}, 0.0f, true);
+        model.W[p + "read_conf.bias"].fill_(-1.0f);
+        mk(p + "bit_head.weight", {8, Rdim}, 0.01f, false);
+        mk(p + "bit_head.bias", {8}, 0.0f, true);
+        mk(p + "bit_gate", {8}, 0.0f, true);
+        model.W[p + "bit_gate"].fill_(0.05f);
+        mk(p + "aux_head.weight", {32, Rdim}, 0.01f, false);
+        mk(p + "aux_head.bias", {32}, 0.0f, true);
+        mk(p + "aux_gate", {32}, 0.0f, true);
+        model.W[p + "aux_gate"].fill_(0.05f);
+        mk(p + "context1.weight", {Dctx, Rdim}, 0.01f, false);
+        mk(p + "context1.bias", {Dctx}, 0.0f, true);
+        mk(p + "context2.weight", {dh, Dctx}, 0.005f, false);
+        mk(p + "context2.bias", {dh}, 0.0f, true);
+        mk(p + "context_norm.weight", {dh}, 0.0f, true);
+        model.W[p + "context_norm.weight"].fill_(1.0f);
+        mk(p + "context_norm.bias", {dh}, 0.0f, true);
+        mk(p + "context_gate", {dh}, 0.0f, true);
+        model.W[p + "context_gate"].fill_(0.005f);
+        mk(p + "hier1.weight", {Dhier, Rdim}, 0.01f, false);
+        mk(p + "hier1.bias", {Dhier}, 0.0f, true);
+        mk(p + "hier2.weight", {hd, Dhier}, 0.01f, false);
+        mk(p + "hier2.bias", {hd}, 0.0f, true);
+        mk(p + "hier_norm.weight", {hd}, 0.0f, true);
+        model.W[p + "hier_norm.weight"].fill_(1.0f);
+        mk(p + "hier_norm.bias", {hd}, 0.0f, true);
+        mk(p + "hier_gate", {hd}, 0.0f, true);
+        model.W[p + "hier_gate"].fill_(0.005f);
+        int64_t new_params = v74_param_count(model.W);
+        if (new_params > 500000000LL)
+            throw std::runtime_error("v74-upgrade-superpos-readout would exceed 500M parameters");
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_SUPERPOS_READOUT_UPGRADED erased=" << erased
+                  << " rdim=" << Rdim << " ctx_latent=" << Dctx
+                  << " hier_latent=" << Dhier
+                  << " params=" << new_params
+                  << " headroom=" << (500000000LL - new_params)
                   << " saved=" << out << "\n";
         return 0;
     }
