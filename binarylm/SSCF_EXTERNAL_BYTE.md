@@ -2615,3 +2615,41 @@ sparse lookup tables.
   `39d12d5811bb985612567d803b16d9fb3a43fadb0001eb68ccf3e5bf3c5c9584`;
   best EMA step300 `a41de3eee22ba62bcba8605629f1aa5981e81e049028be41202df1e3d544b0cb`;
   EMA step306 `31cb53bffe42ccd1b0593ef134caa520cca6137546654f25856c3774dc4b43ae`.
+
+### Fifteenth session: natural freeform external generation with progressive 4-stage logic curriculum (A6000 only)
+
+- **Corpus**: fresh natural-language freeform logic corpus (no `Template:` /
+  `Step N:` labels in responses) generated from a 4-stage curriculum:
+  stage1 short modus ponens/chains/equations, stage2 3-link/nested/order,
+  stage3 knights/liars/construct/4-link, stage4 harder multi-premise
+  deductions. Train 758,624 bytes (`e1b633ba...b062`), val 109,941 bytes,
+  concept stream 2,500 rows; private corpus dataset
+  `shem42/nanlm-freeform-logic-curriculum-v1`.
+- **Run** (A6000 only): full 499,999,709 params trained from session-14 final,
+  `--curriculum-stages 4 --seq 512 --batch 2 --concept-writes-per-step 4
+  --aux-weight 0.12 --fresh-optimizer --seed 7441 --module-lr-mult 10
+  --thought-lr-mult 3 --field-lr-mult 10 --train-scope all`. 740 steps in
+  2,237.79s (~37.3 min), 1,480/1,481 offsets. Val BPB raw/EMA: start
+  1.6732541; step150 1.1495445/1.1246018; step450 0.2391187/0.2964061;
+  step600 0.2191683/0.2045900 (best EMA); final step740 0.2112360/0.2068058.
+  Concept cursor 259,302 -> 261,798/2,500,000 (2,500 rows accepted).
+- **Freeform external generation** (same decoding settings before/after,
+  `--stop-on-sentence --min-new-bytes 48 --max-new-bytes 160`):
+  - Start (session-14): prompt `If the lamp glows, ... What follows?` ->
+    `Template: DECOMPOSE-RELATE-DEDUCE-VERIFY. Step 1: Assume Gloves or Comparisons $3: 90.`;
+    prompt `Ari is taller than Bea, ... Who is tallest?` ->
+    `Template: DECOMPOSE-RELATE-DEDUCE-VERIFY. Step 1: Assume Bea tallest Bea $Ari 30.`
+  - End (session-15 final): lamp -> `Breaking the chain apart, we have the
+    lamp glows leads to the team waits, the lamp glows leads to the bell
+    rings, the message arrives leads to the key is gold,` (natural freeform
+    prose, hit byte cap mid-clause); height -> `From Elin must be ready. Then
+    Cora is truthful, so this fits.` (complete freeform sentence). External
+    text is now freeform rather than template-labelled; premise binding is
+    still imperfect.
+- Candidate preserved privately (not promoted): `shem42/nanlm-sscf-bitfirst-v74-free-s15-cand`
+  final `v74_symb_free_s15.raw` SHA-256
+  `bd25ca9b1fe154be77e2d3c217ea58efbd47327d1900e563dfad9870f12f1506`;
+  best EMA step600 `9a63a28c89f2a9de632a7a6a85b36649dcc641e86d55be02799666c2722df731`;
+  EMA step740 `3acd45e2343198bbd7dbd334ec55a472b9ad76c01e9974490318ea90bcaeb48f`;
+  final manifest `98df4646187de4241cab1bf2926828a3bffea4c932e9f7bc39f68d3d73b385e8`;
+  train log `7c6bbb370199681518c27a4656e02200d8a30eff1565375f5c778f47821e3526`.
