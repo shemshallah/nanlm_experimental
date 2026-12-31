@@ -4336,6 +4336,7 @@ struct FusionCfg {
     int deep_expand_superpos_loop = 0;
     int deep_expand_meta_monitor = 0;
     int deep_expand_reason_gate = 0;
+    int deep_expand_freeform_self = 0;
     int concept_field_units = 0, concept_field_dim = 0;
     int concept_field_param_backed = 0;
     int rich_head_hid = 0, rich_channels = 0;
@@ -4854,6 +4855,7 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_superpos_loop = (int)cfg_i(root, "fusion_deep_expand_superpos_loop", 0);
     f.deep_expand_meta_monitor = (int)cfg_i(root, "fusion_deep_expand_meta_monitor", 0);
     f.deep_expand_reason_gate = (int)cfg_i(root, "fusion_deep_expand_reason_gate", 0);
+    f.deep_expand_freeform_self = (int)cfg_i(root, "fusion_deep_expand_freeform_self", 0);
     if (f.deep_expand_superpos_dim < 0)
         throw std::runtime_error("v74 fusion_deep_expand_superpos_dim must be >= 0");
     f.concept_field_units = (int)cfg_i(root, "fusion_concept_field_units", 0);
@@ -5053,7 +5055,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7411);
+    e.put_i(7412);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -5116,6 +5118,7 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.fusion.deep_expand_superpos_loop);
     e.put_i(c.fusion.deep_expand_meta_monitor);
     e.put_i(c.fusion.deep_expand_reason_gate);
+    e.put_i(c.fusion.deep_expand_freeform_self);
     return e.v;
 }
 
@@ -5123,9 +5126,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     CfgCodec d;
     d.v = vec;
     int64_t ver = d.get_i();
-    if (ver != 7401 && ver != 7402 && ver != 7403 && ver != 7404 && ver != 7405 &&
-        ver != 7406 && ver != 7407 && ver != 7408 && ver != 7409 && ver != 7410 &&
-        ver != 7411)
+    if (ver < 7401 || ver > 7412)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -5217,6 +5218,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     if (ver >= 7409) c.fusion.deep_expand_superpos_loop = (int)d.get_i();
     if (ver >= 7410) c.fusion.deep_expand_meta_monitor = (int)d.get_i();
     if (ver >= 7411) c.fusion.deep_expand_reason_gate = (int)d.get_i();
+    if (ver >= 7412) c.fusion.deep_expand_freeform_self = (int)d.get_i();
     return c;
 }
 
@@ -5590,6 +5592,7 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_superpos_loop", f.deep_expand_superpos_loop);
     put_i("fusion_deep_expand_meta_monitor", f.deep_expand_meta_monitor);
     put_i("fusion_deep_expand_reason_gate", f.deep_expand_reason_gate);
+    put_i("fusion_deep_expand_freeform_self", f.deep_expand_freeform_self);
     put_i("fusion_concept_field_units", f.concept_field_units);
     put_i("fusion_concept_field_dim", f.concept_field_dim);
     put_i("fusion_concept_field_param_backed", f.concept_field_param_backed);
@@ -6407,7 +6410,7 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
     auto meta_gate = torch::sigmoid(meta.matmul(t("fusion.superpos.bf_gate.weight").t()) +
                                     t("fusion.superpos.bf_gate.bias"));
     bf_state = bf_state * meta_gate;
-    Tensor mon_bit, mon_conf, mon_lane_aux, mon_meta_aux, mon_state_final;
+    Tensor mon_bit, mon_conf, mon_lane_aux, mon_meta_aux, mon_free_aux, mon_self_bit, mon_self_conf, mon_state_final;
     bool monitor_on = update_monitor && has("fusion.superpos.read_conf.weight") &&
                       has("fusion.monitor.in.weight");
     if (monitor_on) {
@@ -6530,6 +6533,55 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                             bmaux.reshape({1, 1, 32}));
             if (meta_state_out) *meta_state_out = G;
         }
+        if (cfg.fusion.deep_expand_freeform_self != 0) {
+            int64_t fo = 32 * 96 + 32 + (int64_t)cfg.fusion.deep_hid * 32 +
+                         (int64_t)cfg.fusion.hid * 32 + 8 * 32 +
+                         8 * Dm + 8 + 9129 + 3;
+            auto ftake = [&](vector<int64_t> sh, int64_t n) {
+                auto v = member_tail_view(fo, n, sh);
+                fo += n;
+                return v;
+            };
+            auto Wp = ftake({Dm, 8}, Dm * 8);
+            auto Wr0 = ftake({Dm, 32}, Dm * 32);
+            auto br0 = ftake({Dm}, Dm);
+            auto Wq = ftake({Dm, Dm}, Dm * Dm);
+            auto Wk = ftake({Dm, Dm}, Dm * Dm);
+            auto Wv = ftake({Dm, Dm}, Dm * Dm);
+            auto Wrr = ftake({Dm, Dm}, Dm * Dm);
+            auto Wru = ftake({Dm, Dm}, Dm * Dm);
+            auto Wur = ftake({Dm, Dm}, Dm * Dm);
+            auto Wfaux = ftake({8, Dm}, 8 * Dm);
+            auto bfaux = ftake({8}, 8);
+            auto Wfbit = ftake({8, Dm}, 8 * Dm);
+            auto bfbit = ftake({8}, 8);
+            auto Wfconf = ftake({1, Dm}, Dm);
+            auto bfconf = ftake({1}, 1);
+            auto Wfr = ftake({32, Dm}, 32 * Dm);
+            auto U = mon_lanes + pbits.matmul(Wp.t());
+            auto R = torch::tanh(reason_pre.matmul(Wr0.t()) +
+                                 br0.reshape({1, 1, Dm}));
+            float invd = 1.0f / std::sqrt((float)Dm);
+            for (int it = 0; it < 2; ++it) {
+                auto Qv = R.matmul(Wq.t());
+                auto Kv = U.matmul(Wk.t());
+                auto Vv = U.matmul(Wv.t());
+                auto sc = (Kv * Qv.unsqueeze(2)).sum(-1) * invd;
+                auto aw = torch::softmax(sc, -1);
+                auto ctx_u = (Vv * aw.unsqueeze(-1)).sum(2);
+                auto Rn = torch::tanh(R.matmul(Wrr.t()) + ctx_u.matmul(Wru.t()));
+                auto msg = Rn.matmul(Wur.t());
+                auto gate = torch::sigmoid((U * msg.unsqueeze(2)).sum(-1) * invd);
+                U = U + 0.5f * (msg.unsqueeze(2) * gate.unsqueeze(-1));
+                R = 0.5f * (R + Rn);
+            }
+            mon_free_aux = ((U + R.unsqueeze(2)).matmul(Wfaux.t()) +
+                            bfaux.reshape({1, 1, 1, 8})).reshape({B, T, 32});
+            mon_self_bit = R.matmul(Wfbit.t()) + bfbit.reshape({1, 1, 8});
+            mon_self_conf = torch::sigmoid(R.matmul(Wfconf.t()) +
+                                           bfconf.reshape({1, 1, 1}));
+            reason_pre = reason_pre + R.matmul(Wfr.t());
+        }
         out.reason = torch::tanh(reason_pre).to(u.dtype());
         mon_lane_aux = (mon_lanes.matmul(Wlane.t()) +
                         blane.reshape({1, 1, 1, 8})).reshape({B, T, 32});
@@ -6564,10 +6616,16 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
         hier = h2 * torch::tanh(t("fusion.superpos.hier_gate")).reshape({1, 1, -1});
         if (mon_bit.defined())
             bit_logits = bit_logits + mon_bit * mon_conf;
-        if (mon_lane_aux.defined())
-            aux_logits = aux_logits + mon_lane_aux;
-        if (mon_meta_aux.defined())
-            aux_logits = aux_logits + mon_meta_aux;
+        if (mon_free_aux.defined()) {
+            aux_logits = aux_logits + mon_free_aux;
+        } else {
+            if (mon_lane_aux.defined())
+                aux_logits = aux_logits + mon_lane_aux;
+            if (mon_meta_aux.defined())
+                aux_logits = aux_logits + mon_meta_aux;
+        }
+        if (mon_self_bit.defined())
+            bit_logits = bit_logits + mon_self_bit * mon_self_conf;
         bit_logits = bit_logits * conf;
         aux_logits = aux_logits * conf;
         context = context * conf;
@@ -10083,6 +10141,62 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " saved=" << out << "\n";
         return 0;
     }
+    if (mode == "v74-add-freeform-self") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-add-freeform-self requires --out path.raw");
+        auto& f = model.cfg.fusion;
+        if (f.deep_expand_freeform_self != 0)
+            throw std::runtime_error("v74-add-freeform-self: already enabled");
+        if (f.deep_expand_meta_monitor == 0 || f.deep_expand_reason_gate == 0)
+            throw std::runtime_error("v74-add-freeform-self requires meta monitor + reason gates");
+        torch::NoGradGuard ng;
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        torch::manual_seed(7415);
+        int64_t Dm = 24;
+        int64_t fo = 32 * 96 + 32 + (int64_t)f.deep_hid * 32 +
+                     (int64_t)f.hid * 32 + 8 * 32 + 8 * Dm + 8 + 9129 + 3;
+        int64_t N = f.concept_field_units, K = f.concept_field_dim;
+        int64_t field_used = N * (3 * K + 24);
+        auto base = model.W.at("definition_lexicon.member_keys").reshape({-1});
+        int64_t need = fo + 5633;
+        if (field_used + need > base.numel())
+            throw std::runtime_error("v74-add-freeform-self: member_keys tail too small");
+        int64_t mo = fo;
+        auto put = [&](const Tensor& data) {
+            int64_t n = data.numel();
+            base.narrow(0, field_used + mo, n).copy_(data.reshape({-1}).to(dev));
+            mo += n;
+        };
+        auto W = [&](vector<int64_t> sh, float std) { put(torch::randn(sh, fopts) * std); };
+        auto Z = [&](vector<int64_t> sh) { put(torch::zeros(sh, fopts)); };
+        W({Dm, 8}, 0.01f);      // Wp
+        W({Dm, 32}, 0.01f);     // Wr0
+        Z({Dm});                // br0
+        W({Dm, Dm}, 0.02f);     // Wq
+        W({Dm, Dm}, 0.02f);     // Wk
+        W({Dm, Dm}, 0.02f);     // Wv
+        W({Dm, Dm}, 0.02f);     // Wrr
+        W({Dm, Dm}, 0.02f);     // Wru
+        W({Dm, Dm}, 0.02f);     // Wur
+        W({8, Dm}, 0.01f);      // Wfaux
+        Z({8});                  // bfaux
+        W({8, Dm}, 0.005f);     // Wfbit
+        Z({8});                  // bfbit
+        Z({1, Dm});              // Wfconf
+        Z({1});                  // bfconf
+        W({32, Dm}, 0.01f);     // Wfr
+        if (mo - fo != 5633)
+            throw std::runtime_error("v74-add-freeform-self tail layout mismatch");
+        f.deep_expand_freeform_self = 1;
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_FREEFORM_SELF_ADDED tail_off=" << fo
+                  << " tail_added=" << (mo - fo)
+                  << " params=" << v74_param_count(model.W)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-norms") {
         string pref = args.get("prefix", "fusion.");
         for (auto& kv : model.W) {
@@ -10119,6 +10233,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " superpos_loop=" << model.cfg.fusion.deep_expand_superpos_loop
                   << " meta_monitor=" << model.cfg.fusion.deep_expand_meta_monitor
                   << " reason_gate=" << model.cfg.fusion.deep_expand_reason_gate
+                  << " freeform_self=" << model.cfg.fusion.deep_expand_freeform_self
                   << " concept_units=" << model.cfg.fusion.concept_field_units
                   << " concept_dim=" << model.cfg.fusion.concept_field_dim
                   << " concept_param_backed=" << model.cfg.fusion.concept_field_param_backed
