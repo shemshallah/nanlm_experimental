@@ -4334,6 +4334,7 @@ struct FusionCfg {
     int deep_expand_thought_dim = 0;
     int deep_expand_superpos_dim = 0;
     int deep_expand_superpos_loop = 0;
+    int deep_expand_meta_monitor = 0;
     int concept_field_units = 0, concept_field_dim = 0;
     int concept_field_param_backed = 0;
     int rich_head_hid = 0, rich_channels = 0;
@@ -4850,6 +4851,7 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_thought_dim = (int)cfg_i(root, "fusion_deep_expand_thought_dim", 0);
     f.deep_expand_superpos_dim = (int)cfg_i(root, "fusion_deep_expand_superpos_dim", 0);
     f.deep_expand_superpos_loop = (int)cfg_i(root, "fusion_deep_expand_superpos_loop", 0);
+    f.deep_expand_meta_monitor = (int)cfg_i(root, "fusion_deep_expand_meta_monitor", 0);
     if (f.deep_expand_superpos_dim < 0)
         throw std::runtime_error("v74 fusion_deep_expand_superpos_dim must be >= 0");
     f.concept_field_units = (int)cfg_i(root, "fusion_concept_field_units", 0);
@@ -5049,7 +5051,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7409);
+    e.put_i(7410);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -5110,6 +5112,7 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.fusion.concept_field_param_backed);
     e.put_i(c.fusion.deep_expand_superpos_dim);
     e.put_i(c.fusion.deep_expand_superpos_loop);
+    e.put_i(c.fusion.deep_expand_meta_monitor);
     return e.v;
 }
 
@@ -5118,7 +5121,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     d.v = vec;
     int64_t ver = d.get_i();
     if (ver != 7401 && ver != 7402 && ver != 7403 && ver != 7404 && ver != 7405 &&
-        ver != 7406 && ver != 7407 && ver != 7408 && ver != 7409)
+        ver != 7406 && ver != 7407 && ver != 7408 && ver != 7409 && ver != 7410)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -5208,6 +5211,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     if (ver >= 7407) c.fusion.concept_field_param_backed = (int)d.get_i();
     if (ver >= 7408) c.fusion.deep_expand_superpos_dim = (int)d.get_i();
     if (ver >= 7409) c.fusion.deep_expand_superpos_loop = (int)d.get_i();
+    if (ver >= 7410) c.fusion.deep_expand_meta_monitor = (int)d.get_i();
     return c;
 }
 
@@ -5397,7 +5401,9 @@ struct V74Model {
                                  const Tensor* concept_intake = nullptr,
                                  const Tensor* monitor_state_in = nullptr,
                                  Tensor* monitor_state_out = nullptr,
-                                 bool update_monitor = true) const;
+                                 bool update_monitor = true,
+                                 const Tensor* meta_state_in = nullptr,
+                                 Tensor* meta_state_out = nullptr) const;
     SuperposOut superpos_feedback(SuperposOut sp, const Tensor& reason_prev) const;
     vector<std::pair<Tensor, Tensor>> defmem_prepare_single(
         const Tensor& h_core, const string& p, const DefMemCfg& dc) const;
@@ -5577,6 +5583,7 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_thought_dim", f.deep_expand_thought_dim);
     put_i("fusion_deep_expand_superpos_dim", f.deep_expand_superpos_dim);
     put_i("fusion_deep_expand_superpos_loop", f.deep_expand_superpos_loop);
+    put_i("fusion_deep_expand_meta_monitor", f.deep_expand_meta_monitor);
     put_i("fusion_concept_field_units", f.concept_field_units);
     put_i("fusion_concept_field_dim", f.concept_field_dim);
     put_i("fusion_concept_field_param_backed", f.concept_field_param_backed);
@@ -6273,7 +6280,9 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                                           const Tensor* concept_intake,
                                           const Tensor* monitor_state_in,
                                           Tensor* monitor_state_out,
-                                          bool update_monitor) const {
+                                          bool update_monitor,
+                                          const Tensor* meta_state_in,
+                                          Tensor* meta_state_out) const {
     SuperposOut out;
     int Ds = cfg.fusion.deep_expand_superpos_dim;
     if (Ds <= 0 || !has("fusion.superpos.word_chain_table") ||
@@ -6392,11 +6401,12 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
     auto meta_gate = torch::sigmoid(meta.matmul(t("fusion.superpos.bf_gate.weight").t()) +
                                     t("fusion.superpos.bf_gate.bias"));
     bf_state = bf_state * meta_gate;
-    Tensor mon_bit, mon_conf, mon_lane_aux, mon_state_final;
+    Tensor mon_bit, mon_conf, mon_lane_aux, mon_meta_aux, mon_state_final;
     bool monitor_on = update_monitor && has("fusion.superpos.read_conf.weight") &&
                       has("fusion.monitor.in.weight");
     if (monitor_on) {
         int Dm = (int)t("fusion.monitor.in.weight").size(0);
+        bool meta_on = cfg.fusion.deep_expand_meta_monitor != 0;
         auto lane_bf = bf_state.unsqueeze(2).expand({B, T, V74_THOUGHT_HORIZONS, bf_state.size(-1)});
         auto lane_feat = torch::cat({lane_bf, pbits}, -1);  // [B,T,4,32+8]
         auto Win = t("fusion.monitor.in.weight");
@@ -6409,6 +6419,37 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
         auto brx = t("fusion.monitor.rec_x.bias");
         auto lane = t("fusion.monitor.lane");
         auto lgb = t("fusion.monitor.lane_gate_bias").reshape({1, V74_THOUGHT_HORIZONS, 1});
+        int64_t off_lane = 32 * 96 + 32 +
+                           (int64_t)cfg.fusion.deep_hid * 32 +
+                           (int64_t)cfg.fusion.hid * 32 + 8 * 32;
+        auto Wlane = member_tail_view(off_lane, 8 * Dm, {8, Dm});
+        auto blane = member_tail_view(off_lane + 8 * Dm, 8, {8});
+        int64_t mo = off_lane + 8 * Dm + 8;
+        auto take = [&](vector<int64_t> sh, int64_t n) {
+            auto v = member_tail_view(mo, n, sh);
+            mo += n;
+            return v;
+        };
+        Tensor Wmi, bmi, Wmgx, Wmgh, bmg, Wmrx, Wmrh, bmr, Wm2l;
+        Tensor Wmo, bmo, Wmc, bmc, Wmr_g, Wmaux, bmaux;
+        if (meta_on) {
+            Wmi = take({32, Dm + bf_state.size(-1)}, 32 * (Dm + bf_state.size(-1)));
+            bmi = take({32}, 32);
+            Wmgx = take({32, 32}, 1024);
+            Wmgh = take({32, 32}, 1024);
+            bmg = take({32}, 32);
+            Wmrx = take({32, 32}, 1024);
+            Wmrh = take({32, 32}, 1024);
+            bmr = take({32}, 32);
+            Wm2l = take({Dm, 32}, Dm * 32);
+            Wmo = take({8, 32}, 256);
+            bmo = take({8}, 8);
+            Wmc = take({1, 32}, 32);
+            bmc = take({1}, 1);
+            Wmr_g = take({32, 32}, 1024);
+            Wmaux = take({32, 32}, 1024);
+            bmaux = take({32}, 32);
+        }
         Tensor M;
         if (monitor_state_in && monitor_state_in->defined()) {
             M = monitor_state_in->to(torch::kFloat32);
@@ -6418,19 +6459,44 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
         } else {
             M = torch::zeros({B, V74_THOUGHT_HORIZONS, Dm}, fopts);
         }
-        vector<Tensor> mtokens, mlane;
+        Tensor G;
+        if (meta_on) {
+            if (meta_state_in && meta_state_in->defined()) {
+                G = meta_state_in->to(torch::kFloat32);
+                if (G.dim() == 3) G = G.reshape({G.size(0), 32});
+                if (G.size(0) == 1 && B > 1) G = G.expand({B, 32}).contiguous();
+            } else {
+                G = torch::zeros({B, 32}, fopts);
+            }
+        }
+        vector<Tensor> mtokens, mlane, mgtok;
         mtokens.reserve((size_t)T);
         mlane.reserve((size_t)T);
+        if (meta_on) mgtok.reserve((size_t)T);
         for (int tt = 0; tt < T; ++tt) {
             auto ft = lane_feat.select(1, tt);  // [B,4,40]
-            auto x = torch::tanh(ft.matmul(Win.t()) + bin.reshape({1, 1, Dm}) +
-                                 lane.reshape({1, V74_THOUGHT_HORIZONS, Dm}));
+            auto xin = ft.matmul(Win.t()) + bin.reshape({1, 1, Dm}) +
+                       lane.reshape({1, V74_THOUGHT_HORIZONS, Dm});
+            if (meta_on) xin = xin + G.matmul(Wm2l.t()).unsqueeze(1);
+            auto x = torch::tanh(xin);
             auto prev = M;
             auto gate = torch::sigmoid(x.matmul(Wgx.t()) + prev.matmul(Wgh.t()) +
                                        bgx.reshape({1, 1, Dm}) + lgb);
             auto cand = torch::tanh(x.matmul(Wrx.t()) + prev.matmul(Wrh.t()) +
                                     brx.reshape({1, 1, Dm}));
             M = prev + gate * (cand - prev);
+            if (meta_on) {
+                auto mean_lanes = M.mean(1);
+                auto feat_m = torch::cat({mean_lanes, bf_state.select(1, tt)}, -1);
+                auto xm = torch::tanh(feat_m.matmul(Wmi.t()) + bmi.reshape({1, 32}));
+                auto prevG = G;
+                auto gm = torch::sigmoid(xm.matmul(Wmgx.t()) + prevG.matmul(Wmgh.t()) +
+                                         bmg.reshape({1, 32}));
+                auto cm = torch::tanh(xm.matmul(Wmrx.t()) + prevG.matmul(Wmrh.t()) +
+                                      bmr.reshape({1, 32}));
+                G = prevG + gm * (cm - prevG);
+                mgtok.push_back(G);
+            }
             mtokens.push_back(M.reshape({B, V74_THOUGHT_HORIZONS * Dm}));
             mlane.push_back(M);
         }
@@ -6445,13 +6511,20 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
         auto Wr = member_tail_view(0, 32 * V74_THOUGHT_HORIZONS * Dm,
                                    {32, (int64_t)V74_THOUGHT_HORIZONS * Dm});
         auto br = member_tail_view(32 * V74_THOUGHT_HORIZONS * Dm, 32, {32});
-        out.reason = torch::tanh(mon_flat.matmul(Wr.t()) +
-                                 br.reshape({1, 1, 32})).to(u.dtype());
-        int64_t off_lane = 32 * 96 + 32 +
-                           (int64_t)cfg.fusion.deep_hid * 32 +
-                           (int64_t)cfg.fusion.hid * 32 + 8 * 32;
-        auto Wlane = member_tail_view(off_lane, 8 * Dm, {8, Dm});
-        auto blane = member_tail_view(off_lane + 8 * Dm, 8, {8});
+        auto reason_pre = mon_flat.matmul(Wr.t()) + br.reshape({1, 1, 32});
+        if (meta_on) {
+            auto meta_flat = torch::stack(mgtok, 1);  // [B,T,32]
+            auto meta_bit = meta_flat.matmul(Wmo.t()) + bmo.reshape({1, 1, 8});
+            auto meta_conf = torch::sigmoid(meta_flat.matmul(Wmc.t()) +
+                                            bmc.reshape({1, 1, 1}));
+            mon_bit = mon_bit + meta_bit * meta_conf;
+            mon_conf = 0.5f * (mon_conf + meta_conf);
+            reason_pre = reason_pre + meta_flat.matmul(Wmr_g.t());
+            mon_meta_aux = (meta_flat.matmul(Wmaux.t()) +
+                            bmaux.reshape({1, 1, 32}));
+            if (meta_state_out) *meta_state_out = G;
+        }
+        out.reason = torch::tanh(reason_pre).to(u.dtype());
         mon_lane_aux = (mon_lanes.matmul(Wlane.t()) +
                         blane.reshape({1, 1, 1, 8})).reshape({B, T, 32});
     }
@@ -6487,6 +6560,8 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
             bit_logits = bit_logits + mon_bit * mon_conf;
         if (mon_lane_aux.defined())
             aux_logits = aux_logits + mon_lane_aux;
+        if (mon_meta_aux.defined())
+            aux_logits = aux_logits + mon_meta_aux;
         bit_logits = bit_logits * conf;
         aux_logits = aux_logits * conf;
         context = context * conf;
@@ -8102,7 +8177,7 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
     }
     bool monitor_on = has("fusion.monitor.in.weight") &&
                       has("fusion.superpos.read_conf.weight");
-    Tensor monitor_state, reason_prev;
+    Tensor monitor_state, reason_prev, meta_state;
     if (monitor_on && cfg.fusion.deep_expand_superpos_dim > 0 &&
         has("fusion.superpos.word_chain_table") &&
         thought_seq_full.defined()) {
@@ -8111,7 +8186,8 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                              : torch::zeros({1, L, V74_THOUGHT_AUX_DIM}, opts);
         SuperposOut sp_prompt = superpos_forward(u_full_prompt, thought_seq_full,
                                                  ta_full, bits, nullptr, nullptr,
-                                                 &monitor_state, true);
+                                                 &monitor_state, true,
+                                                 nullptr, &meta_state);
         if (sp_prompt.reason.defined())
             reason_prev = sp_prompt.reason.slice(1, L - 1, L).reshape({1, 1, 32});
     }
@@ -8164,14 +8240,18 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             bool two_pass = cfg.fusion.deep_expand_superpos_loop != 0 &&
                             concept_on &&
                             has("fusion.deep_expand_thought.hier_proj.weight");
-            Tensor new_mon;
+            Tensor new_mon, new_meta;
             sp_t = superpos_forward(u_last, ts_t, ta_t, last_bits, nullptr,
                                     two_pass ? nullptr : (monitor_on ? &monitor_state : nullptr),
                                     two_pass ? nullptr : (monitor_on ? &new_mon : nullptr),
-                                    !two_pass);
+                                    !two_pass,
+                                    two_pass ? nullptr : (monitor_on ? &meta_state : nullptr),
+                                    two_pass ? nullptr : (monitor_on ? &new_meta : nullptr));
             have_sp_t = sp_t.bit_logits.defined();
             if (!two_pass && monitor_on && new_mon.defined())
                 monitor_state = new_mon;
+            if (!two_pass && monitor_on && new_meta.defined())
+                meta_state = new_meta;
             if (have_sp_t) apply_prev(sp_t);
             if (have_sp_t && two_pass) {
                 auto state_hier1 = lin(ts_t, "fusion.deep_expand_thought.hier_proj");
@@ -8183,19 +8263,25 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                     concept_pre_t = c1;
                     have_concept_t = true;
                     Tensor ci = (xs_gen != 1.0f) ? (c1 * xs_gen) : c1;
-                    Tensor new_mon2;
+                    Tensor new_mon2, new_meta2;
                     sp_t = superpos_forward(u_last, ts_t, ta_t, last_bits, &ci,
                                             monitor_on ? &monitor_state : nullptr,
-                                            monitor_on ? &new_mon2 : nullptr, true);
+                                            monitor_on ? &new_mon2 : nullptr, true,
+                                            monitor_on ? &meta_state : nullptr,
+                                            monitor_on ? &new_meta2 : nullptr);
                     have_sp_t = sp_t.bit_logits.defined();
                     if (monitor_on && new_mon2.defined()) monitor_state = new_mon2;
+                    if (monitor_on && new_meta2.defined()) meta_state = new_meta2;
                 } else {
-                    Tensor new_mon2;
+                    Tensor new_mon2, new_meta2;
                     sp_t = superpos_forward(u_last, ts_t, ta_t, last_bits, nullptr,
                                             monitor_on ? &monitor_state : nullptr,
-                                            monitor_on ? &new_mon2 : nullptr, true);
+                                            monitor_on ? &new_mon2 : nullptr, true,
+                                            monitor_on ? &meta_state : nullptr,
+                                            monitor_on ? &new_meta2 : nullptr);
                     have_sp_t = sp_t.bit_logits.defined();
                     if (monitor_on && new_mon2.defined()) monitor_state = new_mon2;
+                    if (monitor_on && new_meta2.defined()) meta_state = new_meta2;
                 }
                 if (have_sp_t) apply_prev(sp_t);
             }
@@ -9883,6 +9969,69 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " saved=" << out << "\n";
         return 0;
     }
+    if (mode == "v74-add-meta-monitor") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-add-meta-monitor requires --out path.raw");
+        auto& f = model.cfg.fusion;
+        if (!model.has("fusion.monitor.in.weight"))
+            throw std::runtime_error("v74-add-meta-monitor requires monitor loop");
+        if (f.deep_expand_meta_monitor != 0)
+            throw std::runtime_error("v74-add-meta-monitor: already enabled");
+        torch::NoGradGuard ng;
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        torch::manual_seed(7414);
+        int Dm = 24, Dg = 32, bf_dim = 32;
+        int64_t dh = f.deep_hid, h = f.hid;
+        int64_t off_meta = 32 * 96 + 32 + dh * 32 + h * 32 + 8 * 32 +
+                           8 * Dm + 8;
+        int64_t N = f.concept_field_units, K = f.concept_field_dim;
+        int64_t field_used = N * (3 * K + 24);
+        auto base = model.W.at("definition_lexicon.member_keys").reshape({-1});
+        int64_t need = off_meta + 9129;
+        if (field_used + need > base.numel())
+            throw std::runtime_error("v74-add-meta-monitor: member_keys tail too small");
+        int64_t mo = off_meta;
+        auto put = [&](const Tensor& data) {
+            int64_t n = data.numel();
+            base.narrow(0, field_used + mo, n).copy_(data.reshape({-1}).to(dev));
+            mo += n;
+        };
+        auto W = [&](vector<int64_t> sh, float std) {
+            put(torch::randn(sh, fopts) * std);
+        };
+        auto Z = [&](vector<int64_t> sh) { put(torch::zeros(sh, fopts)); };
+        W({Dg, Dm + bf_dim}, 0.01f);          // Wmi
+        Z({Dg});                              // bmi
+        W({Dg, Dg}, 0.02f);                   // Wmgx
+        W({Dg, Dg}, 0.02f);                   // Wmgh
+        put(torch::full({Dg}, -2.5f, fopts)); // bmg
+        W({Dg, Dg}, 0.02f);                   // Wmrx
+        W({Dg, Dg}, 0.02f);                   // Wmrh
+        Z({Dg});                              // bmr
+        W({Dm, Dg}, 0.01f);                   // Wm2l
+        W({8, Dg}, 0.005f);                   // Wmo
+        Z({8});                               // bmo
+        Z({1, Dg});                           // Wmc
+        Z({1});                               // bmc
+        W({Dg, Dg}, 0.01f);                   // Wmr_g
+        W({Dg, Dg}, 0.01f);                   // Wmaux
+        Z({Dg});                              // bmaux
+        if (mo - off_meta != 9129)
+            throw std::runtime_error("v74-add-meta-monitor internal tail layout mismatch");
+        f.deep_expand_meta_monitor = 1;
+        int64_t new_params = v74_param_count(model.W);
+        if (new_params > 500000000LL)
+            throw std::runtime_error("v74-add-meta-monitor exceeds 500M params");
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_META_MONITOR_ADDED dg=" << Dg
+                  << " tail_off=" << off_meta << " tail_added=" << (mo - off_meta)
+                  << " params=" << new_params
+                  << " headroom=" << (500000000LL - new_params)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-norms") {
         string pref = args.get("prefix", "fusion.");
         for (auto& kv : model.W) {
@@ -9917,6 +10066,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " thought_dim=" << model.cfg.fusion.deep_expand_thought_dim
                   << " superpos_dim=" << model.cfg.fusion.deep_expand_superpos_dim
                   << " superpos_loop=" << model.cfg.fusion.deep_expand_superpos_loop
+                  << " meta_monitor=" << model.cfg.fusion.deep_expand_meta_monitor
                   << " concept_units=" << model.cfg.fusion.concept_field_units
                   << " concept_dim=" << model.cfg.fusion.concept_field_dim
                   << " concept_param_backed=" << model.cfg.fusion.concept_field_param_backed
@@ -11198,6 +11348,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"thought_dim\": " << model.cfg.fusion.deep_expand_thought_dim << ",\n";
             mf << "  \"superpos_dim\": " << model.cfg.fusion.deep_expand_superpos_dim << ",\n";
             mf << "  \"superpos_loop\": " << model.cfg.fusion.deep_expand_superpos_loop << ",\n";
+            mf << "  \"meta_monitor\": " << model.cfg.fusion.deep_expand_meta_monitor << ",\n";
             mf << "  \"concept_field_units\": " << model.cfg.fusion.concept_field_units << ",\n";
             mf << "  \"concept_field_dim\": " << model.cfg.fusion.concept_field_dim << ",\n";
             mf << "  \"concept_field_param_backed\": " << model.cfg.fusion.concept_field_param_backed << ",\n";
