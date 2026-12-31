@@ -2246,3 +2246,69 @@ sparse lookup tables.
   train full params with `--module-lr-mult 10 --thought-lr-mult 3
   --field-lr-mult 10` on fresh reasoning corpus at longer context
   (batch2 x seq512) and re-run component ablations + sentence-stopped generation.
+
+### Ninth session: activated concept-superpos loop on fresh OpenR1 math reasoning
+
+- **Fixes exercised**: migrated session-8 final with
+  `v74-enable-superpos-loop --read-gate 0.05 --reinit-superpos-out 0.005`
+  (two-pass superpos -> hier_q -> concept_read -> NOW belief -> superpos loop),
+  module/thought/field LR groups 10/3/10, full-layer duplicate criterion with
+  resident-weight preservation, all-3-layer CPU key cache.
+- **Fresh corpus** (private `shem42/nanlm-openr1-math-fresh-v3`): OpenR1-Math
+  220k shard0 (`alejopaullier/openr1-math-220k`, Apache-2.0, 13,391 rows)
+  problem + concise solution traces; 42 role labels stripped, 14 residual-tag
+  rows rejected, zero role/chat tags in final files; 48-byte anchors against
+  45 prior corpus files (722 MB incl. OpenThoughts shards 0/1 first 1536 rows)
+  + s7/s8 train/val anchors + 37,965 s7/s8 stream prompt keys; 1,361 URL/HTML,
+  506 short, 44 prior overlap, 4 s7/s8 overlap, 2 duplicate rows removed ->
+  **11,460 unique fresh math rows** (Algebra 4,438; Number Theory 2,123;
+  Geometry 2,081; Combinatorics 1,395; Logic 489; Calculus 434; Inequalities
+  397; Other 103).
+  - `reasoning_train_s9.raw`: 1,400,816 bytes / 1,156 rows, SHA-256
+    `c6d5b57fba0ea5ee1cc1ba4826f6a04cf6df9a42c70d2b9e664ade6662d798fa`
+  - `reasoning_val_s9.raw`: 329,999 bytes / 285 rows, SHA-256
+    `cb9b2c033abddb8f45f95e15d24c705121b5595ef2ef6b1d967e53ba6cacc3fe`
+  - `reasoning_concept_stream_s9.raw`: 8,804 lines / 10,336,736 bytes (all
+    remaining fresh train rows disjoint from train/val), SHA-256
+    `184cefd6847f5036ba8908ccb2740e385d27bd4762ae223e16ae20d8bfb1f0ca`
+- **Session-9 run**: A6000, start `s8_loop.raw` (cursor 217,016), all
+  499,999,966 params, fresh AdamW, true single epoch:
+  - **1,367 steps in 1,946.18s (~32.4 min; manifest ~32.5 min)**,
+    2,734/2,735 offsets, batch 2 x seq 512 (longer reasoning context),
+    warmup 100, cosine lr 1e-5 to 5% min, wd 0.01, grad clip 1.0, aux 0.08,
+    EMA 0.995, 3-slice eval every 300, seed 7411, module_lr_mult 10,
+    thought_lr_mult 3, field_lr_mult 10, 7 concept writes/step.
+  - Fresh OpenR1 3-slice val BPB (raw / EMA): step0
+    `2.3708164 / 2.3708164`; 300 `1.9921958 / 1.9858686`; 600
+    `1.8780884 / 1.8815632`; 900 `1.815799 / 1.818831`; 1200
+    `1.7891275 / 1.7941318`; 1367 **`1.7852128 / 1.7886246`** (best raw final,
+    monotonic decrease).
+  - Concept field: all **8,804** rows accepted; cursor 217,016 -> **225,799 /
+    2,500,000** (+8,783 new unique slots, only 21 exact-three-layer merges),
+    free 2,274,201. Full-key duplicate criterion preserved distinct math
+    problems sharing boilerplate.
+  - **Post-run ablation (val9 offset0 1024 bytes)**: base `1.772424238`;
+    zero concept `1.775948629` (concept retrieval now helps by **0.00352
+    BPB**); zero superpos readouts `1.771739397` (superpos readout still
+    slightly hurts by 0.00069 on this slice); zero both `1.775124266`.
+    Active norms: `read_gate` rms 0.0489, `hier.weight` rms 0.00503,
+    `context.weight` rms 0.00564, `bit_head.weight` rms 0.00512,
+    `chain_head.weight` rms 0.0203.
+  - Generation test (`--stop-on-sentence --min-new-bytes 48 --max-new-bytes
+    160`, seed 7401) on `Solve for x: 3x + 7 = 22.` produced clean on-topic
+    LaTeX-style math prose ending at punctuation with complete words (92 new
+    bytes), but the solution is still wrong: `\]\n\nThen \( \frac{1}{2} =
+    \frac{4}{3} = 490\n\]\nThus, the equation has been the central good.`
+    Reliable correctness is still not achieved; superpos readout remains the
+    next component to refine.
+  - Candidate preserved privately (not promoted; base v74 current best):
+    `shem42/nanlm-sscf-bitfirst-v74-superpos-s9-cand` (final/best/EMA
+    weight-only, log, manifests, corpus files, generation test, README):
+    - final/best raw `v74_symb_superpos_s9.raw` SHA-256
+      `822740c223bdd535312dfd31a556ea497cd861ac453b958f669645cc83f4fa92`
+    - EMA `v74_symb_superpos_s9_ema.raw` SHA-256
+      `977dc9953ddf9723b273b30cb64ec65e1b6d2934fd55781843eedad86673c24d`
+    - final manifest SHA-256
+      `16a8b11460193e61ba15fbeb877cb742b941c6319e2b45186bd7c981a8ae65f9`
+    - train log SHA-256
+      `b3ab45143cd843672244154bcad02d708683111f479e038752ffde2e6eb311a4`
