@@ -2378,3 +2378,70 @@ sparse lookup tables.
       `0498bd325b5911a6c9570c8ba40eb0526514907ccac6de8f7b05055465933435`
     - train log SHA-256
       `0d2bb092571a745d38502b2d69b0bc7d3a9eec029afe3dd18b96211d2cdf74d8`
+
+### Eleventh session: internal monitor loop with templated horizon lanes + self-hearing reason channel
+
+- **Architecture (`59f2460e`, `f7eaa307`, `5fb13800`)**:
+  - Persistent offset-parallel monitor loop `fusion.monitor.*`: state `[B,4,24]`
+    one lane per NOW/+1/+2/+3 horizon, shared gated recurrent cell over byte
+    chain with per-lane long-persistence gate bias initialized
+    `{-2.8,-2.5,-2.2,-1.9}`, lane input `concat(bf_state 32, pbits_h 8)`.
+  - Monitor outputs: `mon_bit` + `mon_conf` into superposition readout;
+    **templated internal horizon lane aux logits** `[B,T,4,8]` trained by the
+    existing auxiliary horizon loss (internal template; external generation
+    stays freeform); 32-d `reason` internal channel.
+  - **Self-hearing feedback**: `SuperposOut.reason` is shifted causally and
+    projected into next-position superposition bit logits, deep-expand context
+    and concept-query `hier` via weights stored in unused tail of
+    `definition_lexicon.member_keys` (already-counted storage; no extra params).
+    Generation keeps `monitor_state` and `reason_prev` persistent across bytes
+    (precomputed from prompt), so each byte hears previous internal reasoning.
+  - Migration `v74-add-monitor-loop` erased remaining dead `definition_lexicon.*`
+    tensors (264,208 storage scalars) and added 4,309 monitor params; total
+    params **499,999,709** (headroom 291).
+  - Training speed optimization `f7eaa307`: skip monitor pass on first
+    superposition pass in two-pass training, monitor loop only on final pass.
+  - **Dormancy issue found**: session-11 monitor weights stayed near init
+    because `fusion.monitor.*` was omitted from module LR multiplier;
+    ablation val11 slice0 base `1.456711003` vs zero-monitor `1.456707806`
+    (negligible). Fixed in `5fb13800`; monitor needs a follow-up run to activate.
+- **Fresh corpus v5** (private `shem42/nanlm-openr1-math-fresh-v5`): OpenR1
+  shard2 (`train-00002-of-00007.parquet`, Apache-2.0, 13,391 rows), 54 role
+  labels stripped, 8 residual-tag rows rejected, zero chat/role tags; 48-byte
+  anchors against 45 prior files (722 MB incl. OpenThoughts prior rows), all
+  s7-10 train/val files, and all s7-10 stream prompt prefixes; 1,364 URL/HTML,
+  547 short, 256 s7-10 train/val overlap, 2 stream overlap, 38 prior overlap,
+  8 bad-tag rows removed -> **11,174 unique fresh math rows**.
+  - `reasoning_train_s11.raw`: 1,100,499 bytes / 919 rows, SHA-256
+    `a54b7d558c5f8d8b1c5195cfadf51b97d55a33cf303942036bf6c17e8fc16517`
+  - `reasoning_val_s11.raw`: 329,966 bytes / 281 rows, SHA-256
+    `072959c31acf94c0846f21fa3e493087af49463b3bf2b10ed80c1904560f33fc`
+  - `reasoning_concept_stream_s11.raw`: 8,755 lines / 10,327,829 bytes,
+    SHA-256 `972a8a7d9278478b56b2296b9204079727289d9d18268a367561971ab0f72b74`
+- **Session-11 run**: L40, start session-10 refined checkpoint + monitor loop,
+  all **499,999,709** params, fresh AdamW, single epoch:
+  - **1,074 steps in 1,888.29s (~31.5 min; manifest ~31.6 min)**,
+    2,148/2,149 offsets, batch 2 x seq 512, warmup 100, cosine lr 1e-5 to
+    5% min, wd 0.01, grad clip 1.0, aux 0.08, EMA 0.995, eval every 300,
+    seed 7429, module_lr_mult 10 (did not include monitor.* during run),
+    thought_lr_mult 3, field_lr_mult 10, 9 concept writes/step.
+  - Fresh shard2 3-slice val BPB (raw / EMA): step0 `1.6903753 / 1.6903753`;
+    300 `1.6985763 / 1.677987`; 600 `1.6397448 / 1.6297232`; 900
+    `1.6145155 / 1.6171285`; 1074 **`1.6075538 / 1.6103011`** (best raw final).
+  - Concept field: all **8,755** rows accepted; cursor 234,273 -> **242,954 /
+    2,500,000** (free 2,257,046).
+  - Generation on `Solve for x: 3x + 7 = 22.` ended cleanly at punctuation with
+    complete words (126 new bytes) but wrong math:
+    `\] The final answer is \((12 \leq 36(2 \sqrt{23 \): [ 3 = 56$, | 54 \)
+    is deep considered by $26$, which comes from $99 \%$.`
+  - Candidate preserved privately (not promoted; base v74 current best):
+    `shem42/nanlm-sscf-bitfirst-v74-monitor-s11-cand` (final/best/EMA
+    weight-only, log, manifests, corpus files, generation test, README):
+    - final/best `v74_symb_monitor_s11.raw` SHA-256
+      `78914dde67875cff79ec0fed635a1e00d211d58d32febf0f9065809c570d7089`
+    - EMA `v74_symb_monitor_s11_ema.raw` SHA-256
+      `53680bedc30381c315d7cc7ce3cf55aaa12725ed526b1fc641c18253b4c4fbd5`
+    - final manifest SHA-256
+      `4ed85c9a2f8f5713e158c5ad67c92b525060d4b6d54c5f8a09eb1006a64e1f3a`
+    - train log SHA-256
+      `0580ed70d594c7095809ab47e094b064ebf101ada1275eda91ea5172003695ac`
