@@ -6648,9 +6648,10 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                 s = superpos_feedback(s, rp);
             };
             bool two_pass = cfg.fusion.deep_expand_superpos_loop != 0 && concept_ready;
-            sp = superpos_forward(u, thought_seq, thought_aux, input_bits);
+            sp = superpos_forward(u, thought_seq, thought_aux, input_bits,
+                                  nullptr, nullptr, nullptr, !two_pass);
             have_sp = sp.bit_logits.defined();
-            if (have_sp) apply_seq_feedback(sp);
+            if (have_sp && !two_pass) apply_seq_feedback(sp);
             if (have_sp && two_pass) {
                 Tensor hier_q1 = u;
                 if (state_hier.defined())
