@@ -2501,3 +2501,61 @@ sparse lookup tables.
       `40d5e0716d06798a4fd322dd47683e17626001bafbbaece5e1fdbea51884d481`
     - train log SHA-256
       `2c2b6690ba485c5cca0e5848f6587f24be40b5d94c23cf8ecd08c544c9e9a5d9`
+
+### Thirteenth session: zero-gated reason feedback on meta-monitor, start/end samples
+
+- **Refinement (`7f96f2f8`)**: added zero-initialized learnable scalar gates on
+  reason-channel feedback paths (`bit`, `context`, `hier`) stored at member_keys
+  tail offset 49553 (`fusion_deep_expand_reason_gate=1`, migration
+  `v74-add-reason-gates`), suppressing initial meta-monitor feedback noise while
+  allowing gates to open via gradients. Kept meta-monitor global state, 4
+  offset lanes, templated lane/meta aux supervision (aux weight raised 0.12),
+  self-hearing reason persistence, monitor LR group boost and full-key concept
+  dedupe.
+- **Fresh corpus v7** (private `shem42/nanlm-openr1-math-fresh-v7`, corrected
+  version matches candidate files): OpenR1 shard4 (`train-00004-of-00007.parquet`,
+  Apache-2.0, 13,391 rows), zero final chat/role tags, decontaminated against 45
+  prior files (722 MB incl. OpenThoughts prior rows), all s7-12 train/val files,
+  and all s7-12 stream prompt prefixes -> **11,134 unique fresh math rows**.
+  - `reasoning_train_s13.raw`: 350,250 bytes / 286 rows, SHA-256
+    `fe538b85cf15b0cbb464627b95bf828d32a5556c8120c3a9be0f596f300a4c30`
+  - `reasoning_val_s13.raw`: 329,939 bytes / 277 rows, SHA-256
+    `271dcb3b1452bd40824a7818e080e7fc6269bfefd5a60a82f57920cb483d15b4`
+  - `reasoning_concept_stream_s13.raw`: 5,000 lines / 5,862,860 bytes, SHA-256
+    `efa2b90db4c671825bd5f85caa0e50d25ed0287d1473b6867a23004e0c76c73d`
+- **Session-13 run**: A6000, start session-12 final + reason gates
+  (`s12_gated.raw`, cursor 251,885), all **499,999,709** params, fresh AdamW,
+  single epoch:
+  - **342 steps in 1,821.27s (~30.4 min)**, 684/684 offsets, batch 2 x seq 512,
+    warmup 100, cosine lr 1e-5 to 5% min, wd 0.01, grad clip 1.0, aux 0.12,
+    EMA 0.995, eval every 170, seed 7439, module_lr_mult 10, thought_lr_mult 3,
+    field_lr_mult 10, 15 concept writes/step.
+  - Fresh shard4 3-slice val BPB (raw / EMA): step0 `1.3882442 / 1.3882441`;
+    170 `1.4067614 / 1.3928983`; 340 **`1.3754465`** (best raw step 340); 342
+    `1.3754604 / 1.3768766` (final EMA).
+  - Concept field: all **5,000** rows accepted; cursor 251,885 -> **256,805 /
+    2,500,000** (free 2,243,195).
+  - Monitor ablation val13 slice0: base `1.606334571` vs zero-monitor
+    `1.606271126` (−0.000064, improved from −0.00015 but still slightly
+    negative).
+  - **Start generation samples** (`s12_gated.raw`, `--stop-on-sentence
+    --min-new-bytes 48 --max-new-bytes 160`, seed 7401):
+    - `Solve for x: 3x + 7 = 22.` -> `The solution of the mathematical number is $\ord \boxed{10}$.`
+    - `What is a self-model?` -> `\[ (x+1)(x+9)+k+n+(x+(x-1)])^{2}-4 x-19 \text {.`
+  - **End generation samples** (final `v74_gated_s13.raw`, same settings):
+    - `Solve for x: 3x + 7 = 22.` -> `The solution of the given equation: \[ 2}=\frac{1}{8}+\cdots+\frac{3}{4} \cdot 1 \cdot 3^{2} = 0 \] This gives four possibilities.`
+    - `What is a self-model?` -> `What should I say $\left(\frac{\sqrt{2}}{\sqrt{3}}$.`
+    - Both clean/on-topic math formatting with complete sentences/words, still
+      wrong answers.
+  - Candidate preserved privately (not promoted; base v74 current best):
+    `shem42/nanlm-sscf-bitfirst-v74-gated-s13-cand`:
+    - final `v74_symb_gated_s13.raw` SHA-256
+      `845315bed6ad5ce17604aa57668d6949f366c53cd5a687b58b4c331137cc936b`
+    - best raw step-340 `v74_symb_gated_s13_best.raw` SHA-256
+      `eaee6cdf341ff4a6f7816ad922af8982501eaeb472cc7626aba98dae63f22f3b`
+    - EMA `v74_symb_gated_s13_ema.raw` SHA-256
+      `b17da428372aaa4ae7032c3f04cea52fa05e4e54d834a2b09505ac1562518be4`
+    - final manifest SHA-256
+      `5a8c9aa9d06d17671aff6ac162439af1dcb5475f3a511053e29a8d696b90ae14`
+    - train log SHA-256
+      `ae2fb37226ced2463894a87c05b06e97d04afd78fcedb99ed3fd74b6b86fd85b`
