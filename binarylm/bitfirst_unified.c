@@ -3202,7 +3202,8 @@ struct AdamW {
             auto vhat = vt / bc2;
             float lr_n = lr;
             if (n.rfind("fusion.superpos.", 0) == 0 ||
-                n.rfind("fusion.deep_expand_concept.", 0) == 0)
+                n.rfind("fusion.deep_expand_concept.", 0) == 0 ||
+                n.rfind("fusion.monitor.", 0) == 0)
                 lr_n = lr * module_lr_mult;
             else if (n.rfind("fusion.deep_expand_thought.", 0) == 0)
                 lr_n = lr * thought_lr_mult;
