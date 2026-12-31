@@ -2559,3 +2559,28 @@ sparse lookup tables.
       `5a8c9aa9d06d17671aff6ac162439af1dcb5475f3a511053e29a8d696b90ae14`
     - train log SHA-256
       `ae2fb37226ced2463894a87c05b06e97d04afd78fcedb99ed3fd74b6b86fd85b`
+
+### Freeform mathematical self-talk template (post-session-13 architecture, `ac6ef251`)
+
+- Added `deep_expand_freeform_self` config flag + migration
+  `v74-add-freeform-self` (tail offset 49,556, 5,633 tail weights; no new
+  counted params). When enabled, the fixed horizon-lane aux template is
+  replaced by a dynamic **mathematical freeform template**:
+  - horizon slots `U` = monitor lane states + projected predicted-`<unk>` bit
+    strings (`pbits`);
+  - self-talk draft `R` from the internal reason state;
+  - **paradoxical two-step self-reference**: `R` attends over the four `<unk>`
+    slots (Q from R, K/V from U), updates R, then R writes a gated message back
+    into every U slot (`U += 0.5 * gate * msg`), repeated twice with damping
+    `R = 0.5*(R+R_new)`, so the unknown-slot thoughts and self-talk mutate each
+    other inside the forward pass;
+  - freeform aux logits `[B,T,4,8]` derived from `(U + R)` replace the fixed
+    lane/meta aux heads, trained by the existing auxiliary horizon loss;
+  - self-talk emits direct `self_bit * self_conf` logits and feeds `R@Wfr` back
+    into the 32-d reason channel, which is causally projected into next-position
+    bit logits/context/hier via the already zero-gated reason feedback paths.
+- All freeform template weights live in `definition_lexicon.member_keys` unused
+  tail; total params remain 499,999,709. Compile verified locally; not yet
+  trained/evaluated in a new GPU session (next run: migrate session-13 final
+  with `v74-add-meta-monitor`/existing meta + `v74-add-reason-gates` already
+  present, then `v74-add-freeform-self`, train ~30 min, ablate freeform aux).
