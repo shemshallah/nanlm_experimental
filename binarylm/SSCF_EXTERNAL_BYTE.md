@@ -2445,3 +2445,59 @@ sparse lookup tables.
       `4ed85c9a2f8f5713e158c5ad67c92b525060d4b6d54c5f8a09eb1006a64e1f3a`
     - train log SHA-256
       `0580ed70d594c7095809ab47e094b064ebf101ada1275eda91ea5172003695ac`
+
+### Twelfth session: meta-monitor global state and deeper self-hearing symbiosis
+
+- **Meta-monitor (`8602bd32`)**: added persistent global meta state `G [B,32]`
+  updated every byte from the 4 monitor horizon lanes + bit-first state +
+  previous G (gated cell, gate bias -2.5); projected back into all 4 lanes;
+  produces `meta_bit`/`meta_conf`, templated `meta_aux [B,T,4,8]` trained by
+  aux loss, and feeds the 32-d internal reason channel. Reason feedback is
+  causally shifted into next-step superposition bit logits, context and
+  concept-query hier; generation persists monitor_state, meta_state and
+  reason_prev across bytes. All meta-monitor weights live in unused tail of
+  `definition_lexicon.member_keys` (tail used 49,553 scalars; no extra counted
+  params; total params 499,999,709, headroom 291).
+- **LR activation**: `fusion.monitor.*` included in module LR group
+  (`5fb13800`), so monitor/meta params actually train in session 12.
+- **Fresh corpus v6** (private `shem42/nanlm-openr1-math-fresh-v6`): OpenR1
+  shard3 (`train-00003-of-00007.parquet`, Apache-2.0, 13,391 rows), zero final
+  chat/role tags, decontaminated with 48-byte anchors against 45 prior files
+  (722 MB incl. OpenThoughts prior rows), all s7-11 train/val files, and all
+  s7-11 stream prompt prefixes; removed 1,361 URL/HTML, 519 short, 352 s7-11
+  train/val overlap, 7 stream overlap, 38 prior overlap, 15 bad-tag rows ->
+  **11,097 unique fresh math rows**.
+  - `reasoning_train_s12.raw`: 640,218 bytes / 536 rows, SHA-256
+    `6f86b02b65bf0d5d75e1c2f8f980cf08801a5b3c3502f8c2bdf3f6746e56d888`
+  - `reasoning_val_s12.raw`: 329,866 bytes / 261 rows, SHA-256
+    `7b756f52f2602c160da2ae62f6cf7857c973b861c40f6096e35f8ec4152b58a3`
+  - `reasoning_concept_stream_s12.raw`: 9,061 lines / 10,593,600 bytes,
+    SHA-256 `57f8746b4688f87b3e64ddc29bbce5b34c3e8329d3c2749053bf161ea53b5e34`
+- **Session-12 run**: A6000, start session-11 final + meta-monitor (cursor
+  242,954), all **499,999,709** params, fresh AdamW, single epoch:
+  - **625 steps in 1,899.52s (~31.7 min)**, 1,250/1,250 offsets, batch 2 x seq
+    512, warmup 100, cosine lr 1e-5 to 5% min, wd 0.01, grad clip 1.0, aux
+    0.08, EMA 0.995, eval every 300, seed 7434, module_lr_mult 10 incl.
+    monitor.*, thought_lr_mult 3, field_lr_mult 10, 15 concept writes/step.
+  - Fresh shard3 3-slice val BPB (raw / EMA): step0
+    `1.5979031 / 1.5979031`; 300 `1.5851341 / 1.5835391`; 600
+    `1.5687623 / 1.5667382`; 625 **`1.568271 / 1.5671708`** (best EMA step
+    600 `1.5667382`).
+  - Concept field: all **9,061** rows accepted; cursor 242,954 -> **251,885 /
+    2,500,000** (free 2,248,115).
+  - Monitor ablation val12 slice0: base `1.333860982` vs zero-monitor
+    `1.33371031` (monitor/meta loop still slightly negative by 0.00015 despite
+    active LR; further meta-level gating/supervision needed). No session-12
+    generation test run.
+  - Candidate preserved privately (not promoted; base v74 current best):
+    `shem42/nanlm-sscf-bitfirst-v74-meta-s12-cand`:
+    - final `v74_symb_meta_s12.raw` SHA-256
+      `0395d078663769e15c1e15b184c0e9a205c962a69fa1794e03b1ef5a2a95269f`
+    - best EMA step-600 `v74_symb_meta_s12_best.raw` SHA-256
+      `b1c7bcc849a908b1b6cba478b8b17768ebd840b0ea39e3933ed97548056f4bf3`
+    - EMA step-625 `v74_symb_meta_s12_ema.raw` SHA-256
+      `904fce0cd9a9919af942d4542b22a3fa17a8783864457da8ee02ebc3ce40787a`
+    - final manifest SHA-256
+      `40d5e0716d06798a4fd322dd47683e17626001bafbbaece5e1fdbea51884d481`
+    - train log SHA-256
+      `2c2b6690ba485c5cca0e5848f6587f24be40b5d94c23cf8ecd08c544c9e9a5d9`
