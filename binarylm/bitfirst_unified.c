@@ -4337,6 +4337,7 @@ struct FusionCfg {
     int deep_expand_meta_monitor = 0;
     int deep_expand_reason_gate = 0;
     int deep_expand_freeform_self = 0;
+    int deep_expand_logic_templates = 0;
     int concept_field_units = 0, concept_field_dim = 0;
     int concept_field_param_backed = 0;
     int rich_head_hid = 0, rich_channels = 0;
@@ -4856,6 +4857,7 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_meta_monitor = (int)cfg_i(root, "fusion_deep_expand_meta_monitor", 0);
     f.deep_expand_reason_gate = (int)cfg_i(root, "fusion_deep_expand_reason_gate", 0);
     f.deep_expand_freeform_self = (int)cfg_i(root, "fusion_deep_expand_freeform_self", 0);
+    f.deep_expand_logic_templates = (int)cfg_i(root, "fusion_deep_expand_logic_templates", 0);
     if (f.deep_expand_superpos_dim < 0)
         throw std::runtime_error("v74 fusion_deep_expand_superpos_dim must be >= 0");
     f.concept_field_units = (int)cfg_i(root, "fusion_concept_field_units", 0);
@@ -5055,7 +5057,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7412);
+    e.put_i(7413);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -5119,6 +5121,7 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.fusion.deep_expand_meta_monitor);
     e.put_i(c.fusion.deep_expand_reason_gate);
     e.put_i(c.fusion.deep_expand_freeform_self);
+    e.put_i(c.fusion.deep_expand_logic_templates);
     return e.v;
 }
 
@@ -5126,7 +5129,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     CfgCodec d;
     d.v = vec;
     int64_t ver = d.get_i();
-    if (ver < 7401 || ver > 7412)
+    if (ver < 7401 || ver > 7413)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -5219,6 +5222,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     if (ver >= 7410) c.fusion.deep_expand_meta_monitor = (int)d.get_i();
     if (ver >= 7411) c.fusion.deep_expand_reason_gate = (int)d.get_i();
     if (ver >= 7412) c.fusion.deep_expand_freeform_self = (int)d.get_i();
+    if (ver >= 7413) c.fusion.deep_expand_logic_templates = (int)d.get_i();
     return c;
 }
 
@@ -5593,6 +5597,7 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_meta_monitor", f.deep_expand_meta_monitor);
     put_i("fusion_deep_expand_reason_gate", f.deep_expand_reason_gate);
     put_i("fusion_deep_expand_freeform_self", f.deep_expand_freeform_self);
+    put_i("fusion_deep_expand_logic_templates", f.deep_expand_logic_templates);
     put_i("fusion_concept_field_units", f.concept_field_units);
     put_i("fusion_concept_field_dim", f.concept_field_dim);
     put_i("fusion_concept_field_param_backed", f.concept_field_param_backed);
@@ -6562,18 +6567,73 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
             auto R = torch::tanh(reason_pre.matmul(Wr0.t()) +
                                  br0.reshape({1, 1, Dm}));
             float invd = 1.0f / std::sqrt((float)Dm);
+            bool logic_tpl = cfg.fusion.deep_expand_logic_templates != 0;
+            Tensor Wctrl, Wcu, bctrl, Wpi;
+            if (logic_tpl) {
+                int64_t toff = 32 * 96 + 32 + (int64_t)cfg.fusion.deep_hid * 32 +
+                               (int64_t)cfg.fusion.hid * 32 + 8 * 32 +
+                               8 * Dm + 8 + 9129 + 3 + 5633;
+                auto ttake = [&](vector<int64_t> sh, int64_t n) {
+                    auto v = member_tail_view(toff, n, sh);
+                    toff += n;
+                    return v;
+                };
+                Wctrl = ttake({5, Dm}, 5 * Dm);
+                Wcu = ttake({5, Dm}, 5 * Dm);
+                bctrl = ttake({5}, 5);
+                Wpi = ttake({32, 5}, 160);
+            }
             for (int it = 0; it < 2; ++it) {
                 auto Qv = R.matmul(Wq.t());
-                auto Kv = U.matmul(Wk.t());
-                auto Vv = U.matmul(Wv.t());
-                auto sc = (Kv * Qv.unsqueeze(2)).sum(-1) * invd;
-                auto aw = torch::softmax(sc, -1);
-                auto ctx_u = (Vv * aw.unsqueeze(-1)).sum(2);
-                auto Rn = torch::tanh(R.matmul(Wrr.t()) + ctx_u.matmul(Wru.t()));
+                auto meanU = U.mean(2);
+                Tensor Rn;
+                Tensor pi_last;
+                if (logic_tpl) {
+                    auto masks = torch::tensor(
+                        {{{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}},
+                         {{0.5f,0.5f,0,0},{0.33f,0.34f,0.33f,0},{0,0.33f,0.34f,0.33f},{0,0,0.5f,0.5f}},
+                         {{0.25f,0.25f,0.25f,0.25f},{0,0.33f,0.33f,0.34f},{0,0,0.5f,0.5f},{0,0,0,1}},
+                         {{1,0,0,0},{0.5f,0.5f,0,0},{0.33f,0.33f,0.34f,0},{0.25f,0.25f,0.25f,0.25f}},
+                         {{1,0.5f,0.5f,0.5f},{0.5f,1,0.5f,0.5f},{0.5f,0.5f,1,0.5f},{0.5f,0.5f,0.5f,1}}},
+                        fopts);
+                    // Normalize each template mask row to sum 1.
+                    masks = masks / masks.sum(-1, true).clamp_min(1e-6f);
+                    auto plog = R.matmul(Wctrl.t()) + meanU.matmul(Wcu.t()) +
+                                bctrl.reshape({1, 1, 5});
+                    auto pi = torch::softmax(plog, -1);  // [B,T,5]
+                    pi_last = pi;
+                    auto Rk_store = vector<Tensor>();
+                    Rk_store.reserve(5);
+                    for (int k = 0; k < 5; ++k) {
+                        auto mk = masks.select(0, k);
+                        auto Uk = torch::matmul(mk.reshape({1, 4, 4}),
+                                                U.reshape({(int64_t)B * T, 4, Dm}))
+                                      .reshape({B, T, 4, Dm});
+                        auto Kk = Uk.matmul(Wk.t());
+                        auto Vk = Uk.matmul(Wv.t());
+                        auto sc = (Kk * Qv.unsqueeze(2)).sum(-1) * invd;
+                        auto aw = torch::softmax(sc, -1);
+                        auto ctx_u = (Vk * aw.unsqueeze(-1)).sum(2);
+                        auto Rk = torch::tanh(R.matmul(Wrr.t()) +
+                                              ctx_u.matmul(Wru.t()));
+                        Rk_store.push_back(Rk);
+                    }
+                    auto Rstack = torch::stack(Rk_store, 2); // [B,T,5,Dm]
+                    Rn = (Rstack * pi.unsqueeze(-1)).sum(2);
+                } else {
+                    auto Kv = U.matmul(Wk.t());
+                    auto Vv = U.matmul(Wv.t());
+                    auto sc = (Kv * Qv.unsqueeze(2)).sum(-1) * invd;
+                    auto aw = torch::softmax(sc, -1);
+                    auto ctx_u = (Vv * aw.unsqueeze(-1)).sum(2);
+                    Rn = torch::tanh(R.matmul(Wrr.t()) + ctx_u.matmul(Wru.t()));
+                }
                 auto msg = Rn.matmul(Wur.t());
                 auto gate = torch::sigmoid((U * msg.unsqueeze(2)).sum(-1) * invd);
                 U = U + 0.5f * (msg.unsqueeze(2) * gate.unsqueeze(-1));
                 R = 0.5f * (R + Rn);
+                if (logic_tpl && pi_last.defined())
+                    reason_pre = reason_pre + pi_last.matmul(Wpi.t());
             }
             mon_free_aux = ((U + R.unsqueeze(2)).matmul(Wfaux.t()) +
                             bfaux.reshape({1, 1, 1, 8})).reshape({B, T, 32});
@@ -10197,6 +10257,47 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " saved=" << out << "\n";
         return 0;
     }
+    if (mode == "v74-add-logic-templates") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-add-logic-templates requires --out path.raw");
+        auto& f = model.cfg.fusion;
+        if (f.deep_expand_logic_templates != 0)
+            throw std::runtime_error("v74-add-logic-templates: already enabled");
+        if (f.deep_expand_freeform_self == 0)
+            throw std::runtime_error("v74-add-logic-templates requires freeform self");
+        torch::NoGradGuard ng;
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        torch::manual_seed(7416);
+        int64_t Dm = 24;
+        int64_t toff = 32 * 96 + 32 + (int64_t)f.deep_hid * 32 +
+                       (int64_t)f.hid * 32 + 8 * 32 + 8 * Dm + 8 + 9129 +
+                       3 + 5633;
+        int64_t N = f.concept_field_units, K = f.concept_field_dim;
+        int64_t field_used = N * (3 * K + 24);
+        auto base = model.W.at("definition_lexicon.member_keys").reshape({-1});
+        int64_t need = toff + 405;
+        if (field_used + need > base.numel())
+            throw std::runtime_error("v74-add-logic-templates: tail too small");
+        int64_t mo = toff;
+        auto put = [&](const Tensor& data) {
+            int64_t n = data.numel();
+            base.narrow(0, field_used + mo, n).copy_(data.reshape({-1}).to(dev));
+            mo += n;
+        };
+        put(torch::randn({5, Dm}, fopts) * 0.02f);  // Wctrl
+        put(torch::randn({5, Dm}, fopts) * 0.02f);  // Wcu
+        put(torch::zeros({5}, fopts));              // bctrl
+        put(torch::randn({32, 5}, fopts) * 0.01f);  // Wpi
+        f.deep_expand_logic_templates = 1;
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_LOGIC_TEMPLATES_ADDED templates=5 tail_off=" << toff
+                  << " tail_added=" << (mo - toff)
+                  << " params=" << v74_param_count(model.W)
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-norms") {
         string pref = args.get("prefix", "fusion.");
         for (auto& kv : model.W) {
@@ -11439,6 +11540,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         int64_t log_every = args.i("log-every", 1);
         int64_t eval_every = args.i("eval-every", 0);
         int64_t save_every = args.i("save-every", 0);
+        int64_t curriculum_stages = args.i("curriculum-stages", 1);
+        if (curriculum_stages < 1) curriculum_stages = 1;
         string out = args.get("out", "");
         if (out.empty()) {
             if (file_is_zip(ckpt)) throw std::runtime_error("v74-train requires --out for .pt input");
@@ -11656,10 +11759,27 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 for (auto& r : sources[si].ranges)
                     for (int64_t off = r.first; off < r.second; off += seq)
                         epoch_pool.push_back({si, off});
-            std::shuffle(epoch_pool.begin(), epoch_pool.end(), rng);
+            if (curriculum_stages > 1) {
+                size_t np = epoch_pool.size();
+                vector<std::pair<size_t, int64_t>> ordered;
+                ordered.reserve(np);
+                for (int64_t st = 0; st < curriculum_stages; ++st) {
+                    size_t lo = np * (size_t)st / (size_t)curriculum_stages;
+                    size_t hi = np * (size_t)(st + 1) / (size_t)curriculum_stages;
+                    vector<std::pair<size_t, int64_t>> chunk(
+                        epoch_pool.begin() + lo, epoch_pool.begin() + hi);
+                    std::shuffle(chunk.begin(), chunk.end(), rng);
+                    ordered.insert(ordered.end(), chunk.begin(), chunk.end());
+                }
+                epoch_pool.swap(ordered);
+            } else {
+                std::shuffle(epoch_pool.begin(), epoch_pool.end(), rng);
+            }
             std::cout << "V74_TRAIN_EPOCH offsets=" << epoch_pool.size()
                       << " batch=" << batch
-                      << " seq=" << seq << "\n" << std::flush;
+                      << " seq=" << seq
+                      << " curriculum_stages=" << curriculum_stages
+                      << "\n" << std::flush;
         }
         int64_t planned_steps = 0;
         if (single_epoch) planned_steps = (int64_t)(epoch_pool.size() / (size_t)batch);
