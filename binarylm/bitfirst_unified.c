@@ -6590,12 +6590,12 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                 Tensor pi_last;
                 if (logic_tpl) {
                     auto masks = torch::tensor(
-                        {{{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}},
-                         {{0.5f,0.5f,0,0},{0.33f,0.34f,0.33f,0},{0,0.33f,0.34f,0.33f},{0,0,0.5f,0.5f}},
-                         {{0.25f,0.25f,0.25f,0.25f},{0,0.33f,0.33f,0.34f},{0,0,0.5f,0.5f},{0,0,0,1}},
-                         {{1,0,0,0},{0.5f,0.5f,0,0},{0.33f,0.33f,0.34f,0},{0.25f,0.25f,0.25f,0.25f}},
-                         {{1,0.5f,0.5f,0.5f},{0.5f,1,0.5f,0.5f},{0.5f,0.5f,1,0.5f},{0.5f,0.5f,0.5f,1}}},
-                        fopts);
+                        {{1.0f,0.0f,0.0f,0.0f},{0.0f,1.0f,0.0f,0.0f},{0.0f,0.0f,1.0f,0.0f},{0.0f,0.0f,0.0f,1.0f},
+                         {0.5f,0.5f,0.0f,0.0f},{0.33f,0.34f,0.33f,0.0f},{0.0f,0.33f,0.34f,0.33f},{0.0f,0.0f,0.5f,0.5f},
+                         {0.25f,0.25f,0.25f,0.25f},{0.0f,0.33f,0.33f,0.34f},{0.0f,0.0f,0.5f,0.5f},{0.0f,0.0f,0.0f,1.0f},
+                         {1.0f,0.0f,0.0f,0.0f},{0.5f,0.5f,0.0f,0.0f},{0.33f,0.33f,0.34f,0.0f},{0.25f,0.25f,0.25f,0.25f},
+                         {1.0f,0.5f,0.5f,0.5f},{0.5f,1.0f,0.5f,0.5f},{0.5f,0.5f,1.0f,0.5f},{0.5f,0.5f,0.5f,1.0f}},
+                        fopts).reshape({5, 4, 4});
                     // Normalize each template mask row to sum 1.
                     masks = masks / masks.sum(-1, true).clamp_min(1e-6f);
                     auto plog = R.matmul(Wctrl.t()) + meanU.matmul(Wcu.t()) +
