@@ -2312,3 +2312,69 @@ sparse lookup tables.
       `16a8b11460193e61ba15fbeb877cb742b941c6319e2b45186bd7c981a8ae65f9`
     - train log SHA-256
       `b3ab45143cd843672244154bcad02d708683111f479e038752ffde2e6eb311a4`
+
+### Tenth session: refined confidence-gated low-rank superposition readout
+
+- **Readout upgrade (`05785c7a`, `344e4e1b`)**:
+  - Replaced ad-hoc linear superpos readouts with a 256-d rich readout state
+    `R = concat(bf_state 32, meta 64, Amean 64, pbits 32, chain_hidden 64)`
+    feeding: per-token confidence sigmoid gate `read_conf [1,256]`, per-output
+    gates (`bit_gate [8]`, `aux_gate [32]`, `context_gate [1024]`,
+    `hier_gate [128]`), bit/aux heads `[8/32,256]`, factorized low-rank
+    context readout `256->96->1024` + LayerNorm + gate, factorized hier
+    readout `256->48->128` + LayerNorm + gate, all confidence-gated.
+  - Migration `v74-upgrade-superpos-readout` repurposed old superpos readout
+    tensors + dead `definition_lexicon.query_proj.weight` (159,144 scalars)
+    into the new readout (156,641 params) -> total params **499,997,463**
+    (headroom 2,537).
+  - Session-10 ablation found context/hier readout paths harmful at init
+    (base slice0 1.885978942 vs no-context 1.884343793 vs no-readout 1.884229714).
+    `v74-refine-readout` zeroes `context_gate`/`hier_gate` (also zero-init in new
+    upgrades so they stay silent unless gradients open them).
+  - **3-slice val10 base -> refined gates**: offset0 `1.885979 -> 1.884340`;
+    offset164476 `1.521264 -> 1.521892`; offset328953 `1.767341 -> 1.767178`;
+    mean **1.724861 -> 1.724470 BPB** (+0.000391). Concept retrieval on slice0:
+    base 1.885979 vs zero concept 1.887406 -> concept helps +0.00143 BPB.
+- **Fresh corpus v4** (private `shem42/nanlm-openr1-math-fresh-v4`): OpenR1-Math
+  shard1 (`train-00001-of-00007.parquet`, Apache-2.0, 13,391 rows), 74 role
+  labels stripped, 16 residual-tag rows rejected, zero chat/role tags in final
+  files; 48-byte anchors against 45 prior files (722 MB incl. OpenThoughts
+  prior rows), all s7/s8/s9 train/val files, and 46,769 s7/8/9 concept-stream
+  prompt prefixes; 1,397 URL/HTML, 530 short, 35 prior overlap, 194 s7/8/9
+  overlap -> **11,219 unique fresh math rows**.
+  - `reasoning_train_s10.raw`: 1,401,978 bytes / 1,190 rows, SHA-256
+    `dd8f0423566cf63c715025a4dc1e9c6e8c8af4e11d2a6262961f6c06462b6bf7`
+  - `reasoning_val_s10.raw`: 329,977 bytes / 274 rows, SHA-256
+    `c90e391ba6a7c737c731a79e90b101a1952bfc839b79e03f642d481880ad6b1b`
+  - `reasoning_concept_stream_s10.raw`: 8,529 lines / 9,987,498 bytes,
+    SHA-256 `1fd8e6dd0be50d35a732d9f16698e26bd16aa07737003fe9e417d9a19c2b3ab1`
+- **Session-10 run**: A6000, start session-9 final upgraded to refined readout
+  (cursor 225,799), all **499,997,463** params, fresh AdamW, single epoch:
+  - **1,369 steps in 2,009.93s (~33.5 min; manifest ~33.6 min)**,
+    2,738/2,738 offsets, batch 2 x seq 512, warmup 100, cosine lr 1e-5 to 5%
+    min, wd 0.01, grad clip 1.0, aux 0.08, EMA 0.995, 3-slice eval every 300,
+    seed 7423, module_lr_mult 10, thought_lr_mult 3, field_lr_mult 10,
+    7 concept writes/step.
+  - Fresh shard1 3-slice val BPB (raw / EMA): step0
+    `1.8237689 / 1.8237689`; 300 `1.8271851 / 1.797411`; 600
+    `1.7837052 / 1.7717097`; 900 `1.7404693 / 1.7474829`; 1200
+    `1.7298199 / 1.7323536`; 1369 **`1.7248611 / 1.7267485`** (best raw final;
+    refined gate checkpoint mean `1.7244703`).
+  - Concept field: all **8,529** rows accepted; cursor 225,799 -> **234,273 /
+    2,500,000** (free 2,265,727).
+  - Generation test (`--stop-on-sentence --min-new-bytes 48 --max-new-bytes
+    160`, seed 7401) on `Solve for x: 3x + 7 = 22.` produced on-topic LaTeX math
+    prose ending cleanly at punctuation with complete words (103 new bytes),
+    but still wrong: `\] Then any other point on the points \( \boxed{10}\)
+    and \( n \) is not an equal sum of \( N = 62 \).`
+  - Candidate preserved privately (not promoted; base v74 current best):
+    `shem42/nanlm-sscf-bitfirst-v74-superpos-s10-cand` (refined final/best/EMA
+    weight-only, log, manifests, corpus files, generation test, README):
+    - refined final/best `v74_symb_superpos_s10_refined.raw` SHA-256
+      `c80e16042ce5d040984c8e3774bce9e065c8ff410b81b448407257282bc1e631`
+    - refined EMA `v74_symb_superpos_s10_ema.raw` SHA-256
+      `9b779e8f4dc16a717cc098b2eb95916457c6721f2156d785024d61fb1b832650`
+    - final manifest SHA-256
+      `0498bd325b5911a6c9570c8ba40eb0526514907ccac6de8f7b05055465933435`
+    - train log SHA-256
+      `0d2bb092571a745d38502b2d69b0bc7d3a9eec029afe3dd18b96211d2cdf74d8`
