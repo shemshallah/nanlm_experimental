@@ -5454,6 +5454,7 @@ struct V74Model {
     bool skip_long_dilation = false;
     bool skip_long_ctx = false;
     int fast_scan_iters = 4;
+    mutable std::map<string, Tensor> bf16_cache;
     mutable float inference_expand_scale = 1.0f;
     int64_t declared_params = 0;
 
@@ -5476,16 +5477,25 @@ struct V74Model {
     Tensor lin_nb(const Tensor& x, const string& p) const {
         return x.matmul(t(p + ".weight").t());
     }
+    const Tensor& bf16_weight(const string& p) const {
+        auto key = p + ".weight";
+        auto it = bf16_cache.find(key);
+        if (it != bf16_cache.end()) return it->second;
+        auto w = t(key).to(torch::kBFloat16).contiguous();
+        auto ins = bf16_cache.emplace(key, w);
+        return ins.first->second;
+    }
+    void clear_bf16_cache() const { bf16_cache.clear(); }
     Tensor lin_bf16_nb(const Tensor& x, const string& p) const {
         if (!fast_bf16) return lin_nb(x, p);
         auto xb = x.to(torch::kBFloat16);
-        auto wb = t(p + ".weight").to(torch::kBFloat16);
+        const auto& wb = bf16_weight(p);
         return torch::matmul(xb, wb.t()).to(x.dtype());
     }
     Tensor lin_bf16(const Tensor& x, const string& p) const {
         if (!fast_bf16) return lin(x, p);
         auto xb = x.to(torch::kBFloat16);
-        auto wb = t(p + ".weight").to(torch::kBFloat16);
+        const auto& wb = bf16_weight(p);
         auto out = torch::matmul(xb, wb.t());
         if (has(p + ".bias"))
             out = out + t(p + ".bias").to(torch::kBFloat16);
@@ -7514,7 +7524,10 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                      cfg.fusion.temporal_long_layers,
                                      cfg.fusion.temporal_long_dilations,
                                      cfg.fusion.temporal_kernel, {}, false);
-    if (!skip_temporal_wide && cfg.fusion.temporal_wide_dim > 0)
+    if (skip_temporal_wide && cfg.fusion.temporal_wide_dim > 0)
+        temp_wide_ctx = torch::zeros({B, T, 8, cfg.fusion.temporal_wide_dim},
+                                     pc.options());
+    else if (cfg.fusion.temporal_wide_dim > 0)
         temp_wide_ctx = temporal_features(retr, core_logits, target_bits, mask,
                                           input_bits, u, "temp_wide",
                                           cfg.fusion.temporal_wide_dim,
@@ -7523,7 +7536,10 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           cfg.fusion.temporal_wide_long_layers,
                                           cfg.fusion.temporal_wide_long_dilations,
                                           cfg.fusion.temporal_wide_kernel, {}, true);
-    if (!skip_temporal_ultra && cfg.fusion.temporal_ultra_dim > 0)
+    if (skip_temporal_ultra && cfg.fusion.temporal_ultra_dim > 0)
+        temp_ultra_ctx = torch::zeros({B, T, 8, cfg.fusion.temporal_ultra_dim},
+                                      pc.options());
+    else if (cfg.fusion.temporal_ultra_dim > 0)
         temp_ultra_ctx = temporal_features(retr, core_logits, target_bits, mask,
                                            input_bits, u, "temp_ultra",
                                            cfg.fusion.temporal_ultra_dim,
@@ -12996,6 +13012,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 loss.backward();
             }
             double gnorm = opt.update(model.W, grad_clip);
+            model.clear_bf16_cache();
             if (use_ema) {
                 torch::NoGradGuard ng;
                 float d = std::min(ema_decay,
@@ -13558,6 +13575,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         }
         std::map<string, Tensor> saved_for_teacher;
         auto swap_to_teacher = [&]() {
+            model.clear_bf16_cache();
             saved_for_teacher.clear();
             for (auto& k : train_keys) {
                 saved_for_teacher[k] = model.W.at(k);
@@ -13566,6 +13584,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         };
         auto restore_from_teacher = [&]() {
             for (auto& kv : saved_for_teacher) model.W[kv.first] = kv.second;
+            model.clear_bf16_cache();
             saved_for_teacher.clear();
         };
         std::map<string, Tensor> anchor;
@@ -13576,6 +13595,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 anchor[k] = model.W.at(k).detach().clone();
         }
         auto swap_to_anchor = [&]() {
+            model.clear_bf16_cache();
             saved_for_anchor.clear();
             for (auto& k : train_keys) {
                 saved_for_anchor[k] = model.W.at(k);
@@ -13584,6 +13604,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         };
         auto restore_from_anchor = [&]() {
             for (auto& kv : saved_for_anchor) model.W[kv.first] = kv.second;
+            model.clear_bf16_cache();
             saved_for_anchor.clear();
         };
         double t0 = now_s();
@@ -14193,6 +14214,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 continue;
             }
             double gnorm = opt.update(model.W, grad_clip);
+            model.clear_bf16_cache();
             if (teacher_alpha > 0.0f) {
                 torch::NoGradGuard ng;
                 for (auto& k : train_keys) {
