@@ -3599,11 +3599,11 @@ static void prepare_wordnet_dir(const string& dir, const string& out_train,
 struct AutoCast {
     bool prev = false;
     bool armed = false;
-    AutoCast(bool enable) {
+    AutoCast(bool enable, at::ScalarType dtype = at::kBFloat16) {
         if (enable) {
             prev = at::autocast::is_autocast_enabled(at::kCUDA);
             at::autocast::set_autocast_enabled(at::kCUDA, true);
-            at::autocast::set_autocast_dtype(at::kCUDA, at::kBFloat16);
+            at::autocast::set_autocast_dtype(at::kCUDA, dtype);
             armed = true;
         }
     }
@@ -13486,6 +13486,10 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         if (aux_weight < 0.0f)
             throw std::runtime_error("v74-train: --aux-weight must be >=0");
         bool use_amp = args.has("amp") ? args.b("amp", true) : false;
+        string amp_dtype = args.get("amp-dtype", "bf16");
+        at::ScalarType amp_scalar = (amp_dtype == "fp16" || amp_dtype == "half")
+                                        ? at::kHalf : at::kBFloat16;
+        bool profile_train = std::getenv("V74_PROFILE_TRAIN") != nullptr;
         string lr_schedule = args.get("lr-schedule", "constant");
         if (lr_schedule != "constant" && lr_schedule != "cosine")
             throw std::runtime_error("v74-train: --lr-schedule must be constant|cosine");
@@ -13863,11 +13867,17 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             auto inp = torch::from_blob(iv.data(), {batch, seq, 8}, opts).clone().to(dev);
             auto tgt = torch::from_blob(tv.data(), {batch, seq, 8}, opts).clone().to(dev);
             double loss_bpb = 0.0, aux_loss_val = -1.0;
+            double prof_fwd = 0.0, prof_loss = 0.0, prof_bwd = 0.0, prof_opt = 0.0;
             {
-                AutoCast ac(use_amp);
+                AutoCast ac(use_amp, amp_scalar);
                 Tensor aux_logits;
+                double pt0 = profile_train ? now_s() : 0.0;
                 auto out_full = model.forward_components(inp, tgt, Tensor(), Tensor(),
                                                          &aux_logits, nullptr);
+                if (profile_train) {
+                    prof_fwd = now_s() - pt0;
+                    pt0 = now_s();
+                }
                 auto lf = out_full.first.to(torch::kFloat32);
                 auto yf = tgt.to(torch::kFloat32);
                 auto maxv = torch::maximum(lf, torch::zeros_like(lf));
@@ -13899,10 +13909,20 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                         loss = loss + aux_weight * aux_loss;
                     }
                 }
+                if (profile_train) {
+                    prof_loss = now_s() - pt0;
+                    pt0 = now_s();
+                }
                 opt.zero_grad(model.W);
                 loss.backward();
+                if (profile_train) {
+                    prof_bwd = now_s() - pt0;
+                    pt0 = now_s();
+                }
             }
+            double pto = profile_train ? now_s() : 0.0;
             double gnorm = opt.update(model.W, grad_clip);
+            if (profile_train) prof_opt = now_s() - pto;
             model.clear_bf16_cache();
             if (use_ema) {
                 torch::NoGradGuard ng;
@@ -13923,7 +13943,11 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                     std::cout << " aux_loss=" << aux_loss_val;
                 std::cout << " lr=" << (opt.lr)
                           << " grad_norm=" << gnorm
-                          << " elapsed=" << elapsed << "\n" << std::flush;
+                          << " elapsed=" << elapsed;
+                if (profile_train)
+                    std::cout << " fwd=" << prof_fwd << " loss=" << prof_loss
+                              << " bwd=" << prof_bwd << " opt=" << prof_opt;
+                std::cout << "\n" << std::flush;
             }
             if (eval_every > 0 && step % eval_every == 0) eval_now(opt.step);
             if (save_every > 0 && step % save_every == 0) {
