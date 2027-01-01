@@ -2742,3 +2742,76 @@ sparse lookup tables.
     `1d0a51274543db96f10dd3b310b3fa8dfc49514cb1c96a57dda29c6b46ec157b`
   - train_sft log SHA-256
     `39b49f16f79869332d6ac6baf8ae5168d434651de2f01e3eb27c4518cc67a4a5`
+
+### Seventeenth session: symbiotic ICL induction adapter, 7-template mixture, retrieval demos, anchor/replay SDFT, Pareto model soup, and speed cache (A6000 only)
+
+- **Architecture (`26ef1e66`, `9ef48ec0`, `f2ed33f9`, `78c6a112`, config
+  codec 7415)**:
+  - `deep_expand_icl_bridge` + migration `v74-add-icl-bridge`: tail offset
+    55,722 (after 128 SDFT gates). Contains causal ICL context adapter
+    (`Wq/Wk/Wv` 32×h, `Wo` h×32 zero-init residual + sigmoid gates), explicit
+    pair-match/induction copy retrieval over previous byte pairs, per-system
+    SDFT bridge projections (aux 32, thought 64, reason 32, monitor 96,
+    meta 32, template π 7), and two extra logic templates (ANALOGY,
+    COPY-DEMO) extending the 5-template mixture to 7. Params unchanged
+    **499,999,709** (headroom 291).
+  - New modes: `v74-icl-probe` (student/self/retrieved-demo/shuffled/
+    distractor BPB + bit-argmax accuracy + demo leverage/margins),
+    `v74-soup` (validation-gated Pareto checkpoint soup between anchor and
+    student over weighted `--retain-tolerance` retention constraint, grid
+    search, best α saved), and `--demo-file`/`--demo-style` in
+    `v74-generate`.
+  - SDFT upgrades: retrieval-selected demos (`--sdft-demo-mode
+    retrieved|self|shuffled|distractor|random`), supervised
+    demonstration-conditioned ICL CE auxiliary (`--sdft-icl-ce-weight`,
+    `--sdft-icl-max-answer`, `--sdft-icl-ce-every`, `--sdft-icl-ce-batch`),
+    trust-region anchor KL to initial weights (`--sdft-anchor-weight`),
+    episodic trajectory replay memory (`--sdft-replay-ratio`,
+    `--sdft-replay-memory`), and episodic teacher-corrected demo concept-field
+    writes (`--sdft-episodic-concept-writes`).
+  - Incremental ICL KV cache (`icl_prepare_kv`/`icl_cached_last`) keeps exact
+    generation parity (SHA-256 `8196006a...4b51`) and speeds 12-byte
+    conditional generation on A6000 **17.29s -> 16.73s (3.2%)**.
+- **Fresh session-17 ICL corpus** (private
+  `shem42/nanlm-icl17-fresh-s17-corpus`, seed 20270101, family-grouped
+  siblings + copy/sequence/rule-induction tasks, zero tags, zero overlap with
+  s15/s16):
+  - train 240 pairs / 41,230 bytes SHA-256
+    `c924b1b20deb29a1ff53816c72b0415242971949e30d27a762b3c505825c45d9`
+  - val 60 pairs / 11,286 bytes SHA-256
+    `5f2b1d7d2205eb55ad70f97c098e3a03696ba8c200a505758d419df5cefb8ad6`
+  - concept stream 480 lines / 81,881 bytes SHA-256
+    `b26f76a8857f17d401d50fa0b1eebe9b6c8b1f55f7fc88e9ef8baf1f053a55dd`
+- **16-step A6000 comparison** (batch2, max_new12, skip2, lr1e-5 cosine
+  warmup4 min0.2, module/field ×10, thought ×3, fresh opt seed7443):
+  - SDFT baseline (no ICL): fresh val `2.972458 -> 3.016870`; retention
+    `0.162155 -> 0.198841`; teacher `2.978046 / 0.163649`.
+  - SDFT+ICL adapter, retrieved demos, 7 templates (no ICL CE): fresh val
+    `2.972453 -> 3.002191`; retention `0.162156 -> 0.204201`; teacher
+    `2.976746 / 0.163896`.
+  - SDFT+ICL + ICL CE 1.0 + anchor 0.5 + replay 0.25 (mem64) + episodic
+    concept writes 2: fresh val **`2.972453 -> 2.322763` (-0.6497 BPB)**;
+    retention `0.162156 -> 0.220282` (raw); teacher fresh `2.889212`,
+    teacher retention `0.161672`; 16 steps 316.06s.
+  - ICL probe (12 val records): init student `6.2900`, demo `6.4949`
+    (leverage `-0.2048`); post-full student `5.6521`, demo `5.8015`
+    (leverage `-0.1494`; both improved but demo prompt still worse than
+    query-only).
+  - **Pareto model soup** (anchor `s17_icl_init` blended with s17_full over
+    1134 tensors): α=0.2 fresh `2.801953` (-0.1705) and retention
+    `0.161290` (improved 0.00087); α=0.3 fresh `2.721436` (-0.2510) and
+    retention `0.161624` (improved 0.00053); α=0.4 fresh `2.646289` (-0.3262)
+    with retention `0.163316` (+0.00116 cost); default tolerance 0.005
+    selects α=0.4. Strict α=0.3/0.2 improves both new-corpus and prior-corpus
+    BPB.
+- Candidate preserved privately (not promoted):
+  `shem42/nanlm-sscf-bitfirst-v74-icl-s17-cand` with stripped full/soup
+  checkpoints, logs, manifests, corpus and README:
+  - full raw `v74_symb_icl_s17.raw` SHA-256
+    `652d8a4d6277848022945d43c963b062d7ee57b444fc9206d75c00c6db265ad7`
+  - soup raw `v74_symb_icl_s17_soup.raw` SHA-256
+    `2500d37b674451921b9a98e95a3279b98db2fd2255dc194229963cb854edd4ad`
+  - full train log SHA-256
+    `a5716d6717bef462cc1d8c7da27aab74a2e6c6d38a5812585fd86d3848eb0fd3`
+  - soup log SHA-256
+    `ab12596b2abd2caf5a6595d008ca1de2ed4daa629a112841a831f5e9daa2280c`
