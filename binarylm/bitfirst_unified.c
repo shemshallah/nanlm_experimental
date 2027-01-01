@@ -5494,6 +5494,7 @@ struct V74Model {
     mutable int64_t concept_cache_active = -1;
     mutable Tensor concept_cache_rows;
     mutable std::map<int, Tensor> prefix_mask_cache;
+    mutable Tensor retr_rmask_cache;
     mutable float inference_expand_scale = 1.0f;
     int64_t declared_params = 0;
 
@@ -5556,6 +5557,9 @@ struct V74Model {
                           const vector<int>& dils) const;
     const std::pair<Tensor, Tensor>& packed_dilated_dwconv(
         const string& p, const vector<int>& dils, int kernel) const;
+    const Tensor& packed_dwconv_mix(const string& p, const vector<int>& dils,
+                                    int kernel) const;
+    const Tensor& retrieval_rmask() const;
     Tensor swiglu(const Tensor& x, const string& p) const;
     Tensor gla(const Tensor& x, const string& p, int H, int Dh, int chunk) const;
     Tensor multiscale(const Tensor& x, const string& p, int dim,
@@ -6213,6 +6217,46 @@ const std::pair<Tensor, Tensor>& V74Model::packed_dilated_dwconv(
     return conv_pack_cache.emplace(key, std::make_pair(wpt, bpt)).first->second;
 }
 
+const Tensor& V74Model::packed_dwconv_mix(const string& p,
+                                          const vector<int>& dils,
+                                          int kernel) const {
+    string key = "dwmix|" + p + "|k" + std::to_string(kernel) + "|d";
+    for (int d : dils) key += "," + std::to_string(d);
+    auto it = conv_pack_cache.find(key);
+    if (it != conv_pack_cache.end()) return it->second.first;
+    int D = (int)t(p + ".convs.0.weight").size(0);
+    int nd = (int)dils.size();
+    auto Wt = t(p + ".mix.weight").to(torch::kCPU, torch::kFloat32).contiguous();
+    int64_t O = Wt.size(0);
+    int64_t F = Wt.size(1);
+    if (F != (int64_t)D * nd)
+        throw std::runtime_error("dilated_dwconv mix width mismatch");
+    const float* wp = Wt.data_ptr<float>();
+    vector<float> wr((size_t)O * (size_t)F);
+    for (int64_t r = 0; r < O; ++r) {
+        for (int dch = 0; dch < D; ++dch) {
+            for (int i = 0; i < nd; ++i) {
+                int64_t packed_col = (int64_t)dch * nd + i;
+                int64_t orig_col = (int64_t)i * D + dch;
+                wr[(size_t)r * (size_t)F + (size_t)packed_col] =
+                    wp[(size_t)r * (size_t)F + (size_t)orig_col];
+            }
+        }
+    }
+    auto opts_cpu = torch::TensorOptions().dtype(torch::kFloat32);
+    auto wrt = torch::from_blob(wr.data(), {O, F}, opts_cpu).clone().to(dev);
+    return conv_pack_cache.emplace(key, std::make_pair(wrt, Tensor())).first->second.first;
+}
+
+const Tensor& V74Model::retrieval_rmask() const {
+    if (!retr_rmask_cache.defined()) {
+        auto cpu = torch::tensor(cfg.fusion.retrieval_channel_mask,
+                                 torch::TensorOptions().dtype(torch::kFloat32));
+        retr_rmask_cache = cpu.clone().to(dev);
+    }
+    return retr_rmask_cache;
+}
+
 Tensor V74Model::dilated_dwconv(const Tensor& x, const string& p, int kernel,
                                 const vector<int>& dils) const {
     int B = x.size(0), T = x.size(1), D = x.size(2);
@@ -6233,9 +6277,8 @@ Tensor V74Model::dilated_dwconv(const Tensor& x, const string& p, int kernel,
             xpad, pk.first, pk.second, at::IntArrayRef(s1, 1),
             at::IntArrayRef(s0, 1), at::IntArrayRef(s1, 1), D);
         auto y = torch::silu(cv).transpose(1, 2).contiguous();
-        y = y.reshape({B, T, D, nd}).permute({0, 1, 3, 2}).contiguous()
-                .reshape({B, T, D * nd});
-        auto vg = lin_nb(y, p + ".mix");
+        auto& mixw = packed_dwconv_mix(p, dils, kernel);
+        auto vg = y.matmul(mixw.t());
         auto parts = vg.chunk(2, -1);
         return parts[0] * torch::sigmoid(parts[1]);
     }
@@ -7897,16 +7940,17 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         if (retr.dim() == 3) retr = retr.unsqueeze(-2).expand({B, T, R, 8});
         mask = retr_mask.defined() ? retr_mask.to(pc.dtype())
                                    : torch::ones({B, T}, opts);
+        auto& rmask = retrieval_rmask();
+        retr = retr * rmask.reshape({1, 1, R, 1}).to(retr.dtype());
     }
-    auto rmask = torch::tensor(cfg.fusion.retrieval_channel_mask,
-                               torch::TensorOptions().dtype(torch::kFloat32).device(dev));
-    retr = retr * rmask.reshape({1, 1, R, 1}).to(retr.dtype());
     auto u = pc + pn + pb;
     if (has("fusion.long_proj.weight") && long_hidden.defined())
         u = u + lin_nb(long_hidden.to(u.dtype()), "fusion.long_proj");
     if (cfg.fusion.deep_expand_icl_bridge != 0) {
-        auto icl = icl_forward(u, input_bits);
-        if (icl.defined()) u = u + icl.to(u.dtype());
+        if (T > 1) {
+            auto icl = icl_forward(u, input_bits);
+            if (icl.defined()) u = u + icl.to(u.dtype());
+        }
         if (icl_residual_in && icl_residual_in->defined())
             u = u + icl_residual_in->to(u.dtype());
     }
@@ -10237,8 +10281,7 @@ std::pair<Tensor, Tensor> V74Model::long_branch_forward(
     if (cfg.lb.retrieval_inject && retr_logits.defined()) {
         auto r = retr_logits.to(torch::kFloat32);
         if (r.dim() == 3) r = r.unsqueeze(-2).expand({B, T, R, 8});
-        auto rmask = torch::tensor(cfg.lb.retrieval_channel_mask,
-                                   torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        auto& rmask = retrieval_rmask();
         r = r * rmask.reshape({1, 1, R, 1});
         if (retr_mask.defined()) r = r * retr_mask.to(torch::kFloat32).reshape({B, T, 1, 1});
         auto zero = torch::zeros_like(r.slice(1, 0, 1));
@@ -10282,8 +10325,7 @@ std::pair<Tensor, Tensor> V74Model::long_branch_forward(
         has("long_branch.retr_bit_proj.weight")) {
         auto r = retr_logits.to(torch::kFloat32);
         if (r.dim() == 3) r = r.unsqueeze(-2).expand({B, T, R, 8});
-        auto rmask = torch::tensor(cfg.lb.retrieval_channel_mask,
-                                   torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        auto& rmask = retrieval_rmask();
         r = r * rmask.reshape({1, 1, R, 1});
         if (retr_mask.defined()) r = r * retr_mask.to(torch::kFloat32).reshape({B, T, 1, 1});
         for (int b = 0; b < 8; ++b)
