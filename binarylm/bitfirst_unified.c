@@ -13208,6 +13208,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         int64_t log_every = args.i("log-every", 1);
         int64_t eval_every = args.i("eval-every", 0);
         int64_t save_every = args.i("save-every", 0);
+        bool no_save = args.has("no-save") && args.b("no-save", true);
         int64_t curriculum_stages = args.i("curriculum-stages", 1);
         if (curriculum_stages < 1) curriculum_stages = 1;
         string out = args.get("out", "");
@@ -13604,7 +13605,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         if (prefetch) prefetch->finish();
         model.training = false;
         double final_val = eval_now(opt.step);
-        save_v74_raw(out, model, &opt);
+        if (!no_save) save_v74_raw(out, model, &opt);
         if (!manifest_path.empty())
             write_manifest(manifest_path, out, opt.step, final_val, best_val);
         if (use_ema && !ema_out.empty()) {
