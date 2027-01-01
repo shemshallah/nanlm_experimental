@@ -2979,3 +2979,36 @@ sparse lookup tables.
   `d77c931dca562e91424b8b73ce7342c28196c7cc9fe1692f320f1a552d884169`,
   EMA `546c1437c683a5f4eb88b76cbd5c591b8dba167ef22c589b49c2d32bbf490ff4`,
   train log `2a8c9c7b5d0b8378a2c70fd0e004550c2ac3022820793f03fb8c9c3b23de5964`.
+
+### Twenty-second architecture step: parallel-in-time Picard recurrence solver + log-depth affine scan + speed roofline (A6000)
+
+- **Novel compute path**: added `parallel_affine_scan` (Hillis–Steele
+  log-depth associative prefix scan for diagonal gated affine recurrences
+  `S_t = a_t S_{t-1} + b_t`) and a Picard parallel-in-time solver for the
+  nonlinear thought workspace and monitor/meta lane recurrences
+  (`fast_parallel_scan`, `fast_scan_iters`, `--fast-scan`,
+  `--fast-scan-iters`). Replaces per-timestep Python/ATen loops that dominated
+  training; keeps exact sequential path when disabled or for short T.
+- Added `--tf32` (CuBLAS/CuDNN TF32 allow) and `--amp` (BF16 autocast)
+  speed flags for v74 modes.
+- **Measured A6000 benchmarks** (s21 checkpoint, TinyStories val slice 512B):
+  base eval `7.957s` BPB `1.46549`; fast-scan-4 `5.988s` BPB `1.46871`
+  (1.33x faster, +0.003 BPB); TF32 `6.179s` BPB `1.46538` (1.29x);
+  fast+TF32 `5.545s` BPB `1.46860` (1.44x). Iterations: iters1
+  BPB `1.49685`, iters2 `1.48074`, iters3 `1.47395`, iters4 `1.46860`,
+  iters6 `1.46525` (converges toward exact sequential `1.46549`).
+- Training 2-step bench (batch2 seq512=1024 tokens/step, synthetic fresh
+  benchmark buffer): base cumulative `10.49s` (step2 ~4.34s) vs fast
+  `4.90s` (step2 ~1.49s, **~2.9x steady-state**); fast+TF32 step2 ~1.48s.
+  Batch scaling with fast+TF32+iters3 steady step: batch2 ~1.65s
+  (620 tok/s), batch4 ~1.84s (1.11k tok/s), batch8 ~1.92s (2.13k tok/s);
+  throughput scales near-linearly with batch.
+- **Roofline**: at 500M params, training fwd+bwd ≈3 GFLOP/token; A6000 FP32
+  peak 38.7 TFLOPS → ~12.9k tok/s theoretical ceiling, TF32 154 TFLOPS →
+  ~51k tok/s theoretical, BF16 310 TFLOPS → ~103k tok/s. Achieving 50k tok/s
+  requires BF16/TF32 at high MFU plus batch/large-GEMM utilization; single
+  stream dense 500M inference is memory-bandwidth bound (~2GB weights/step →
+  ~380 tok/s FP32 ceiling at 768 GB/s). Next speed multipliers are incremental
+  encoder state caches for decode, static-shape CUDA graphs/fused ops, BF16
+  weights/activations, and conditional/sparse branch routing or distilled
+  active experts.
