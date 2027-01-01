@@ -5416,6 +5416,9 @@ struct V74Model {
     Tensor thought_step(const Tensor& u, const Tensor& state) const;
     Tensor thought_forward_seq(const Tensor& u) const;
     Tensor icl_forward(const Tensor& u, const Tensor& input_bits) const;
+    void icl_prepare_kv(const Tensor& u, Tensor& k_cache, Tensor& v_cache) const;
+    Tensor icl_cached_last(const Tensor& u_last, const Tensor& bits_full,
+                           Tensor& k_cache, Tensor& v_cache, bool append_last) const;
     Tensor member_tail_view(int64_t off, int64_t n, vector<int64_t> sh) const {
         int64_t N = cfg.fusion.concept_field_units;
         int64_t K = cfg.fusion.concept_field_dim;
@@ -6379,6 +6382,96 @@ Tensor V74Model::icl_forward(const Tensor& u, const Tensor& input_bits) const {
     auto feat = ctx + pair_alpha * pair_ctx;
     auto gate = torch::sigmoid(gate_raw.reshape({1, 1, 1}));
     return (feat.matmul(Wo.t()) * gate).to(u.dtype());
+}
+
+void V74Model::icl_prepare_kv(const Tensor& u, Tensor& k_cache,
+                              Tensor& v_cache) const {
+    if (cfg.fusion.deep_expand_icl_bridge == 0 ||
+        !has("definition_lexicon.member_keys")) {
+        k_cache = Tensor();
+        v_cache = Tensor();
+        return;
+    }
+    int64_t h = (int64_t)cfg.fusion.hid;
+    if ((int64_t)u.size(2) != h)
+        throw std::runtime_error("icl_prepare_kv hidden width mismatch");
+    int64_t off = v74_icl_bridge_offset(cfg);
+    auto take = [&](vector<int64_t> sh, int64_t n) {
+        auto v = member_tail_view(off, n, sh);
+        off += n;
+        return v;
+    };
+    take({32, h}, 32 * h);  // Wq
+    auto Wk = take({32, h}, 32 * h).to(torch::kFloat32);
+    auto Wv = take({32, h}, 32 * h).to(torch::kFloat32);
+    auto uf = u.to(torch::kFloat32);
+    k_cache = torch::tanh(uf.matmul(Wk.t()));
+    v_cache = torch::tanh(uf.matmul(Wv.t()));
+}
+
+Tensor V74Model::icl_cached_last(const Tensor& u_last, const Tensor& bits_full,
+                                 Tensor& k_cache, Tensor& v_cache,
+                                 bool append_last) const {
+    if (cfg.fusion.deep_expand_icl_bridge == 0 ||
+        !has("definition_lexicon.member_keys") || !k_cache.defined())
+        return torch::zeros_like(u_last);
+    int B = (int)u_last.size(0);
+    int Tc = (int)k_cache.size(1);
+    int T = (int)bits_full.size(1);
+    if (B != 1)
+        throw std::runtime_error("icl_cached_last expects batch=1");
+    auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    int64_t h = (int64_t)cfg.fusion.hid;
+    int64_t off = v74_icl_bridge_offset(cfg);
+    auto take = [&](vector<int64_t> sh, int64_t n) {
+        auto v = member_tail_view(off, n, sh);
+        off += n;
+        return v;
+    };
+    auto Wq = take({32, h}, 32 * h).to(torch::kFloat32);
+    auto Wk = take({32, h}, 32 * h).to(torch::kFloat32);
+    auto Wv = take({32, h}, 32 * h).to(torch::kFloat32);
+    auto Wo = take({h, 32}, h * 32).to(torch::kFloat32);
+    auto gate_raw = take({1}, 1).to(torch::kFloat32);
+    auto pair_raw = take({1}, 1).to(torch::kFloat32);
+    auto uf = u_last.to(torch::kFloat32).reshape({1, h});
+    auto k_new = torch::tanh(uf.matmul(Wk.t())).reshape({1, 1, 32});
+    auto v_new = torch::tanh(uf.matmul(Wv.t())).reshape({1, 1, 32});
+    if (append_last) {
+        k_cache = torch::cat({k_cache, k_new}, 1);
+        v_cache = torch::cat({v_cache, v_new}, 1);
+        Tc += 1;
+    }
+    if (Tc != T)
+        throw std::runtime_error("icl_cached_last cache/sequence length mismatch");
+    auto q_last = torch::tanh(uf.matmul(Wq.t())).reshape({1, 1, 32});
+    auto scores = q_last.matmul(k_cache.transpose(-1, -2)) /
+                  std::sqrt(32.0f);
+    auto aw = torch::softmax(scores, -1);
+    auto ctx = aw.matmul(v_cache);  // [1,1,32]
+    auto ibf = bits_full.to(torch::kFloat32);
+    if (ibf.size(0) != 1 || T < 3) {
+        auto gate = torch::sigmoid(gate_raw.reshape({1, 1, 1}));
+        return (ctx.matmul(Wo.t()) * gate).to(u_last.dtype());
+    }
+    auto wt = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f},
+                            fopts);
+    auto byte = (ibf * wt.reshape({1, 1, 8})).sum(-1);  // [1,T]
+    auto prev = torch::cat({torch::zeros({1, 1}, byte.options()),
+                            byte.slice(1, 0, T - 1)}, 1);
+    auto last_b = byte.slice(1, T - 1, T);
+    auto last_p = prev.slice(1, T - 1, T);
+    auto eq_c = (byte == last_b);       // [1,T]
+    auto eq_p = (prev == last_p);       // [1,T]
+    auto idx = torch::arange(T, fopts.dtype(torch::kLong));
+    auto mask = (idx < (T - 2)).reshape({1, T});
+    auto match = (eq_c & eq_p & mask).to(torch::kFloat32);
+    auto denom = match.sum(-1, true).clamp_min(1.0f);
+    auto pair_ctx = match.unsqueeze(-1).mul(v_cache).sum(1, true) / denom.unsqueeze(-1);
+    auto pair_alpha = torch::sigmoid(pair_raw.reshape({1, 1, 1}));
+    auto feat = ctx + pair_alpha * pair_ctx;
+    auto gate = torch::sigmoid(gate_raw.reshape({1, 1, 1}));
+    return (feat.matmul(Wo.t()) * gate).to(u_last.dtype());
 }
 
 SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_seq,
@@ -8457,6 +8550,7 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
     bool thought_on = cfg.fusion.deep_expand_thought_dim > 0 &&
                       has("fusion.deep_expand_thought.in_proj.weight");
     Tensor thought_state, thought_seq_full, u_full_prompt;
+    Tensor icl_k_cache, icl_v_cache;
     if (thought_on) {
         auto hc_full = bit_core_encode(bits);
         Tensor bh_full;
@@ -8473,6 +8567,7 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         if (has("fusion.long_proj.weight") && bh_full.defined())
             u_full = u_full + lin_nb(bh_full.to(u_full.dtype()), "fusion.long_proj");
         if (cfg.fusion.deep_expand_icl_bridge != 0) {
+            icl_prepare_kv(u_full, icl_k_cache, icl_v_cache);
             auto icl0 = icl_forward(u_full, bits);
             if (icl0.defined()) u_full = u_full + icl0.to(u_full.dtype());
         }
@@ -8521,15 +8616,9 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         if (has("fusion.long_proj.weight") && branch_h.defined())
             u_last = u_last + lin_nb(branch_h.to(u_last.dtype()), "fusion.long_proj");
         Tensor icl_last;
-        if (cfg.fusion.deep_expand_icl_bridge != 0) {
-            auto u_hist = lin_nb(hc_full, "fusion.core_proj") +
-                          lin_nb(hn_full, "fusion.nt_proj") +
-                          lin_nb(hb_full, "fusion.bt_proj");
-            if (has("fusion.long_proj.weight") && branch_h_full.defined())
-                u_hist = u_hist + lin_nb(branch_h_full.to(u_hist.dtype()),
-                                         "fusion.long_proj");
-            auto icl_full = icl_forward(u_hist, bits);
-            icl_last = icl_full.slice(1, T - 1, T);
+        if (cfg.fusion.deep_expand_icl_bridge != 0 && icl_k_cache.defined()) {
+            icl_last = icl_cached_last(u_last, bits, icl_k_cache,
+                                       icl_v_cache, step > 0);
             u_last = u_last + icl_last.to(u_last.dtype());
         }
         if (thought_on && step > 0)
@@ -12651,6 +12740,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         int64_t icl_max_answer = args.i("sdft-icl-max-answer", 96);
         if (icl_max_answer < 2)
             throw std::runtime_error("v74-sdft-train: --sdft-icl-max-answer must be >=2");
+        int64_t icl_ce_every = args.i("sdft-icl-ce-every", 1);
+        if (icl_ce_every < 1)
+            throw std::runtime_error("v74-sdft-train: --sdft-icl-ce-every must be >=1");
         string lr_schedule = args.get("lr-schedule", "constant");
         if (lr_schedule != "constant" && lr_schedule != "cosine")
             throw std::runtime_error("v74-sdft-train: --lr-schedule must be constant|cosine");
@@ -12830,6 +12922,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"sdft_ce_weight\": " << ce_weight << ",\n";
             mf << "  \"sdft_icl_ce_weight\": " << icl_ce_weight << ",\n";
             mf << "  \"sdft_icl_max_answer\": " << icl_max_answer << ",\n";
+            mf << "  \"sdft_icl_ce_every\": " << icl_ce_every << ",\n";
             mf << "  \"aux_weight\": " << aux_weight << ",\n";
             mf << "  \"sdft_bridge\": " << model.cfg.fusion.deep_expand_sdft_bridge << ",\n";
             mf << "  \"icl_bridge\": " << model.cfg.fusion.deep_expand_icl_bridge << ",\n";
@@ -12945,6 +13038,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " ce_weight=" << ce_weight
                   << " icl_ce_weight=" << icl_ce_weight
                   << " icl_max_answer=" << icl_max_answer
+                  << " icl_ce_every=" << icl_ce_every
                   << " aux_weight=" << aux_weight
                   << " batch=" << batch
                   << " lr=" << lr
@@ -13219,7 +13313,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 }
                 auto kl_loss = kl_bits.sum(-1).mean();
                 Tensor aux_loss_t, int_loss_t, ce_loss_t, anchor_loss_t, icl_loss_t;
-                if (!use_replay && icl_ce_weight > 0.0f) {
+                if (!use_replay && icl_ce_weight > 0.0f &&
+                    (icl_ce_every <= 1 || (steps_done % icl_ce_every) == 0)) {
                     vector<uint8_t> gold(rec.demo.begin(), rec.demo.end());
                     if ((int64_t)gold.size() > icl_max_answer)
                         gold.resize((size_t)icl_max_answer);
