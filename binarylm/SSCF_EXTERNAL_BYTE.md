@@ -2815,3 +2815,52 @@ sparse lookup tables.
     `a5716d6717bef462cc1d8c7da27aab74a2e6c6d38a5812585fd86d3848eb0fd3`
   - soup log SHA-256
     `ab12596b2abd2caf5a6595d008ca1de2ed4daa629a112841a831f5e9daa2280c`
+
+### Eighteenth session: ~30-minute symbiotic SDFT on fresh public Project Gutenberg corpus (single unified weights, A6000 only)
+
+- **Fresh public corpus**: Project Gutenberg eBook #1342, Jane Austen
+  *Pride and Prejudice* (public domain), converted to self-supervised
+  continuation pairs (24-word query + 24-word continuation) from disjoint
+  body ranges; no prior corpora reused. Private dataset
+  `shem42/nanlm-public-gutenberg18-fresh-s18-corpus`:
+  - train 240 pairs / 65,542 bytes SHA-256
+    `b0078a154f85453c0dbb7bdbc9118afcf528a296c38f87ecebe83c5b988659dd`
+  - val 60 pairs / 15,915 bytes SHA-256
+    `fccbf402b49e9f11e6d004f914aae77fde4de1469072958be561c121334fbacd`
+  - stream 480 lines / 132,995 bytes SHA-256
+    `132141752ee2984212a8a5fc216cca36ceb779d7e07f11fca92d89f7b1e6aebd`
+  - zero user/assistant/role/chat tags; zero exact line/block overlap with
+    local s15/s16/s17 train/val corpora.
+- **Start**: session-17 strict Pareto soup single unified weights
+  (`v74_symb_icl_s17_soup.raw`, config 7415, 499,999,709 params, ICL bridge +
+  7 templates + SDFT bridge; no other model or Python model).
+- **Run** (A6000): 70 steps single-epoch batch2 max_new12 skip2, ~30min wall
+  (manifest training `elapsed_sec` 1596.26s), lr1e-5 cosine warmup8 min0.1,
+  module/field ×10 thought ×3, seed7444, fresh optimizer, concept writes 4/step,
+  SDFT demo_mode retrieved + ICL-CE 1.0 max_answer64 every2 batch1 + anchor
+  0.5 + replay0.25 mem128 + episodic concept writes2. Concept cursor
+  `261,798 -> 262,078` (log accepted rows 382; 2.24M free).
+- **Metrics (slices=2)**:
+  - fresh public s18 val BPB: init `3.8759597`; final raw
+    **`3.4962199` (-0.3797)**; teacher `3.7210773` (-0.1549).
+  - retention s15 val BPB: init `0.16331576`; final raw `0.17516749`;
+    teacher `0.16220110` (improved); soup α0.4 `0.16300748` (improved
+    0.000308).
+  - retention s17 val offset0 len4096: init `2.9054212`; student
+    `2.7527684`; teacher `2.8380524`; soup `2.8336973` (all improve).
+  - **Strict Pareto soup** (`v74-soup`, retain tolerance 0, grid 0..1 over
+    1134 tensors) between s18_init and s18 raw selects α=0.4: fresh s18
+    **`3.7115561` (-0.1644)**, retention s15 **`0.1630075` (improved)**,
+    retention s17 **`2.8336973` (-0.0717)**. Single unified weight set
+    improves the new public corpus and both prior corpora simultaneously.
+- Candidate preserved privately (not promoted):
+  `shem42/nanlm-sscf-bitfirst-v74-public-s18-cand` with stripped final,
+  soup, teacher checkpoints, logs, manifests, corpus and README:
+  - final raw `v74_symb_public_s18.raw` SHA-256
+    `0862eb411a1c842b6b9f5d05466f4877386ff8c462263e7054778f6e0d27eeaa`
+  - soup raw `v74_symb_public_s18_soup.raw` SHA-256
+    `1e884bfe3b8472decb98cb58698834ec3f157bcaed8accd78ef1a65334b5c727`
+  - teacher raw `v74_symb_public_s18_teacher.raw` SHA-256
+    `c0575cab77034488a9c93e72123366d9f5b51ceaa5c36dc21d5db4a8bebab2fe`
+  - train log `b028bfb33535bdaf37639e0782b477d2c1123a7f43147970d0fe8385317ab090`;
+    soup log `10b5c459148b61cc8d4e2ae88ae98c92e5a86f549a07314884f514b481308dda`.
