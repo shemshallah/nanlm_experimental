@@ -5448,6 +5448,11 @@ struct V74Model {
     bool training = false;
     bool fast_parallel_scan = false;
     bool fast_vector_fusion = false;
+    bool fast_bf16 = false;
+    bool skip_temporal_wide = false;
+    bool skip_temporal_ultra = false;
+    bool skip_long_dilation = false;
+    bool skip_long_ctx = false;
     int fast_scan_iters = 4;
     mutable float inference_expand_scale = 1.0f;
     int64_t declared_params = 0;
@@ -5470,6 +5475,21 @@ struct V74Model {
     }
     Tensor lin_nb(const Tensor& x, const string& p) const {
         return x.matmul(t(p + ".weight").t());
+    }
+    Tensor lin_bf16_nb(const Tensor& x, const string& p) const {
+        if (!fast_bf16) return lin_nb(x, p);
+        auto xb = x.to(torch::kBFloat16);
+        auto wb = t(p + ".weight").to(torch::kBFloat16);
+        return torch::matmul(xb, wb.t()).to(x.dtype());
+    }
+    Tensor lin_bf16(const Tensor& x, const string& p) const {
+        if (!fast_bf16) return lin(x, p);
+        auto xb = x.to(torch::kBFloat16);
+        auto wb = t(p + ".weight").to(torch::kBFloat16);
+        auto out = torch::matmul(xb, wb.t());
+        if (has(p + ".bias"))
+            out = out + t(p + ".bias").to(torch::kBFloat16);
+        return out.to(x.dtype());
     }
     Tensor drop(const Tensor& x, float p) const {
         if (training && p > 0.0f) return torch::dropout(x, p, true);
@@ -7494,7 +7514,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                      cfg.fusion.temporal_long_layers,
                                      cfg.fusion.temporal_long_dilations,
                                      cfg.fusion.temporal_kernel, {}, false);
-    if (cfg.fusion.temporal_wide_dim > 0)
+    if (!skip_temporal_wide && cfg.fusion.temporal_wide_dim > 0)
         temp_wide_ctx = temporal_features(retr, core_logits, target_bits, mask,
                                           input_bits, u, "temp_wide",
                                           cfg.fusion.temporal_wide_dim,
@@ -7503,7 +7523,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           cfg.fusion.temporal_wide_long_layers,
                                           cfg.fusion.temporal_wide_long_dilations,
                                           cfg.fusion.temporal_wide_kernel, {}, true);
-    if (cfg.fusion.temporal_ultra_dim > 0)
+    if (!skip_temporal_ultra && cfg.fusion.temporal_ultra_dim > 0)
         temp_ultra_ctx = temporal_features(retr, core_logits, target_bits, mask,
                                            input_bits, u, "temp_ultra",
                                            cfg.fusion.temporal_ultra_dim,
@@ -7586,9 +7606,9 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                 .expand({B, T, 8, deep_long.size(-1)}));
         auto fd_in = torch::cat(parts, -1);
         auto fd_base = ln(fd_in, "fusion.deep_net.0");
-        fd_base = torch::gelu(lin(fd_base, "fusion.deep_net.1"));
-        fd_base = torch::gelu(lin(fd_base, "fusion.deep_net.3"));
-        fd_base = torch::gelu(lin(fd_base, "fusion.deep_net.5"));
+        fd_base = torch::gelu(lin_bf16(fd_base, "fusion.deep_net.1"));
+        fd_base = torch::gelu(lin_bf16(fd_base, "fusion.deep_net.3"));
+        fd_base = torch::gelu(lin_bf16(fd_base, "fusion.deep_net.5"));
         auto dd = (fd_base * t("fusion.deep_out_w")
                                  .reshape({1, 1, 8, dh}).to(fd_base.dtype())).sum(-1) +
                   t("fusion.deep_out_b").reshape({1, 1, 8}).to(fd_base.dtype());
@@ -7608,12 +7628,12 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                     if (yf.size(-1) > bdim) yf = yf.slice(-1, 0, bdim);
                     fbyte.push_back(yf);
                 }
-                auto eb = lin(torch::stack(fbits, 2).to(fd_exp.dtype()),
-                              "fusion.deep_expand_enc_bit");
-                auto eh = lin(torch::stack(fhex, 2).to(fd_exp.dtype()),
-                              "fusion.deep_expand_enc_hex");
-                auto ey = lin(torch::stack(fbyte, 2).to(fd_exp.dtype()),
-                              "fusion.deep_expand_enc_byte");
+                auto eb = lin_bf16(torch::stack(fbits, 2).to(fd_exp.dtype()),
+                                   "fusion.deep_expand_enc_bit");
+                auto eh = lin_bf16(torch::stack(fhex, 2).to(fd_exp.dtype()),
+                                   "fusion.deep_expand_enc_hex");
+                auto ey = lin_bf16(torch::stack(fbyte, 2).to(fd_exp.dtype()),
+                                   "fusion.deep_expand_enc_byte");
                 auto scales = t("fusion.deep_expand_enc_scale");
                 auto sb = scales.select(0, 0).reshape({1, 1, 1, dh}).to(fd_exp.dtype());
                 auto sh = scales.select(0, 1).reshape({1, 1, 1, dh}).to(fd_exp.dtype());
@@ -7629,17 +7649,17 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                 string ep = "fusion.deep_expand." + std::to_string(bi);
                 if (cfg.fusion.deep_expand_arch == "symbiotic") {
                     auto x = ln(fd_exp, ep + ".norm");
-                    auto gate = torch::sigmoid(lin(x, ep + ".gate"));
-                    auto v = lin_nb(x, ep + ".w13");
+                    auto gate = torch::sigmoid(lin_bf16(x, ep + ".gate"));
+                    auto v = lin_bf16_nb(x, ep + ".w13");
                     auto vparts = v.chunk(2, -1);
-                    auto hh = lin_nb(torch::silu(vparts[0]) * vparts[1], ep + ".w2");
+                    auto hh = lin_bf16_nb(torch::silu(vparts[0]) * vparts[1], ep + ".w2");
                     auto sc = t(ep + ".layer_scale")
                                   .reshape({1, 1, 1, dh}).to(hh.dtype());
                     fd_exp = fd_exp + gate.to(hh.dtype()) * sc * hh;
                 } else {
                     auto y = ln(fd_exp, ep + ".norm");
-                    y = torch::gelu(lin(y, ep + ".fc1"));
-                    y = lin(y, ep + ".fc2");
+                    y = torch::gelu(lin_bf16(y, ep + ".fc1"));
+                    y = lin_bf16(y, ep + ".fc2");
                     fd_exp = fd_exp + y;
                 }
             }
@@ -9450,7 +9470,7 @@ std::pair<Tensor, Tensor> V74Model::long_branch_forward(
         auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
         x = x + t(p + ".alpha_mlp") * ml;
     }
-    for (int j = 0; j < cfg.lb.long_ctx_layers; ++j) {
+    for (int j = 0; j < (skip_long_ctx ? 0 : cfg.lb.long_ctx_layers); ++j) {
         if (retr_emb.defined())
             x = x + t("long_branch.retr_gates").select(0, cfg.lb.n_layers + j) * retr_emb;
         string p = "long_branch.long_blocks." + std::to_string(j);
@@ -9461,7 +9481,7 @@ std::pair<Tensor, Tensor> V74Model::long_branch_forward(
         auto ml = swiglu(hl, p + ".mlp");
         x = x + t(p + ".alpha_mlp") * ml;
     }
-    if (cfg.lb.dilation_residual_layers > 0) {
+    if (!skip_long_dilation && cfg.lb.dilation_residual_layers > 0) {
         vector<int> dils = {1, 2, 4, 8, 16, 32, 64};
         auto dres = multiscale(x, "long_branch.dilation_residual", dim, dils,
                                cfg.lb.dilation_residual_windows,
@@ -10798,6 +10818,16 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
     }
     if (args.has("fast-fusion") && args.b("fast-fusion", true))
         model.fast_vector_fusion = true;
+    if (args.has("bf16") && args.b("bf16", true))
+        model.fast_bf16 = true;
+    if (args.has("skip-wide") && args.b("skip-wide", true))
+        model.skip_temporal_wide = true;
+    if (args.has("skip-ultra") && args.b("skip-ultra", true))
+        model.skip_temporal_ultra = true;
+    if (args.has("skip-long-dilation") && args.b("skip-long-dilation", true))
+        model.skip_long_dilation = true;
+    if (args.has("skip-long-ctx") && args.b("skip-long-ctx", true))
+        model.skip_long_ctx = true;
     if (args.has("tf32") && args.b("tf32", true)) {
         at::globalContext().setAllowTF32CuBLAS(true);
         at::globalContext().setAllowTF32CuDNN(true);
