@@ -12631,6 +12631,159 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << "\n";
         return 0;
     }
+    if (mode == "v74-soup") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-soup requires --out path.raw");
+        string other_path = args.get("other", args.get("student", ""));
+        if (other_path.empty())
+            throw std::runtime_error("v74-soup requires --other path.raw");
+        auto other = load_v74_any(other_path, dev);
+        if (encode_v74_cfg(model.cfg) != encode_v74_cfg(other.cfg))
+            throw std::runtime_error("v74-soup: config mismatch between checkpoints");
+        bool blend_concept = !(args.has("no-blend-concept") ||
+                               args.b("no-blend-concept", false));
+        vector<string> blend_keys;
+        for (auto& kv : model.W) {
+            const string& k = kv.first;
+            if (k.rfind("__", 0) == 0 || v74_is_buffer_key(k)) continue;
+            if (!blend_concept && k == "definition_lexicon.member_keys") continue;
+            auto it = other.W.find(k);
+            if (it == other.W.end()) continue;
+            if (kv.second.sizes() != it->second.sizes()) continue;
+            if (!kv.second.is_floating_point() || !it->second.is_floating_point()) continue;
+            blend_keys.push_back(k);
+        }
+        string val_path = args.get("val-raw", "");
+        vector<uint8_t> val_raw;
+        int64_t eval_len = 0, eval_off = args.i("eval-offset", 0);
+        vector<int64_t> eval_offsets;
+        int64_t eval_slices = args.i("eval-slices", 1);
+        if (eval_slices < 1) eval_slices = 1;
+        if (!val_path.empty()) {
+            val_raw = v74_read_file_bytes(val_path);
+            eval_len = args.i("eval-len", std::min<int64_t>(1024, (int64_t)val_raw.size() - 1));
+            if (eval_len < 2 || eval_off < 0 ||
+                eval_off + eval_len > (int64_t)val_raw.size())
+                throw std::runtime_error("v74-soup: invalid --val-raw slice");
+            int64_t max_off = (int64_t)val_raw.size() - eval_len;
+            if (eval_slices <= 1) eval_offsets.push_back(eval_off);
+            else for (int64_t i = 0; i < eval_slices; ++i)
+                eval_offsets.push_back(eval_off + (max_off - eval_off) * i / (eval_slices - 1));
+        }
+        string retain_path = args.get("retain-raw", "");
+        vector<uint8_t> retain_raw;
+        int64_t retain_len = 0, retain_off = args.i("retain-offset", 0);
+        vector<int64_t> retain_offsets;
+        int64_t retain_slices = args.i("retain-slices", eval_slices);
+        if (retain_slices < 1) retain_slices = 1;
+        if (!retain_path.empty()) {
+            retain_raw = v74_read_file_bytes(retain_path);
+            retain_len = args.i("retain-len", std::min<int64_t>(1024, (int64_t)retain_raw.size() - 1));
+            if (retain_len < 2 || retain_off < 0 ||
+                retain_off + retain_len > (int64_t)retain_raw.size())
+                throw std::runtime_error("v74-soup: invalid --retain-raw slice");
+            int64_t max_off = (int64_t)retain_raw.size() - retain_len;
+            if (retain_slices <= 1) retain_offsets.push_back(retain_off);
+            else for (int64_t i = 0; i < retain_slices; ++i)
+                retain_offsets.push_back(retain_off + (max_off - retain_off) * i / (retain_slices - 1));
+        }
+        auto eval_raw_offsets = [&](const vector<uint8_t>& raw,
+                                    const vector<int64_t>& offs,
+                                    int64_t len) -> double {
+            if (raw.empty() || offs.empty()) return -1.0;
+            double s = 0.0;
+            for (int64_t off : offs)
+                s += v74_eval_raw_slice(model, raw, off, len, dev);
+            return s / (double)offs.size();
+        };
+        std::map<string, Tensor> base_ref;
+        for (auto& kv : model.W) base_ref[kv.first] = kv.second;
+        auto apply_alpha = [&](double a) {
+            float f = (float)a;
+            for (auto& kv : base_ref) {
+                auto it = other.W.find(kv.first);
+                bool can = it != other.W.end();
+                if (can) {
+                    bool in_keys = false;
+                    for (const auto& k : blend_keys) if (k == kv.first) { in_keys = true; break; }
+                    can = in_keys;
+                }
+                if (can) {
+                    model.W[kv.first] = kv.second * (1.0f - f) +
+                                        it->second.to(kv.second.device()) * f;
+                } else {
+                    model.W[kv.first] = kv.second;
+                }
+            }
+        };
+        string grid = args.get("grid", "0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1");
+        double retain_tol = args.f("retain-tolerance", 0.005f);
+        double base_val = -1.0, base_retain = -1.0;
+        double best_alpha = 0.0, best_val = 1e9, best_retain = -1.0;
+        bool have_best = false;
+        std::stringstream gs(grid);
+        string tok;
+        struct SoupRow { double a, val, retain; };
+        vector<SoupRow> rows;
+        while (std::getline(gs, tok, ',')) {
+            if (tok.empty()) continue;
+            double a = 0.0;
+            try { a = std::stod(tok); } catch (...) { continue; }
+            if (a < 0.0 || a > 1.0) continue;
+            apply_alpha(a);
+            double vb = eval_raw_offsets(val_raw, eval_offsets, eval_len);
+            double rb = eval_raw_offsets(retain_raw, retain_offsets, retain_len);
+            rows.push_back({a, vb, rb});
+            std::cout << std::setprecision(8) << "V74_SOUP alpha=" << a
+                      << " val_bpb=" << vb << " retain_bpb=" << rb << "\n" << std::flush;
+            if (rows.size() == 1 || a == 0.0) {
+                if (a == 0.0 || rows.size() == 1) {
+                    base_val = vb; base_retain = rb;
+                }
+            }
+        }
+        if (rows.empty()) throw std::runtime_error("v74-soup: empty grid");
+        // Base metrics are the alpha=0 row if present, else first row.
+        base_val = rows[0].val; base_retain = rows[0].retain;
+        for (auto& r : rows) if (r.a == 0.0) { base_val = r.val; base_retain = r.retain; break; }
+        bool have_retain = base_retain >= 0.0;
+        // Pareto selection: lowest val subject to retain <= base_retain + tol.
+        for (auto& r : rows) {
+            if (r.val < 0.0) continue;
+            bool ret_ok = !have_retain || r.retain <= base_retain + retain_tol + 1e-9;
+            if (!ret_ok) continue;
+            if (!have_best || r.val < best_val - 1e-12) {
+                have_best = true; best_alpha = r.a;
+                best_val = r.val; best_retain = r.retain;
+            }
+        }
+        if (!have_best) {
+            // Fallback: weighted objective val + 0.5*retain, else first row.
+            double best_score = 1e30;
+            for (auto& r : rows) {
+                if (r.val < 0.0) continue;
+                double score = r.val + (have_retain ? 0.5 * r.retain : 0.0);
+                if (score < best_score) {
+                    best_score = score; best_alpha = r.a;
+                    best_val = r.val; best_retain = r.retain; have_best = true;
+                }
+            }
+        }
+        apply_alpha(best_alpha);
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_SOUP_DONE selected_alpha=" << best_alpha
+                  << " val_bpb=" << best_val
+                  << " retain_bpb=" << best_retain
+                  << " base_val_bpb=" << base_val
+                  << " base_retain_bpb=" << base_retain
+                  << " val_gain=" << (base_val - best_val)
+                  << " retain_delta=" << (have_retain ? (base_retain - best_retain) : 0.0)
+                  << " blend_keys=" << blend_keys.size()
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-sdft-train") {
         string out = args.get("out", "");
         if (out.empty())
@@ -12743,6 +12896,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         int64_t icl_ce_every = args.i("sdft-icl-ce-every", 1);
         if (icl_ce_every < 1)
             throw std::runtime_error("v74-sdft-train: --sdft-icl-ce-every must be >=1");
+        int64_t icl_ce_batch = args.i("sdft-icl-ce-batch", batch);
+        if (icl_ce_batch < 0)
+            throw std::runtime_error("v74-sdft-train: --sdft-icl-ce-batch must be >=0");
         string lr_schedule = args.get("lr-schedule", "constant");
         if (lr_schedule != "constant" && lr_schedule != "cosine")
             throw std::runtime_error("v74-sdft-train: --lr-schedule must be constant|cosine");
@@ -12923,6 +13079,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"sdft_icl_ce_weight\": " << icl_ce_weight << ",\n";
             mf << "  \"sdft_icl_max_answer\": " << icl_max_answer << ",\n";
             mf << "  \"sdft_icl_ce_every\": " << icl_ce_every << ",\n";
+            mf << "  \"sdft_icl_ce_batch\": " << icl_ce_batch << ",\n";
             mf << "  \"aux_weight\": " << aux_weight << ",\n";
             mf << "  \"sdft_bridge\": " << model.cfg.fusion.deep_expand_sdft_bridge << ",\n";
             mf << "  \"icl_bridge\": " << model.cfg.fusion.deep_expand_icl_bridge << ",\n";
@@ -13039,6 +13196,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " icl_ce_weight=" << icl_ce_weight
                   << " icl_max_answer=" << icl_max_answer
                   << " icl_ce_every=" << icl_ce_every
+                  << " icl_ce_batch=" << icl_ce_batch
                   << " aux_weight=" << aux_weight
                   << " batch=" << batch
                   << " lr=" << lr
@@ -13314,7 +13472,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 auto kl_loss = kl_bits.sum(-1).mean();
                 Tensor aux_loss_t, int_loss_t, ce_loss_t, anchor_loss_t, icl_loss_t;
                 if (!use_replay && icl_ce_weight > 0.0f &&
-                    (icl_ce_every <= 1 || (steps_done % icl_ce_every) == 0)) {
+                    (icl_ce_every <= 1 || (steps_done % icl_ce_every) == 0) &&
+                    bi < icl_ce_batch) {
                     vector<uint8_t> gold(rec.demo.begin(), rec.demo.end());
                     if ((int64_t)gold.size() > icl_max_answer)
                         gold.resize((size_t)icl_max_answer);
