@@ -3027,3 +3027,17 @@ sparse lookup tables.
   `2.889s` vs fast-fusion `1.992s` (**1.45×**), loss identical within 2e-5.
   Combined fast-fusion + fast-scan4 + tf32 steady batch8 ~`1.70s` /
   4096 tokens → ~**2.4k tok/s** training on this noisy shared-GPU benchmark.
+
+### Twenty-fourth speed step: BF16 projection-weight cache + conditional branch skips
+
+- Added `--bf16` BF16 matmul path for shared deep-fusion projections with a
+  mutable BF16 weight cache; cache invalidated after optimizer update and
+  teacher/anchor swaps. On A6000 eval, cached BF16 `6.70s` was slower than
+  fast-fusion FP32/TF32 `5.92s` at this batch shape, so BF16 remains opt-in and
+  not default (benefit expected at much larger batch/GEMMs).
+- Added conditional branch skip flags `--skip-wide`, `--skip-ultra`,
+  `--skip-long-dilation`, `--skip-long-ctx` (zero-shape preserved so deep-net
+  shapes remain valid). Eval tradeoffs: base `7.14s` BPB `1.47395`;
+  fast-fusion `5.92s` BPB `1.47395`; skip-ultra `6.06s` BPB `1.46905`;
+  skip-long-dilation `5.95s` BPB `1.47315`; all-skip `6.33s` BPB `1.51817`.
+  Conditional routing is wired; training/adaptive gating remains next.
