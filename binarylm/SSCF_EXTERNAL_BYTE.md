@@ -2915,3 +2915,36 @@ sparse lookup tables.
   this same 499,999,709-param single C++ engine/config lineage; all ICL,
   SDFT, soup, and multilevel parse capabilities are integrated in one
   architecture/weight/concept-field path.
+
+### Twentieth session: 30-minute dense training of unified multilevel parser on fresh public Sherlock Holmes corpus (A6000 only)
+
+- Fresh public corpus: Project Gutenberg #1661 *The Adventures of Sherlock
+  Holmes* continuation pairs (new unseen public corpus; private
+  `shem42/nanlm-public-sherlock20-fresh-s20-corpus`): train 1000 pairs /
+  263,957B SHA `2c233e6c...a850`, val 100 pairs / 25,724B SHA
+  `e9dddb06...84c8`, stream 480 lines SHA `91db8d73...44de`; zero tags/zero
+  overlap with local s15–s18.
+- Started from session-18 soup migrated with `v74-add-multilevel-parse`
+  (codec 7416, parse adapter zero-init); trained dense full-context CE,
+  303 steps / 1806s (~30min), batch2 seq512, lr1e-5 cosine, aux0.1, EMA0.995,
+  concept writes 480 rows (cursor 261,798→262,278). Single unified weights.
+- Fresh public val BPB **4.1311123 → 1.9395832** raw / `1.941714` EMA.
+  Retention s15 val collapsed `0.1630 → 1.0199` raw; strict Pareto soup found
+  no α improving retention (α0.1 = 0.1743, α1 = 1.0199), so soup reverted to
+  anchor α0 — this trained model is not promoted and confirms dense
+  public-corpus training needs replay/adapter regularization for continual
+  retention.
+- Actual generation test (48 bytes, bit decode, temp0.8, seed7701):
+  - Sherlock prompt start: `think? It appeared to you to be a simple\n\nPave says Cora has the blue seal?\nThere are two`
+  - Sherlock prompt trained raw: `think? It appeared to you to be a simple\n\nthe digit could be out as far her crime. Eve as`
+  - Sherlock prompt EMA: `think? It appeared to you to be a simple\n\nthe digit could be out as far if the\nassuming t`
+  - Austen prompt trained raw: `\n\nTaking what the clock has been, the History of `
+  - Austen prompt EMA: `\n\nTaking what the clock has been, they\nas Certain`
+  - Generation remains imperfect/ungrammatical but shifts from logic snippets
+    toward English-like continuation; parser training succeeded on fresh BPB,
+    retention/continual integration remains open.
+- Candidate preserved privately (not promoted):
+  `shem42/nanlm-sscf-bitfirst-v74-parser-s20-cand`; final raw SHA
+  `6b8473f942796aa18cab993e43a7e5f35d8f50a68bd3bee9daa00e7d5e8ffdec`,
+  EMA `c33e7f00b38bb4751deaf974a04fa92b66555cfe59d0d286cf663d921f983287`,
+  train log `00a1a811ed21e0b20975fe47c48ef468cbcfcafc4c5b4ac44220e6a84d0d5aab`.
