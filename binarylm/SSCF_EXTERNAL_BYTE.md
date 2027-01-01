@@ -2864,3 +2864,41 @@ sparse lookup tables.
     `c0575cab77034488a9c93e72123366d9f5b51ceaa5c36dc21d5db4a8bebab2fe`
   - train log `b028bfb33535bdaf37639e0782b477d2c1123a7f43147970d0fe8385317ab090`;
     soup log `10b5c459148b61cc8d4e2ae88ae98c92e5a86f549a07314884f514b481308dda`.
+
+### Nineteenth architecture step: unified multilevel online parser + real-time concept-field ingestion (codec 7416)
+
+- Added `deep_expand_multilevel_parse` + migration `v74-add-multilevel-parse`
+  (tail offset 88,966 after ICL block; 10,305 scalars for h=128; params remain
+  499,999,709). Single architecture/weights/concept field; no separate models.
+- **Multilevel parser** (`V74Model::parse_forward`): deterministic
+  domain-invariant byte n-gram hash features (orders 1–4, sin/cos 64-d) +
+  causal pooling at word/phrase (`w=8`) and sentence/document (`w=64`) levels
+  + novelty feature (`log1p((lex-phrase)^2)`) → 193-d feature; learned
+  tail projection `W_parse [32,193] -> tanh state [32] -> W_parse_u [h,32]`
+  with zero-init output residual/gate so base behavior is bit-identical until
+  trained. Injected into fused `u` before thought/superpos/monitor/reason/
+  concept-read; generation passes last-position parse residual from full
+  bit context.
+- **Real-time concept extraction/storage**
+  (`v74_extract_multilevel_concepts` + `V74Model::concept_field_ingest_multilevel`):
+  parses arbitrary text into sentence/phrase, lexical word→sentence-context,
+  and bigram/phrase→context concept lines, encodes via the existing parallel
+  bit/hex/byte workers (3 std::threads), and writes rows into the single
+  parameter-backed concept field. `v74-generate` defaults online ingestion on
+  for parse-enabled checkpoints (`--online-concepts`, `--online-concept-lines`);
+  `v74-sdft-train` queues multilevel online concepts for episodic writes when
+  parse is enabled. This gives real-time parse → extract → store → multi-level
+  reason/read loop for arbitrary/OOD text rather than relying only on offline
+  corpus concept streams.
+- **Smoke test on A6000** (session-18 soup migrated with
+  `v74-add-multilevel-parse`): 8-byte conditional generation with
+  `--online-concepts 0` on old vs migrated parse checkpoint produced identical
+  SHA-256 `f6f4b58cc030fb401100494d220e652b5001ecfaf6eca2ab9048195b29d8bd33`
+  (zero-init parity); parse-enabled `--online-concepts 1` ingested 12 concept
+  rows (sentence/phrase/word/novelty levels) with same output at init; one-step
+  SDFT with parse enabled completed (`kl=0.000344, icl=0.3015, internal=0.00124,
+  grad_norm=29.1, elapsed 10.25s`, concepts written=2, cursor 261,798→261,800).
+- Session-17/18 candidates are not separate models: they are checkpoints of
+  this same 499,999,709-param single C++ engine/config lineage; all ICL,
+  SDFT, soup, and multilevel parse capabilities are integrated in one
+  architecture/weight/concept-field path.
