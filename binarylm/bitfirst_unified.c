@@ -5440,6 +5440,40 @@ static Checkpoint load_v74_any(const string& path, torch::Device dev) {
     return ck;
 }
 
+struct V74IncConvCache {
+    Tensor hist;  // [B, D, R] ring buffer of recent inputs
+    int64_t pos = 0;
+    int64_t R = 0;
+};
+
+struct V74IncGlaCache {
+    Tensor S;  // [B, H, Dh, Dh] recurrent state
+};
+
+struct V74IncPatchCache {
+    Tensor last_ctx;
+    bool has_ctx = false;
+    int64_t tokens = 0;
+};
+
+struct V74IncParseCache {
+    Tensor byte_hist;  // [B, 3] previous byte values (lag 1..3)
+    Tensor lex_hist;   // [B, 64, 64] cyclic lex feature history
+    Tensor sum8;       // [B, 1, 64]
+    Tensor sum64;      // [B, 1, 64]
+    int64_t ptr = 0;
+    int64_t count = 0;
+    bool loaded = false;
+    Tensor W_parse, b_parse, W_parse_u, gate_raw;
+};
+
+struct V74IncrementalCache {
+    std::map<string, V74IncConvCache> convs;
+    std::map<string, V74IncGlaCache> glas;
+    std::map<string, V74IncPatchCache> patches;
+    V74IncParseCache parse;
+};
+
 struct V74Model {
     Config cfg;
     std::map<string, Tensor> W;
@@ -5453,6 +5487,7 @@ struct V74Model {
     bool skip_temporal_ultra = false;
     bool skip_long_dilation = false;
     bool skip_long_ctx = false;
+    bool incremental_generate = true;
     int fast_scan_iters = 4;
     mutable std::map<string, Tensor> bf16_cache;
     mutable float inference_expand_scale = 1.0f;
@@ -5527,6 +5562,30 @@ struct V74Model {
                                                const Tensor& target_bits) const;
     Tensor nt_forward(const Tensor& input_bits) const;
     Tensor bt_forward(const Tensor& input_bits) const;
+    Tensor causal_conv_step(const Tensor& x, const string& weight_p,
+                            int kernel, int dilation, const string& key,
+                            V74IncrementalCache& ic) const;
+    Tensor dwconv_step(const Tensor& x, const string& p, int kernel,
+                       const string& key, V74IncrementalCache& ic) const;
+    Tensor dilated_dwconv_step(const Tensor& x, const string& p, int kernel,
+                               const vector<int>& dils, const string& key,
+                               V74IncrementalCache& ic) const;
+    Tensor gla_step(const Tensor& x, const string& p, int H, int Dh,
+                    const string& key, V74IncrementalCache& ic) const;
+    Tensor multiscale_step(const Tensor& x, const string& p, int dim,
+                           const vector<int>& dils, int mlp_hidden,
+                           const string& key, V74IncrementalCache& ic) const;
+    Tensor patch_scale_step(const Tensor& x, const string& p, int P,
+                            int H, int Dh, const string& key,
+                            V74IncrementalCache& ic) const;
+    Tensor bit_core_step(const Tensor& input_bits,
+                         V74IncrementalCache& ic) const;
+    Tensor nt_step(const Tensor& input_bits, V74IncrementalCache& ic) const;
+    Tensor bt_step(const Tensor& input_bits, V74IncrementalCache& ic) const;
+    Tensor long_branch_step(const Tensor& input_bits,
+                            V74IncrementalCache& ic) const;
+    Tensor parse_step(const Tensor& input_bits,
+                      V74IncrementalCache& ic) const;
 
     Tensor temporal_features(const Tensor& retr, const Tensor& core_logits,
                              const Tensor& target_prefix, const Tensor& mask,
@@ -6350,6 +6409,343 @@ Tensor V74Model::bt_forward(const Tensor& input_bits) const {
     x = patch_scale_forward(x, "bytelm.patch_scale", cfg.bt.patch_size,
                             cfg.bt.n_heads, cfg.bt.head_dim, cfg.bt.chunk);
     return ln(x + x0, "bytelm.norm_out");
+}
+
+Tensor V74Model::causal_conv_step(const Tensor& x, const string& weight_p,
+                                  int kernel, int dilation, const string& key,
+                                  V74IncrementalCache& ic) const {
+    int B = (int)x.size(0), D = (int)x.size(2);
+    auto xf = x.to(torch::kFloat32);
+    int R = (kernel - 1) * dilation + 1;
+    auto& st = ic.convs[key];
+    if (!st.hist.defined()) {
+        st.hist = torch::zeros({B, D, R}, xf.options());
+        st.pos = 0;
+        st.R = R;
+    }
+    if (st.hist.size(0) != B || st.hist.size(1) != D ||
+        st.hist.size(2) != R)
+        throw std::runtime_error("incremental conv cache shape mismatch: " + key);
+    int64_t pos = st.pos;
+    st.hist.slice(2, pos, pos + 1).copy_(xf.reshape({B, D, 1}));
+    vector<int64_t> idxv((size_t)kernel);
+    for (int j = 0; j < kernel; ++j) {
+        int lag = (kernel - 1 - j) * dilation;
+        idxv[(size_t)j] = (pos - lag + R) % R;
+    }
+    auto idx = torch::from_blob(idxv.data(), {kernel},
+                                torch::TensorOptions().dtype(torch::kLong))
+                   .clone().to(dev);
+    st.pos = (pos + 1) % R;
+    auto toks = st.hist.index_select(2, idx);  // [B,D,k]
+    auto w = t(weight_p + ".weight").to(torch::kFloat32).reshape({D, kernel});
+    auto y = (toks * w.reshape({1, D, kernel})).sum(-1);  // [B,D]
+    if (has(weight_p + ".bias"))
+        y = y + t(weight_p + ".bias").to(torch::kFloat32);
+    return y.reshape({B, 1, D});
+}
+
+Tensor V74Model::dwconv_step(const Tensor& x, const string& p, int kernel,
+                             const string& key, V74IncrementalCache& ic) const {
+    auto xf = x.to(torch::kFloat32);
+    auto cv = causal_conv_step(xf, p + ".conv", kernel, 1, key, ic);
+    auto y = torch::silu(cv);
+    auto vg = lin_nb(xf, p + ".proj");
+    auto parts = vg.chunk(2, -1);
+    return (parts[0] + y) * torch::sigmoid(parts[1]);
+}
+
+Tensor V74Model::dilated_dwconv_step(const Tensor& x, const string& p,
+                                     int kernel, const vector<int>& dils,
+                                     const string& key,
+                                     V74IncrementalCache& ic) const {
+    auto xf = x.to(torch::kFloat32);
+    vector<Tensor> outs;
+    outs.reserve(dils.size());
+    for (int i = 0; i < (int)dils.size(); ++i) {
+        auto cv = causal_conv_step(
+            xf, p + ".convs." + std::to_string(i), kernel, dils[(size_t)i],
+            key + ".c" + std::to_string(i), ic);
+        outs.push_back(torch::silu(cv));
+    }
+    auto y = torch::cat(outs, -1);
+    auto vg = lin_nb(y, p + ".mix");
+    auto parts = vg.chunk(2, -1);
+    return parts[0] * torch::sigmoid(parts[1]);
+}
+
+Tensor V74Model::gla_step(const Tensor& x, const string& p, int H, int Dh,
+                          const string& key, V74IncrementalCache& ic) const {
+    int B = (int)x.size(0);
+    int inner = H * Dh;
+    auto xf = x.to(torch::kFloat32);
+    auto qkv = lin_nb(xf, p + ".qkv").reshape({B, 1, 3, H, Dh});
+    auto q = qkv.select(2, 0).transpose(1, 2) *
+             (1.0f / std::sqrt((float)Dh));
+    auto k = qkv.select(2, 1).transpose(1, 2);
+    auto v = qkv.select(2, 2).transpose(1, 2);
+    auto raw = lin(xf, p + ".decay_proj").transpose(1, 2);
+    auto log_decay =
+        -torch::softplus(raw).clamp_min(5e-5f).clamp_max(8.0f);
+    auto qf = q.to(torch::kFloat32);
+    auto kf = k.to(torch::kFloat32);
+    auto vf = v.to(torch::kFloat32);
+    auto gf = log_decay.to(torch::kFloat32);
+    auto& st = ic.glas[key];
+    if (!st.S.defined())
+        st.S = torch::zeros({B, H, Dh, Dh}, qf.options());
+    auto decay = torch::exp(gf);  // [B,H,1]
+    auto kv = kf.transpose(-1, -2).matmul(vf);  // [B,H,Dh,Dh]
+    st.S = st.S * decay.unsqueeze(-1) + kv;
+    auto y = qf.matmul(st.S);  // [B,H,1,Dh]
+    y = y.transpose(1, 2).contiguous().reshape({B, 1, inner});
+    y = y * torch::sigmoid(lin_nb(xf, p + ".out_gate"));
+    return lin_nb(y, p + ".out_proj");
+}
+
+Tensor V74Model::multiscale_step(const Tensor& x, const string& p, int dim,
+                                 const vector<int>& dils, int mlp_hidden,
+                                 const string& key,
+                                 V74IncrementalCache& ic) const {
+    auto xf = x.to(torch::kFloat32);
+    auto xn = ln(xf, p + ".norm");
+    Tensor acc;
+    bool first = true;
+    for (int i = 0; i < (int)dils.size(); ++i) {
+        int d = dils[(size_t)i];
+        auto cv = causal_conv_step(
+            xn, p + ".convs." + std::to_string(i), 3, d,
+            key + ".c" + std::to_string(i), ic);
+        auto y = torch::silu(cv);
+        auto gl = t(p + ".gates").select(0, i).reshape({1, 1, dim})
+                      .to(y.dtype());
+        auto term = torch::sigmoid(gl) * y;
+        if (first) {
+            acc = term;
+            first = false;
+        } else {
+            acc = acc + term;
+        }
+    }
+    if (mlp_hidden > 0)
+        acc = acc + lin_nb(swiglu(acc, p + ".mlp"), p + ".mlp_out");
+    return lin_nb(acc, p + ".out_proj");
+}
+
+Tensor V74Model::patch_scale_step(const Tensor& x, const string& p, int P,
+                                  int H, int Dh, const string& key,
+                                  V74IncrementalCache& ic) const {
+    auto xf = x.to(torch::kFloat32);
+    auto& st = ic.patches[key];
+    int64_t idx_t = st.tokens;
+    st.tokens += 1;
+    if (P > 0 && (idx_t + 1) % P == 0) {
+        auto pin = ln(xf, p + ".norm");
+        auto g = gla_step(pin, p + ".mem", H, Dh, key + ".gla", ic);
+        auto pctx = lin(g, p + ".out_proj");
+        st.last_ctx = pctx;
+        st.has_ctx = true;
+    }
+    if (!st.has_ctx) return xf;
+    return xf + t(p + ".alpha").to(xf.dtype()) * st.last_ctx;
+}
+
+Tensor V74Model::bit_core_step(const Tensor& input_bits,
+                               V74IncrementalCache& ic) const {
+    auto xf = input_bits.to(torch::kFloat32);
+    auto x0 = bit_encoder(xf, "bit_core.bit_encoder");
+    auto x = x0;
+    int D = cfg.core.d_model, H = cfg.core.n_heads, Dh = cfg.core.head_dim;
+    for (int l = 0; l < cfg.core.n_layers; ++l) {
+        string p = "bit_core.blocks." + std::to_string(l);
+        auto c = dwconv_step(ln(x, p + ".norm_conv"), p + ".conv",
+                             cfg.core.conv_kernel,
+                             "core.conv." + std::to_string(l), ic);
+        x = x + t(p + ".alpha_conv").to(x.dtype()) * c;
+        auto m = gla_step(ln(x, p + ".norm_mem"), p + ".mem", H, Dh,
+                          "core.gla." + std::to_string(l), ic);
+        x = x + t(p + ".alpha_mem").to(x.dtype()) * m;
+        auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
+        x = x + t(p + ".alpha_mlp").to(x.dtype()) * ml;
+    }
+    auto h = ln(x + x0, "bit_core.norm_out");
+    if (cfg.core.core_dilation_residual) {
+        vector<int> dils = {1, 2, 4, 8, 16, 32, 64};
+        if (cfg.core.core_dilation_mode == "post") {
+            auto cd = multiscale_step(h, "bit_core.core_dilation", D, dils,
+                                      0, "core.dil", ic);
+            h = h + cd;
+        } else if (cfg.core.core_dilation_mode != "logits_only") {
+            throw std::runtime_error(
+                "v74 core_dilation_mode unsupported: " +
+                cfg.core.core_dilation_mode);
+        }
+    }
+    return h;
+}
+
+Tensor V74Model::nt_step(const Tensor& input_bits,
+                         V74IncrementalCache& ic) const {
+    auto xf = input_bits.to(torch::kFloat32);
+    auto x0 = bit_encoder(xf, "notokenlm.bit_encoder");
+    auto x = x0;
+    for (int l = 0; l < cfg.nt.n_layers; ++l) {
+        string p = "notokenlm.local_blocks." + std::to_string(l);
+        auto c = dwconv_step(ln(x, p + ".norm_conv"), p + ".conv",
+                             cfg.nt.conv_kernel,
+                             "nt.conv." + std::to_string(l), ic);
+        x = x + t(p + ".alpha_conv").to(x.dtype()) * c;
+        auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
+        x = x + t(p + ".alpha_mlp").to(x.dtype()) * ml;
+    }
+    for (int i = 0; i < (int)cfg.nt.patch_sizes.size(); ++i) {
+        string p = "notokenlm.patch_scales." + std::to_string(i);
+        x = patch_scale_step(x, p, cfg.nt.patch_sizes[(size_t)i],
+                             cfg.nt.n_heads, cfg.nt.head_dim,
+                             "nt.patch." + std::to_string(i), ic);
+    }
+    return ln(x + x0, "notokenlm.norm_out");
+}
+
+Tensor V74Model::bt_step(const Tensor& input_bits,
+                         V74IncrementalCache& ic) const {
+    auto xf = input_bits.to(torch::kFloat32);
+    auto x0 = bit_encoder(xf, "bytelm.bit_encoder");
+    auto x = x0;
+    for (int l = 0; l < cfg.bt.n_layers; ++l) {
+        string p = "bytelm.local_blocks." + std::to_string(l);
+        auto c = dilated_dwconv_step(
+            ln(x, p + ".norm_conv"), p + ".conv", cfg.bt.conv_kernel,
+            cfg.bt.dilations, "bt.conv." + std::to_string(l), ic);
+        x = x + t(p + ".alpha_conv").to(x.dtype()) * c;
+        auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
+        x = x + t(p + ".alpha_mlp").to(x.dtype()) * ml;
+    }
+    x = patch_scale_step(x, "bytelm.patch_scale", cfg.bt.patch_size,
+                         cfg.bt.n_heads, cfg.bt.head_dim, "bt.patch", ic);
+    return ln(x + x0, "bytelm.norm_out");
+}
+
+Tensor V74Model::long_branch_step(const Tensor& input_bits,
+                                  V74IncrementalCache& ic) const {
+    auto xf = input_bits.to(torch::kFloat32);
+    auto x = bit_encoder(xf, "long_branch.bit_encoder");
+    int dim = cfg.lb.dim, H = cfg.lb.n_heads, Dh = cfg.lb.head_dim;
+    for (int i = 0; i < cfg.lb.n_layers; ++i) {
+        string p = "long_branch.blocks." + std::to_string(i);
+        auto c = dwconv_step(ln(x, p + ".norm_conv"), p + ".conv",
+                             cfg.lb.conv_kernel,
+                             "lb.conv." + std::to_string(i), ic);
+        x = x + t(p + ".alpha_conv").to(x.dtype()) * c;
+        auto m = gla_step(ln(x, p + ".norm_mem"), p + ".mem", H, Dh,
+                          "lb.gla." + std::to_string(i), ic);
+        x = x + t(p + ".alpha_mem").to(x.dtype()) * m;
+        auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
+        x = x + t(p + ".alpha_mlp").to(x.dtype()) * ml;
+    }
+    for (int j = 0; j < (skip_long_ctx ? 0 : cfg.lb.long_ctx_layers); ++j) {
+        string p = "long_branch.long_blocks." + std::to_string(j);
+        auto m = gla_step(ln(x, p + ".norm_mem"), p + ".mem", H, Dh,
+                          "lb.long.gla." + std::to_string(j), ic);
+        x = x + t(p + ".alpha_mem").to(x.dtype()) * m;
+        auto ml = swiglu(ln(x, p + ".norm_mlp"), p + ".mlp");
+        x = x + t(p + ".alpha_mlp").to(x.dtype()) * ml;
+    }
+    if (!skip_long_dilation && cfg.lb.dilation_residual_layers > 0) {
+        vector<int> dils = {1, 2, 4, 8, 16, 32, 64};
+        auto dres = multiscale_step(x, "long_branch.dilation_residual",
+                                    dim, dils, 0, "lb.dil", ic);
+        x = x + dres;
+    }
+    return ln(x, "long_branch.norm_out");
+}
+
+static int64_t v74_parse_tail_offset(const Config& c);
+
+Tensor V74Model::parse_step(const Tensor& input_bits,
+                            V74IncrementalCache& ic) const {
+    if (cfg.fusion.deep_expand_multilevel_parse == 0 ||
+        !has("definition_lexicon.member_keys"))
+        return Tensor();
+    int B = (int)input_bits.size(0);
+    auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto ibf = input_bits.to(torch::kFloat32);
+    auto wt = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f,
+                             4.0f, 2.0f, 1.0f}, fopts);
+    auto bnow = (ibf * wt.reshape({1, 1, 8})).sum(-1);  // [B,1]
+    auto& pc = ic.parse;
+    if (!pc.byte_hist.defined())
+        pc.byte_hist = torch::zeros({B, 3}, fopts);
+    vector<Tensor> sh;
+    sh.reserve(4);
+    sh.push_back(bnow);
+    sh.push_back(pc.byte_hist.slice(1, 0, 1));
+    sh.push_back(pc.byte_hist.slice(1, 1, 2));
+    sh.push_back(pc.byte_hist.slice(1, 2, 3));
+    pc.byte_hist = torch::cat({bnow, pc.byte_hist.slice(1, 0, 2)}, 1);
+    const float freq[8] = {0.011f, 0.019f, 0.031f, 0.047f,
+                           0.071f, 0.113f, 0.173f, 0.271f};
+    vector<Tensor> lev_parts;
+    lev_parts.reserve(4);
+    for (int ord = 1; ord <= 4; ++ord) {
+        auto h = torch::zeros_like(bnow);
+        for (int lag = 0; lag < ord; ++lag) {
+            float coeff = (float)(lag * 31 + ord * 17 + 1);
+            h = h + sh[(size_t)lag] * coeff;
+        }
+        vector<Tensor> tri;
+        tri.reserve(16);
+        for (int j = 0; j < 8; ++j) {
+            auto z = h * freq[j];
+            tri.push_back(torch::sin(z));
+            tri.push_back(torch::cos(z));
+        }
+        lev_parts.push_back(torch::stack(tri, -1));  // [B,1,16]
+    }
+    auto lex = torch::cat(lev_parts, -1);  // [B,1,64]
+    if (!pc.lex_hist.defined()) {
+        pc.lex_hist = torch::zeros({B, 64, 64}, fopts);
+        pc.sum8 = torch::zeros({B, 1, 64}, fopts);
+        pc.sum64 = torch::zeros({B, 1, 64}, fopts);
+        pc.ptr = 0;
+        pc.count = 0;
+    }
+    if (pc.count >= 8) {
+        int64_t old8 = (pc.ptr - 8 + 64) % 64;
+        pc.sum8 = pc.sum8 - pc.lex_hist.slice(1, old8, old8 + 1);
+    }
+    if (pc.count >= 64) {
+        int64_t old64 = pc.ptr;
+        pc.sum64 = pc.sum64 - pc.lex_hist.slice(1, old64, old64 + 1);
+    }
+    pc.lex_hist.slice(1, pc.ptr, pc.ptr + 1).copy_(lex);
+    pc.sum8 = pc.sum8 + lex;
+    pc.sum64 = pc.sum64 + lex;
+    pc.ptr = (pc.ptr + 1) % 64;
+    if (pc.count < 64) ++pc.count;
+    auto phrase = pc.sum8 / (float)std::min<int64_t>(pc.count, 8);
+    auto sent = pc.sum64 / (float)pc.count;
+    auto novelty =
+        torch::log1p((lex - phrase).pow(2).mean(-1, true) * 10.0f);
+    auto feat = torch::cat({lex, phrase, sent, novelty}, -1);
+    if (!pc.loaded) {
+        int64_t off = v74_parse_tail_offset(cfg);
+        auto take = [&](vector<int64_t> sz, int64_t n) {
+            auto v = member_tail_view(off, n, sz);
+            off += n;
+            return v.to(torch::kFloat32);
+        };
+        int64_t h = (int64_t)cfg.fusion.hid;
+        pc.W_parse = take({32, 193}, 32 * 193);
+        pc.b_parse = take({32}, 32);
+        pc.W_parse_u = take({h, 32}, h * 32);
+        pc.gate_raw = take({1}, 1);
+        pc.loaded = true;
+    }
+    auto state = torch::tanh(feat.matmul(pc.W_parse.t()) +
+                             pc.b_parse.reshape({1, 1, 32}));
+    auto gate = torch::sigmoid(pc.gate_raw.reshape({1, 1, 1}));
+    return state.matmul(pc.W_parse_u.t()) * gate;
 }
 
 Tensor V74Model::temporal_features(const Tensor& retr, const Tensor& core_logits,
@@ -9024,7 +9420,69 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                       has("fusion.deep_expand_thought.in_proj.weight");
     Tensor thought_state, thought_seq_full, u_full_prompt;
     Tensor icl_k_cache, icl_v_cache;
-    if (thought_on) {
+    bool parse_enabled = cfg.fusion.deep_expand_multilevel_parse != 0 &&
+                         has("definition_lexicon.member_keys");
+    bool inc_gen = incremental_generate;
+    V74IncrementalCache inc_cache;
+    Tensor inc_hc_last, inc_hn_last, inc_hb_last, inc_branch_last, inc_parse_last;
+    if (inc_gen) {
+        vector<Tensor> hc_parts, hn_parts, hb_parts, branch_parts, parse_parts;
+        hc_parts.reserve(L);
+        hn_parts.reserve(L);
+        hb_parts.reserve(L);
+        branch_parts.reserve(L);
+        parse_parts.reserve(L);
+        for (int i = 0; i < L; ++i) {
+            auto tok = bits.slice(1, i, i + 1);
+            auto hci = bit_core_step(tok, inc_cache);
+            hc_parts.push_back(hci);
+            inc_hc_last = hci;
+            if (cfg.lb.dim > 0) {
+                auto bhi = long_branch_step(tok, inc_cache);
+                branch_parts.push_back(bhi);
+                inc_branch_last = bhi;
+            }
+            auto hni = nt_step(tok, inc_cache);
+            auto hbi = bt_step(tok, inc_cache);
+            hn_parts.push_back(hni);
+            hb_parts.push_back(hbi);
+            inc_hn_last = hni;
+            inc_hb_last = hbi;
+            if (parse_enabled) {
+                auto pi = parse_step(tok, inc_cache);
+                if (pi.defined()) {
+                    parse_parts.push_back(pi);
+                    inc_parse_last = pi;
+                }
+            }
+        }
+        auto hc_full = torch::cat(hc_parts, 1);
+        auto hn_full = torch::cat(hn_parts, 1);
+        auto hb_full = torch::cat(hb_parts, 1);
+        Tensor bh_full;
+        if (!branch_parts.empty()) bh_full = torch::cat(branch_parts, 1);
+        auto base_u = lin_nb(hc_full, "fusion.core_proj") +
+                      lin_nb(hn_full, "fusion.nt_proj") +
+                      lin_nb(hb_full, "fusion.bt_proj");
+        if (has("fusion.long_proj.weight") && bh_full.defined())
+            base_u = base_u +
+                     lin_nb(bh_full.to(base_u.dtype()), "fusion.long_proj");
+        if (thought_on) {
+            auto u_full = base_u;
+            if (cfg.fusion.deep_expand_icl_bridge != 0) {
+                icl_prepare_kv(base_u, icl_k_cache, icl_v_cache);
+                auto icl0 = icl_forward(base_u, bits);
+                if (icl0.defined()) u_full = u_full + icl0.to(u_full.dtype());
+            }
+            if (parse_enabled && !parse_parts.empty()) {
+                auto p0 = torch::cat(parse_parts, 1);
+                if (p0.defined()) u_full = u_full + p0.to(u_full.dtype());
+            }
+            u_full_prompt = u_full;
+            thought_seq_full = thought_forward_seq(u_full);
+            thought_state = thought_seq_full.slice(1, L - 1, L);
+        }
+    } else if (thought_on) {
         auto hc_full = bit_core_encode(bits);
         Tensor bh_full;
         if (cfg.lb.dim > 0) {
@@ -9072,19 +9530,42 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         reason_prev = torch::zeros({1, 1, 32}, opts);
     for (int step = 0; step < gopt.max_new_bytes; ++step) {
         int64_t T = bits.size(1);
-        auto hc_full = bit_core_encode(bits);
-        auto hc = hc_full.slice(1, T - 1, T);
-        Tensor branch_h_full, branch_h;
-        if (cfg.lb.dim > 0) {
-            auto dummy_tgt = torch::zeros({1, T, 8}, opts);
-            auto lbr = long_branch_forward(bits, dummy_tgt, Tensor(), Tensor());
-            branch_h_full = lbr.second;
-            branch_h = branch_h_full.slice(1, T - 1, T);
+        Tensor hc, branch_h, hn, hb;
+        Tensor parse_last;
+        if (inc_gen) {
+            if (step == 0) {
+                hc = inc_hc_last;
+                if (cfg.lb.dim > 0) branch_h = inc_branch_last;
+                hn = inc_hn_last;
+                hb = inc_hb_last;
+                if (parse_enabled) parse_last = inc_parse_last;
+            } else {
+                auto new_tok = bits.slice(1, T - 1, T);
+                hc = bit_core_step(new_tok, inc_cache);
+                if (cfg.lb.dim > 0)
+                    branch_h = long_branch_step(new_tok, inc_cache);
+                hn = nt_step(new_tok, inc_cache);
+                hb = bt_step(new_tok, inc_cache);
+                if (parse_enabled) {
+                    auto p = parse_step(new_tok, inc_cache);
+                    if (p.defined()) parse_last = p;
+                }
+            }
+        } else {
+            auto hc_full = bit_core_encode(bits);
+            hc = hc_full.slice(1, T - 1, T);
+            Tensor branch_h_full;
+            if (cfg.lb.dim > 0) {
+                auto dummy_tgt = torch::zeros({1, T, 8}, opts);
+                auto lbr = long_branch_forward(bits, dummy_tgt, Tensor(), Tensor());
+                branch_h_full = lbr.second;
+                branch_h = branch_h_full.slice(1, T - 1, T);
+            }
+            auto hn_full = nt_forward(bits);
+            auto hb_full = bt_forward(bits);
+            hn = hn_full.slice(1, T - 1, T);
+            hb = hb_full.slice(1, T - 1, T);
         }
-        auto hn_full = nt_forward(bits);
-        auto hb_full = bt_forward(bits);
-        auto hn = hn_full.slice(1, T - 1, T);
-        auto hb = hb_full.slice(1, T - 1, T);
         auto pc = lin_nb(hc, "fusion.core_proj");
         auto pn = lin_nb(hn, "fusion.nt_proj");
         auto pb = lin_nb(hb, "fusion.bt_proj");
@@ -9092,18 +9573,20 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         auto u_last = pc + pn + pb;
         if (has("fusion.long_proj.weight") && branch_h.defined())
             u_last = u_last + lin_nb(branch_h.to(u_last.dtype()), "fusion.long_proj");
-        Tensor icl_last, parse_last;
+        Tensor icl_last;
         if (cfg.fusion.deep_expand_icl_bridge != 0 && icl_k_cache.defined()) {
             icl_last = icl_cached_last(u_last, bits, icl_k_cache,
                                        icl_v_cache, step > 0);
             u_last = u_last + icl_last.to(u_last.dtype());
         }
-        if (cfg.fusion.deep_expand_multilevel_parse != 0) {
-            auto pfull = parse_forward(bits);
-            if (pfull.defined()) {
-                parse_last = pfull.slice(1, T - 1, T);
-                u_last = u_last + parse_last.to(u_last.dtype());
+        if (parse_enabled) {
+            if (!inc_gen) {
+                auto pfull = parse_forward(bits);
+                if (pfull.defined())
+                    parse_last = pfull.slice(1, T - 1, T);
             }
+            if (parse_last.defined())
+                u_last = u_last + parse_last.to(u_last.dtype());
         }
         if (thought_on && step > 0)
             thought_state = thought_step(u_last, thought_state);
@@ -10844,6 +11327,10 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         model.skip_long_dilation = true;
     if (args.has("skip-long-ctx") && args.b("skip-long-ctx", true))
         model.skip_long_ctx = true;
+    if (args.has("inc-gen") && !args.b("inc-gen", true))
+        model.incremental_generate = false;
+    if (args.has("no-inc-gen") && args.b("no-inc-gen", true))
+        model.incremental_generate = false;
     if (args.has("tf32") && args.b("tf32", true)) {
         at::globalContext().setAllowTF32CuBLAS(true);
         at::globalContext().setAllowTF32CuDNN(true);
@@ -12488,6 +12975,79 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " concepts_used=" << concepts_used
                   << " saved=" << out << "\n";
         return 0;
+    }
+    if (mode == "v74-inc-check") {
+        vector<uint8_t> seq;
+        if (args.has("raw")) {
+            auto raw = v74_read_file_bytes(args.get("raw"));
+            int64_t off = args.i("offset", 0);
+            int64_t len = args.i("length", 64);
+            if (off < 0 || len <= 0 || off + len > (int64_t)raw.size())
+                throw std::runtime_error("v74-inc-check: invalid raw slice");
+            seq.assign(raw.begin() + off, raw.begin() + off + len);
+        } else {
+            string ps = args.get("prompt",
+                "Once upon a time, there was a little girl named Lily.");
+            seq.assign(ps.begin(), ps.end());
+        }
+        int T = (int)seq.size();
+        if (T <= 0) throw std::runtime_error("v74-inc-check: empty sequence");
+        vector<float> pv((size_t)T * 8);
+        for (int i = 0; i < T; ++i)
+            for (int k = 0; k < 8; ++k)
+                pv[(size_t)i * 8 + k] = BIT_VAL[seq[(size_t)i]][k];
+        auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        auto bits = torch::from_blob(pv.data(), {1, T, 8},
+                                     torch::TensorOptions().dtype(torch::kFloat32))
+                        .clone().to(dev);
+        torch::NoGradGuard ng;
+        bool old_training = model.training;
+        model.training = false;
+        auto hc_full = model.bit_core_encode(bits);
+        auto hn_full = model.nt_forward(bits);
+        auto hb_full = model.bt_forward(bits);
+        Tensor bh_full;
+        if (model.cfg.lb.dim > 0) {
+            auto dummy_tgt = torch::zeros({1, T, 8}, opts);
+            auto lbr = model.long_branch_forward(
+                bits, dummy_tgt, Tensor(), Tensor());
+            bh_full = lbr.second;
+        }
+        auto p_full = model.parse_forward(bits);
+        V74IncrementalCache ic;
+        float e_hc = 0.0f, e_hn = 0.0f, e_hb = 0.0f;
+        float e_branch = 0.0f, e_parse = 0.0f;
+        auto maxdiff = [](float a, const Tensor& x, const Tensor& y) {
+            float d = (x - y).abs().max().item<float>();
+            return std::max(a, d);
+        };
+        for (int i = 0; i < T; ++i) {
+            auto tok = bits.slice(1, i, i + 1);
+            auto hci = model.bit_core_step(tok, ic);
+            e_hc = maxdiff(e_hc, hci, hc_full.slice(1, i, i + 1));
+            auto hni = model.nt_step(tok, ic);
+            e_hn = maxdiff(e_hn, hni, hn_full.slice(1, i, i + 1));
+            auto hbi = model.bt_step(tok, ic);
+            e_hb = maxdiff(e_hb, hbi, hb_full.slice(1, i, i + 1));
+            if (bh_full.defined()) {
+                auto bhi = model.long_branch_step(tok, ic);
+                e_branch = maxdiff(e_branch, bhi,
+                                   bh_full.slice(1, i, i + 1));
+            }
+            if (p_full.defined()) {
+                auto pi = model.parse_step(tok, ic);
+                e_parse = maxdiff(e_parse, pi,
+                                  p_full.slice(1, i, i + 1));
+            }
+        }
+        model.training = old_training;
+        float worst = std::max({e_hc, e_hn, e_hb, e_branch, e_parse});
+        std::cout << std::setprecision(8)
+                  << "V74_INC_CHECK T=" << T
+                  << " hc=" << e_hc << " hn=" << e_hn
+                  << " hb=" << e_hb << " branch=" << e_branch
+                  << " parse=" << e_parse << " worst=" << worst << "\n";
+        return worst <= 1e-2f ? 0 : 2;
     }
     if (mode == "v74-train") {
         int64_t seq = args.i("seq", 256);
@@ -14429,6 +14989,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " demo_conditional=" << (demo_file.empty() ? 0 : 1)
                   << " online_concepts=" << (online_concepts ? 1 : 0)
                   << " online_concept_rows=" << online_concept_rows
+                  << " inc_gen=" << (model.incremental_generate ? 1 : 0)
                   << " multilevel_parse=" << model.cfg.fusion.deep_expand_multilevel_parse;
         if (!outpath.empty()) std::cout << " out=" << outpath;
         std::cout << "\n";
