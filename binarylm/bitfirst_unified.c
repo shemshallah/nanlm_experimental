@@ -9556,15 +9556,28 @@ static vector<uint8_t> v74_sdft_student_prompt(const V74SdftPair& p) {
     return vector<uint8_t>(q.begin(), q.end());
 }
 
-static vector<uint8_t> v74_sdft_teacher_prompt(const V74SdftPair& p) {
+static vector<uint8_t> v74_sdft_teacher_prompt(const V74SdftPair& p,
+                                               const string& style) {
     string q = p.query;
     while (!q.empty() && (q.back() == '\n' || q.back() == '\r' ||
                            q.back() == ' ' || q.back() == '\t'))
         q.pop_back();
-    string s = q;
-    s += "\n\nThis is an example for a response to the question:\n";
-    s += p.demo;
-    s += "\n\nNow answer with a response of your own, including the thinking process:\n";
+    string s;
+    if (style == "paper") {
+        s = q;
+        s += "\n\nThis is an example for a response to the question:\n";
+        s += p.demo;
+        s += "\n\nNow answer with a response of your own, including the thinking process:\n";
+    } else {
+        // In-distribution demonstration-conditioned teacher for this byte-level
+        // corpus: a completed Q/A block followed by the query again.
+        s = q;
+        s += "\n";
+        s += p.demo;
+        s += "\n\n";
+        s += q;
+        s += "\n";
+    }
     return vector<uint8_t>(s.begin(), s.end());
 }
 
@@ -12130,6 +12143,11 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         float rollout_temp = args.f("sdft-rollout-temp", 1.0f);
         if (rollout_temp <= 0.0f)
             throw std::runtime_error("v74-sdft-train: rollout temperature must be >0");
+        string teacher_style = args.get("sdft-teacher-style", "incontext");
+        if (teacher_style != "paper" && teacher_style != "incontext")
+            throw std::runtime_error("v74-sdft-train: --sdft-teacher-style must be paper|incontext");
+        bool stop_newline = args.has("sdft-stop-newline") ?
+                            args.b("sdft-stop-newline", true) : false;
         float teacher_alpha = args.f("sdft-teacher-alpha", 0.01f);
         if (teacher_alpha < 0.0f || teacher_alpha > 1.0f)
             throw std::runtime_error("v74-sdft-train: --sdft-teacher-alpha must be 0..1");
@@ -12332,6 +12350,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"sdft_max_new\": " << max_new << ",\n";
             mf << "  \"sdft_skip_bytes\": " << skip_bytes << ",\n";
             mf << "  \"sdft_rollout_temp\": " << rollout_temp << ",\n";
+            mf << "  \"sdft_teacher_style\": \"" << teacher_style << "\",\n";
+            mf << "  \"sdft_stop_newline\": " << (stop_newline ? 1 : 0) << ",\n";
             mf << "  \"sdft_kl\": \"" << kl_mode << "\",\n";
             mf << "  \"sdft_js_alpha\": " << kl_alpha << ",\n";
             mf << "  \"sdft_logit_temp\": " << logit_temp << ",\n";
@@ -12438,6 +12458,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " max_new=" << max_new
                   << " skip_bytes=" << skip_bytes
                   << " rollout_temp=" << rollout_temp
+                  << " teacher_style=" << teacher_style
+                  << " stop_newline=" << (stop_newline ? 1 : 0)
                   << " kl=" << kl_mode
                   << " internal_weight=" << internal_weight
                   << " ce_weight=" << ce_weight
@@ -12532,7 +12554,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 }
                 const auto& rec = pairs[pi];
                 auto sprompt = v74_sdft_student_prompt(rec);
-                auto tprompt = v74_sdft_teacher_prompt(rec);
+                auto tprompt = v74_sdft_teacher_prompt(rec, teacher_style);
                 if (sprompt.empty() || tprompt.empty()) continue;
                 if ((int64_t)tprompt.size() + max_new > 2048) continue;
                 V74GenOpts gopt;
@@ -12549,7 +12571,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 gopt.presence_penalty = 0.0f;
                 gopt.no_repeat_ngram = 0;
                 gopt.stop_on_sentence = false;
-                gopt.stop_on_newline = true;
+                gopt.stop_on_newline = stop_newline;
                 gopt.stop_min_bytes = 1;
                 gopt.utf8_clean = false;
                 gopt.seed = (uint64_t)seed + (uint64_t)opt.step * 1000003ULL +
