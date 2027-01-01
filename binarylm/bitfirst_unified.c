@@ -5493,6 +5493,7 @@ struct V74Model {
     mutable std::map<string, std::pair<Tensor, Tensor>> conv_pack_cache;
     mutable int64_t concept_cache_active = -1;
     mutable Tensor concept_cache_rows;
+    mutable std::map<int, Tensor> prefix_mask_cache;
     mutable float inference_expand_scale = 1.0f;
     int64_t declared_params = 0;
 
@@ -5607,7 +5608,7 @@ struct V74Model {
                              const vector<int>& dils, int long_layers,
                              const vector<int>& long_dils, int kernel,
                              const vector<int>& windows, bool wide_feat,
-                             int only_bit = -1) const;
+                             int only_bit = -1, bool no_retr = false) const;
 
     Tensor fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                     const Tensor& pb, const Tensor& target_bits,
@@ -6846,36 +6847,87 @@ Tensor V74Model::temporal_features(const Tensor& retr, const Tensor& core_logits
                                    const vector<int>& dils, int long_layers,
                                    const vector<int>& long_dils, int kernel,
                                    const vector<int>& windows, bool wide_feat,
-                                   int only_bit) const {
+                                   int only_bit, bool no_retr) const {
     int B = retr.size(0), T = retr.size(1), R = retr.size(2);
     auto dtype = retr.dtype();
     auto mask_f = mask.to(dtype);
     bool trunc = (only_bit >= 0 && T == 1);
     int nb = trunc ? std::min(8, only_bit + 1) : 8;
-    vector<Tensor> feats;
-    for (int b = 0; b < nb; ++b) {
-        auto rb = retr.select(3, b) * mask_f.unsqueeze(-1);
-        auto cb = core_logits.select(2, b).unsqueeze(-1).to(dtype);
-        auto p = torch::zeros_like(target_prefix, retr.options().dtype(dtype));
-        if (b > 0) p.slice(2, 0, b).copy_(target_prefix.slice(2, 0, b).to(dtype));
-        auto mean = rb.mean(-1, true);
-        auto var = (rb * rb).mean(-1, true) - mean * mean;
-        auto stdv = var.clamp_min(0.0f).sqrt();
-        auto mx = std::get<0>(rb.max(-1, true));
-        auto mn = std::get<0>(rb.min(-1, true));
-        auto stats = torch::cat({mean, stdv, mx, mn}, -1);
-        vector<Tensor> parts;
-        parts.push_back(rb);
-        if (wide_feat) parts.push_back(torch::sigmoid(rb) * mask_f.unsqueeze(-1));
-        parts.push_back(cb);
-        parts.push_back(mask_f.unsqueeze(-1));
-        parts.push_back(p);
-        parts.push_back(stats);
-        feats.push_back(torch::cat(parts, -1));
-    }
-    auto f = torch::stack(feats, 2).reshape({B, T * nb, -1});
     string base = "fusion." + attr;
-    auto x = lin(f, base + "_in_proj");
+    Tensor x;
+    if (no_retr) {
+        // Retrieval/mask features are exactly zero: only cb and p columns of
+        // in_proj are active, so project 9 active columns instead of F.
+        auto cb_all = core_logits.slice(2, 0, nb).unsqueeze(-1).to(dtype);
+        auto& mask_t = prefix_mask_cache[nb];
+        if (!mask_t.defined()) {
+            auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+            auto col = torch::arange(8, opts).reshape({1, 8});
+            auto row = torch::arange(nb, opts).reshape({nb, 1});
+            mask_t = (col < row).to(torch::kFloat32);
+        }
+        auto p_all = target_prefix.to(dtype).unsqueeze(2) *
+                     mask_t.to(dtype).reshape({1, 1, nb, 8});
+        auto f_act = torch::cat({cb_all, p_all}, -1)
+                         .reshape({B, T * nb, 9});
+        string key = "tinproj|" + base + "|" + (wide_feat ? "w" : "n") +
+                     "|" + std::to_string(R);
+        auto it = conv_pack_cache.find(key);
+        if (it == conv_pack_cache.end()) {
+            auto Wt = t(base + "_in_proj.weight")
+                          .to(torch::kCPU, torch::kFloat32).contiguous();
+            int64_t Fw = Wt.size(1);
+            int64_t dimw = Wt.size(0);
+            int cidx = wide_feat ? 2 * R : R;
+            int pstart = cidx + 2;
+            if (pstart + 8 > Fw)
+                throw std::runtime_error("temporal in_proj feature width mismatch");
+            const float* wp0 = Wt.data_ptr<float>();
+            vector<float> wv((size_t)dimw * 9);
+            for (int64_t r = 0; r < dimw; ++r) {
+                wv[(size_t)r * 9] = wp0[(size_t)r * Fw + cidx];
+                for (int j = 0; j < 8; ++j)
+                    wv[(size_t)r * 9 + 1 + j] =
+                        wp0[(size_t)r * Fw + pstart + j];
+            }
+            auto opts_cpu = torch::TensorOptions().dtype(torch::kFloat32);
+            auto wpt = torch::from_blob(wv.data(), {dimw, 9}, opts_cpu)
+                           .clone().to(dev);
+            Tensor bpt;
+            if (has(base + "_in_proj.bias"))
+                bpt = t(base + "_in_proj.bias").to(torch::kFloat32)
+                          .to(dev).contiguous();
+            else
+                bpt = torch::zeros({dimw}, opts_cpu).to(dev);
+            it = conv_pack_cache.emplace(key, std::make_pair(wpt, bpt)).first;
+        }
+        x = at::linear(f_act.to(it->second.first.dtype()),
+                       it->second.first, it->second.second);
+    } else {
+        vector<Tensor> feats;
+        for (int b = 0; b < nb; ++b) {
+            auto rb = retr.select(3, b) * mask_f.unsqueeze(-1);
+            auto cb = core_logits.select(2, b).unsqueeze(-1).to(dtype);
+            auto p = torch::zeros_like(target_prefix, retr.options().dtype(dtype));
+            if (b > 0) p.slice(2, 0, b).copy_(target_prefix.slice(2, 0, b).to(dtype));
+            auto mean = rb.mean(-1, true);
+            auto var = (rb * rb).mean(-1, true) - mean * mean;
+            auto stdv = var.clamp_min(0.0f).sqrt();
+            auto mx = std::get<0>(rb.max(-1, true));
+            auto mn = std::get<0>(rb.min(-1, true));
+            auto stats = torch::cat({mean, stdv, mx, mn}, -1);
+            vector<Tensor> parts;
+            parts.push_back(rb);
+            if (wide_feat) parts.push_back(torch::sigmoid(rb) * mask_f.unsqueeze(-1));
+            parts.push_back(cb);
+            parts.push_back(mask_f.unsqueeze(-1));
+            parts.push_back(p);
+            parts.push_back(stats);
+            feats.push_back(torch::cat(parts, -1));
+        }
+        auto f = torch::stack(feats, 2).reshape({B, T * nb, -1});
+        x = lin(f, base + "_in_proj");
+    }
     auto bit_emb_all = t(base + "_bit_emb").reshape({1, 8, dim});
     Tensor bit_emb;
     if (trunc)
@@ -8029,7 +8081,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                      cfg.fusion.temporal_dilations,
                                      cfg.fusion.temporal_long_layers,
                                      cfg.fusion.temporal_long_dilations,
-                                     cfg.fusion.temporal_kernel, {}, false, only_bit);
+                                     cfg.fusion.temporal_kernel, {}, false, only_bit,
+                                     !retr_logits.defined());
     if (skip_temporal_wide && cfg.fusion.temporal_wide_dim > 0)
         temp_wide_ctx = torch::zeros({B, T, 8, cfg.fusion.temporal_wide_dim},
                                      pc.options());
@@ -8041,7 +8094,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           cfg.fusion.temporal_wide_dilations,
                                           cfg.fusion.temporal_wide_long_layers,
                                           cfg.fusion.temporal_wide_long_dilations,
-                                          cfg.fusion.temporal_wide_kernel, {}, true, only_bit);
+                                          cfg.fusion.temporal_wide_kernel, {}, true, only_bit,
+                                          !retr_logits.defined());
     if (skip_temporal_ultra && cfg.fusion.temporal_ultra_dim > 0)
         temp_ultra_ctx = torch::zeros({B, T, 8, cfg.fusion.temporal_ultra_dim},
                                       pc.options());
@@ -8052,7 +8106,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                            cfg.fusion.temporal_ultra_layers,
                                            cfg.fusion.temporal_ultra_dilations,
                                            0, {}, cfg.fusion.temporal_ultra_kernel,
-                                           cfg.fusion.temporal_ultra_windows, true, only_bit);
+                                           cfg.fusion.temporal_ultra_windows, true, only_bit,
+                                           !retr_logits.defined());
     Tensor deep_long;
     if (cfg.fusion.deep_hid > 0 && has("fusion.deep_long_proj.weight")) {
         if (long_hidden.defined())
