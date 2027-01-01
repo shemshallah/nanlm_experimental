@@ -4338,6 +4338,7 @@ struct FusionCfg {
     int deep_expand_reason_gate = 0;
     int deep_expand_freeform_self = 0;
     int deep_expand_logic_templates = 0;
+    int deep_expand_sdft_bridge = 0;
     int concept_field_units = 0, concept_field_dim = 0;
     int concept_field_param_backed = 0;
     int rich_head_hid = 0, rich_channels = 0;
@@ -4405,6 +4406,7 @@ struct V74GenOpts {
     int no_repeat_ngram = 4;
     bool stop_on_sentence = false;
     int stop_min_bytes = 0;
+    bool stop_on_newline = false;
     bool utf8_clean = true;
     uint64_t seed = 7401;
 };
@@ -4858,6 +4860,7 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_reason_gate = (int)cfg_i(root, "fusion_deep_expand_reason_gate", 0);
     f.deep_expand_freeform_self = (int)cfg_i(root, "fusion_deep_expand_freeform_self", 0);
     f.deep_expand_logic_templates = (int)cfg_i(root, "fusion_deep_expand_logic_templates", 0);
+    f.deep_expand_sdft_bridge = (int)cfg_i(root, "fusion_deep_expand_sdft_bridge", 0);
     if (f.deep_expand_superpos_dim < 0)
         throw std::runtime_error("v74 fusion_deep_expand_superpos_dim must be >= 0");
     f.concept_field_units = (int)cfg_i(root, "fusion_concept_field_units", 0);
@@ -5057,7 +5060,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7413);
+    e.put_i(7414);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -5122,6 +5125,7 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.fusion.deep_expand_reason_gate);
     e.put_i(c.fusion.deep_expand_freeform_self);
     e.put_i(c.fusion.deep_expand_logic_templates);
+    e.put_i(c.fusion.deep_expand_sdft_bridge);
     return e.v;
 }
 
@@ -5129,7 +5133,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     CfgCodec d;
     d.v = vec;
     int64_t ver = d.get_i();
-    if (ver < 7401 || ver > 7413)
+    if (ver < 7401 || ver > 7414)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -5223,6 +5227,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     if (ver >= 7411) c.fusion.deep_expand_reason_gate = (int)d.get_i();
     if (ver >= 7412) c.fusion.deep_expand_freeform_self = (int)d.get_i();
     if (ver >= 7413) c.fusion.deep_expand_logic_templates = (int)d.get_i();
+    if (ver >= 7414) c.fusion.deep_expand_sdft_bridge = (int)d.get_i();
     return c;
 }
 
@@ -5389,7 +5394,8 @@ struct V74Model {
                                     Tensor* thought_state_out = nullptr,
                                     Tensor* thought_aux_out = nullptr,
                                     const SuperposOut* superpos_in = nullptr,
-                                    const Tensor* concept_logits_pre = nullptr) const;
+                                    const Tensor* concept_logits_pre = nullptr,
+                                    Tensor* reason_out = nullptr) const;
 
     Tensor defmem_read(const Tensor& h_core, const Tensor& target_bits,
                        const string& p, const DefMemCfg& dc) const;
@@ -5474,7 +5480,8 @@ struct V74Model {
                                                  const Tensor& retr_logits,
                                                  const Tensor& retr_mask,
                                                  Tensor* thought_aux_out = nullptr,
-                                                 Tensor* thought_state_out = nullptr) const;
+                                                 Tensor* thought_state_out = nullptr,
+                                                 Tensor* reason_out = nullptr) const;
     Tensor forward_bits(const Tensor& input_bits, const Tensor& target_bits,
                         const Tensor& retr_logits = Tensor(),
                         const Tensor& retr_mask = Tensor()) const {
@@ -5598,6 +5605,7 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_reason_gate", f.deep_expand_reason_gate);
     put_i("fusion_deep_expand_freeform_self", f.deep_expand_freeform_self);
     put_i("fusion_deep_expand_logic_templates", f.deep_expand_logic_templates);
+    put_i("fusion_deep_expand_sdft_bridge", f.deep_expand_sdft_bridge);
     put_i("fusion_concept_field_units", f.concept_field_units);
     put_i("fusion_concept_field_dim", f.concept_field_dim);
     put_i("fusion_concept_field_param_backed", f.concept_field_param_backed);
@@ -6762,7 +6770,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           Tensor* thought_state_out,
                                           Tensor* thought_aux_out,
                                           const SuperposOut* superpos_in,
-                                          const Tensor* concept_logits_pre) const {
+                                          const Tensor* concept_logits_pre,
+                                          Tensor* reason_out) const {
     int B = pc.size(0), T = pc.size(1);
     int R = cfg.fusion.n_retrieval_channels;
     int h = cfg.fusion.hid;
@@ -7153,6 +7162,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         outs.push_back(base_b);
     }
     auto stacked = torch::stack(outs, -1);
+    if (reason_out && have_sp && sp.reason.defined())
+        *reason_out = sp.reason;
     return stacked * t("fusion.final_scale").reshape({1, 1, 8}).to(stacked.dtype()) +
            t("fusion.final_bias").reshape({1, 1, 8}).to(stacked.dtype());
 }
@@ -8484,9 +8495,13 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             }
             out.push_back((uint8_t)byte_val);
             bits = torch::cat({bits, nxt}, 1);
-            if (gopt.stop_on_sentence &&
-                (int)(out.size() - (size_t)L) >= gopt.stop_min_bytes &&
-                (byte_val == '.' || byte_val == '!' || byte_val == '?'))
+            bool stop_nl = gopt.stop_on_newline &&
+                           (int)(out.size() - (size_t)L) >= std::max(1, gopt.stop_min_bytes) &&
+                           byte_val == '\n';
+            if (stop_nl ||
+                (gopt.stop_on_sentence &&
+                 (int)(out.size() - (size_t)L) >= gopt.stop_min_bytes &&
+                 (byte_val == '.' || byte_val == '!' || byte_val == '?')))
                 break;
             continue;
         }
@@ -8664,9 +8679,13 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                                     torch::TensorOptions().dtype(torch::kFloat32))
                        .clone().to(dev);
         bits = torch::cat({bits, nxt}, 1);
-        if (gopt.stop_on_sentence &&
-            (int)(out.size() - (size_t)L) >= gopt.stop_min_bytes &&
-            (chosen == '.' || chosen == '!' || chosen == '?'))
+        bool stop_nl2 = gopt.stop_on_newline &&
+                        (int)(out.size() - (size_t)L) >= std::max(1, gopt.stop_min_bytes) &&
+                        chosen == '\n';
+        if (stop_nl2 ||
+            (gopt.stop_on_sentence &&
+             (int)(out.size() - (size_t)L) >= gopt.stop_min_bytes &&
+             (chosen == '.' || chosen == '!' || chosen == '?')))
             break;
     }
     if (gopt.stop_on_sentence && out.size() > (size_t)L) {
@@ -8761,7 +8780,8 @@ std::pair<Tensor, Tensor> V74Model::long_branch_forward(
 std::pair<Tensor, Tensor> V74Model::forward_components(
     const Tensor& input_bits, const Tensor& target_bits,
     const Tensor& retr_logits, const Tensor& retr_mask,
-    Tensor* thought_aux_out, Tensor* thought_state_out) const {
+    Tensor* thought_aux_out, Tensor* thought_state_out,
+    Tensor* reason_out) const {
     auto core = bit_core_forward(input_bits, target_bits);
     auto h_core = core.first;
     auto core_logits = core.second;
@@ -8787,7 +8807,8 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
     }
     auto final_logits = fusion_forward_projected(
         pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
-        input_bits, long_hidden, Tensor(), thought_state_out, thought_aux_out);
+        input_bits, long_hidden, Tensor(), thought_state_out, thought_aux_out,
+        nullptr, nullptr, reason_out);
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory", cfg.dm1);
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory2", cfg.dm2);
     if (!concept_param_backed()) final_logits = final_logits + lex_read(h_core, target_bits);
@@ -9471,6 +9492,76 @@ static double v74_eval_raw_slice(V74Model& model, const vector<uint8_t>& raw,
     auto bpb = bpb_v74(out.first, tgt);
     model.training = old;
     return bpb.first;
+}
+
+struct V74SdftPair {
+    string query;
+    string demo;
+};
+
+static vector<V74SdftPair> v74_load_sdft_pairs(const vector<uint8_t>& raw,
+                                              int64_t* skipped = nullptr) {
+    string text(raw.begin(), raw.end());
+    vector<V74SdftPair> out;
+    vector<string> block;
+    int64_t bad = 0;
+    auto flush = [&]() {
+        if (block.size() >= 2) {
+            string q = v74_trim(block[0]);
+            string d;
+            for (size_t i = 1; i < block.size(); ++i) {
+                if (!d.empty()) d.push_back('\n');
+                d += v74_trim(block[i]);
+            }
+            if (!q.empty() && !d.empty() &&
+                !v74_has_role_marker(q) && !v74_has_role_marker(d)) {
+                out.push_back({q, d});
+            } else {
+                ++bad;
+            }
+        } else if (!block.empty()) {
+            ++bad;
+        }
+        block.clear();
+    };
+    std::stringstream ss(text);
+    string line;
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) flush();
+        else block.push_back(line);
+    }
+    flush();
+    if (skipped) *skipped = bad;
+    return out;
+}
+
+static vector<uint8_t> v74_sdft_student_prompt(const V74SdftPair& p) {
+    string q = p.query;
+    while (!q.empty() && (q.back() == '\n' || q.back() == '\r' ||
+                           q.back() == ' ' || q.back() == '\t'))
+        q.pop_back();
+    q.push_back('\n');
+    return vector<uint8_t>(q.begin(), q.end());
+}
+
+static vector<uint8_t> v74_sdft_teacher_prompt(const V74SdftPair& p) {
+    string q = p.query;
+    while (!q.empty() && (q.back() == '\n' || q.back() == '\r' ||
+                           q.back() == ' ' || q.back() == '\t'))
+        q.pop_back();
+    string s = q;
+    s += "\n\nThis is an example for a response to the question:\n";
+    s += p.demo;
+    s += "\n\nNow answer with a response of your own, including the thinking process:\n";
+    return vector<uint8_t>(s.begin(), s.end());
+}
+
+static int64_t v74_sdft_bridge_offset(const Config& c) {
+    int64_t Dm = 24;
+    return 32 * 96 + 32 + (int64_t)c.fusion.deep_hid * 32 +
+           (int64_t)c.fusion.hid * 32 + 8 * 32 + 8 * Dm + 8 + 9129 +
+           3 + 5633 + 405;
 }
 
 static int run_v74_mode(const string& mode, const Args& args, torch::Device dev) {
@@ -10298,6 +10389,41 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " saved=" << out << "\n";
         return 0;
     }
+    if (mode == "v74-add-sdft-bridge") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-add-sdft-bridge requires --out path.raw");
+        auto& f = model.cfg.fusion;
+        if (f.deep_expand_sdft_bridge != 0)
+            throw std::runtime_error("v74-add-sdft-bridge: already enabled");
+        if (f.deep_expand_logic_templates == 0)
+            throw std::runtime_error("v74-add-sdft-bridge requires logic templates");
+        torch::NoGradGuard ng;
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        int64_t Dm = 24;
+        int64_t boff = 32 * 96 + 32 + (int64_t)f.deep_hid * 32 +
+                       (int64_t)f.hid * 32 + 8 * 32 + 8 * Dm + 8 + 9129 +
+                       3 + 5633 + 405;
+        int64_t N = f.concept_field_units, K = f.concept_field_dim;
+        int64_t field_used = N * (3 * K + 24);
+        auto base = model.W.at("definition_lexicon.member_keys").reshape({-1});
+        if (field_used + boff + 128 > base.numel())
+            throw std::runtime_error("v74-add-sdft-bridge: member_keys tail too small");
+        // Self-distillation bridge: per-channel gates for aligning the
+        // student's internal horizon superposition aux (32), thought workspace
+        // (64) and self-hearing reason channel (32) to the demonstration-
+        // conditioned teacher. Sigmoid(logit(-2.944)) = 0.05 initial gate.
+        base.narrow(0, field_used + boff, 128)
+            .copy_(torch::full({128}, -2.944439f, fopts));
+        f.deep_expand_sdft_bridge = 1;
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_SDFT_BRIDGE_ADDED gates=128 tail_off=" << boff
+                  << " params=" << v74_param_count(model.W)
+                  << " headroom=" << (500000000LL - v74_param_count(model.W))
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-norms") {
         string pref = args.get("prefix", "fusion.");
         for (auto& kv : model.W) {
@@ -10335,6 +10461,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " meta_monitor=" << model.cfg.fusion.deep_expand_meta_monitor
                   << " reason_gate=" << model.cfg.fusion.deep_expand_reason_gate
                   << " freeform_self=" << model.cfg.fusion.deep_expand_freeform_self
+                  << " logic_templates=" << model.cfg.fusion.deep_expand_logic_templates
+                  << " sdft_bridge=" << model.cfg.fusion.deep_expand_sdft_bridge
                   << " concept_units=" << model.cfg.fusion.concept_field_units
                   << " concept_dim=" << model.cfg.fusion.concept_field_dim
                   << " concept_param_backed=" << model.cfg.fusion.concept_field_param_backed
@@ -11970,6 +12098,680 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         std::cout << "\n";
         return 0;
     }
+    if (mode == "v74-sdft-train") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-sdft-train requires --out path.raw");
+        string pairs_path = args.get("pairs", args.get("sdft-pairs", ""));
+        if (pairs_path.empty())
+            throw std::runtime_error("v74-sdft-train requires --pairs path.pairs");
+        auto praw = v74_read_file_bytes(pairs_path);
+        int64_t skipped_pairs = 0;
+        auto pairs = v74_load_sdft_pairs(praw, &skipped_pairs);
+        if (pairs.empty())
+            throw std::runtime_error("v74-sdft-train: no valid query/demo pairs");
+        int64_t max_new = args.i("sdft-max-new", args.i("max-new", 24));
+        if (max_new < 2 || max_new > 256)
+            throw std::runtime_error("v74-sdft-train: --sdft-max-new must be 2..256");
+        int64_t skip_bytes = args.i("sdft-skip-bytes", args.i("skip-bytes", 2));
+        if (skip_bytes < 0 || skip_bytes >= max_new)
+            throw std::runtime_error("v74-sdft-train: --sdft-skip-bytes must be 0..<max-new");
+        float rollout_temp = args.f("sdft-rollout-temp", 1.0f);
+        if (rollout_temp <= 0.0f)
+            throw std::runtime_error("v74-sdft-train: rollout temperature must be >0");
+        float teacher_alpha = args.f("sdft-teacher-alpha", 0.01f);
+        if (teacher_alpha < 0.0f || teacher_alpha > 1.0f)
+            throw std::runtime_error("v74-sdft-train: --sdft-teacher-alpha must be 0..1");
+        string kl_mode = args.get("sdft-kl", "forward");
+        if (kl_mode != "forward" && kl_mode != "reverse" && kl_mode != "js")
+            throw std::runtime_error("v74-sdft-train: --sdft-kl must be forward|reverse|js");
+        float kl_alpha = args.f("sdft-js-alpha", 0.5f);
+        kl_alpha = std::max(0.01f, std::min(0.99f, kl_alpha));
+        float logit_temp = args.f("sdft-logit-temp", 1.0f);
+        if (logit_temp <= 0.0f)
+            throw std::runtime_error("v74-sdft-train: --sdft-logit-temp must be >0");
+        int64_t seed = args.i("seed", 7442);
+        int64_t batch = args.i("batch", 1);
+        if (batch < 1) throw std::runtime_error("v74-sdft-train: --batch must be >=1");
+        int64_t steps = args.i("steps", 0);
+        double duration = args.f("duration-seconds", 0.0);
+        bool time_mode = duration > 0.0;
+        bool single_epoch = args.has("single-epoch");
+        if (!single_epoch && !time_mode && steps <= 0)
+            throw std::runtime_error("v74-sdft-train: --steps must be >0 or set --duration-seconds");
+        int64_t curriculum_stages = args.i("curriculum-stages", 1);
+        if (curriculum_stages < 1) curriculum_stages = 1;
+        if (params > 500000000LL)
+            throw std::runtime_error("v74-sdft-train: parameter budget exceeded (>500M)");
+        string scope = args.get("train-scope", "all");
+        if (scope != "expand" && scope != "all")
+            throw std::runtime_error("v74-sdft-train: --train-scope must be expand|all");
+        if (scope == "expand" && model.cfg.fusion.deep_expand_blocks <= 0)
+            throw std::runtime_error("v74-sdft-train: no expansion blocks for expand scope");
+        int64_t trainable = 0;
+        vector<string> train_keys;
+        for (auto& kv : model.W) {
+            const string& k = kv.first;
+            bool is_param = k.rfind("__", 0) != 0 && !v74_is_buffer_key(k);
+            bool tr = is_param &&
+                      (scope == "all" ||
+                       (scope == "expand" && v74_is_expand_key(k)));
+            kv.second.requires_grad_(tr);
+            if (tr) { trainable += kv.second.numel(); train_keys.push_back(k); }
+        }
+        if (trainable <= 0)
+            throw std::runtime_error("v74-sdft-train: no trainable parameters selected");
+        float lr = args.f("lr", 1e-5f);
+        float wd = args.f("weight-decay", args.f("wd", 0.0f));
+        float grad_clip = args.f("grad-clip", 1.0f);
+        float aux_weight = args.f("aux-weight", 0.0f);
+        if (aux_weight < 0.0f)
+            throw std::runtime_error("v74-sdft-train: --aux-weight must be >=0");
+        float internal_weight = args.f("sdft-internal-weight", 0.1f);
+        if (internal_weight < 0.0f)
+            throw std::runtime_error("v74-sdft-train: --sdft-internal-weight must be >=0");
+        if (internal_weight > 0.0f && model.cfg.fusion.deep_expand_sdft_bridge == 0)
+            throw std::runtime_error("v74-sdft-train: --sdft-internal-weight requires v74-add-sdft-bridge");
+        float ce_weight = args.f("sdft-ce-weight", 0.0f);
+        if (ce_weight < 0.0f)
+            throw std::runtime_error("v74-sdft-train: --sdft-ce-weight must be >=0");
+        string lr_schedule = args.get("lr-schedule", "constant");
+        if (lr_schedule != "constant" && lr_schedule != "cosine")
+            throw std::runtime_error("v74-sdft-train: --lr-schedule must be constant|cosine");
+        int64_t warmup_steps = args.i("warmup-steps", 0);
+        float min_lr_ratio = args.f("min-lr-ratio", 0.05f);
+        if (warmup_steps < 0 || min_lr_ratio < 0.0f || min_lr_ratio > 1.0f)
+            throw std::runtime_error("v74-sdft-train: invalid LR schedule parameters");
+        int64_t eval_slices = args.i("eval-slices", 1);
+        if (eval_slices < 1)
+            throw std::runtime_error("v74-sdft-train: --eval-slices must be >=1");
+        string teacher_out = args.get("teacher-out", args.get("ema-out", ""));
+        int64_t log_every = args.i("log-every", 1);
+        int64_t eval_every = args.i("eval-every", 0);
+        int64_t save_every = args.i("save-every", 0);
+        string best_out = args.get("best-out", "");
+        double best_min_delta = args.f("best-min-delta", 0.0);
+        string manifest_path = args.get("manifest", "");
+        int64_t patience = args.i("early-stop-patience", 0);
+        // Concept stream prefetch (same ordered single-consumer path).
+        string concept_stream_path = args.get("concept-stream", "");
+        int64_t concept_writes_per_step = args.i("concept-writes-per-step", 0);
+        vector<string> concept_stream_lines;
+        int64_t concept_written = 0;
+        std::unique_ptr<V74ConceptPrefetch> prefetch;
+        if (concept_writes_per_step < 0)
+            throw std::runtime_error("v74-sdft-train: --concept-writes-per-step must be >=0");
+        if (!concept_stream_path.empty()) {
+            bool has_cf = model.has("fusion.concept_field.word_keys") ||
+                          (model.concept_param_backed() &&
+                           model.has("fusion.param_field.unit_valid") &&
+                           model.has("definition_lexicon.member_keys"));
+            if (model.cfg.fusion.concept_field_units <= 0 || !has_cf)
+                throw std::runtime_error("v74-sdft-train: --concept-stream requires concept field");
+            if (concept_writes_per_step <= 0)
+                throw std::runtime_error("v74-sdft-train: --concept-stream requires --concept-writes-per-step >0");
+            auto craw = v74_read_file_bytes(concept_stream_path);
+            concept_stream_lines = v74_load_text_lines(craw);
+            prefetch = std::make_unique<V74ConceptPrefetch>();
+            prefetch->start(concept_stream_lines, concept_writes_per_step,
+                            model.cfg.fusion.concept_field_dim, 4);
+            std::cout << "V74_SDFT_CONCEPT_STREAM path=" << concept_stream_path
+                      << " lines=" << concept_stream_lines.size()
+                      << " writes_per_step=" << concept_writes_per_step
+                      << " capacity=" << model.cfg.fusion.concept_field_units
+                      << " threads=bit_hex_byte_prefetch\n";
+        } else if (concept_writes_per_step > 0) {
+            throw std::runtime_error("v74-sdft-train: --concept-writes-per-step requires --concept-stream");
+        }
+        // Validation corpora: new-task val + optional retention val.
+        string val_path = args.get("val-raw", "");
+        vector<uint8_t> val_raw;
+        int64_t eval_len = 0, eval_off = args.i("eval-offset", 0);
+        vector<int64_t> eval_offsets;
+        if (!val_path.empty()) {
+            val_raw = v74_read_file_bytes(val_path);
+            eval_len = args.i("eval-len", std::min<int64_t>(1024, (int64_t)val_raw.size() - 1));
+            if (eval_len < 2 || eval_off < 0 ||
+                eval_off + eval_len > (int64_t)val_raw.size())
+                throw std::runtime_error("v74-sdft-train: invalid --val-raw slice");
+            int64_t max_off = (int64_t)val_raw.size() - eval_len;
+            if (eval_slices <= 1) {
+                eval_offsets.push_back(eval_off);
+            } else {
+                for (int64_t i = 0; i < eval_slices; ++i)
+                    eval_offsets.push_back(eval_off +
+                        (max_off - eval_off) * i / (eval_slices - 1));
+            }
+        }
+        string retain_path = args.get("retain-raw", "");
+        vector<uint8_t> retain_raw;
+        int64_t retain_len = 0, retain_off = args.i("retain-offset", 0);
+        vector<int64_t> retain_offsets;
+        int64_t retain_slices = args.i("retain-slices", eval_slices);
+        if (retain_slices < 1) retain_slices = 1;
+        if (!retain_path.empty()) {
+            retain_raw = v74_read_file_bytes(retain_path);
+            retain_len = args.i("retain-len", std::min<int64_t>(1024, (int64_t)retain_raw.size() - 1));
+            if (retain_len < 2 || retain_off < 0 ||
+                retain_off + retain_len > (int64_t)retain_raw.size())
+                throw std::runtime_error("v74-sdft-train: invalid --retain-raw slice");
+            int64_t max_off = (int64_t)retain_raw.size() - retain_len;
+            if (retain_slices <= 1) {
+                retain_offsets.push_back(retain_off);
+            } else {
+                for (int64_t i = 0; i < retain_slices; ++i)
+                    retain_offsets.push_back(retain_off +
+                        (max_off - retain_off) * i / (retain_slices - 1));
+            }
+        }
+        AdamW opt(lr, wd);
+        opt.module_lr_mult = args.f("module-lr-mult", 1.0f);
+        opt.thought_lr_mult = args.f("thought-lr-mult", 1.0f);
+        opt.field_lr_mult = args.f("field-lr-mult", 1.0f);
+        if (!args.has("fresh-optimizer") && model.opt.count("__opt_step")) {
+            opt.load_from_map(model.opt, dev);
+            std::cout << "V74_SDFT_RESUME opt_step=" << opt.step << "\n";
+        }
+        double best_val = 1e9;
+        int64_t best_step = opt.step;
+        string best_kind = "raw";
+        double last_teacher_val = -1.0;
+        bool early_stop = false;
+        int64_t bad_evals = 0;
+        // Slow EMA teacher initialized from the same checkpoint.
+        std::map<string, Tensor> teacher;
+        {
+            torch::NoGradGuard ng;
+            for (auto& k : train_keys)
+                teacher[k] = model.W.at(k).detach().clone();
+        }
+        std::map<string, Tensor> saved_for_teacher;
+        auto swap_to_teacher = [&]() {
+            saved_for_teacher.clear();
+            for (auto& k : train_keys) {
+                saved_for_teacher[k] = model.W.at(k);
+                model.W[k] = teacher.at(k);
+            }
+        };
+        auto restore_from_teacher = [&]() {
+            for (auto& kv : saved_for_teacher) model.W[kv.first] = kv.second;
+            saved_for_teacher.clear();
+        };
+        double t0 = now_s();
+        auto write_manifest = [&](const string& mpath, const string& ckpt_path,
+                                  int64_t step, double cur_val, double best_val_) {
+            if (mpath.empty()) return;
+            std::ofstream mf(mpath);
+            if (!mf) return;
+            mf << "{\n";
+            mf << "  \"format\": \"sscf-bitfirst-unified-v5\",\n";
+            mf << "  \"mode\": \"v74-sdft-train\",\n";
+            mf << "  \"checkpoint\": \"" << ckpt_path << "\",\n";
+            mf << "  \"step\": " << step << ",\n";
+            mf << "  \"val_bpb\": " << cur_val << ",\n";
+            mf << "  \"best_val_bpb\": " << best_val_ << ",\n";
+            mf << "  \"best_val_step\": " << best_step << ",\n";
+            mf << "  \"best_val_kind\": \"" << best_kind << "\",\n";
+            mf << "  \"params\": " << v74_param_count(model.W) << ",\n";
+            mf << "  \"trainable_params\": " << trainable << ",\n";
+            mf << "  \"pairs\": \"" << pairs_path << "\",\n";
+            mf << "  \"pairs_count\": " << pairs.size() << ",\n";
+            mf << "  \"skipped_pairs\": " << skipped_pairs << ",\n";
+            mf << "  \"sdft_teacher_alpha\": " << teacher_alpha << ",\n";
+            mf << "  \"sdft_max_new\": " << max_new << ",\n";
+            mf << "  \"sdft_skip_bytes\": " << skip_bytes << ",\n";
+            mf << "  \"sdft_rollout_temp\": " << rollout_temp << ",\n";
+            mf << "  \"sdft_kl\": \"" << kl_mode << "\",\n";
+            mf << "  \"sdft_js_alpha\": " << kl_alpha << ",\n";
+            mf << "  \"sdft_logit_temp\": " << logit_temp << ",\n";
+            mf << "  \"sdft_internal_weight\": " << internal_weight << ",\n";
+            mf << "  \"sdft_ce_weight\": " << ce_weight << ",\n";
+            mf << "  \"aux_weight\": " << aux_weight << ",\n";
+            mf << "  \"sdft_bridge\": " << model.cfg.fusion.deep_expand_sdft_bridge << ",\n";
+            mf << "  \"concept_field_units\": " << model.cfg.fusion.concept_field_units << ",\n";
+            mf << "  \"concept_field_dim\": " << model.cfg.fusion.concept_field_dim << ",\n";
+            mf << "  \"concept_field_param_backed\": " << model.cfg.fusion.concept_field_param_backed << ",\n";
+            mf << "  \"concept_cursor\": " << model.concept_field_cursor() << ",\n";
+            mf << "  \"concept_written\": " << concept_written << ",\n";
+            mf << "  \"train_scope\": \"" << scope << "\",\n";
+            mf << "  \"lr\": " << lr << ",\n";
+            mf << "  \"lr_schedule\": \"" << lr_schedule << "\",\n";
+            mf << "  \"warmup_steps\": " << warmup_steps << ",\n";
+            mf << "  \"min_lr_ratio\": " << min_lr_ratio << ",\n";
+            mf << "  \"module_lr_mult\": " << opt.module_lr_mult << ",\n";
+            mf << "  \"thought_lr_mult\": " << opt.thought_lr_mult << ",\n";
+            mf << "  \"field_lr_mult\": " << opt.field_lr_mult << ",\n";
+            mf << "  \"batch\": " << batch << ",\n";
+            mf << "  \"seq\": " << max_new << ",\n";
+            mf << "  \"seed\": " << seed << ",\n";
+            mf << "  \"elapsed_sec\": " << (now_s() - t0) << ",\n";
+            mf << "  \"weight_decay\": " << wd << ",\n";
+            mf << "  \"eval_slices\": " << eval_slices << "\n}\n";
+        };
+        auto eval_offsets_raw = [&](const vector<uint8_t>& raw,
+                                    const vector<int64_t>& offs,
+                                    int64_t len) -> double {
+            if (raw.empty() || offs.empty()) return -1.0;
+            double sum = 0.0;
+            for (int64_t off : offs)
+                sum += v74_eval_raw_slice(model, raw, off, len, dev);
+            return sum / (double)offs.size();
+        };
+        auto eval_now = [&](int64_t step) -> double {
+            double b_raw = eval_offsets_raw(val_raw, eval_offsets, eval_len);
+            double b_teacher = -1.0;
+            if (!eval_offsets.empty()) {
+                swap_to_teacher();
+                b_teacher = eval_offsets_raw(val_raw, eval_offsets, eval_len);
+                restore_from_teacher();
+            }
+            double r_raw = eval_offsets_raw(retain_raw, retain_offsets, retain_len);
+            double r_teacher = -1.0;
+            if (!retain_offsets.empty()) {
+                swap_to_teacher();
+                r_teacher = eval_offsets_raw(retain_raw, retain_offsets, retain_len);
+                restore_from_teacher();
+            }
+            last_teacher_val = b_teacher;
+            std::cout << std::setprecision(8) << "V74_SDFT_EVAL step=" << step
+                      << " val_bpb=" << b_raw;
+            if (b_teacher >= 0.0) std::cout << " teacher_bpb=" << b_teacher;
+            if (r_raw >= 0.0) std::cout << " retain_bpb=" << r_raw;
+            if (r_teacher >= 0.0) std::cout << " retain_teacher_bpb=" << r_teacher;
+            std::cout << " slices=" << eval_offsets.size() << "\n" << std::flush;
+            if (eval_offsets.empty()) return -1.0;
+            bool cand_is_teacher = b_teacher >= 0.0 && b_teacher < b_raw;
+            double cand = cand_is_teacher ? b_teacher : b_raw;
+            bool improved = false;
+            if (step == 0 || best_val > 1e8) {
+                best_val = cand; best_step = step;
+                best_kind = cand_is_teacher ? "teacher" : "raw";
+                bad_evals = 0;
+            } else if (cand < best_val - best_min_delta) {
+                best_val = cand; best_step = step;
+                best_kind = cand_is_teacher ? "teacher" : "raw";
+                bad_evals = 0;
+                improved = true;
+            } else {
+                ++bad_evals;
+            }
+            if (improved && !best_out.empty()) {
+                if (cand_is_teacher) {
+                    swap_to_teacher();
+                    save_v74_raw(best_out, model, nullptr);
+                    restore_from_teacher();
+                } else {
+                    save_v74_raw(best_out, model, &opt);
+                }
+                write_manifest(best_out + ".json", best_out, opt.step, cand, best_val);
+                std::cout << "V74_SDFT_BEST_SAVED step=" << opt.step
+                          << " val_bpb=" << cand
+                          << " kind=" << (cand_is_teacher ? "teacher" : "raw")
+                          << " saved=" << best_out << "\n" << std::flush;
+            }
+            if (patience > 0 && step > 0 && bad_evals >= patience) {
+                early_stop = true;
+                std::cout << "V74_SDFT_EARLY_STOP step=" << step
+                          << " bad_evals=" << bad_evals << "\n" << std::flush;
+            }
+            return b_raw;
+        };
+        std::cout << "V74_SDFT_START params=" << params
+                  << " trainable_params=" << trainable
+                  << " scope=" << scope
+                  << " pairs=" << pairs_path
+                  << " pairs_count=" << pairs.size()
+                  << " skipped_pairs=" << skipped_pairs
+                  << " sdft_bridge=" << model.cfg.fusion.deep_expand_sdft_bridge
+                  << " teacher_alpha=" << teacher_alpha
+                  << " max_new=" << max_new
+                  << " skip_bytes=" << skip_bytes
+                  << " rollout_temp=" << rollout_temp
+                  << " kl=" << kl_mode
+                  << " internal_weight=" << internal_weight
+                  << " ce_weight=" << ce_weight
+                  << " aux_weight=" << aux_weight
+                  << " batch=" << batch
+                  << " lr=" << lr
+                  << " seed=" << seed << "\n" << std::flush;
+        std::mt19937_64 rng((uint64_t)seed + (uint64_t)opt.step * 1000003ULL);
+        vector<size_t> epoch_pool(pairs.size());
+        for (size_t i = 0; i < pairs.size(); ++i) epoch_pool[i] = i;
+        if (single_epoch) {
+            if (curriculum_stages > 1) {
+                vector<size_t> ordered;
+                ordered.reserve(epoch_pool.size());
+                for (int64_t st = 0; st < curriculum_stages; ++st) {
+                    size_t lo = epoch_pool.size() * (size_t)st / (size_t)curriculum_stages;
+                    size_t hi = epoch_pool.size() * (size_t)(st + 1) / (size_t)curriculum_stages;
+                    vector<size_t> chunk(epoch_pool.begin() + lo, epoch_pool.begin() + hi);
+                    std::shuffle(chunk.begin(), chunk.end(), rng);
+                    ordered.insert(ordered.end(), chunk.begin(), chunk.end());
+                }
+                epoch_pool.swap(ordered);
+            } else {
+                std::shuffle(epoch_pool.begin(), epoch_pool.end(), rng);
+            }
+            std::cout << "V74_SDFT_EPOCH pairs=" << epoch_pool.size()
+                      << " batch=" << batch
+                      << " curriculum_stages=" << curriculum_stages << "\n" << std::flush;
+        }
+        size_t epoch_pos = 0;
+        int64_t planned_steps = 0;
+        if (single_epoch) {
+            planned_steps = (int64_t)(epoch_pool.size() / (size_t)batch);
+            if (steps > 0) planned_steps = std::min(planned_steps, steps);
+        } else if (!time_mode) {
+            planned_steps = steps;
+        }
+        torch::manual_seed(seed);
+        bool old_training = model.training;
+        model.training = args.has("dropout") ? args.b("dropout", true) : !args.has("no-dropout");
+        eval_now(opt.step);
+        opt.zero_grad(model.W);
+        std::cout << std::setprecision(8);
+        t0 = now_s();
+        int64_t steps_done = 0;
+        for (int64_t step = 1;; ++step) {
+            if (single_epoch) {
+                if (epoch_pos + (size_t)batch > epoch_pool.size()) break;
+                if (steps > 0 && steps_done >= steps) break;
+            } else {
+                if (!time_mode && steps_done >= steps) break;
+                if (time_mode && steps_done >= 1 && (now_s() - t0) >= duration) break;
+            }
+            if (early_stop) break;
+            float cur_lr = lr;
+            if (lr_schedule == "cosine") {
+                int64_t si = opt.step;
+                if (warmup_steps > 0 && si < warmup_steps) {
+                    cur_lr = lr * (float)(si + 1) / (float)warmup_steps;
+                } else {
+                    double prog = 0.0;
+                    if (planned_steps > 0)
+                        prog = (double)(si - warmup_steps) /
+                               (double)std::max<int64_t>(1, planned_steps - warmup_steps - 1);
+                    else if (time_mode && duration > 0.0)
+                        prog = (now_s() - t0) / duration;
+                    prog = std::max(0.0, std::min(1.0, prog));
+                    float min_lr = lr * min_lr_ratio;
+                    cur_lr = min_lr + 0.5f * (lr - min_lr) *
+                        (1.0f + (float)std::cos(3.14159265358979323846 * prog));
+                }
+                opt.lr = cur_lr;
+            }
+            if (prefetch) {
+                int64_t ccount = 0;
+                vector<float> crow;
+                if (prefetch->pop(ccount, crow)) {
+                    int64_t w = model.concept_field_apply_rows(ccount, crow);
+                    concept_written += w;
+                }
+            }
+            opt.zero_grad(model.W);
+            double step_kl = 0.0, step_aux = 0.0, step_int = 0.0, step_ce = 0.0;
+            int64_t step_samples = 0, step_bytes = 0;
+            for (int64_t bi = 0; bi < batch; ++bi) {
+                size_t pi;
+                if (single_epoch) {
+                    pi = epoch_pool[epoch_pos++];
+                } else {
+                    std::uniform_int_distribution<size_t> dist(0, pairs.size() - 1);
+                    pi = dist(rng);
+                }
+                const auto& rec = pairs[pi];
+                auto sprompt = v74_sdft_student_prompt(rec);
+                auto tprompt = v74_sdft_teacher_prompt(rec);
+                if (sprompt.empty() || tprompt.empty()) continue;
+                if ((int64_t)tprompt.size() + max_new > 2048) continue;
+                V74GenOpts gopt;
+                gopt.max_new_bytes = (int)max_new;
+                gopt.greedy = false;
+                gopt.byte_decode = false;
+                gopt.temperature = rollout_temp;
+                gopt.top_k = 0;
+                gopt.top_p = 1.0f;
+                gopt.min_p = 0.0f;
+                gopt.repetition_penalty = 1.0f;
+                gopt.repetition_window = 0;
+                gopt.frequency_penalty = 0.0f;
+                gopt.presence_penalty = 0.0f;
+                gopt.no_repeat_ngram = 0;
+                gopt.stop_on_sentence = false;
+                gopt.stop_on_newline = true;
+                gopt.stop_min_bytes = 1;
+                gopt.utf8_clean = false;
+                gopt.seed = (uint64_t)seed + (uint64_t)opt.step * 1000003ULL +
+                            (uint64_t)bi * 7919ULL + (uint64_t)(pi + 1) * 15485863ULL;
+                model.training = false;
+                auto gout = model.generate_bytes(sprompt, gopt);
+                model.training = old_training;
+                vector<uint8_t> y(gout.begin() + sprompt.size(), gout.end());
+                int64_t C = (int64_t)y.size();
+                if (C <= skip_bytes) continue;
+                int64_t P_s = (int64_t)sprompt.size();
+                int64_t P_t = (int64_t)tprompt.size();
+                vector<uint8_t> sseq = sprompt;
+                sseq.insert(sseq.end(), y.begin(), y.end());
+                vector<uint8_t> tseq = tprompt;
+                tseq.insert(tseq.end(), y.begin(), y.end());
+                int64_t T_s = (int64_t)sseq.size() - 1;
+                int64_t T_t = (int64_t)tseq.size() - 1;
+                vector<float> siv, stv, tiv, ttv;
+                raw_to_bit_pair(sseq, 1, (int)T_s, siv, stv);
+                raw_to_bit_pair(tseq, 1, (int)T_t, tiv, ttv);
+                auto inp_s = float_vec_tensor(siv, 1, (int)T_s, dev);
+                auto tgt_s = float_vec_tensor(stv, 1, (int)T_s, dev);
+                auto inp_t = float_vec_tensor(tiv, 1, (int)T_t, dev);
+                auto tgt_t = float_vec_tensor(ttv, 1, (int)T_t, dev);
+                Tensor t_logits, t_aux, t_state, t_reason;
+                {
+                    torch::NoGradGuard ng;
+                    swap_to_teacher();
+                    bool old_tr_t = model.training;
+                    model.training = false;
+                    auto tout = model.forward_components(inp_t, tgt_t, Tensor(), Tensor(),
+                                                         &t_aux, &t_state, &t_reason);
+                    t_logits = tout.first.detach().to(torch::kFloat32);
+                    if (t_aux.defined()) t_aux = t_aux.detach().to(torch::kFloat32);
+                    if (t_state.defined()) t_state = t_state.detach().to(torch::kFloat32);
+                    if (t_reason.defined()) t_reason = t_reason.detach().to(torch::kFloat32);
+                    model.training = old_tr_t;
+                    restore_from_teacher();
+                }
+                Tensor s_aux, s_state, s_reason;
+                auto sout = model.forward_components(inp_s, tgt_s, Tensor(), Tensor(),
+                                                     &s_aux, &s_state, &s_reason);
+                auto s_logits_all = sout.first.to(torch::kFloat32);
+                int64_t s_start = P_s - 1;
+                int64_t t_start = P_t - 1;
+                int64_t L = C - skip_bytes;
+                auto sl = s_logits_all.slice(1, s_start, s_start + C)
+                                        .slice(1, skip_bytes, C);
+                auto tl = t_logits.slice(1, t_start, t_start + C)
+                                  .slice(1, skip_bytes, C);
+                auto zs = sl / logit_temp;
+                auto zt = tl / logit_temp;
+                auto lsm = [](const Tensor& z) { return -torch::softplus(-z); };
+                auto ls1m = [](const Tensor& z) { return -torch::softplus(z); };
+                Tensor kl_bits;
+                if (kl_mode == "forward") {
+                    auto q = torch::sigmoid(zt);
+                    kl_bits = q * (lsm(zt) - lsm(zs)) +
+                              (1.0f - q) * (ls1m(zt) - ls1m(zs));
+                } else if (kl_mode == "reverse") {
+                    auto p = torch::sigmoid(zs);
+                    kl_bits = p * (lsm(zs) - lsm(zt)) +
+                              (1.0f - p) * (ls1m(zs) - ls1m(zt));
+                } else {
+                    // Generalized JS on factorized bits around a logit mixture.
+                    auto lq = lsm(zt);
+                    auto l1q = ls1m(zt);
+                    auto lp = lsm(zs);
+                    auto l1p = ls1m(zs);
+                    float a = kl_alpha, b = 1.0f - a;
+                    auto lmix = [&](const Tensor& l1, const Tensor& l2) {
+                        auto m = torch::maximum(l1 + std::log(b), l2 + std::log(a));
+                        return m + torch::log(torch::exp(l1 + std::log(b) - m) +
+                                              torch::exp(l2 + std::log(a) - m));
+                    };
+                    auto lm_p = lmix(lp, lq);
+                    auto lm_1p = lmix(l1p, l1q);
+                    auto q = torch::sigmoid(zt);
+                    auto p = torch::sigmoid(zs);
+                    kl_bits = a * (q * (lq - lm_p) + (1.0f - q) * (l1q - lm_1p)) +
+                              b * (p * (lp - lm_p) + (1.0f - p) * (l1p - lm_1p));
+                }
+                auto kl_loss = kl_bits.sum(-1).mean();
+                Tensor aux_loss_t, int_loss_t, ce_loss_t;
+                if (aux_weight > 0.0f && s_aux.defined()) {
+                    auto ah = s_aux.to(torch::kFloat32)
+                                  .reshape({1, T_s, V74_THOUGHT_HORIZONS, 8});
+                    const int offsets[V74_THOUGHT_HORIZONS] = {0, 1, 2, 3};
+                    Tensor sum_loss;
+                    int used = 0;
+                    for (int k = 0; k < V74_THOUGHT_HORIZONS; ++k) {
+                        int off = offsets[k];
+                        int64_t Lh = C - skip_bytes - off;
+                        if (Lh <= 0) continue;
+                        auto al = ah.slice(1, s_start + skip_bytes,
+                                           s_start + skip_bytes + Lh).select(2, k);
+                        auto yt = tgt_s.slice(1, s_start + skip_bytes + off,
+                                              s_start + skip_bytes + off + Lh);
+                        auto amv = torch::maximum(al, torch::zeros_like(al));
+                        auto abce = amv - al * yt +
+                                    torch::log1p(torch::exp(-al.abs()));
+                        auto aloss = abce.mean();
+                        sum_loss = used == 0 ? aloss : sum_loss + aloss;
+                        ++used;
+                    }
+                    if (used > 0) aux_loss_t = sum_loss / (float)used;
+                }
+                if (ce_weight > 0.0f) {
+                    auto yb = tgt_s.slice(1, s_start + skip_bytes, s_start + C)
+                                   .to(torch::kFloat32);
+                    auto mv = torch::maximum(sl, torch::zeros_like(sl));
+                    ce_loss_t = (mv - sl * yb +
+                                 torch::log1p(torch::exp(-sl.abs()))).mean();
+                }
+                if (internal_weight > 0.0f) {
+                    if (!s_aux.defined() || !s_state.defined() || !s_reason.defined() ||
+                        !t_aux.defined() || !t_state.defined() || !t_reason.defined())
+                        throw std::runtime_error("v74-sdft-train: bridge missing internal states");
+                    auto bflat = model.member_tail_view(
+                        v74_sdft_bridge_offset(model.cfg), 128, {128});
+                    auto g_aux = torch::sigmoid(bflat.slice(0, 0, 32));
+                    auto g_state = torch::sigmoid(bflat.slice(0, 32, 96));
+                    auto g_reason = torch::sigmoid(bflat.slice(0, 96, 128));
+                    auto sa = s_aux.to(torch::kFloat32).slice(1, s_start + skip_bytes, s_start + C);
+                    auto ta = t_aux.to(torch::kFloat32).slice(1, t_start + skip_bytes, t_start + C);
+                    auto ss = s_state.to(torch::kFloat32).slice(1, s_start + skip_bytes, s_start + C);
+                    auto ts = t_state.to(torch::kFloat32).slice(1, t_start + skip_bytes, t_start + C);
+                    auto sr = s_reason.to(torch::kFloat32).slice(1, s_start + skip_bytes, s_start + C);
+                    auto tr = t_reason.to(torch::kFloat32).slice(1, t_start + skip_bytes, t_start + C);
+                    if (sa.size(-1) != 32 || ss.size(-1) != 64 || sr.size(-1) != 32)
+                        throw std::runtime_error("v74-sdft-train: bridge state dimension mismatch");
+                    auto la = ((sa - ta).pow(2) * g_aux.reshape({1, 1, 32})).mean();
+                    auto ls = ((ss - ts).pow(2) * g_state.reshape({1, 1, 64})).mean();
+                    auto lr_ = ((sr - tr).pow(2) * g_reason.reshape({1, 1, 32})).mean();
+                    int_loss_t = (la + ls + lr_) / 3.0f;
+                }
+                auto total = kl_loss;
+                if (aux_loss_t.defined()) {
+                    step_aux += aux_loss_t.item<double>();
+                    total = total + aux_weight * aux_loss_t;
+                }
+                if (int_loss_t.defined()) {
+                    step_int += int_loss_t.item<double>();
+                    total = total + internal_weight * int_loss_t;
+                }
+                if (ce_loss_t.defined()) {
+                    step_ce += ce_loss_t.item<double>();
+                    total = total + ce_weight * ce_loss_t;
+                }
+                step_kl += kl_loss.item<double>();
+                step_bytes += L;
+                ++step_samples;
+                (total / (float)batch).backward();
+            }
+            if (step_samples == 0) {
+                if (single_epoch) continue;
+                if (time_mode && (now_s() - t0) >= duration) break;
+                if (!time_mode && steps_done + step > steps) break;
+                continue;
+            }
+            double gnorm = opt.update(model.W, grad_clip);
+            if (teacher_alpha > 0.0f) {
+                torch::NoGradGuard ng;
+                for (auto& k : train_keys) {
+                    auto& th = teacher.at(k);
+                    th.mul_(1.0f - teacher_alpha)
+                      .add_(model.W.at(k).detach(), teacher_alpha);
+                }
+            }
+            ++steps_done;
+            double elapsed = now_s() - t0;
+            if (step == 1 || log_every > 0 && (steps_done % log_every == 0)) {
+                double inv_s = 1.0 / (double)step_samples;
+                std::cout << "V74_SDFT step=" << opt.step
+                          << " kl=" << (step_kl * inv_s)
+                          << " aux=" << (step_aux * inv_s)
+                          << " internal=" << (step_int * inv_s)
+                          << " ce=" << (step_ce * inv_s)
+                          << " samples=" << step_samples
+                          << " y_bytes=" << step_bytes
+                          << " lr=" << opt.lr
+                          << " grad_norm=" << gnorm
+                          << " elapsed=" << elapsed << "\n" << std::flush;
+            }
+            if (eval_every > 0 && steps_done % eval_every == 0) eval_now(opt.step);
+            if (save_every > 0 && steps_done % save_every == 0) {
+                save_v74_raw(out, model, &opt);
+                std::cout << "V74_SDFT_SAVED step=" << opt.step
+                          << " saved=" << out << "\n" << std::flush;
+            }
+        }
+        if (prefetch) prefetch->finish();
+        model.training = false;
+        double final_val = eval_now(opt.step);
+        save_v74_raw(out, model, &opt);
+        if (!manifest_path.empty())
+            write_manifest(manifest_path, out, opt.step, final_val, best_val);
+        if (!teacher_out.empty()) {
+            swap_to_teacher();
+            save_v74_raw(teacher_out, model, nullptr);
+            if (!manifest_path.empty())
+                write_manifest(teacher_out + ".json", teacher_out, opt.step,
+                               last_teacher_val, best_val);
+            restore_from_teacher();
+        }
+        model.training = old_training;
+        if (model.cfg.fusion.concept_field_units > 0 &&
+            (model.has("fusion.concept_field.write_cursor") ||
+             model.has("fusion.param_field.write_cursor"))) {
+            int64_t ccur = model.concept_field_cursor();
+            std::cout << "V74_SDFT_CONCEPTS written=" << concept_written
+                      << " cursor=" << ccur
+                      << " capacity=" << model.cfg.fusion.concept_field_units
+                      << " param_backed=" << model.cfg.fusion.concept_field_param_backed
+                      << " free=" << (model.cfg.fusion.concept_field_units - ccur)
+                      << "\n";
+        }
+        std::cout << "V74_SDFT_DONE opt_step=" << opt.step
+                  << " params=" << v74_param_count(model.W)
+                  << " final_val_bpb=" << final_val
+                  << " final_teacher_bpb=" << last_teacher_val
+                  << " best_val_bpb=" << (eval_offsets.empty() ? -1.0 : best_val)
+                  << " best_val_step=" << best_step
+                  << " best_val_kind=" << best_kind
+                  << " pairs=" << pairs.size()
+                  << " saved=" << out;
+        if (!best_out.empty()) std::cout << " best_out=" << best_out;
+        if (!teacher_out.empty()) std::cout << " teacher_out=" << teacher_out;
+        if (!manifest_path.empty()) std::cout << " manifest=" << manifest_path;
+        std::cout << "\n";
+        return 0;
+    }
     if (mode == "v74-generate") {
         model.training = false;
         torch::NoGradGuard ng;
@@ -12003,6 +12805,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         gopt.no_repeat_ngram = (int)args.i("block-ngram", 4);
         gopt.stop_on_sentence = args.has("stop-on-sentence") ||
                                 args.b("stop-on-sentence", false);
+        gopt.stop_on_newline = args.has("stop-on-newline") ||
+                               args.b("stop-on-newline", false);
         gopt.stop_min_bytes = (int)args.i("min-new-bytes", 0);
         gopt.utf8_clean = !(args.has("raw-bytes") || args.b("raw-bytes", false));
         if (gopt.stop_min_bytes < 0)
@@ -12038,6 +12842,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " new=" << (out.size() - prompt.size())
                   << " cap=" << gopt.max_new_bytes
                   << " stop_on_sentence=" << (gopt.stop_on_sentence ? 1 : 0)
+                  << " stop_on_newline=" << (gopt.stop_on_newline ? 1 : 0)
                   << " min_new=" << gopt.stop_min_bytes
                   << " greedy=" << (gopt.greedy ? 1 : 0)
                   << " decode=" << (gopt.byte_decode ? "byte" : "bit")
