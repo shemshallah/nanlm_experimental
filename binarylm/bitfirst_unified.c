@@ -4339,6 +4339,7 @@ struct FusionCfg {
     int deep_expand_freeform_self = 0;
     int deep_expand_logic_templates = 0;
     int deep_expand_sdft_bridge = 0;
+    int deep_expand_icl_bridge = 0;
     int concept_field_units = 0, concept_field_dim = 0;
     int concept_field_param_backed = 0;
     int rich_head_hid = 0, rich_channels = 0;
@@ -4417,6 +4418,9 @@ struct SuperposOut {
     Tensor context;
     Tensor hier;
     Tensor reason;
+    Tensor monitor_lanes;
+    Tensor meta_g;
+    Tensor template_pi;
 };
 
 struct V74Utf8State {
@@ -4861,6 +4865,7 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_freeform_self = (int)cfg_i(root, "fusion_deep_expand_freeform_self", 0);
     f.deep_expand_logic_templates = (int)cfg_i(root, "fusion_deep_expand_logic_templates", 0);
     f.deep_expand_sdft_bridge = (int)cfg_i(root, "fusion_deep_expand_sdft_bridge", 0);
+    f.deep_expand_icl_bridge = (int)cfg_i(root, "fusion_deep_expand_icl_bridge", 0);
     if (f.deep_expand_superpos_dim < 0)
         throw std::runtime_error("v74 fusion_deep_expand_superpos_dim must be >= 0");
     f.concept_field_units = (int)cfg_i(root, "fusion_concept_field_units", 0);
@@ -5060,7 +5065,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7414);
+    e.put_i(7415);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -5126,6 +5131,7 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.fusion.deep_expand_freeform_self);
     e.put_i(c.fusion.deep_expand_logic_templates);
     e.put_i(c.fusion.deep_expand_sdft_bridge);
+    e.put_i(c.fusion.deep_expand_icl_bridge);
     return e.v;
 }
 
@@ -5133,7 +5139,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     CfgCodec d;
     d.v = vec;
     int64_t ver = d.get_i();
-    if (ver < 7401 || ver > 7414)
+    if (ver < 7401 || ver > 7415)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -5228,6 +5234,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     if (ver >= 7412) c.fusion.deep_expand_freeform_self = (int)d.get_i();
     if (ver >= 7413) c.fusion.deep_expand_logic_templates = (int)d.get_i();
     if (ver >= 7414) c.fusion.deep_expand_sdft_bridge = (int)d.get_i();
+    if (ver >= 7415) c.fusion.deep_expand_icl_bridge = (int)d.get_i();
     return c;
 }
 
@@ -5396,7 +5403,11 @@ struct V74Model {
                                     const SuperposOut* superpos_in = nullptr,
                                     const Tensor* concept_logits_pre = nullptr,
                                     Tensor* reason_out = nullptr,
-                                    int only_bit = -1) const;
+                                    int only_bit = -1,
+                                    const Tensor* icl_residual_in = nullptr,
+                                    Tensor* monitor_out = nullptr,
+                                    Tensor* meta_g_out = nullptr,
+                                    Tensor* pi_out = nullptr) const;
 
     Tensor defmem_read(const Tensor& h_core, const Tensor& target_bits,
                        const string& p, const DefMemCfg& dc) const;
@@ -5404,6 +5415,7 @@ struct V74Model {
 
     Tensor thought_step(const Tensor& u, const Tensor& state) const;
     Tensor thought_forward_seq(const Tensor& u) const;
+    Tensor icl_forward(const Tensor& u, const Tensor& input_bits) const;
     Tensor member_tail_view(int64_t off, int64_t n, vector<int64_t> sh) const {
         int64_t N = cfg.fusion.concept_field_units;
         int64_t K = cfg.fusion.concept_field_dim;
@@ -5482,7 +5494,10 @@ struct V74Model {
                                                  const Tensor& retr_mask,
                                                  Tensor* thought_aux_out = nullptr,
                                                  Tensor* thought_state_out = nullptr,
-                                                 Tensor* reason_out = nullptr) const;
+                                                 Tensor* reason_out = nullptr,
+                                                 Tensor* monitor_out = nullptr,
+                                                 Tensor* meta_g_out = nullptr,
+                                                 Tensor* pi_out = nullptr) const;
     Tensor forward_bits(const Tensor& input_bits, const Tensor& target_bits,
                         const Tensor& retr_logits = Tensor(),
                         const Tensor& retr_mask = Tensor()) const {
@@ -5607,6 +5622,7 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_freeform_self", f.deep_expand_freeform_self);
     put_i("fusion_deep_expand_logic_templates", f.deep_expand_logic_templates);
     put_i("fusion_deep_expand_sdft_bridge", f.deep_expand_sdft_bridge);
+    put_i("fusion_deep_expand_icl_bridge", f.deep_expand_icl_bridge);
     put_i("fusion_concept_field_units", f.concept_field_units);
     put_i("fusion_concept_field_dim", f.concept_field_dim);
     put_i("fusion_concept_field_param_backed", f.concept_field_param_backed);
@@ -6301,6 +6317,70 @@ Tensor V74Model::thought_forward_seq(const Tensor& u) const {
     return torch::cat(outs, 1);
 }
 
+static int64_t v74_icl_bridge_offset(const Config& c);
+static int64_t v74_icl_adapter_size(const Config& c);
+static int64_t v74_icl_extra_template_offset(const Config& c);
+
+Tensor V74Model::icl_forward(const Tensor& u, const Tensor& input_bits) const {
+    if (cfg.fusion.deep_expand_icl_bridge == 0 ||
+        !has("definition_lexicon.member_keys"))
+        return torch::zeros_like(u);
+    int B = (int)u.size(0), T = (int)u.size(1), H = (int)u.size(2);
+    if (T <= 1) return torch::zeros_like(u);
+    auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    int64_t h = (int64_t)cfg.fusion.hid;
+    if ((int64_t)u.size(2) != h)
+        throw std::runtime_error("icl_forward hidden width mismatch");
+    int64_t off = v74_icl_bridge_offset(cfg);
+    auto take = [&](vector<int64_t> sh, int64_t n) {
+        auto v = member_tail_view(off, n, sh);
+        off += n;
+        return v;
+    };
+    auto Wq = take({32, h}, 32 * h).to(torch::kFloat32);
+    auto Wk = take({32, h}, 32 * h).to(torch::kFloat32);
+    auto Wv = take({32, h}, 32 * h).to(torch::kFloat32);
+    auto Wo = take({h, 32}, h * 32).to(torch::kFloat32);
+    auto gate_raw = take({1}, 1).to(torch::kFloat32);
+    auto pair_raw = take({1}, 1).to(torch::kFloat32);
+    auto uf = u.to(torch::kFloat32);
+    auto q = torch::tanh(uf.matmul(Wq.t()));
+    auto k = torch::tanh(uf.matmul(Wk.t()));
+    auto v = torch::tanh(uf.matmul(Wv.t()));
+    auto scores = q.matmul(k.transpose(-1, -2)) /
+                  std::sqrt(32.0f);
+    auto idx = torch::arange(T, fopts.dtype(torch::kLong));
+    auto tix = idx.unsqueeze(1);
+    auto jix = idx.unsqueeze(0);
+    auto causal = (jix <= tix).reshape({1, T, T}).to(torch::kFloat32);
+    scores = scores + (1.0f - causal) * (-1e4f);
+    auto aw = torch::softmax(scores, -1);
+    auto ctx = aw.matmul(v);
+    // Explicit induction/copy retrieval: match current and previous byte with
+    // earlier context pair positions j <= t-2 and retrieve their v states.
+    auto ibf = input_bits.to(torch::kFloat32);
+    if (ibf.size(0) == 1 && B > 1)
+        ibf = ibf.expand({B, ibf.size(1), ibf.size(2)}).contiguous();
+    if (ibf.size(1) != T)
+        return (ctx.matmul(Wo.t()) * torch::sigmoid(gate_raw.reshape({1, 1, 1})))
+            .to(u.dtype());
+    auto wt = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f},
+                            fopts);
+    auto byte = (ibf * wt.reshape({1, 1, 8})).sum(-1);
+    auto prev = torch::cat({torch::zeros({B, 1}, byte.options()),
+                            byte.slice(1, 0, T - 1)}, 1);
+    auto mc = (byte.unsqueeze(2) == byte.unsqueeze(1));
+    auto mp = (prev.unsqueeze(2) == prev.unsqueeze(1));
+    auto causal2 = ((jix + 1) < tix).reshape({1, T, T});
+    auto match = (mc & mp & causal2).to(torch::kFloat32);
+    auto denom = match.sum(-1, true);
+    auto pair_ctx = match.matmul(v) / denom.clamp_min(1.0f);
+    auto pair_alpha = torch::sigmoid(pair_raw.reshape({1, 1, 1}));
+    auto feat = ctx + pair_alpha * pair_ctx;
+    auto gate = torch::sigmoid(gate_raw.reshape({1, 1, 1}));
+    return (feat.matmul(Wo.t()) * gate).to(u.dtype());
+}
+
 SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_seq,
                                           const Tensor& thought_aux,
                                           const Tensor& input_bits,
@@ -6529,6 +6609,7 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
         }
         auto mon_flat = torch::stack(mtokens, 1);  // [B,T,4*Dm]
         auto mon_lanes = torch::stack(mlane, 1);   // [B,T,4,Dm]
+        out.monitor_lanes = mon_lanes.reshape({B, T, V74_THOUGHT_HORIZONS * Dm});
         mon_bit = mon_flat.matmul(t("fusion.monitor.out.weight").t()) +
                   t("fusion.monitor.out.bias");
         mon_conf = torch::sigmoid(mon_flat.matmul(t("fusion.monitor.conf.weight").t()) +
@@ -6541,6 +6622,7 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
         auto reason_pre = mon_flat.matmul(Wr.t()) + br.reshape({1, 1, 32});
         if (meta_on) {
             auto meta_flat = torch::stack(mgtok, 1);  // [B,T,32]
+            out.meta_g = meta_flat;
             auto meta_bit = meta_flat.matmul(Wmo.t()) + bmo.reshape({1, 1, 8});
             auto meta_conf = torch::sigmoid(meta_flat.matmul(Wmc.t()) +
                                             bmc.reshape({1, 1, 1}));
@@ -6581,6 +6663,7 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                                  br0.reshape({1, 1, Dm}));
             float invd = 1.0f / std::sqrt((float)Dm);
             bool logic_tpl = cfg.fusion.deep_expand_logic_templates != 0;
+            bool tpl7 = logic_tpl && cfg.fusion.deep_expand_icl_bridge != 0;
             Tensor Wctrl, Wcu, bctrl, Wpi;
             if (logic_tpl) {
                 int64_t toff = 32 * 96 + 32 + (int64_t)cfg.fusion.deep_hid * 32 +
@@ -6595,7 +6678,28 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                 Wcu = ttake({5, Dm}, 5 * Dm);
                 bctrl = ttake({5}, 5);
                 Wpi = ttake({32, 5}, 160);
+                if (tpl7) {
+                    int64_t xoff = v74_icl_extra_template_offset(cfg);
+                    auto xtake = [&](vector<int64_t> sh, int64_t n) {
+                        auto v = member_tail_view(xoff, n, sh);
+                        xoff += n;
+                        return v;
+                    };
+                    auto Wctrl2 = xtake({2, Dm}, 2 * Dm);
+                    auto Wcu2 = xtake({2, Dm}, 2 * Dm);
+                    auto bctrl2 = xtake({2}, 2);
+                    auto Wpi2 = xtake({32, 2}, 64);
+                    Wctrl = torch::cat({Wctrl.to(torch::kFloat32),
+                                        Wctrl2.to(torch::kFloat32)}, 0);
+                    Wcu = torch::cat({Wcu.to(torch::kFloat32),
+                                      Wcu2.to(torch::kFloat32)}, 0);
+                    bctrl = torch::cat({bctrl.to(torch::kFloat32),
+                                        bctrl2.to(torch::kFloat32)}, 0);
+                    Wpi = torch::cat({Wpi.to(torch::kFloat32),
+                                      Wpi2.to(torch::kFloat32)}, 1);
+                }
             }
+            Tensor pi_final;
             for (int it = 0; it < 2; ++it) {
                 auto Qv = R.matmul(Wq.t());
                 auto meanU = U.mean(2);
@@ -6609,15 +6713,30 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                          {1.0f,0.0f,0.0f,0.0f},{0.5f,0.5f,0.0f,0.0f},{0.33f,0.33f,0.34f,0.0f},{0.25f,0.25f,0.25f,0.25f},
                          {1.0f,0.5f,0.5f,0.5f},{0.5f,1.0f,0.5f,0.5f},{0.5f,0.5f,1.0f,0.5f},{0.5f,0.5f,0.5f,1.0f}},
                         fopts).reshape({5, 4, 4});
+                    int n_tpl = 5;
+                    if (tpl7) {
+                        auto extra = torch::tensor(
+                            {{1.0f,0.0f,0.0f,0.0f,
+                              0.5f,0.5f,0.0f,0.0f,
+                              0.0f,0.5f,0.5f,0.0f,
+                              0.0f,0.0f,0.5f,0.5f,
+                              0.25f,0.25f,0.25f,0.25f,
+                              0.5f,0.5f,0.0f,0.0f,
+                              1.0f,0.0f,0.0f,0.0f,
+                              0.0f,1.0f,0.0f,0.0f}},
+                            fopts).reshape({2, 4, 4});
+                        masks = torch::cat({masks, extra}, 0);
+                        n_tpl = 7;
+                    }
                     // Normalize each template mask row to sum 1.
                     masks = masks / masks.sum(-1, true).clamp_min(1e-6f);
                     auto plog = R.matmul(Wctrl.t()) + meanU.matmul(Wcu.t()) +
-                                bctrl.reshape({1, 1, 5});
-                    auto pi = torch::softmax(plog, -1);  // [B,T,5]
+                                bctrl.reshape({1, 1, n_tpl});
+                    auto pi = torch::softmax(plog, -1);  // [B,T,n_tpl]
                     pi_last = pi;
                     auto Rk_store = vector<Tensor>();
-                    Rk_store.reserve(5);
-                    for (int k = 0; k < 5; ++k) {
+                    Rk_store.reserve((size_t)n_tpl);
+                    for (int k = 0; k < n_tpl; ++k) {
                         auto mk = masks.select(0, k);
                         auto Uk = torch::matmul(mk.reshape({1, 4, 4}),
                                                 U.reshape({(int64_t)B * T, 4, Dm}))
@@ -6631,7 +6750,7 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                                               ctx_u.matmul(Wru.t()));
                         Rk_store.push_back(Rk);
                     }
-                    auto Rstack = torch::stack(Rk_store, 2); // [B,T,5,Dm]
+                    auto Rstack = torch::stack(Rk_store, 2); // [B,T,n_tpl,Dm]
                     Rn = (Rstack * pi.unsqueeze(-1)).sum(2);
                 } else {
                     auto Kv = U.matmul(Wk.t());
@@ -6645,9 +6764,12 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                 auto gate = torch::sigmoid((U * msg.unsqueeze(2)).sum(-1) * invd);
                 U = U + 0.5f * (msg.unsqueeze(2) * gate.unsqueeze(-1));
                 R = 0.5f * (R + Rn);
-                if (logic_tpl && pi_last.defined())
+                if (logic_tpl && pi_last.defined()) {
+                    pi_final = pi_last;
                     reason_pre = reason_pre + pi_last.matmul(Wpi.t());
+                }
             }
+            if (pi_final.defined()) out.template_pi = pi_final;
             mon_free_aux = ((U + R.unsqueeze(2)).matmul(Wfaux.t()) +
                             bfaux.reshape({1, 1, 1, 8})).reshape({B, T, 32});
             mon_self_bit = R.matmul(Wfbit.t()) + bfbit.reshape({1, 1, 8});
@@ -6777,7 +6899,11 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           const SuperposOut* superpos_in,
                                           const Tensor* concept_logits_pre,
                                           Tensor* reason_out,
-                                          int only_bit) const {
+                                          int only_bit,
+                                          const Tensor* icl_residual_in,
+                                          Tensor* monitor_out,
+                                          Tensor* meta_g_out,
+                                          Tensor* pi_out) const {
     int B = pc.size(0), T = pc.size(1);
     int R = cfg.fusion.n_retrieval_channels;
     int h = cfg.fusion.hid;
@@ -6798,6 +6924,12 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     auto u = pc + pn + pb;
     if (has("fusion.long_proj.weight") && long_hidden.defined())
         u = u + lin_nb(long_hidden.to(u.dtype()), "fusion.long_proj");
+    if (cfg.fusion.deep_expand_icl_bridge != 0) {
+        auto icl = icl_forward(u, input_bits);
+        if (icl.defined()) u = u + icl.to(u.dtype());
+        if (icl_residual_in && icl_residual_in->defined())
+            u = u + icl_residual_in->to(u.dtype());
+    }
     float xscale = training ? 1.0f : inference_expand_scale;
     Tensor thought_seq, state_h, state_hier, state_head, collapse_logits, thought_aux;
     if (cfg.fusion.deep_expand_thought_dim > 0 &&
@@ -7174,6 +7306,12 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     auto stacked = torch::stack(outs, -1);
     if (reason_out && have_sp && sp.reason.defined())
         *reason_out = sp.reason;
+    if (monitor_out && have_sp && sp.monitor_lanes.defined())
+        *monitor_out = sp.monitor_lanes;
+    if (meta_g_out && have_sp && sp.meta_g.defined())
+        *meta_g_out = sp.meta_g;
+    if (pi_out && have_sp && sp.template_pi.defined())
+        *pi_out = sp.template_pi;
     return stacked * t("fusion.final_scale").reshape({1, 1, 8}).to(stacked.dtype()) +
            t("fusion.final_bias").reshape({1, 1, 8}).to(stacked.dtype());
 }
@@ -8334,6 +8472,10 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                       lin_nb(hb_full, "fusion.bt_proj");
         if (has("fusion.long_proj.weight") && bh_full.defined())
             u_full = u_full + lin_nb(bh_full.to(u_full.dtype()), "fusion.long_proj");
+        if (cfg.fusion.deep_expand_icl_bridge != 0) {
+            auto icl0 = icl_forward(u_full, bits);
+            if (icl0.defined()) u_full = u_full + icl0.to(u_full.dtype());
+        }
         u_full_prompt = u_full;
         thought_seq_full = thought_forward_seq(u_full);
         thought_state = thought_seq_full.slice(1, L - 1, L);
@@ -8358,15 +8500,19 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         reason_prev = torch::zeros({1, 1, 32}, opts);
     for (int step = 0; step < gopt.max_new_bytes; ++step) {
         int64_t T = bits.size(1);
-        auto hc = bit_core_encode(bits).slice(1, T - 1, T);
-        Tensor branch_h;
+        auto hc_full = bit_core_encode(bits);
+        auto hc = hc_full.slice(1, T - 1, T);
+        Tensor branch_h_full, branch_h;
         if (cfg.lb.dim > 0) {
             auto dummy_tgt = torch::zeros({1, T, 8}, opts);
             auto lbr = long_branch_forward(bits, dummy_tgt, Tensor(), Tensor());
-            branch_h = lbr.second.slice(1, T - 1, T);
+            branch_h_full = lbr.second;
+            branch_h = branch_h_full.slice(1, T - 1, T);
         }
-        auto hn = nt_forward(bits).slice(1, T - 1, T);
-        auto hb = bt_forward(bits).slice(1, T - 1, T);
+        auto hn_full = nt_forward(bits);
+        auto hb_full = bt_forward(bits);
+        auto hn = hn_full.slice(1, T - 1, T);
+        auto hb = hb_full.slice(1, T - 1, T);
         auto pc = lin_nb(hc, "fusion.core_proj");
         auto pn = lin_nb(hn, "fusion.nt_proj");
         auto pb = lin_nb(hb, "fusion.bt_proj");
@@ -8374,6 +8520,18 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         auto u_last = pc + pn + pb;
         if (has("fusion.long_proj.weight") && branch_h.defined())
             u_last = u_last + lin_nb(branch_h.to(u_last.dtype()), "fusion.long_proj");
+        Tensor icl_last;
+        if (cfg.fusion.deep_expand_icl_bridge != 0) {
+            auto u_hist = lin_nb(hc_full, "fusion.core_proj") +
+                          lin_nb(hn_full, "fusion.nt_proj") +
+                          lin_nb(hb_full, "fusion.bt_proj");
+            if (has("fusion.long_proj.weight") && branch_h_full.defined())
+                u_hist = u_hist + lin_nb(branch_h_full.to(u_hist.dtype()),
+                                         "fusion.long_proj");
+            auto icl_full = icl_forward(u_hist, bits);
+            icl_last = icl_full.slice(1, T - 1, T);
+            u_last = u_last + icl_last.to(u_last.dtype());
+        }
         if (thought_on && step > 0)
             thought_state = thought_step(u_last, thought_state);
         SuperposOut sp_t;
@@ -8477,11 +8635,13 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             int byte_val = 0, prefix_val = 0;
             for (int b = 0; b < 8; ++b) {
                 auto cl = bit_head(hc, "bit_core.bit_head", prefix, nullptr, b);
+                const Tensor* icl_ptr = icl_last.defined() ? &icl_last : nullptr;
                 auto fl = fusion_forward_projected(
                     pc, pn, pb, prefix, cl, Tensor(), Tensor(), last_bits,
                     branch_h, thought_state, nullptr, nullptr,
                     have_sp_t ? &sp_t : nullptr,
-                    have_concept_t ? &concept_pre_t : nullptr, nullptr, b);
+                    have_concept_t ? &concept_pre_t : nullptr, nullptr, b,
+                    icl_ptr);
                 auto logit_t = fl.slice(2, b, b + 1).reshape({1});
                 if (branch_h.defined()) {
                     auto bl = bit_head(branch_h, "long_branch.bit_head", prefix,
@@ -8536,11 +8696,13 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             if (branch_h.defined())
                 bhK = branch_h.expand({K, 1, branch_h.size(2)}).contiguous();
             auto cl = bit_head(hcK, "bit_core.bit_head", pref, nullptr, b);
+            const Tensor* icl_ptr = icl_last.defined() ? &icl_last : nullptr;
             auto fl = fusion_forward_projected(
                 pcK, pnK, pbK, pref, cl, Tensor(), Tensor(), lbK, bhK,
                 thought_state, nullptr, nullptr,
                 have_sp_t ? &sp_t : nullptr,
-                have_concept_t ? &concept_pre_t : nullptr, nullptr, b);
+                have_concept_t ? &concept_pre_t : nullptr, nullptr, b,
+                icl_ptr);
             auto lg = fl.select(2, b).reshape({K});
             if (branch_h.defined()) {
                 auto bl = bit_head(bhK, "long_branch.bit_head", pref, nullptr, b);
@@ -8792,7 +8954,8 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
     const Tensor& input_bits, const Tensor& target_bits,
     const Tensor& retr_logits, const Tensor& retr_mask,
     Tensor* thought_aux_out, Tensor* thought_state_out,
-    Tensor* reason_out) const {
+    Tensor* reason_out, Tensor* monitor_out, Tensor* meta_g_out,
+    Tensor* pi_out) const {
     auto core = bit_core_forward(input_bits, target_bits);
     auto h_core = core.first;
     auto core_logits = core.second;
@@ -8819,7 +8982,8 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
     auto final_logits = fusion_forward_projected(
         pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
         input_bits, long_hidden, Tensor(), thought_state_out, thought_aux_out,
-        nullptr, nullptr, reason_out);
+        nullptr, nullptr, reason_out, -1, nullptr, monitor_out, meta_g_out,
+        pi_out);
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory", cfg.dm1);
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory2", cfg.dm2);
     if (!concept_param_backed()) final_logits = final_logits + lex_read(h_core, target_bits);
@@ -9556,24 +9720,36 @@ static vector<uint8_t> v74_sdft_student_prompt(const V74SdftPair& p) {
     return vector<uint8_t>(q.begin(), q.end());
 }
 
-static vector<uint8_t> v74_sdft_teacher_prompt(const V74SdftPair& p,
-                                               const string& style) {
-    string q = p.query;
+static string v74_sdft_trim_line(string q) {
     while (!q.empty() && (q.back() == '\n' || q.back() == '\r' ||
                            q.back() == ' ' || q.back() == '\t'))
         q.pop_back();
+    return q;
+}
+
+static vector<uint8_t> v74_sdft_teacher_prompt(const V74SdftPair& p,
+                                               const string& style,
+                                               const V74SdftPair* demo = nullptr) {
+    string q = v74_sdft_trim_line(p.query);
+    const V74SdftPair& d = demo ? *demo : p;
+    string dq = v74_sdft_trim_line(d.query);
+    string da = v74_sdft_trim_line(d.demo);
     string s;
     if (style == "paper") {
         s = q;
         s += "\n\nThis is an example for a response to the question:\n";
-        s += p.demo;
+        if (demo && demo != &p) {
+            s += dq;
+            s += "\n";
+        }
+        s += da;
         s += "\n\nNow answer with a response of your own, including the thinking process:\n";
     } else {
-        // In-distribution demonstration-conditioned teacher for this byte-level
-        // corpus: a completed Q/A block followed by the query again.
-        s = q;
+        // In-distribution demonstration-conditioned teacher: a completed
+        // demonstration Q/A block followed by the student query.
+        s = dq;
         s += "\n";
-        s += p.demo;
+        s += da;
         s += "\n\n";
         s += q;
         s += "\n";
@@ -9581,11 +9757,77 @@ static vector<uint8_t> v74_sdft_teacher_prompt(const V74SdftPair& p,
     return vector<uint8_t>(s.begin(), s.end());
 }
 
+static vector<string> v74_icl_words(const string& s) {
+    vector<string> out;
+    string cur;
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9')) {
+            cur.push_back((char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+        } else if (!cur.empty()) {
+            if (cur.size() >= 2) out.push_back(cur);
+            cur.clear();
+        }
+    }
+    if (cur.size() >= 2) out.push_back(cur);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+static double v74_icl_text_sim(const string& a, const string& b) {
+    auto wa = v74_icl_words(a);
+    auto wb = v74_icl_words(b);
+    if (wa.empty() || wb.empty()) return 0.0;
+    size_t i = 0, j = 0, inter = 0;
+    while (i < wa.size() && j < wb.size()) {
+        if (wa[i] == wb[j]) { ++inter; ++i; ++j; }
+        else if (wa[i] < wb[j]) ++i;
+        else ++j;
+    }
+    double denom = (double)(wa.size() + wb.size() - inter);
+    return denom > 0.0 ? (double)inter / denom : 0.0;
+}
+
+static vector<size_t> v74_icl_nearest_demos(const vector<V74SdftPair>& pairs) {
+    size_t n = pairs.size();
+    vector<size_t> nn(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        double best = -1.0;
+        size_t bestj = (i + 1) % n;
+        for (size_t j = 0; j < n; ++j) {
+            if (j == i) continue;
+            double s = v74_icl_text_sim(pairs[i].query, pairs[j].query) +
+                       0.25 * v74_icl_text_sim(pairs[i].demo, pairs[j].demo);
+            if (s > best) { best = s; bestj = j; }
+        }
+        nn[i] = bestj;
+    }
+    return nn;
+}
+
 static int64_t v74_sdft_bridge_offset(const Config& c) {
     int64_t Dm = 24;
     return 32 * 96 + 32 + (int64_t)c.fusion.deep_hid * 32 +
            (int64_t)c.fusion.hid * 32 + 8 * 32 + 8 * Dm + 8 + 9129 +
            3 + 5633 + 405;
+}
+static int64_t v74_icl_bridge_offset(const Config& c) {
+    return v74_sdft_bridge_offset(c) + 128;
+}
+static int64_t v74_icl_adapter_size(const Config& c) {
+    return 4 * 32 * (int64_t)c.fusion.hid + 2;
+}
+static int64_t v74_icl_bridge_projections_size() {
+    return (32 * 32 + 32) + (64 * 64 + 64) + (32 * 32 + 32) +
+           (96 * 96 + 96) + (32 * 32 + 32) + (7 * 7 + 7);
+}
+static int64_t v74_icl_extra_template_offset(const Config& c) {
+    return v74_icl_bridge_offset(c) + v74_icl_adapter_size(c) +
+           v74_icl_bridge_projections_size();
+}
+static int64_t v74_icl_total_tail_size(const Config& c) {
+    return v74_icl_adapter_size(c) + v74_icl_bridge_projections_size() + 162;
 }
 
 static int run_v74_mode(const string& mode, const Args& args, torch::Device dev) {
@@ -10448,6 +10690,71 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " saved=" << out << "\n";
         return 0;
     }
+    if (mode == "v74-add-icl-bridge") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-add-icl-bridge requires --out path.raw");
+        auto& f = model.cfg.fusion;
+        if (f.deep_expand_icl_bridge != 0)
+            throw std::runtime_error("v74-add-icl-bridge: already enabled");
+        if (f.deep_expand_sdft_bridge == 0)
+            throw std::runtime_error("v74-add-icl-bridge requires SDFT bridge");
+        if (f.deep_expand_logic_templates == 0 || f.deep_expand_freeform_self == 0)
+            throw std::runtime_error("v74-add-icl-bridge requires freeform self + logic templates");
+        torch::NoGradGuard ng;
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        torch::manual_seed(7417);
+        int64_t h = (int64_t)f.hid;
+        int64_t off = v74_icl_bridge_offset(model.cfg);
+        int64_t N = f.concept_field_units, K = f.concept_field_dim;
+        int64_t field_used = N * (3 * K + 24);
+        auto base = model.W.at("definition_lexicon.member_keys").reshape({-1});
+        int64_t total = v74_icl_total_tail_size(model.cfg);
+        if (field_used + off + total > base.numel())
+            throw std::runtime_error("v74-add-icl-bridge: member_keys tail too small");
+        int64_t mo = off;
+        auto put = [&](const Tensor& data) {
+            int64_t n = data.numel();
+            base.narrow(0, field_used + mo, n).copy_(data.reshape({-1}).to(dev));
+            mo += n;
+        };
+        auto W = [&](vector<int64_t> sh, float std) {
+            put(torch::randn(sh, fopts) * std);
+        };
+        auto Z = [&](vector<int64_t> sh) { put(torch::zeros(sh, fopts)); };
+        // ICL context adapter (4*32*h + 2).
+        W({32, h}, 0.02f);           // Wq
+        W({32, h}, 0.02f);           // Wk
+        W({32, h}, 0.02f);           // Wv
+        Z({h, 32});                  // Wo zero-init residual
+        put(torch::full({1}, -2.0f, fopts)); // context gate
+        put(torch::zeros({1}, fopts));       // pair-retrieval mix (sigmoid 0.5)
+        // Per-system SDFT bridge projections.
+        put(torch::eye(32, fopts)); Z({32});       // aux
+        put(torch::eye(64, fopts)); Z({64});       // thought state
+        put(torch::eye(32, fopts)); Z({32});       // reason
+        put(torch::eye(96, fopts)); Z({96});       // monitor lanes
+        put(torch::eye(32, fopts)); Z({32});       // meta state G
+        put(torch::eye(7, fopts));  Z({7});        // template posterior pi (7)
+        // Extra two logic templates: ANALOGY and COPY-DEMO.
+        W({2, 24}, 0.02f);           // Wctrl2
+        W({2, 24}, 0.02f);           // Wcu2
+        Z({2});                      // bctrl2
+        W({32, 2}, 0.01f);           // Wpi2
+        if (mo - off != total)
+            throw std::runtime_error("v74-add-icl-bridge internal tail layout mismatch");
+        f.deep_expand_icl_bridge = 1;
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_ICL_BRIDGE_ADDED tail_off=" << off
+                  << " adapter_scalars=" << v74_icl_adapter_size(model.cfg)
+                  << " bridge_proj_scalars=" << v74_icl_bridge_projections_size()
+                  << " extra_templates=2 total_tail=" << total
+                  << " params=" << v74_param_count(model.W)
+                  << " headroom=" << (500000000LL - v74_param_count(model.W))
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-norms") {
         string pref = args.get("prefix", "fusion.");
         for (auto& kv : model.W) {
@@ -10487,6 +10794,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " freeform_self=" << model.cfg.fusion.deep_expand_freeform_self
                   << " logic_templates=" << model.cfg.fusion.deep_expand_logic_templates
                   << " sdft_bridge=" << model.cfg.fusion.deep_expand_sdft_bridge
+                  << " icl_bridge=" << model.cfg.fusion.deep_expand_icl_bridge
                   << " concept_units=" << model.cfg.fusion.concept_field_units
                   << " concept_dim=" << model.cfg.fusion.concept_field_dim
                   << " concept_param_backed=" << model.cfg.fusion.concept_field_param_backed
@@ -12122,6 +12430,118 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         std::cout << "\n";
         return 0;
     }
+    if (mode == "v74-icl-probe") {
+        string pairs_path = args.get("pairs", args.get("sdft-pairs", ""));
+        if (pairs_path.empty())
+            throw std::runtime_error("v74-icl-probe requires --pairs path.pairs");
+        auto praw = v74_read_file_bytes(pairs_path);
+        int64_t skipped_pairs = 0;
+        auto pairs = v74_load_sdft_pairs(praw, &skipped_pairs);
+        if (pairs.empty())
+            throw std::runtime_error("v74-icl-probe: no valid pairs");
+        int64_t limit = args.i("limit", 16);
+        limit = std::max<int64_t>(1, std::min<int64_t>(limit, (int64_t)pairs.size()));
+        int64_t max_ans = args.i("max-answer-bytes", 96);
+        if (max_ans < 2) max_ans = 2;
+        string style = args.get("sdft-teacher-style", "incontext");
+        if (style != "paper" && style != "incontext")
+            throw std::runtime_error("v74-icl-probe: --sdft-teacher-style must be paper|incontext");
+        auto nearest = v74_icl_nearest_demos(pairs);
+        auto eval_pa = [&](const vector<uint8_t>& prompt,
+                           const vector<uint8_t>& answer) -> std::pair<double, double> {
+            int64_t C = std::min<int64_t>((int64_t)answer.size(), max_ans);
+            if (C <= 0 || prompt.empty()) return {-1.0, 0.0};
+            vector<uint8_t> seq = prompt;
+            seq.insert(seq.end(), answer.begin(), answer.begin() + C);
+            int64_t P = (int64_t)prompt.size();
+            int64_t T = (int64_t)seq.size() - 1;
+            if (T < 1) return {-1.0, 0.0};
+            vector<float> iv, tv;
+            raw_to_bit_pair(seq, 1, (int)T, iv, tv);
+            auto inp = float_vec_tensor(iv, 1, (int)T, dev);
+            auto tgt = float_vec_tensor(tv, 1, (int)T, dev);
+            torch::NoGradGuard ng;
+            bool old = model.training;
+            model.training = false;
+            auto out = model.forward_components(inp, tgt, Tensor(), Tensor());
+            model.training = old;
+            auto logits = out.first.to(torch::kFloat32)
+                                   .slice(1, P - 1, P - 1 + C);
+            auto y = tgt.slice(1, P - 1, P - 1 + C).to(torch::kFloat32);
+            auto mv = torch::maximum(logits, torch::zeros_like(logits));
+            auto bce = mv - logits * y + torch::log1p(torch::exp(-logits.abs()));
+            double nats = bce.sum().item<double>();
+            double bpb = nats / ((double)C * std::log(2.0));
+            auto lc = logits.to(torch::kCPU, torch::kFloat32).contiguous();
+            const float* lp = lc.data_ptr<float>();
+            int64_t correct = 0;
+            for (int64_t j = 0; j < C; ++j) {
+                int pred = 0;
+                for (int b = 0; b < 8; ++b)
+                    pred = (pred << 1) | (lp[(size_t)j * 8 + b] > 0.0f ? 1 : 0);
+                if (pred == (int)answer[(size_t)j]) ++correct;
+            }
+            return {bpb, (double)correct / (double)C};
+        };
+        double s_bpb = 0, self_bpb = 0, demo_bpb = 0, shuf_bpb = 0, dist_bpb = 0;
+        double s_acc = 0, self_acc = 0, demo_acc = 0, shuf_acc = 0, dist_acc = 0;
+        size_t n = pairs.size();
+        for (int64_t i = 0; i < limit; ++i) {
+            const auto& rec = pairs[(size_t)i];
+            vector<uint8_t> ans(rec.demo.begin(), rec.demo.end());
+            vector<uint8_t> sp = v74_sdft_student_prompt(rec);
+            vector<uint8_t> tp_self = v74_sdft_teacher_prompt(rec, style, nullptr);
+            size_t di = nearest[(size_t)i];
+            if (n > 1 && di == (size_t)i) di = ((size_t)i + 1) % n;
+            size_t si = ((size_t)i + 1) % n;
+            if (n > 1 && si == (size_t)i) si = ((size_t)i + 2) % n;
+            if (n > 1 && si == di) si = (si + 1) % n;
+            if (n > 1 && si == (size_t)i) si = ((size_t)i + 1) % n;
+            size_t xi = ((size_t)i + n / 2) % n;
+            if (n > 1 && (xi == (size_t)i || xi == di)) xi = (xi + 1) % n;
+            if (n > 2 && xi == (size_t)i) xi = ((size_t)i + 2) % n;
+            vector<uint8_t> tp_demo = v74_sdft_teacher_prompt(rec, style, &pairs[di]);
+            vector<uint8_t> tp_shuf = v74_sdft_teacher_prompt(rec, style, &pairs[si]);
+            vector<uint8_t> tp_dist = v74_sdft_teacher_prompt(rec, style, &pairs[xi]);
+            auto rs = eval_pa(sp, ans);
+            auto rself = eval_pa(tp_self, ans);
+            auto rdemo = eval_pa(tp_demo, ans);
+            auto rshuf = eval_pa(tp_shuf, ans);
+            auto rdist = eval_pa(tp_dist, ans);
+            s_bpb += rs.first; s_acc += rs.second;
+            self_bpb += rself.first; self_acc += rself.second;
+            demo_bpb += rdemo.first; demo_acc += rdemo.second;
+            shuf_bpb += rshuf.first; shuf_acc += rshuf.second;
+            dist_bpb += rdist.first; dist_acc += rdist.second;
+        }
+        double inv = 1.0 / (double)limit;
+        s_bpb *= inv; self_bpb *= inv; demo_bpb *= inv; shuf_bpb *= inv; dist_bpb *= inv;
+        s_acc *= inv; self_acc *= inv; demo_acc *= inv; shuf_acc *= inv; dist_acc *= inv;
+        std::cout << std::setprecision(8)
+                  << "V74_ICL_PROBE pairs=" << pairs_path
+                  << " skipped=" << skipped_pairs
+                  << " records=" << limit
+                  << " style=" << style
+                  << " icl_bridge=" << model.cfg.fusion.deep_expand_icl_bridge
+                  << " student_bpb=" << s_bpb
+                  << " self_bpb=" << self_bpb
+                  << " demo_bpb=" << demo_bpb
+                  << " shuffled_bpb=" << shuf_bpb
+                  << " distractor_bpb=" << dist_bpb
+                  << " demo_leverage=" << (s_bpb - demo_bpb)
+                  << " shuffle_margin=" << (shuf_bpb - demo_bpb)
+                  << " distractor_margin=" << (dist_bpb - demo_bpb)
+                  << " student_acc=" << s_acc
+                  << " self_acc=" << self_acc
+                  << " demo_acc=" << demo_acc
+                  << " shuffled_acc=" << shuf_acc
+                  << " distractor_acc=" << dist_acc
+                  << " demo_acc_gain=" << (demo_acc - s_acc)
+                  << " positive_demo_margin=" <<
+                        ((s_bpb - demo_bpb) > 0.0 && (shuf_bpb - demo_bpb) > 0.0 ? 1 : 0)
+                  << "\n";
+        return 0;
+    }
     if (mode == "v74-sdft-train") {
         string out = args.get("out", "");
         if (out.empty())
@@ -12146,8 +12566,27 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         string teacher_style = args.get("sdft-teacher-style", "incontext");
         if (teacher_style != "paper" && teacher_style != "incontext")
             throw std::runtime_error("v74-sdft-train: --sdft-teacher-style must be paper|incontext");
+        string demo_mode = args.get("sdft-demo-mode", "retrieved");
+        if (demo_mode != "self" && demo_mode != "retrieved" &&
+            demo_mode != "shuffled" && demo_mode != "distractor" &&
+            demo_mode != "random")
+            throw std::runtime_error("v74-sdft-train: --sdft-demo-mode must be self|retrieved|shuffled|distractor|random");
         bool stop_newline = args.has("sdft-stop-newline") ?
                             args.b("sdft-stop-newline", true) : false;
+        float anchor_weight = args.f("sdft-anchor-weight", 0.0f);
+        if (anchor_weight < 0.0f)
+            throw std::runtime_error("v74-sdft-train: --sdft-anchor-weight must be >=0");
+        float replay_ratio = args.f("sdft-replay-ratio", 0.0f);
+        if (replay_ratio < 0.0f || replay_ratio > 1.0f)
+            throw std::runtime_error("v74-sdft-train: --sdft-replay-ratio must be 0..1");
+        int64_t replay_memory = args.i("sdft-replay-memory", 64);
+        if (replay_memory < 0)
+            throw std::runtime_error("v74-sdft-train: --sdft-replay-memory must be >=0");
+        int64_t episodic_concept_writes = args.i("sdft-episodic-concept-writes", 0);
+        if (episodic_concept_writes < 0)
+            throw std::runtime_error("v74-sdft-train: --sdft-episodic-concept-writes must be >=0");
+        if (episodic_concept_writes > 0 && model.cfg.fusion.concept_field_units <= 0)
+            throw std::runtime_error("v74-sdft-train: episodic concept writes require concept field");
         float teacher_alpha = args.f("sdft-teacher-alpha", 0.01f);
         if (teacher_alpha < 0.0f || teacher_alpha > 1.0f)
             throw std::runtime_error("v74-sdft-train: --sdft-teacher-alpha must be 0..1");
@@ -12307,6 +12746,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         double last_teacher_val = -1.0;
         bool early_stop = false;
         int64_t bad_evals = 0;
+        vector<size_t> nearest_demos = v74_icl_nearest_demos(pairs);
         // Slow EMA teacher initialized from the same checkpoint.
         std::map<string, Tensor> teacher;
         {
@@ -12325,6 +12765,24 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         auto restore_from_teacher = [&]() {
             for (auto& kv : saved_for_teacher) model.W[kv.first] = kv.second;
             saved_for_teacher.clear();
+        };
+        std::map<string, Tensor> anchor;
+        std::map<string, Tensor> saved_for_anchor;
+        if (anchor_weight > 0.0f) {
+            torch::NoGradGuard ng;
+            for (auto& k : train_keys)
+                anchor[k] = model.W.at(k).detach().clone();
+        }
+        auto swap_to_anchor = [&]() {
+            saved_for_anchor.clear();
+            for (auto& k : train_keys) {
+                saved_for_anchor[k] = model.W.at(k);
+                model.W[k] = anchor.at(k);
+            }
+        };
+        auto restore_from_anchor = [&]() {
+            for (auto& kv : saved_for_anchor) model.W[kv.first] = kv.second;
+            saved_for_anchor.clear();
         };
         double t0 = now_s();
         auto write_manifest = [&](const string& mpath, const string& ckpt_path,
@@ -12351,7 +12809,12 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"sdft_skip_bytes\": " << skip_bytes << ",\n";
             mf << "  \"sdft_rollout_temp\": " << rollout_temp << ",\n";
             mf << "  \"sdft_teacher_style\": \"" << teacher_style << "\",\n";
+            mf << "  \"sdft_demo_mode\": \"" << demo_mode << "\",\n";
             mf << "  \"sdft_stop_newline\": " << (stop_newline ? 1 : 0) << ",\n";
+            mf << "  \"sdft_anchor_weight\": " << anchor_weight << ",\n";
+            mf << "  \"sdft_replay_ratio\": " << replay_ratio << ",\n";
+            mf << "  \"sdft_replay_memory\": " << replay_memory << ",\n";
+            mf << "  \"sdft_episodic_concept_writes\": " << episodic_concept_writes << ",\n";
             mf << "  \"sdft_kl\": \"" << kl_mode << "\",\n";
             mf << "  \"sdft_js_alpha\": " << kl_alpha << ",\n";
             mf << "  \"sdft_logit_temp\": " << logit_temp << ",\n";
@@ -12359,6 +12822,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"sdft_ce_weight\": " << ce_weight << ",\n";
             mf << "  \"aux_weight\": " << aux_weight << ",\n";
             mf << "  \"sdft_bridge\": " << model.cfg.fusion.deep_expand_sdft_bridge << ",\n";
+            mf << "  \"icl_bridge\": " << model.cfg.fusion.deep_expand_icl_bridge << ",\n";
             mf << "  \"concept_field_units\": " << model.cfg.fusion.concept_field_units << ",\n";
             mf << "  \"concept_field_dim\": " << model.cfg.fusion.concept_field_dim << ",\n";
             mf << "  \"concept_field_param_backed\": " << model.cfg.fusion.concept_field_param_backed << ",\n";
@@ -12454,12 +12918,18 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " pairs_count=" << pairs.size()
                   << " skipped_pairs=" << skipped_pairs
                   << " sdft_bridge=" << model.cfg.fusion.deep_expand_sdft_bridge
+                  << " icl_bridge=" << model.cfg.fusion.deep_expand_icl_bridge
                   << " teacher_alpha=" << teacher_alpha
                   << " max_new=" << max_new
                   << " skip_bytes=" << skip_bytes
                   << " rollout_temp=" << rollout_temp
                   << " teacher_style=" << teacher_style
+                  << " demo_mode=" << demo_mode
                   << " stop_newline=" << (stop_newline ? 1 : 0)
+                  << " anchor_weight=" << anchor_weight
+                  << " replay_ratio=" << replay_ratio
+                  << " replay_memory=" << replay_memory
+                  << " episodic_concept_writes=" << episodic_concept_writes
                   << " kl=" << kl_mode
                   << " internal_weight=" << internal_weight
                   << " ce_weight=" << ce_weight
@@ -12505,6 +12975,13 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         std::cout << std::setprecision(8);
         t0 = now_s();
         int64_t steps_done = 0;
+        struct EpEntry {
+            vector<uint8_t> sprompt;
+            vector<uint8_t> y;
+            vector<float> tl;
+        };
+        std::deque<EpEntry> episodic;
+        vector<string> ep_concept_lines;
         for (int64_t step = 1;; ++step) {
             if (single_epoch) {
                 if (epoch_pos + (size_t)batch > epoch_pool.size()) break;
@@ -12543,7 +13020,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             }
             opt.zero_grad(model.W);
             double step_kl = 0.0, step_aux = 0.0, step_int = 0.0, step_ce = 0.0;
-            int64_t step_samples = 0, step_bytes = 0;
+            double step_anchor = 0.0;
+            int64_t step_samples = 0, step_bytes = 0, step_replay = 0;
             for (int64_t bi = 0; bi < batch; ++bi) {
                 size_t pi;
                 if (single_epoch) {
@@ -12553,75 +13031,147 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                     pi = dist(rng);
                 }
                 const auto& rec = pairs[pi];
-                auto sprompt = v74_sdft_student_prompt(rec);
-                auto tprompt = v74_sdft_teacher_prompt(rec, teacher_style);
-                if (sprompt.empty() || tprompt.empty()) continue;
-                if ((int64_t)tprompt.size() + max_new > 2048) continue;
-                V74GenOpts gopt;
-                gopt.max_new_bytes = (int)max_new;
-                gopt.greedy = false;
-                gopt.byte_decode = false;
-                gopt.temperature = rollout_temp;
-                gopt.top_k = 0;
-                gopt.top_p = 1.0f;
-                gopt.min_p = 0.0f;
-                gopt.repetition_penalty = 1.0f;
-                gopt.repetition_window = 0;
-                gopt.frequency_penalty = 0.0f;
-                gopt.presence_penalty = 0.0f;
-                gopt.no_repeat_ngram = 0;
-                gopt.stop_on_sentence = false;
-                gopt.stop_on_newline = stop_newline;
-                gopt.stop_min_bytes = 1;
-                gopt.utf8_clean = false;
-                gopt.seed = (uint64_t)seed + (uint64_t)opt.step * 1000003ULL +
-                            (uint64_t)bi * 7919ULL + (uint64_t)(pi + 1) * 15485863ULL;
-                model.training = false;
-                auto gout = model.generate_bytes(sprompt, gopt);
-                model.training = old_training;
-                vector<uint8_t> y(gout.begin() + sprompt.size(), gout.end());
+                bool use_replay = replay_ratio > 0.0f && !episodic.empty() &&
+                    std::uniform_real_distribution<double>(0.0, 1.0)(rng) <
+                    (double)replay_ratio;
+                vector<uint8_t> sprompt, tprompt, y;
+                Tensor stored_tl;
+                if (use_replay) {
+                    std::uniform_int_distribution<size_t> ed(0, episodic.size() - 1);
+                    const auto& ep = episodic[ed(rng)];
+                    sprompt = ep.sprompt;
+                    y = ep.y;
+                    int64_t ec = (int64_t)(ep.tl.size() / 8);
+                    stored_tl = torch::from_blob((void*)ep.tl.data(),
+                                                 {1, ec, 8},
+                                                 torch::TensorOptions().dtype(torch::kFloat32))
+                                    .clone().to(dev).to(torch::kFloat32);
+                } else {
+                    sprompt = v74_sdft_student_prompt(rec);
+                    size_t di = pi;
+                    size_t np = pairs.size();
+                    if (demo_mode == "retrieved") {
+                        di = nearest_demos[pi];
+                    } else if (demo_mode == "shuffled") {
+                        di = (pi + 1) % np;
+                    } else if (demo_mode == "distractor") {
+                        di = (pi + np / 2) % np;
+                    } else if (demo_mode == "random") {
+                        std::uniform_int_distribution<size_t> dd(0, np - 1);
+                        if (np > 1) {
+                            do { di = dd(rng); } while (di == pi);
+                        }
+                    }
+                    if (demo_mode != "retrieved" && demo_mode != "self" &&
+                        np > 1 && di == pi)
+                        di = (pi + 1) % np;
+                    tprompt = v74_sdft_teacher_prompt(
+                        rec, teacher_style, demo_mode == "self" ? nullptr : &pairs[di]);
+                    if (sprompt.empty() || tprompt.empty()) continue;
+                    if ((int64_t)tprompt.size() + max_new > 2048) continue;
+                    V74GenOpts gopt;
+                    gopt.max_new_bytes = (int)max_new;
+                    gopt.greedy = false;
+                    gopt.byte_decode = false;
+                    gopt.temperature = rollout_temp;
+                    gopt.top_k = 0;
+                    gopt.top_p = 1.0f;
+                    gopt.min_p = 0.0f;
+                    gopt.repetition_penalty = 1.0f;
+                    gopt.repetition_window = 0;
+                    gopt.frequency_penalty = 0.0f;
+                    gopt.presence_penalty = 0.0f;
+                    gopt.no_repeat_ngram = 0;
+                    gopt.stop_on_sentence = false;
+                    gopt.stop_on_newline = stop_newline;
+                    gopt.stop_min_bytes = 1;
+                    gopt.utf8_clean = false;
+                    gopt.seed = (uint64_t)seed + (uint64_t)opt.step * 1000003ULL +
+                                (uint64_t)bi * 7919ULL + (uint64_t)(pi + 1) * 15485863ULL;
+                    model.training = false;
+                    auto gout = model.generate_bytes(sprompt, gopt);
+                    model.training = old_training;
+                    y.assign(gout.begin() + sprompt.size(), gout.end());
+                }
                 int64_t C = (int64_t)y.size();
                 if (C <= skip_bytes) continue;
                 int64_t P_s = (int64_t)sprompt.size();
-                int64_t P_t = (int64_t)tprompt.size();
                 vector<uint8_t> sseq = sprompt;
                 sseq.insert(sseq.end(), y.begin(), y.end());
-                vector<uint8_t> tseq = tprompt;
-                tseq.insert(tseq.end(), y.begin(), y.end());
                 int64_t T_s = (int64_t)sseq.size() - 1;
-                int64_t T_t = (int64_t)tseq.size() - 1;
-                vector<float> siv, stv, tiv, ttv;
+                vector<float> siv, stv;
                 raw_to_bit_pair(sseq, 1, (int)T_s, siv, stv);
-                raw_to_bit_pair(tseq, 1, (int)T_t, tiv, ttv);
                 auto inp_s = float_vec_tensor(siv, 1, (int)T_s, dev);
                 auto tgt_s = float_vec_tensor(stv, 1, (int)T_s, dev);
-                auto inp_t = float_vec_tensor(tiv, 1, (int)T_t, dev);
-                auto tgt_t = float_vec_tensor(ttv, 1, (int)T_t, dev);
+                int64_t s_start = P_s - 1;
+                int64_t L = C - skip_bytes;
                 Tensor t_logits, t_aux, t_state, t_reason;
-                {
+                Tensor t_mon, t_meta, t_pi;
+                int64_t t_start = 0;
+                if (!use_replay) {
+                    int64_t P_t = (int64_t)tprompt.size();
+                    vector<uint8_t> tseq = tprompt;
+                    tseq.insert(tseq.end(), y.begin(), y.end());
+                    int64_t T_t = (int64_t)tseq.size() - 1;
+                    vector<float> tiv, ttv;
+                    raw_to_bit_pair(tseq, 1, (int)T_t, tiv, ttv);
+                    auto inp_t = float_vec_tensor(tiv, 1, (int)T_t, dev);
+                    auto tgt_t = float_vec_tensor(ttv, 1, (int)T_t, dev);
                     torch::NoGradGuard ng;
                     swap_to_teacher();
                     bool old_tr_t = model.training;
                     model.training = false;
-                    auto tout = model.forward_components(inp_t, tgt_t, Tensor(), Tensor(),
-                                                         &t_aux, &t_state, &t_reason);
+                    auto tout = model.forward_components(
+                        inp_t, tgt_t, Tensor(), Tensor(),
+                        &t_aux, &t_state, &t_reason,
+                        &t_mon, &t_meta, &t_pi);
                     t_logits = tout.first.detach().to(torch::kFloat32);
                     if (t_aux.defined()) t_aux = t_aux.detach().to(torch::kFloat32);
                     if (t_state.defined()) t_state = t_state.detach().to(torch::kFloat32);
                     if (t_reason.defined()) t_reason = t_reason.detach().to(torch::kFloat32);
+                    if (t_mon.defined()) t_mon = t_mon.detach().to(torch::kFloat32);
+                    if (t_meta.defined()) t_meta = t_meta.detach().to(torch::kFloat32);
+                    if (t_pi.defined()) t_pi = t_pi.detach().to(torch::kFloat32);
                     model.training = old_tr_t;
                     restore_from_teacher();
+                    t_start = P_t - 1;
+                    if (replay_memory > 0) {
+                        auto tlc = t_logits.slice(1, t_start, t_start + C)
+                                            .to(torch::kCPU, torch::kFloat32)
+                                            .contiguous();
+                        vector<float> tv((size_t)tlc.numel());
+                        std::memcpy(tv.data(), tlc.data_ptr<float>(),
+                                    tv.size() * sizeof(float));
+                        episodic.push_back({sprompt, y, std::move(tv)});
+                        while ((int64_t)episodic.size() > replay_memory)
+                            episodic.pop_front();
+                    }
+                    if (episodic_concept_writes > 0)
+                        ep_concept_lines.push_back(rec.query + " => " + rec.demo);
                 }
                 Tensor s_aux, s_state, s_reason;
-                auto sout = model.forward_components(inp_s, tgt_s, Tensor(), Tensor(),
-                                                     &s_aux, &s_state, &s_reason);
+                Tensor s_mon, s_meta, s_pi;
+                auto sout = model.forward_components(
+                    inp_s, tgt_s, Tensor(), Tensor(),
+                    &s_aux, &s_state, &s_reason,
+                    &s_mon, &s_meta, &s_pi);
                 auto s_logits_all = sout.first.to(torch::kFloat32);
-                int64_t s_start = P_s - 1;
-                int64_t t_start = P_t - 1;
-                int64_t L = C - skip_bytes;
+                Tensor a_logits_all;
+                if (anchor_weight > 0.0f) {
+                    torch::NoGradGuard ng;
+                    swap_to_anchor();
+                    bool old_tr_a = model.training;
+                    model.training = false;
+                    auto aout = model.forward_components(inp_s, tgt_s, Tensor(), Tensor());
+                    a_logits_all = aout.first.detach().to(torch::kFloat32);
+                    model.training = old_tr_a;
+                    restore_from_anchor();
+                }
                 auto sl = s_logits_all.slice(1, s_start, s_start + C)
                                         .slice(1, skip_bytes, C);
-                auto tl = t_logits.slice(1, t_start, t_start + C)
+                Tensor tl;
+                if (use_replay) tl = stored_tl.slice(1, skip_bytes, C);
+                else tl = t_logits.slice(1, t_start, t_start + C)
                                   .slice(1, skip_bytes, C);
                 auto zs = sl / logit_temp;
                 auto zt = tl / logit_temp;
@@ -12656,8 +13206,17 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                               b * (p * (lp - lm_p) + (1.0f - p) * (l1p - lm_1p));
                 }
                 auto kl_loss = kl_bits.sum(-1).mean();
-                Tensor aux_loss_t, int_loss_t, ce_loss_t;
-                if (aux_weight > 0.0f && s_aux.defined()) {
+                Tensor aux_loss_t, int_loss_t, ce_loss_t, anchor_loss_t;
+                if (anchor_weight > 0.0f && a_logits_all.defined()) {
+                    auto al = a_logits_all.slice(1, s_start, s_start + C)
+                                          .slice(1, skip_bytes, C);
+                    auto za = al / logit_temp;
+                    auto p = torch::sigmoid(zs);
+                    anchor_loss_t = (p * (lsm(zs) - lsm(za)) +
+                                     (1.0f - p) * (ls1m(zs) - ls1m(za)))
+                                        .sum(-1).mean();
+                }
+                if (!use_replay && aux_weight > 0.0f && s_aux.defined()) {
                     auto ah = s_aux.to(torch::kFloat32)
                                   .reshape({1, T_s, V74_THOUGHT_HORIZONS, 8});
                     const int offsets[V74_THOUGHT_HORIZONS] = {0, 1, 2, 3};
@@ -12680,14 +13239,14 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                     }
                     if (used > 0) aux_loss_t = sum_loss / (float)used;
                 }
-                if (ce_weight > 0.0f) {
+                if (!use_replay && ce_weight > 0.0f) {
                     auto yb = tgt_s.slice(1, s_start + skip_bytes, s_start + C)
                                    .to(torch::kFloat32);
                     auto mv = torch::maximum(sl, torch::zeros_like(sl));
                     ce_loss_t = (mv - sl * yb +
                                  torch::log1p(torch::exp(-sl.abs()))).mean();
                 }
-                if (internal_weight > 0.0f) {
+                if (!use_replay && internal_weight > 0.0f) {
                     if (!s_aux.defined() || !s_state.defined() || !s_reason.defined() ||
                         !t_aux.defined() || !t_state.defined() || !t_reason.defined())
                         throw std::runtime_error("v74-sdft-train: bridge missing internal states");
@@ -12707,9 +13266,56 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                     auto la = ((sa - ta).pow(2) * g_aux.reshape({1, 1, 32})).mean();
                     auto ls = ((ss - ts).pow(2) * g_state.reshape({1, 1, 64})).mean();
                     auto lr_ = ((sr - tr).pow(2) * g_reason.reshape({1, 1, 32})).mean();
-                    int_loss_t = (la + ls + lr_) / 3.0f;
+                    if (model.cfg.fusion.deep_expand_icl_bridge != 0) {
+                        if (!s_mon.defined() || !s_meta.defined() || !s_pi.defined() ||
+                            !t_mon.defined() || !t_meta.defined() || !t_pi.defined())
+                            throw std::runtime_error("v74-sdft-train: ICL bridge missing monitor/meta/pi states");
+                        int64_t poff = v74_icl_bridge_offset(model.cfg) +
+                                       v74_icl_adapter_size(model.cfg);
+                        auto ptake = [&](vector<int64_t> sh, int64_t n) {
+                            auto v = model.member_tail_view(poff, n, sh);
+                            poff += n;
+                            return v.to(torch::kFloat32);
+                        };
+                        auto P_aux = ptake({32, 32}, 32 * 32);
+                        auto b_aux = ptake({32}, 32);
+                        auto P_state = ptake({64, 64}, 64 * 64);
+                        auto b_state = ptake({64}, 64);
+                        auto P_reason = ptake({32, 32}, 32 * 32);
+                        auto b_reason = ptake({32}, 32);
+                        auto P_mon = ptake({96, 96}, 96 * 96);
+                        auto b_mon = ptake({96}, 96);
+                        auto P_meta = ptake({32, 32}, 32 * 32);
+                        auto b_meta = ptake({32}, 32);
+                        auto P_pi = ptake({7, 7}, 7 * 7);
+                        auto b_pi = ptake({7}, 7);
+                        auto sa_p = sa.matmul(P_aux.t()) + b_aux;
+                        auto ss_p = ss.matmul(P_state.t()) + b_state;
+                        auto sr_p = sr.matmul(P_reason.t()) + b_reason;
+                        la = ((sa_p - ta).pow(2) * g_aux.reshape({1, 1, 32})).mean();
+                        ls = ((ss_p - ts).pow(2) * g_state.reshape({1, 1, 64})).mean();
+                        lr_ = ((sr_p - tr).pow(2) * g_reason.reshape({1, 1, 32})).mean();
+                        auto sm = s_mon.to(torch::kFloat32).slice(1, s_start + skip_bytes, s_start + C);
+                        auto tm = t_mon.to(torch::kFloat32).slice(1, t_start + skip_bytes, t_start + C);
+                        auto sg = s_meta.to(torch::kFloat32).slice(1, s_start + skip_bytes, s_start + C);
+                        auto tg = t_meta.to(torch::kFloat32).slice(1, t_start + skip_bytes, t_start + C);
+                        auto spi = s_pi.to(torch::kFloat32).slice(1, s_start + skip_bytes, s_start + C);
+                        auto tpi = t_pi.to(torch::kFloat32).slice(1, t_start + skip_bytes, t_start + C);
+                        if (sm.size(-1) != 96 || sg.size(-1) != 32 || spi.size(-1) != 7)
+                            throw std::runtime_error("v74-sdft-train: ICL bridge state dimension mismatch");
+                        auto lm = ((sm.matmul(P_mon.t()) + b_mon - tm).pow(2)).mean();
+                        auto lg = ((sg.matmul(P_meta.t()) + b_meta - tg).pow(2)).mean();
+                        auto lp = ((spi.matmul(P_pi.t()) + b_pi - tpi).pow(2)).mean();
+                        int_loss_t = (la + ls + lr_ + lm + lg + lp) / 6.0f;
+                    } else {
+                        int_loss_t = (la + ls + lr_) / 3.0f;
+                    }
                 }
                 auto total = kl_loss;
+                if (anchor_loss_t.defined()) {
+                    step_anchor += anchor_loss_t.item<double>();
+                    total = total + anchor_weight * anchor_loss_t;
+                }
                 if (aux_loss_t.defined()) {
                     step_aux += aux_loss_t.item<double>();
                     total = total + aux_weight * aux_loss_t;
@@ -12724,6 +13330,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 }
                 step_kl += kl_loss.item<double>();
                 step_bytes += L;
+                if (use_replay) ++step_replay;
                 ++step_samples;
                 (total / (float)batch).backward();
             }
@@ -12742,6 +13349,20 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                       .add_(model.W.at(k).detach(), teacher_alpha);
                 }
             }
+            if (episodic_concept_writes > 0 &&
+                (int64_t)ep_concept_lines.size() >= episodic_concept_writes) {
+                int64_t nw = std::min<int64_t>(episodic_concept_writes,
+                                               (int64_t)ep_concept_lines.size());
+                vector<string> bl(ep_concept_lines.begin(),
+                                  ep_concept_lines.begin() + nw);
+                vector<float> rows;
+                v74_encode_concept_rows(bl, 0, nw,
+                                        model.cfg.fusion.concept_field_dim, rows);
+                int64_t w = model.concept_field_apply_rows(nw, rows);
+                concept_written += w;
+                ep_concept_lines.erase(ep_concept_lines.begin(),
+                                       ep_concept_lines.begin() + nw);
+            }
             ++steps_done;
             double elapsed = now_s() - t0;
             if (step == 1 || log_every > 0 && (steps_done % log_every == 0)) {
@@ -12751,7 +13372,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                           << " aux=" << (step_aux * inv_s)
                           << " internal=" << (step_int * inv_s)
                           << " ce=" << (step_ce * inv_s)
+                          << " anchor=" << (step_anchor * inv_s)
                           << " samples=" << step_samples
+                          << " replay=" << step_replay
                           << " y_bytes=" << step_bytes
                           << " lr=" << opt.lr
                           << " grad_norm=" << gnorm
@@ -12816,6 +13439,29 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         } else {
             string ps = args.get("prompt", "The meaning of");
             prompt.assign(ps.begin(), ps.end());
+        }
+        string demo_file = args.get("demo-file", "");
+        if (!demo_file.empty()) {
+            auto draw = v74_read_file_bytes(demo_file);
+            string dtext = v74_decode_text(draw, args.get("demo-encoding", "auto"));
+            string q = v74_sdft_trim_line(string(prompt.begin(), prompt.end()));
+            string d = v74_sdft_trim_line(dtext);
+            string style = args.get("demo-style", "incontext");
+            string s;
+            if (style == "paper") {
+                s = q;
+                s += "\n\nThis is an example for a response to the question:\n";
+                s += d;
+                s += "\n\nNow answer with a response of your own, including the thinking process:\n";
+            } else {
+                s = q;
+                s += "\n";
+                s += d;
+                s += "\n\n";
+                s += q;
+                s += "\n";
+            }
+            prompt.assign(s.begin(), s.end());
         }
         V74GenOpts gopt;
         gopt.max_new_bytes = (int)args.i("max-new-bytes", 160);
@@ -12892,7 +13538,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " expand_scale=" << expand_scale
                   << " seed=" << gopt.seed
                   << " out_encoding=" << outenc
-                  << " out_bytes=" << outbytes.size();
+                  << " out_bytes=" << outbytes.size()
+                  << " demo_conditional=" << (demo_file.empty() ? 0 : 1);
         if (!outpath.empty()) std::cout << " out=" << outpath;
         std::cout << "\n";
         return 0;
