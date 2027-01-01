@@ -3041,3 +3041,28 @@ sparse lookup tables.
   fast-fusion `5.92s` BPB `1.47395`; skip-ultra `6.06s` BPB `1.46905`;
   skip-long-dilation `5.95s` BPB `1.47315`; all-skip `6.33s` BPB `1.51817`.
   Conditional routing is wired; training/adaptive gating remains next.
+
+### Twenty-fifth speed step: incremental encoder state caches for generation
+
+- Added reusable incremental decode state (`V74IncrementalCache`): causal
+  depthwise/dilated conv history registers (fixed gather indices, no per-step
+  H2D index copies), GLA recurrent head state matrices, patch-scale completed
+  context caches, and multilevel parser rolling byte/lex/sliding-window caches.
+- Added `bit_core_step`, `long_branch_step`, `nt_step`, `bt_step`,
+  `patch_scale_step`, `parse_step`, and diagnostic mode `v74-inc-check`.
+  Generation now defaults to incremental state (`--no-inc-gen` retains the
+  full-recompute fallback); prompt prefill steps caches once and projects the
+  collected sequence in a batch, avoiding O(T^2) encoder recomputation.
+- CPU validation on s21 checkpoint (`--device cpu`, 6 threads):
+  `v74-inc-check` over 96 bytes reports max abs diff
+  `hc=2.54e-5 hn=3.34e-6 hb=2.86e-6 branch=1.98e-5 parse=6.98e-10`
+  (convolution/GLA/patch/parse incrementality matches full forward).
+  Greedy bit-decode generation on CPU produced bit-identical output for
+  incremental vs full-recompute: 16 new bytes `9.106s` vs `9.451s`
+  (~3.8% end-to-end) and 64 new bytes `30.308s` vs `31.192s`
+  (~2.9% end-to-end). The small end-to-end CPU gain shows the remaining
+  generation bottleneck is the per-byte fusion/read prefix path, not encoder
+  recomputation; GPU benchmarking was skipped per frugal-GPU instruction
+  (Thunder GPU capacity was also temporarily waiting), and all validation
+  was done on CPU. Next generation speed work: vectorized/cached fusion/read
+  construction per byte and batched/static-shape decode.
