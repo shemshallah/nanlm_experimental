@@ -5593,7 +5593,8 @@ struct V74Model {
                              const string& attr, int dim, int layers,
                              const vector<int>& dils, int long_layers,
                              const vector<int>& long_dils, int kernel,
-                             const vector<int>& windows, bool wide_feat) const;
+                             const vector<int>& windows, bool wide_feat,
+                             int only_bit = -1) const;
 
     Tensor fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                     const Tensor& pb, const Tensor& target_bits,
@@ -6165,6 +6166,36 @@ Tensor V74Model::dilated_dwconv(const Tensor& x, const string& p, int kernel,
     auto xt = x.transpose(1, 2).contiguous();
     vector<Tensor> outs;
     static const int64_t s1[1] = {1}, s0[1] = {0};
+    // For short sequences (decode / single-byte temporal features) avoid
+    // allocating multi-thousand-token zero pads for large dilations: taps
+    // with lag >= T are zero, and active taps are just causal shifts.
+    if (T <= 16 && kernel >= 1) {
+        for (int i = 0; i < (int)dils.size(); ++i) {
+            int d = dils[i];
+            string wp = p + ".convs." + std::to_string(i);
+            auto wt = t(wp + ".weight").to(x.dtype());  // [D,1,k]
+            Tensor cv = torch::zeros_like(xt);
+            for (int j = 0; j < kernel; ++j) {
+                int lag = (kernel - 1 - j) * d;
+                if (lag >= T) continue;
+                auto wj = wt.select(1, 0).select(1, j).reshape({1, D, 1});
+                if (lag == 0) {
+                    cv = cv + xt * wj;
+                } else {
+                    auto z = torch::zeros({B, D, lag}, xt.options());
+                    auto sh = torch::cat({z, xt.slice(2, 0, T - lag)}, 2);
+                    cv = cv + sh * wj;
+                }
+            }
+            cv = cv + t(wp + ".bias").to(x.dtype()).reshape({1, D, 1});
+            auto y = torch::silu(cv).transpose(1, 2).contiguous();
+            outs.push_back(y);
+        }
+        auto y = torch::cat(outs, -1);
+        auto vg = lin_nb(y, p + ".mix");
+        auto parts = vg.chunk(2, -1);
+        return parts[0] * torch::sigmoid(parts[1]);
+    }
     for (int i = 0; i < (int)dils.size(); ++i) {
         int d = dils[i];
         auto h = xt;
@@ -6754,12 +6785,15 @@ Tensor V74Model::temporal_features(const Tensor& retr, const Tensor& core_logits
                                    const string& attr, int dim, int layers,
                                    const vector<int>& dils, int long_layers,
                                    const vector<int>& long_dils, int kernel,
-                                   const vector<int>& windows, bool wide_feat) const {
+                                   const vector<int>& windows, bool wide_feat,
+                                   int only_bit) const {
     int B = retr.size(0), T = retr.size(1), R = retr.size(2);
     auto dtype = retr.dtype();
     auto mask_f = mask.to(dtype);
+    bool trunc = (only_bit >= 0 && T == 1);
+    int nb = trunc ? std::min(8, only_bit + 1) : 8;
     vector<Tensor> feats;
-    for (int b = 0; b < 8; ++b) {
+    for (int b = 0; b < nb; ++b) {
         auto rb = retr.select(3, b) * mask_f.unsqueeze(-1);
         auto cb = core_logits.select(2, b).unsqueeze(-1).to(dtype);
         auto p = torch::zeros_like(target_prefix, retr.options().dtype(dtype));
@@ -6779,17 +6813,27 @@ Tensor V74Model::temporal_features(const Tensor& retr, const Tensor& core_logits
         parts.push_back(stats);
         feats.push_back(torch::cat(parts, -1));
     }
-    auto f = torch::stack(feats, 2).reshape({B, T * 8, -1});
+    auto f = torch::stack(feats, 2).reshape({B, T * nb, -1});
     string base = "fusion." + attr;
     auto x = lin(f, base + "_in_proj");
-    auto bit_emb = t(base + "_bit_emb").reshape({1, 8, dim})
-                       .expand({B, T, 8, dim}).reshape({B, T * 8, dim});
+    auto bit_emb_all = t(base + "_bit_emb").reshape({1, 8, dim});
+    Tensor bit_emb;
+    if (trunc)
+        bit_emb = bit_emb_all.slice(1, 0, nb).expand({B, nb, dim});
+    else
+        bit_emb = bit_emb_all.expand({B, T, 8, dim}).reshape({B, T * 8, dim});
     x = ln(x + bit_emb, base + "_in_norm");
     auto ip = lin_nb(input_bits.to(x.dtype()), base + "_input_proj");
-    x = x + ip.unsqueeze(2).expand({B, T, 8, dim}).reshape({B, T * 8, dim});
+    if (trunc)
+        x = x + ip.expand({B, nb, dim});
+    else
+        x = x + ip.unsqueeze(2).expand({B, T, 8, dim}).reshape({B, T * 8, dim});
     if (u_hidden.defined()) {
         auto up = lin_nb(u_hidden.to(x.dtype()), base + "_u_proj");
-        x = x + up.unsqueeze(2).expand({B, T, 8, dim}).reshape({B, T * 8, dim});
+        if (trunc)
+            x = x + up.expand({B, nb, dim});
+        else
+            x = x + up.unsqueeze(2).expand({B, T, 8, dim}).reshape({B, T * 8, dim});
     }
     for (int i = 0; i < layers; ++i) {
         string p = base + "_blocks." + std::to_string(i);
@@ -6822,6 +6866,12 @@ Tensor V74Model::temporal_features(const Tensor& retr, const Tensor& core_logits
         }
     }
     x = ln(x, base + "_out_norm");
+    if (trunc) {
+        auto out = torch::zeros({B, 1, 8, dim}, x.options());
+        out.slice(2, only_bit, only_bit + 1)
+            .copy_(x.slice(1, only_bit, only_bit + 1).unsqueeze(2));
+        return out;
+    }
     return x.reshape({B, T, 8, dim});
 }
 
@@ -7919,7 +7969,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                      cfg.fusion.temporal_dilations,
                                      cfg.fusion.temporal_long_layers,
                                      cfg.fusion.temporal_long_dilations,
-                                     cfg.fusion.temporal_kernel, {}, false);
+                                     cfg.fusion.temporal_kernel, {}, false, only_bit);
     if (skip_temporal_wide && cfg.fusion.temporal_wide_dim > 0)
         temp_wide_ctx = torch::zeros({B, T, 8, cfg.fusion.temporal_wide_dim},
                                      pc.options());
@@ -7931,7 +7981,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           cfg.fusion.temporal_wide_dilations,
                                           cfg.fusion.temporal_wide_long_layers,
                                           cfg.fusion.temporal_wide_long_dilations,
-                                          cfg.fusion.temporal_wide_kernel, {}, true);
+                                          cfg.fusion.temporal_wide_kernel, {}, true, only_bit);
     if (skip_temporal_ultra && cfg.fusion.temporal_ultra_dim > 0)
         temp_ultra_ctx = torch::zeros({B, T, 8, cfg.fusion.temporal_ultra_dim},
                                       pc.options());
@@ -7942,7 +7992,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                            cfg.fusion.temporal_ultra_layers,
                                            cfg.fusion.temporal_ultra_dilations,
                                            0, {}, cfg.fusion.temporal_ultra_kernel,
-                                           cfg.fusion.temporal_ultra_windows, true);
+                                           cfg.fusion.temporal_ultra_windows, true, only_bit);
     Tensor deep_long;
     if (cfg.fusion.deep_hid > 0 && has("fusion.deep_long_proj.weight")) {
         if (long_hidden.defined())
@@ -9391,6 +9441,15 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
     std::uniform_real_distribution<double> urd(0.0, 1.0);
     vector<uint8_t> out = prompt;
     float temp = std::max(gopt.temperature, 1e-5f);
+    bool profile_gen = std::getenv("V74_PROFILE_GEN") != nullptr;
+    auto now_ms = []() {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    double prof_enc = 0, prof_super = 0, prof_readprep = 0, prof_readeval = 0;
+    double prof_bits = 0, prof_loop = 0;
+    int prof_steps = 0;
     V74Utf8State u8state;
     if (gopt.utf8_clean) {
         for (uint8_t b : prompt) {
@@ -9529,6 +9588,8 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
     if (!reason_prev.defined())
         reason_prev = torch::zeros({1, 1, 32}, opts);
     for (int step = 0; step < gopt.max_new_bytes; ++step) {
+        double loop_t0 = profile_gen ? now_ms() : 0.0;
+        double enc_t0 = profile_gen ? now_ms() : 0.0;
         int64_t T = bits.size(1);
         Tensor hc, branch_h, hn, hb;
         Tensor parse_last;
@@ -9587,6 +9648,10 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             }
             if (parse_last.defined())
                 u_last = u_last + parse_last.to(u_last.dtype());
+        }
+        if (profile_gen) {
+            prof_enc += now_ms() - enc_t0;
+            enc_t0 = now_ms();
         }
         if (thought_on && step > 0)
             thought_state = thought_step(u_last, thought_state);
@@ -9678,12 +9743,24 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         Tensor branch_scale;
         if (branch_h.defined())
             branch_scale = t("long_branch.out_alpha") * t("long_branch.res_gate");
+        if (profile_gen) {
+            prof_super += now_ms() - enc_t0;
+            enc_t0 = now_ms();
+        }
         // Trained base read systems (definition memories + 262k concept lexicon)
         // were omitted from earlier generation; evaluate them once per byte and
         // add their exact conditional bit-tree contributions.
         auto read_comps = prepare_generation_reads(hc);
+        if (profile_gen) {
+            prof_readprep += now_ms() - enc_t0;
+            enc_t0 = now_ms();
+        }
         auto extra_all_gpu = eval_read_components(read_comps, all_pref);
         auto extra_all = extra_all_gpu.to(torch::kCPU, torch::kFloat32).contiguous();
+        if (profile_gen) {
+            prof_readeval += now_ms() - enc_t0;
+            enc_t0 = now_ms();
+        }
         const float* xe = extra_all.data_ptr<float>();
         if (gopt.greedy || !gopt.byte_decode) {
             auto prefix = torch::zeros({1, 1, 8}, opts);
@@ -9721,8 +9798,16 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                 prefix.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
                 nxt.select(0, 0).select(0, 0).select(0, b).fill_(bitv);
             }
+            if (profile_gen) {
+                prof_bits += now_ms() - enc_t0;
+                enc_t0 = now_ms();
+            }
             out.push_back((uint8_t)byte_val);
             bits = torch::cat({bits, nxt}, 1);
+            if (profile_gen) {
+                prof_loop += now_ms() - loop_t0;
+                prof_steps++;
+            }
             bool stop_nl = gopt.stop_on_newline &&
                            (int)(out.size() - (size_t)L) >= std::max(1, gopt.stop_min_bytes) &&
                            byte_val == '\n';
@@ -9780,6 +9865,10 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                 nl[2 * (size_t)k + 1] = logp[(size_t)k] + std::log(p1);
             }
             logp.swap(nl);
+        }
+        if (profile_gen) {
+            prof_bits += now_ms() - enc_t0;
+            enc_t0 = now_ms();
         }
         vector<int> counts(256, 0);
         size_t start_count = 0;
@@ -9913,11 +10002,25 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         bool stop_nl2 = gopt.stop_on_newline &&
                         (int)(out.size() - (size_t)L) >= std::max(1, gopt.stop_min_bytes) &&
                         chosen == '\n';
+        if (profile_gen) {
+            prof_loop += now_ms() - loop_t0;
+            prof_steps++;
+        }
         if (stop_nl2 ||
             (gopt.stop_on_sentence &&
              (int)(out.size() - (size_t)L) >= gopt.stop_min_bytes &&
              (chosen == '.' || chosen == '!' || chosen == '?')))
             break;
+    }
+    if (profile_gen && prof_steps > 0) {
+        std::cout << std::setprecision(3)
+                  << "V74_GEN_PROFILE steps=" << prof_steps
+                  << " ms_per_byte=" << prof_loop / prof_steps
+                  << " enc=" << prof_enc / prof_steps
+                  << " super=" << prof_super / prof_steps
+                  << " readprep=" << prof_readprep / prof_steps
+                  << " readeval=" << prof_readeval / prof_steps
+                  << " bits=" << prof_bits / prof_steps << "\n";
     }
     if (gopt.stop_on_sentence && out.size() > (size_t)L) {
         auto boundary = [](uint8_t c) {
