@@ -5491,6 +5491,8 @@ struct V74Model {
     int fast_scan_iters = 4;
     mutable std::map<string, Tensor> bf16_cache;
     mutable std::map<string, std::pair<Tensor, Tensor>> conv_pack_cache;
+    mutable int64_t concept_cache_active = -1;
+    mutable Tensor concept_cache_rows;
     mutable float inference_expand_scale = 1.0f;
     int64_t declared_params = 0;
 
@@ -5521,7 +5523,12 @@ struct V74Model {
         auto ins = bf16_cache.emplace(key, w);
         return ins.first->second;
     }
-    void clear_bf16_cache() const { bf16_cache.clear(); conv_pack_cache.clear(); }
+    void clear_bf16_cache() const {
+        bf16_cache.clear();
+        conv_pack_cache.clear();
+        concept_cache_active = -1;
+        concept_cache_rows = Tensor();
+    }
     Tensor lin_bf16_nb(const Tensor& x, const string& p) const {
         if (!fast_bf16) return lin_nb(x, p);
         auto xb = x.to(torch::kBFloat16);
@@ -9108,6 +9115,8 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
     if (!has(bp + ".write_cursor") || !has(bp + ".unit_valid")) return 0;
     if (!pb && !has(bp + ".word_keys")) return 0;
     torch::NoGradGuard ng;
+    concept_cache_active = -1;
+    concept_cache_rows = Tensor();
     auto pot = torch::TensorOptions().dtype(torch::kFloat32);
     int64_t cursor = concept_field_cursor();
     cursor = std::max<int64_t>(0, std::min<int64_t>(cursor, N));
@@ -9292,8 +9301,18 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         auto view = concept_row_view();
         if (3 * K + 24 != view.size(1))
             throw std::runtime_error("concept field row width mismatch");
-        auto idx = t(bp + ".active_rows").narrow(0, 0, active).to(torch::kLong);
-        auto rows_a = view.index_select(0, idx);
+        Tensor rows_a;
+        if (!training) {
+            if (concept_cache_active != active || !concept_cache_rows.defined()) {
+                auto idx = t(bp + ".active_rows").narrow(0, 0, active).to(torch::kLong);
+                concept_cache_rows = view.index_select(0, idx).detach().contiguous();
+                concept_cache_active = active;
+            }
+            rows_a = concept_cache_rows;
+        } else {
+            auto idx = t(bp + ".active_rows").narrow(0, 0, active).to(torch::kLong);
+            rows_a = view.index_select(0, idx);
+        }
         wk = rows_a.narrow(1, 0, K);
         dk = rows_a.narrow(1, K, K);
         mk = rows_a.narrow(1, 2 * K, K);
@@ -9787,13 +9806,57 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             prof_readprep += now_ms() - enc_t0;
             enc_t0 = now_ms();
         }
-        auto extra_all_gpu = eval_read_components(read_comps, all_pref);
-        auto extra_all = extra_all_gpu.to(torch::kCPU, torch::kFloat32).contiguous();
+        // Evaluate byte-logit read components for the visited bit-tree prefix
+        // directly on CPU (tiny [256] vectors) instead of expanding all 255
+        // tree nodes through GPU logsumexp/gathers every byte.
+        struct HostReadComp {
+            vector<float> bl;
+            vector<float> sc;
+        };
+        vector<HostReadComp> hreads;
+        hreads.reserve(read_comps.size());
+        for (const auto& c : read_comps) {
+            auto blc = c.first.to(torch::kCPU, torch::kFloat32).contiguous();
+            auto scc = c.second.to(torch::kCPU, torch::kFloat32).contiguous();
+            HostReadComp hr;
+            const float* bp = blc.data_ptr<float>();
+            const float* sp = scc.data_ptr<float>();
+            hr.bl.assign(bp, bp + blc.numel());
+            hr.sc.assign(sp, sp + scc.numel());
+            hreads.push_back(std::move(hr));
+        }
+        auto extra_bit_logit = [&](int b, int64_t prefix) -> float {
+            int width = 256 >> b;
+            int half = width >> 1;
+            int lo = (int)prefix * width;
+            int hi = lo + half;
+            int end = lo + width;
+            double total = 0.0;
+            for (const auto& hr : hreads) {
+                if ((int)hr.bl.size() < 256) continue;
+                const float* p = hr.bl.data();
+                auto lse_range = [&](int a, int e) {
+                    float mx = p[a];
+                    for (int i = a + 1; i < e; ++i)
+                        if (p[i] > mx) mx = p[i];
+                    double sum = 0.0;
+                    for (int i = a; i < e; ++i)
+                        sum += std::exp((double)p[i] - (double)mx);
+                    return (double)mx + std::log(sum);
+                };
+                double l0 = lse_range(lo, hi);
+                double l1 = lse_range(hi, end);
+                float scale = hr.sc.empty() ? 1.0f
+                              : (hr.sc.size() == 1 ? hr.sc[0]
+                                                   : hr.sc[(size_t)b]);
+                total += (l1 - l0) * (double)scale;
+            }
+            return (float)total;
+        };
         if (profile_gen) {
             prof_readeval += now_ms() - enc_t0;
             enc_t0 = now_ms();
         }
-        const float* xe = extra_all.data_ptr<float>();
         if (gopt.greedy || !gopt.byte_decode) {
             auto prefix = torch::zeros({1, 1, 8}, opts);
             auto nxt = torch::zeros({1, 1, 8}, opts);
@@ -9815,9 +9878,8 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                     logit_t = logit_t + bl.slice(2, b, b + 1).reshape({1}) *
                                             branch_scale.to(logit_t.dtype());
                 }
-                size_t node = (size_t)(((1 << b) - 1) + prefix_val);
                 float logit = logit_t.item<float>() +
-                              xe[node * 8 + (size_t)b];
+                              extra_bit_logit(b, (int64_t)prefix_val);
                 float bitv = 0.0f;
                 if (gopt.greedy) {
                     bitv = logit > 0.0f ? 1.0f : 0.0f;
@@ -9885,11 +9947,10 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             }
             auto lgc = lg.to(torch::kCPU, torch::kFloat32).contiguous();
             const float* lp = lgc.data_ptr<float>();
-            size_t offset = (size_t)((1 << b) - 1);
             vector<double> nl(2 * (size_t)K);
             for (int64_t k = 0; k < K; ++k) {
                 double z = (double)lp[k] +
-                           (double)xe[(offset + (size_t)k) * 8 + (size_t)b];
+                           (double)extra_bit_logit(b, k);
                 if (!std::isfinite(z)) z = 0.0;
                 double p1 = 1.0 / (1.0 + std::exp(-z));
                 p1 = std::max(1e-12, std::min(1.0 - 1e-12, p1));
