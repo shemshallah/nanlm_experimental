@@ -3029,7 +3029,7 @@ struct BitFirstModel {
             auto q = l2norm(lin(hc, qw, qb), -1);
             auto scores = torch::matmul(q, ck.t()) * temp_c;
             scores = torch::where(used_mask.reshape({1, 1, C}), scores,
-                                  torch::full_like(scores, -1e9f));
+                                  torch::full_like(scores, -30000.0f));
             auto top = scores.topk(kc, -1);
             auto top_scores = std::get<0>(top);
             auto top_idx = std::get<1>(top); // [B,t,kc]
@@ -3053,7 +3053,7 @@ struct BitFirstModel {
                           .reshape({B, t, kc, P})
                           .to(torch::kFloat32);
             auto ms = (mk * q.unsqueeze(2).unsqueeze(3)).sum(-1) * temp_m;
-            ms = torch::where(mv > 0, ms, torch::full_like(ms, -1e9f));
+            ms = torch::where(mv > 0, ms, torch::full_like(ms, -30000.0f));
             int mcands = kc * P;
             auto flat_scores = ms.reshape({B, t, mcands});
             auto mtop = flat_scores.topk(km, -1);
@@ -8118,6 +8118,13 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     if (concept_logits.defined() && xscale != 1.0f)
         concept_logits = concept_logits * xscale;
     Tensor temp_ctx, temp_wide_ctx, temp_ultra_ctx;
+    bool profile_fusion_tmp = std::getenv("V74_PROFILE_TRAIN") != nullptr;
+    auto pfclock = []() {
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    double pft0 = profile_fusion_tmp ? pfclock() : 0.0;
     if (cfg.fusion.temporal_dim > 0)
         temp_ctx = temporal_features(retr, core_logits, target_bits, mask,
                                      input_bits, u, "temp", cfg.fusion.temporal_dim,
@@ -8152,6 +8159,9 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                            0, {}, cfg.fusion.temporal_ultra_kernel,
                                            cfg.fusion.temporal_ultra_windows, true, only_bit,
                                            !retr_logits.defined());
+    if (profile_fusion_tmp)
+        std::cout << "V74_FUSION_TEMP_MS T=" << T
+                  << " us=" << (pfclock() - pft0) * 1e6 << "\n";
     Tensor deep_long;
     if (cfg.fusion.deep_hid > 0 && has("fusion.deep_long_proj.weight")) {
         if (long_hidden.defined())
@@ -8526,7 +8536,7 @@ Tensor V74Model::defmem_read(const Tensor& h_core, const Tensor& target_bits,
         auto scores = torch::matmul(q_all.slice(1, s, e), keys.t()).to(torch::kFloat32) * temp;
         if (k_eff < dc.slots) {
             auto ok = valid.reshape({1, 1, dc.slots});
-            scores = torch::where(ok, scores, torch::full_like(scores, -1e9f));
+            scores = torch::where(ok, scores, torch::full_like(scores, -30000.0f));
         }
         auto top = scores.topk(k_eff, -1);
         auto topv = std::get<0>(top);
@@ -8549,7 +8559,7 @@ Tensor V74Model::defmem_read(const Tensor& h_core, const Tensor& target_bits,
         if (concept_on) {
             auto csco = torch::matmul(q_all.slice(1, s, e), ck.t()).to(torch::kFloat32) * temp_c;
             csco = torch::where(cvalid.reshape({1, 1, C}), csco,
-                                torch::full_like(csco, -1e9f));
+                                torch::full_like(csco, -30000.0f));
             auto cu = lin(hc, p + ".concept_unknown_proj").squeeze(-1) +
                       t(p + ".concept_unknown_logit");
             auto pcat = torch::softmax(torch::cat({csco, cu.unsqueeze(-1)}, -1), -1);
@@ -8629,7 +8639,7 @@ Tensor V74Model::lex_read(const Tensor& h_core, const Tensor& target_bits) const
         auto q = q_raw.slice(1, s, e);
         auto cs = torch::matmul(q, ck.t()).to(torch::kFloat32) * temp_c;
         if (n_used < C)
-            cs = torch::where(used.reshape({1, 1, C}), cs, torch::full_like(cs, -1e9f));
+            cs = torch::where(used.reshape({1, 1, C}), cs, torch::full_like(cs, -30000.0f));
         auto cu = lin(hc, p + ".concept_unknown_proj").squeeze(-1) +
                   t(p + ".concept_unknown_logit");
         auto topc = cs.topk(top_c_k, -1);
@@ -8648,7 +8658,7 @@ Tensor V74Model::lex_read(const Tensor& h_core, const Tensor& target_bits) const
         auto mv = t(p + ".member_valid").index_select(0, flat_ti)
                       .reshape({B, tlen, top_c_k, P}) > 0;
         auto ms = (mk * q.unsqueeze(2).unsqueeze(3)).sum(-1) * temp_m;
-        ms = torch::where(mv, ms, torch::full_like(ms, -1e9f));
+        ms = torch::where(mv, ms, torch::full_like(ms, -30000.0f));
         int flat_n = top_c_k * P;
         auto flat_scores = ms.reshape({B, tlen, flat_n});
         int km = std::min(top_m_k, flat_n);
@@ -8717,7 +8727,7 @@ vector<std::pair<Tensor, Tensor>> V74Model::defmem_prepare_single(
     auto scores = torch::matmul(q_all, keys.t()).to(torch::kFloat32) * temp;
     if (k_eff < dc.slots) {
         auto ok = valid.reshape({1, 1, dc.slots});
-        scores = torch::where(ok, scores, torch::full_like(scores, -1e9f));
+        scores = torch::where(ok, scores, torch::full_like(scores, -30000.0f));
     }
     auto top = scores.topk(k_eff, -1);
     auto topv = std::get<0>(top);
@@ -8742,7 +8752,7 @@ vector<std::pair<Tensor, Tensor>> V74Model::defmem_prepare_single(
         auto temp_c = torch::exp(t(p + ".concept_log_temp").clamp(-2.0f, 5.0f));
         auto csco = torch::matmul(q_all, ck.t()).to(torch::kFloat32) * temp_c;
         csco = torch::where(cvalid.reshape({1, 1, C}), csco,
-                            torch::full_like(csco, -1e9f));
+                            torch::full_like(csco, -30000.0f));
         auto cu = lin(hf, p + ".concept_unknown_proj").squeeze(-1) +
                   t(p + ".concept_unknown_logit");
         auto pcat = torch::softmax(torch::cat({csco, cu.unsqueeze(-1)}, -1), -1);
@@ -8817,7 +8827,7 @@ vector<std::pair<Tensor, Tensor>> V74Model::lex_prepare_single(
     int top_m_k = std::max(1, cfg.lex.top_members);
     auto cs = torch::matmul(q, ck.t()).to(torch::kFloat32) * temp_c;
     if (n_used < C)
-        cs = torch::where(used.reshape({1, 1, C}), cs, torch::full_like(cs, -1e9f));
+        cs = torch::where(used.reshape({1, 1, C}), cs, torch::full_like(cs, -30000.0f));
     auto cu = lin(hf, p + ".concept_unknown_proj").squeeze(-1) +
               t(p + ".concept_unknown_logit");
     auto topc = cs.topk(top_c_k, -1);
@@ -8836,7 +8846,7 @@ vector<std::pair<Tensor, Tensor>> V74Model::lex_prepare_single(
     auto mv = t(p + ".member_valid").index_select(0, flat_ti)
                   .reshape({1, 1, top_c_k, P}) > 0;
     auto ms = (mk * q.unsqueeze(2).unsqueeze(3)).sum(-1) * temp_m;
-    ms = torch::where(mv, ms, torch::full_like(ms, -1e9f));
+    ms = torch::where(mv, ms, torch::full_like(ms, -30000.0f));
     int flat_n = top_c_k * P;
     auto flat_scores = ms.reshape({1, 1, flat_n});
     int km = std::min(top_m_k, flat_n);
@@ -9182,7 +9192,7 @@ Tensor V74Model::hier_read(const Tensor& u) const {
     int64_t N = wk.size(0);
     auto mask_scores = [&](Tensor sc) {
         if (!have_valid) return sc;
-        return torch::where(hv.reshape({1, 1, N}), sc, torch::full_like(sc, -1e9f));
+        return torch::where(hv.reshape({1, 1, N}), sc, torch::full_like(sc, -30000.0f));
     };
     vector<Tensor> outs;
     int chunk = 128;
@@ -9471,7 +9481,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                 auto sc = qv.detach().matmul(keys.t()).to(torch::kFloat32);
                 if (valid1.defined())
                     sc = torch::where(valid1.expand({m, N}), sc,
-                                      torch::full_like(sc, -1e9f));
+                                      torch::full_like(sc, -30000.0f));
                 topi = std::get<1>(sc.topk(k_eff, -1));
             }
             auto flat = topi.reshape({-1});
@@ -10344,11 +10354,24 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
     Tensor* thought_aux_out, Tensor* thought_state_out,
     Tensor* reason_out, Tensor* monitor_out, Tensor* meta_g_out,
     Tensor* pi_out) const {
+    bool profile_train = std::getenv("V74_PROFILE_TRAIN") != nullptr;
+    auto ptclock = []() {
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    double pt0 = profile_train ? ptclock() : 0.0;
     auto core = bit_core_forward(input_bits, target_bits);
     auto h_core = core.first;
     auto core_logits = core.second;
+    double t_core = profile_train ? ptclock() - pt0 : 0.0;
+    if (profile_train) pt0 = ptclock();
     auto h_nt = nt_forward(input_bits);
+    double t_nt = profile_train ? ptclock() - pt0 : 0.0;
+    if (profile_train) pt0 = ptclock();
     auto h_bt = bt_forward(input_bits);
+    double t_bt = profile_train ? ptclock() - pt0 : 0.0;
+    if (profile_train) pt0 = ptclock();
     auto pc = lin_nb(h_core, "fusion.core_proj");
     auto pn = lin_nb(h_nt, "fusion.nt_proj");
     auto pb = lin_nb(h_bt, "fusion.bt_proj");
@@ -10357,6 +10380,8 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
         pn = drop(pn, 0.15f);
         pb = drop(pb, 0.15f);
     }
+    double t_proj = profile_train ? ptclock() - pt0 : 0.0;
+    if (profile_train) pt0 = ptclock();
     Tensor long_hidden;
     Tensor branch_logits;
     if (cfg.lb.dim > 0) {
@@ -10367,15 +10392,29 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
         long_hidden = lbr.second;
         if (!has("fusion.long_proj.weight")) long_hidden = Tensor();
     }
+    double t_long = profile_train ? ptclock() - pt0 : 0.0;
+    if (profile_train) pt0 = ptclock();
     auto final_logits = fusion_forward_projected(
         pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
         input_bits, long_hidden, Tensor(), thought_state_out, thought_aux_out,
         nullptr, nullptr, reason_out, -1, nullptr, nullptr, monitor_out,
         meta_g_out, pi_out);
+    double t_fusion = profile_train ? ptclock() - pt0 : 0.0;
+    if (profile_train) pt0 = ptclock();
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory", cfg.dm1);
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory2", cfg.dm2);
     if (!concept_param_backed()) final_logits = final_logits + lex_read(h_core, target_bits);
     if (branch_logits.defined()) final_logits = final_logits + branch_logits;
+    if (profile_train) {
+        double t_mem = ptclock() - pt0;
+        std::cout << std::setprecision(4)
+                  << "V74_FWD_PROFILE core=" << t_core << " nt=" << t_nt
+                  << " bt=" << t_bt << " proj=" << t_proj
+                  << " long=" << t_long << " fusion=" << t_fusion
+                  << " mem=" << t_mem << " total="
+                  << (t_core + t_nt + t_bt + t_proj + t_long + t_fusion + t_mem)
+                  << "\n" << std::flush;
+    }
     return {final_logits, core_logits};
 }
 
