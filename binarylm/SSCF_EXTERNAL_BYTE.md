@@ -3012,3 +3012,18 @@ sparse lookup tables.
   encoder state caches for decode, static-shape CUDA graphs/fused ops, BF16
   weights/activations, and conditional/sparse branch routing or distilled
   active experts.
+
+### Twenty-third speed step: bit-vectorized deep fusion/deep expand (fast-fusion)
+
+- `--fast-fusion` stacks all 8 bit branches into `[B,T,8,D]` for shared
+  `fusion.deep_net.*` and `fusion.deep_expand.*` weights (including hex
+  encoders), turning 8 sequential per-bit GEMM chains into large shared GEMMs;
+  generation single-bit path remains unchanged.
+- `--tf32` now also calls `setFloat32MatmulPrecision("high")` to actually
+  activate TF32 matmul policy.
+- A6000 512B eval parity: base BPB `1.465493599` vs fast-fusion
+  `1.465493595` (bit-identical within float rounding), speed `8.574s -> 6.478s`
+  (**1.32×**). Training batch8 steady step (fast-scan3+tf32): base
+  `2.889s` vs fast-fusion `1.992s` (**1.45×**), loss identical within 2e-5.
+  Combined fast-fusion + fast-scan4 + tf32 steady batch8 ~`1.70s` /
+  4096 tokens → ~**2.4k tok/s** training on this noisy shared-GPU benchmark.
