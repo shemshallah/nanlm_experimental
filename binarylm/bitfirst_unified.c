@@ -5446,6 +5446,8 @@ struct V74Model {
     std::map<string, Tensor> opt;
     torch::Device dev;
     bool training = false;
+    bool fast_parallel_scan = false;
+    int fast_scan_iters = 4;
     mutable float inference_expand_scale = 1.0f;
     int64_t declared_params = 0;
 
@@ -6396,6 +6398,32 @@ Tensor V74Model::temporal_features(const Tensor& retr, const Tensor& core_logits
     return x.reshape({B, T, 8, dim});
 }
 
+static Tensor parallel_affine_scan(Tensor a, Tensor b,
+                                   const Tensor& init = Tensor()) {
+    int64_t T = a.size(1);
+    if (T <= 0) return b;
+    if (init.defined()) {
+        auto a0 = a.slice(1, 0, 1);
+        auto b0 = b.slice(1, 0, 1);
+        auto bn0 = b0 + a0 * init.unsqueeze(1).to(b.dtype());
+        if (T > 1) b = torch::cat({bn0, b.slice(1, 1, T)}, 1);
+        else b = bn0;
+    }
+    for (int64_t off = 1; off < T; off <<= 1) {
+        auto Aleft = a.slice(1, 0, T - off);
+        auto Bleft = b.slice(1, 0, T - off);
+        auto Acur = a.slice(1, off, T);
+        auto Bcur = b.slice(1, off, T);
+        auto newA = Acur * Aleft;
+        auto newB = Bcur + Acur * Bleft;
+        if (off > 0) {
+            a = torch::cat({a.slice(1, 0, off), newA}, 1);
+            b = torch::cat({b.slice(1, 0, off), newB}, 1);
+        }
+    }
+    return b;
+}
+
 Tensor V74Model::thought_step(const Tensor& u, const Tensor& state) const {
     const string p = "fusion.deep_expand_thought";
     auto u2 = u.dim() == 3 ? u.squeeze(1) : u;
@@ -6423,6 +6451,23 @@ Tensor V74Model::thought_forward_seq(const Tensor& u) const {
     auto wh = torch::cat({t(p + ".gate_h.weight"), t(p + ".rec_h.weight")}, 0).t()
                   .contiguous();
     auto gcx = torch::cat({gx, cx}, -1);
+    if (fast_parallel_scan && T >= 32) {
+        Tensor S = torch::zeros({B, T, D}, x.options());
+        int iters = std::max(1, fast_scan_iters);
+        for (int it = 0; it < iters; ++it) {
+            Tensor prev = S;
+            if (T > 1) {
+                prev = torch::cat({torch::zeros({B, 1, D}, x.options()),
+                                   S.slice(1, 0, T - 1)}, 1);
+            }
+            auto z = prev.matmul(wh) + gcx;
+            auto parts = z.chunk(2, -1);
+            auto gate = torch::sigmoid(parts[0]);
+            auto cand = torch::tanh(parts[1]);
+            S = parallel_affine_scan(1.0f - gate, gate * cand);
+        }
+        return S;
+    }
     auto state = torch::zeros({B, D}, x.options());
     vector<Tensor> outs;
     outs.reserve((size_t)T);
@@ -6862,39 +6907,99 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                 G = torch::zeros({B, 32}, fopts);
             }
         }
-        vector<Tensor> mtokens, mlane, mgtok;
-        mtokens.reserve((size_t)T);
-        mlane.reserve((size_t)T);
-        if (meta_on) mgtok.reserve((size_t)T);
-        for (int tt = 0; tt < T; ++tt) {
-            auto ft = lane_feat.select(1, tt);  // [B,4,40]
-            auto xin = ft.matmul(Win.t()) + bin.reshape({1, 1, Dm}) +
-                       lane.reshape({1, V74_THOUGHT_HORIZONS, Dm});
-            if (meta_on) xin = xin + G.matmul(Wm2l.t()).unsqueeze(1);
-            auto x = torch::tanh(xin);
-            auto prev = M;
-            auto gate = torch::sigmoid(x.matmul(Wgx.t()) + prev.matmul(Wgh.t()) +
-                                       bgx.reshape({1, 1, Dm}) + lgb);
-            auto cand = torch::tanh(x.matmul(Wrx.t()) + prev.matmul(Wrh.t()) +
-                                    brx.reshape({1, 1, Dm}));
-            M = prev + gate * (cand - prev);
-            if (meta_on) {
-                auto mean_lanes = M.mean(1);
-                auto feat_m = torch::cat({mean_lanes, bf_state.select(1, tt)}, -1);
-                auto xm = torch::tanh(feat_m.matmul(Wmi.t()) + bmi.reshape({1, 32}));
-                auto prevG = G;
-                auto gm = torch::sigmoid(xm.matmul(Wmgx.t()) + prevG.matmul(Wmgh.t()) +
-                                         bmg.reshape({1, 32}));
-                auto cm = torch::tanh(xm.matmul(Wmrx.t()) + prevG.matmul(Wmrh.t()) +
-                                      bmr.reshape({1, 32}));
-                G = prevG + gm * (cm - prevG);
-                mgtok.push_back(G);
+        Tensor mon_flat, mon_lanes, meta_flat;
+        if (fast_parallel_scan && T >= 32) {
+            Tensor M_init = M;
+            Tensor G_init = meta_on ? G : Tensor();
+            Tensor lane_feat_f = lane_feat.to(fopts);
+            Tensor base_x = lane_feat_f.matmul(Win.t()) +
+                            bin.reshape({1, 1, 1, Dm}) +
+                            lane.reshape({1, 1, V74_THOUGHT_HORIZONS, Dm});
+            Tensor Mtraj = torch::zeros({B, T, V74_THOUGHT_HORIZONS, Dm}, fopts);
+            Tensor Gtraj;
+            if (meta_on) Gtraj = torch::zeros({B, T, 32}, fopts);
+            auto shift_init = [&](const Tensor& S, const Tensor& init) {
+                if (T > 1)
+                    return torch::cat({init.unsqueeze(1), S.slice(1, 0, T - 1)}, 1);
+                return init.unsqueeze(1).expand({B, 1, S.size(2), S.size(3)});
+            };
+            int iters = std::max(1, fast_scan_iters);
+            for (int it = 0; it < iters; ++it) {
+                auto prevM = shift_init(Mtraj, M_init);
+                auto xin = base_x;
+                if (meta_on) {
+                    auto prevG = torch::cat(
+                        {G_init.unsqueeze(1), Gtraj.slice(1, 0, T - 1)}, 1);
+                    xin = xin + prevG.matmul(Wm2l.t()).unsqueeze(2);
+                }
+                auto x4 = torch::tanh(xin);
+                auto gate = torch::sigmoid(
+                    x4.matmul(Wgx.t()) + prevM.matmul(Wgh.t()) +
+                    bgx.reshape({1, 1, 1, Dm}) +
+                    lgb.reshape({1, 1, V74_THOUGHT_HORIZONS, 1}));
+                auto cand = torch::tanh(
+                    x4.matmul(Wrx.t()) + prevM.matmul(Wrh.t()) +
+                    brx.reshape({1, 1, 1, Dm}));
+                Mtraj = parallel_affine_scan(1.0f - gate, gate * cand, M_init);
+                if (meta_on) {
+                    auto mean_lanes = Mtraj.mean(2);
+                    auto feat_m = torch::cat({mean_lanes, bf_state}, -1);
+                    auto xm = torch::tanh(feat_m.matmul(Wmi.t()) +
+                                          bmi.reshape({1, 1, 32}));
+                    auto prevG = torch::cat(
+                        {G_init.unsqueeze(1), Gtraj.slice(1, 0, T - 1)}, 1);
+                    auto gm = torch::sigmoid(
+                        xm.matmul(Wmgx.t()) + prevG.matmul(Wmgh.t()) +
+                        bmg.reshape({1, 1, 32}));
+                    auto cm = torch::tanh(
+                        xm.matmul(Wmrx.t()) + prevG.matmul(Wmrh.t()) +
+                        bmr.reshape({1, 1, 32}));
+                    Gtraj = parallel_affine_scan(1.0f - gm, gm * cm, G_init);
+                }
             }
-            mtokens.push_back(M.reshape({B, V74_THOUGHT_HORIZONS * Dm}));
-            mlane.push_back(M);
+            mon_lanes = Mtraj;
+            mon_flat = Mtraj.reshape({B, T, V74_THOUGHT_HORIZONS * Dm});
+            M = Mtraj.select(1, T - 1);
+            if (meta_on) {
+                meta_flat = Gtraj;
+                G = Gtraj.select(1, T - 1);
+            }
+        } else {
+            vector<Tensor> mtokens, mlane, mgtok;
+            mtokens.reserve((size_t)T);
+            mlane.reserve((size_t)T);
+            if (meta_on) mgtok.reserve((size_t)T);
+            for (int tt = 0; tt < T; ++tt) {
+                auto ft = lane_feat.select(1, tt);  // [B,4,40]
+                auto xin = ft.matmul(Win.t()) + bin.reshape({1, 1, Dm}) +
+                           lane.reshape({1, V74_THOUGHT_HORIZONS, Dm});
+                if (meta_on) xin = xin + G.matmul(Wm2l.t()).unsqueeze(1);
+                auto x = torch::tanh(xin);
+                auto prev = M;
+                auto gate = torch::sigmoid(x.matmul(Wgx.t()) + prev.matmul(Wgh.t()) +
+                                           bgx.reshape({1, 1, Dm}) + lgb);
+                auto cand = torch::tanh(x.matmul(Wrx.t()) + prev.matmul(Wrh.t()) +
+                                        brx.reshape({1, 1, Dm}));
+                M = prev + gate * (cand - prev);
+                if (meta_on) {
+                    auto mean_lanes = M.mean(1);
+                    auto feat_m = torch::cat({mean_lanes, bf_state.select(1, tt)}, -1);
+                    auto xm = torch::tanh(feat_m.matmul(Wmi.t()) + bmi.reshape({1, 32}));
+                    auto prevG = G;
+                    auto gm = torch::sigmoid(xm.matmul(Wmgx.t()) + prevG.matmul(Wmgh.t()) +
+                                             bmg.reshape({1, 32}));
+                    auto cm = torch::tanh(xm.matmul(Wmrx.t()) + prevG.matmul(Wmrh.t()) +
+                                          bmr.reshape({1, 32}));
+                    G = prevG + gm * (cm - prevG);
+                    mgtok.push_back(G);
+                }
+                mtokens.push_back(M.reshape({B, V74_THOUGHT_HORIZONS * Dm}));
+                mlane.push_back(M);
+            }
+            mon_flat = torch::stack(mtokens, 1);  // [B,T,4*Dm]
+            mon_lanes = torch::stack(mlane, 1);   // [B,T,4,Dm]
+            if (meta_on) meta_flat = torch::stack(mgtok, 1);
         }
-        auto mon_flat = torch::stack(mtokens, 1);  // [B,T,4*Dm]
-        auto mon_lanes = torch::stack(mlane, 1);   // [B,T,4,Dm]
         out.monitor_lanes = mon_lanes.reshape({B, T, V74_THOUGHT_HORIZONS * Dm});
         mon_bit = mon_flat.matmul(t("fusion.monitor.out.weight").t()) +
                   t("fusion.monitor.out.bias");
@@ -6907,7 +7012,6 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
         auto br = member_tail_view(32 * V74_THOUGHT_HORIZONS * Dm, 32, {32});
         auto reason_pre = mon_flat.matmul(Wr.t()) + br.reshape({1, 1, 32});
         if (meta_on) {
-            auto meta_flat = torch::stack(mgtok, 1);  // [B,T,32]
             out.meta_g = meta_flat;
             auto meta_bit = meta_flat.matmul(Wmo.t()) + bmo.reshape({1, 1, 8});
             auto meta_conf = torch::sigmoid(meta_flat.matmul(Wmc.t()) +
@@ -10569,6 +10673,15 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
     if (ckpt.empty()) throw std::runtime_error("v74 mode requires --checkpoint path.pt|raw");
     auto ck = load_v74_any(ckpt, dev);
     V74Model model(std::move(ck), dev);
+    if (args.has("fast-scan") && args.b("fast-scan", true)) {
+        model.fast_parallel_scan = true;
+        model.fast_scan_iters = (int)std::max<int64_t>(
+            1, std::min<int64_t>(16, args.i("fast-scan-iters", 4)));
+    }
+    if (args.has("tf32") && args.b("tf32", true)) {
+        at::globalContext().setAllowTF32CuBLAS(true);
+        at::globalContext().setAllowTF32CuDNN(true);
+    }
     int64_t params = v74_param_count(model.W);
     if (args.has("zero-prefix")) {
         std::stringstream ss(args.get("zero-prefix", ""));
@@ -12315,6 +12428,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         float aux_weight = args.f("aux-weight", 0.2f);
         if (aux_weight < 0.0f)
             throw std::runtime_error("v74-train: --aux-weight must be >=0");
+        bool use_amp = args.has("amp") ? args.b("amp", true) : false;
         string lr_schedule = args.get("lr-schedule", "constant");
         if (lr_schedule != "constant" && lr_schedule != "cosine")
             throw std::runtime_error("v74-train: --lr-schedule must be constant|cosine");
@@ -12690,43 +12804,46 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             auto opts = torch::TensorOptions().dtype(torch::kFloat32);
             auto inp = torch::from_blob(iv.data(), {batch, seq, 8}, opts).clone().to(dev);
             auto tgt = torch::from_blob(tv.data(), {batch, seq, 8}, opts).clone().to(dev);
-            Tensor aux_logits;
-            auto out_full = model.forward_components(inp, tgt, Tensor(), Tensor(),
-                                                     &aux_logits, nullptr);
-            auto lf = out_full.first.to(torch::kFloat32);
-            auto yf = tgt.to(torch::kFloat32);
-            auto maxv = torch::maximum(lf, torch::zeros_like(lf));
-            auto bce = maxv - lf * yf + torch::log1p(torch::exp(-lf.abs()));
-            auto main_loss = bce.mean();
-            auto loss = main_loss;
-            double loss_bpb = main_loss.item<double>() * 8.0 / std::log(2.0);
-            double aux_loss_val = -1.0;
-            if (aux_logits.defined() && aux_weight > 0.0f) {
-                auto ah = aux_logits.to(torch::kFloat32)
-                              .reshape({batch, seq, V74_THOUGHT_HORIZONS, 8});
-                const int offsets[V74_THOUGHT_HORIZONS] = {0, 1, 2, 3};
-                Tensor sum_loss;
-                int used = 0;
-                for (int k = 0; k < V74_THOUGHT_HORIZONS; ++k) {
-                    int off = offsets[k];
-                    if (seq <= off) continue;
-                    int64_t L = seq - off;
-                    auto al = ah.slice(1, 0, L).select(2, k);
-                    auto yt = tgt.slice(1, off, seq).to(torch::kFloat32);
-                    auto amv = torch::maximum(al, torch::zeros_like(al));
-                    auto abce = amv - al * yt + torch::log1p(torch::exp(-al.abs()));
-                    auto aloss = abce.mean();
-                    sum_loss = used == 0 ? aloss : sum_loss + aloss;
-                    ++used;
+            double loss_bpb = 0.0, aux_loss_val = -1.0;
+            {
+                AutoCast ac(use_amp);
+                Tensor aux_logits;
+                auto out_full = model.forward_components(inp, tgt, Tensor(), Tensor(),
+                                                         &aux_logits, nullptr);
+                auto lf = out_full.first.to(torch::kFloat32);
+                auto yf = tgt.to(torch::kFloat32);
+                auto maxv = torch::maximum(lf, torch::zeros_like(lf));
+                auto bce = maxv - lf * yf + torch::log1p(torch::exp(-lf.abs()));
+                auto main_loss = bce.mean();
+                auto loss = main_loss;
+                loss_bpb = main_loss.item<double>() * 8.0 / std::log(2.0);
+                if (aux_logits.defined() && aux_weight > 0.0f) {
+                    auto ah = aux_logits.to(torch::kFloat32)
+                                  .reshape({batch, seq, V74_THOUGHT_HORIZONS, 8});
+                    const int offsets[V74_THOUGHT_HORIZONS] = {0, 1, 2, 3};
+                    Tensor sum_loss;
+                    int used = 0;
+                    for (int k = 0; k < V74_THOUGHT_HORIZONS; ++k) {
+                        int off = offsets[k];
+                        if (seq <= off) continue;
+                        int64_t L = seq - off;
+                        auto al = ah.slice(1, 0, L).select(2, k);
+                        auto yt = tgt.slice(1, off, seq).to(torch::kFloat32);
+                        auto amv = torch::maximum(al, torch::zeros_like(al));
+                        auto abce = amv - al * yt + torch::log1p(torch::exp(-al.abs()));
+                        auto aloss = abce.mean();
+                        sum_loss = used == 0 ? aloss : sum_loss + aloss;
+                        ++used;
+                    }
+                    if (used > 0) {
+                        auto aux_loss = sum_loss / (float)used;
+                        aux_loss_val = aux_loss.item<double>();
+                        loss = loss + aux_weight * aux_loss;
+                    }
                 }
-                if (used > 0) {
-                    auto aux_loss = sum_loss / (float)used;
-                    aux_loss_val = aux_loss.item<double>();
-                    loss = loss + aux_weight * aux_loss;
-                }
+                opt.zero_grad(model.W);
+                loss.backward();
             }
-            opt.zero_grad(model.W);
-            loss.backward();
             double gnorm = opt.update(model.W, grad_clip);
             if (use_ema) {
                 torch::NoGradGuard ng;
@@ -14016,6 +14133,9 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
     if (mode == "v74-generate") {
         model.training = false;
         torch::NoGradGuard ng;
+        bool gen_amp = args.has("amp") ? args.b("amp", true) : false;
+        std::unique_ptr<AutoCast> gen_ac;
+        if (gen_amp) gen_ac = std::make_unique<AutoCast>(true);
         vector<uint8_t> prompt;
         if (args.has("prompt-file")) {
             auto praw = v74_read_file_bytes(args.get("prompt-file"));
