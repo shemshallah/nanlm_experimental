@@ -12643,6 +12643,14 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         float ce_weight = args.f("sdft-ce-weight", 0.0f);
         if (ce_weight < 0.0f)
             throw std::runtime_error("v74-sdft-train: --sdft-ce-weight must be >=0");
+        float icl_ce_weight = args.f("sdft-icl-ce-weight", 0.0f);
+        if (icl_ce_weight < 0.0f)
+            throw std::runtime_error("v74-sdft-train: --sdft-icl-ce-weight must be >=0");
+        if (icl_ce_weight > 0.0f && demo_mode == "self")
+            throw std::runtime_error("v74-sdft-train: --sdft-icl-ce-weight requires a non-self demonstration mode");
+        int64_t icl_max_answer = args.i("sdft-icl-max-answer", 96);
+        if (icl_max_answer < 2)
+            throw std::runtime_error("v74-sdft-train: --sdft-icl-max-answer must be >=2");
         string lr_schedule = args.get("lr-schedule", "constant");
         if (lr_schedule != "constant" && lr_schedule != "cosine")
             throw std::runtime_error("v74-sdft-train: --lr-schedule must be constant|cosine");
@@ -12820,6 +12828,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"sdft_logit_temp\": " << logit_temp << ",\n";
             mf << "  \"sdft_internal_weight\": " << internal_weight << ",\n";
             mf << "  \"sdft_ce_weight\": " << ce_weight << ",\n";
+            mf << "  \"sdft_icl_ce_weight\": " << icl_ce_weight << ",\n";
+            mf << "  \"sdft_icl_max_answer\": " << icl_max_answer << ",\n";
             mf << "  \"aux_weight\": " << aux_weight << ",\n";
             mf << "  \"sdft_bridge\": " << model.cfg.fusion.deep_expand_sdft_bridge << ",\n";
             mf << "  \"icl_bridge\": " << model.cfg.fusion.deep_expand_icl_bridge << ",\n";
@@ -12933,6 +12943,8 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " kl=" << kl_mode
                   << " internal_weight=" << internal_weight
                   << " ce_weight=" << ce_weight
+                  << " icl_ce_weight=" << icl_ce_weight
+                  << " icl_max_answer=" << icl_max_answer
                   << " aux_weight=" << aux_weight
                   << " batch=" << batch
                   << " lr=" << lr
@@ -13020,7 +13032,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             }
             opt.zero_grad(model.W);
             double step_kl = 0.0, step_aux = 0.0, step_int = 0.0, step_ce = 0.0;
-            double step_anchor = 0.0;
+            double step_anchor = 0.0, step_icl = 0.0;
             int64_t step_samples = 0, step_bytes = 0, step_replay = 0;
             for (int64_t bi = 0; bi < batch; ++bi) {
                 size_t pi;
@@ -13206,7 +13218,33 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                               b * (p * (lp - lm_p) + (1.0f - p) * (l1p - lm_1p));
                 }
                 auto kl_loss = kl_bits.sum(-1).mean();
-                Tensor aux_loss_t, int_loss_t, ce_loss_t, anchor_loss_t;
+                Tensor aux_loss_t, int_loss_t, ce_loss_t, anchor_loss_t, icl_loss_t;
+                if (!use_replay && icl_ce_weight > 0.0f) {
+                    vector<uint8_t> gold(rec.demo.begin(), rec.demo.end());
+                    if ((int64_t)gold.size() > icl_max_answer)
+                        gold.resize((size_t)icl_max_answer);
+                    if (!gold.empty() && !tprompt.empty()) {
+                        vector<uint8_t> dseq = tprompt;
+                        dseq.insert(dseq.end(), gold.begin(), gold.end());
+                        int64_t P_d = (int64_t)tprompt.size();
+                        int64_t C_d = (int64_t)gold.size();
+                        int64_t T_d = (int64_t)dseq.size() - 1;
+                        vector<float> div, dtv;
+                        raw_to_bit_pair(dseq, 1, (int)T_d, div, dtv);
+                        auto inp_d = float_vec_tensor(div, 1, (int)T_d, dev);
+                        auto tgt_d = float_vec_tensor(dtv, 1, (int)T_d, dev);
+                        auto dout = model.forward_components(
+                            inp_d, tgt_d, Tensor(), Tensor());
+                        auto dl = dout.first.to(torch::kFloat32)
+                                     .slice(1, P_d - 1, P_d - 1 + C_d);
+                        auto dy = tgt_d.slice(1, P_d - 1, P_d - 1 + C_d)
+                                       .to(torch::kFloat32);
+                        auto dmv = torch::maximum(dl, torch::zeros_like(dl));
+                        auto dbce = dmv - dl * dy +
+                                    torch::log1p(torch::exp(-dl.abs()));
+                        icl_loss_t = dbce.mean();
+                    }
+                }
                 if (anchor_weight > 0.0f && a_logits_all.defined()) {
                     auto al = a_logits_all.slice(1, s_start, s_start + C)
                                           .slice(1, skip_bytes, C);
@@ -13328,6 +13366,10 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                     step_ce += ce_loss_t.item<double>();
                     total = total + ce_weight * ce_loss_t;
                 }
+                if (icl_loss_t.defined()) {
+                    step_icl += icl_loss_t.item<double>();
+                    total = total + icl_ce_weight * icl_loss_t;
+                }
                 step_kl += kl_loss.item<double>();
                 step_bytes += L;
                 if (use_replay) ++step_replay;
@@ -13372,6 +13414,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                           << " aux=" << (step_aux * inv_s)
                           << " internal=" << (step_int * inv_s)
                           << " ce=" << (step_ce * inv_s)
+                          << " icl=" << (step_icl * inv_s)
                           << " anchor=" << (step_anchor * inv_s)
                           << " samples=" << step_samples
                           << " replay=" << step_replay
