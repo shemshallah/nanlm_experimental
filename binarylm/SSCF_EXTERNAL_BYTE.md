@@ -2898,6 +2898,19 @@ sparse lookup tables.
   rows (sentence/phrase/word/novelty levels) with same output at init; one-step
   SDFT with parse enabled completed (`kl=0.000344, icl=0.3015, internal=0.00124,
   grad_norm=29.1, elapsed 10.25s`, concepts written=2, cursor 261,798→261,800).
+- **Actual generation samples from the parse-enabled migration test** (32 new
+  bytes, bit decode, temp0.8, seed7601):
+  - Austen prompt `It is a truth universally acknowledged, ... must be in want of a wife.\n`
+    → s18_soup and migrated parse checkpoint both output
+    `\n\nAri was truthful, so Bea's brok` (identical SHA
+    `c26db5b1...f1c33a`; online parse ingested 13 concept rows).
+  - Logic prompt `If the lamp glows, then the room is warm. The lamp glows. What follows?\n`
+    → both output `Breaking the chain apart, we hav` (identical SHA
+    `88fe4167...d9631`; online parse ingested 7 rows).
+  - This confirms zero-init parity but also shows generation is still
+    dominated by the prior logic/synthetic branch; the new parse adapter and
+    real-time concept writes must actually be trained before OOD generation
+    improves.
 - Session-17/18 candidates are not separate models: they are checkpoints of
   this same 499,999,709-param single C++ engine/config lineage; all ICL,
   SDFT, soup, and multilevel parse capabilities are integrated in one
