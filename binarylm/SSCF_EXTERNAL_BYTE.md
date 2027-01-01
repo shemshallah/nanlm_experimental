@@ -3066,3 +3066,44 @@ sparse lookup tables.
   (Thunder GPU capacity was also temporarily waiting), and all validation
   was done on CPU. Next generation speed work: vectorized/cached fusion/read
   construction per byte and batched/static-shape decode.
+
+### Twenty-sixth speed step: Modal T4 baseline, generation profiling, and short-sequence temporal conv packing
+
+- Continued without Thunder, using Modal through the Alpine proot container
+  (`bitfirst_modal_bench.py`, T4, $0.54/hr; `bitfirst-workspace` volume with the
+  s21 checkpoint/val/train files). Added `--no-save` to `v74-train` for cheap
+  throughput benchmarks without writing multi-GB checkpoints.
+- **Measured T4 baseline** (s21 checkpoint; wall times include ~4s model load):
+  - Peak VRAM: inspect `2057 MiB`, inc-check `2089 MiB`, eval `2391 MiB`,
+    generate `2313 MiB`, train-expand batch2 `4447 MiB`, batch4 `6415 MiB`,
+    batch8 `10569 MiB`.
+  - Eval 512B: `3.68s` total, BPB `1.474073702` (parity).
+  - Greedy bit-decode generation: 16 new bytes `6.98s` total (~`5.5 tok/s`
+    excluding load/prefill), 64 bytes `15.01s` (~`5.8 tok/s`).
+  - Training (expand scope, seq512, fast-fusion+fast-scan3+TF32): batch2
+    `~1734 tok/s`, batch4 `~1817`, batch8 `~1966` steady step.
+  - `V74_PROFILE_GEN=1` per-byte profile at 16 tokens: total `163 ms`,
+    encoders `12.3 ms`, superpos/concept `17.9 ms`, readprep `4.11 ms`,
+    readeval `6.87 ms`, bit-tree/fusion `121 ms` — fusion dominates.
+- **Exact optimizations added** (no BPB/model change):
+  1. Short-sequence (`T<=16`) `dilated_dwconv` replaces per-dilation giant
+     zero pads/conv calls with one grouped depthwise conv packed from cached
+     weights and a 16-tap causal window (`packed_dilated_dwconv`, sparse
+     `K=16` taps covering lags 0..15; larger lags are zero for T<=16).
+  2. `temporal_features(..., only_bit)` causal truncation to bit position b+1
+     during generation, returning only the requested bit context; exact causal
+     equivalence verified by identical greedy generated text and eval BPB.
+  3. Generation profiling hook `V74_PROFILE_GEN=1` for per-byte breakdown.
+- **After optimization on T4**: 64-byte greedy generation `13.43s` total
+  (~`6.9 tok/s`, 1.12× vs baseline), 16-byte 16-token profile
+  `ms_per_byte=150` with bits `105 ms`; eval BPB unchanged at
+  `1.474073702`; generated text identical
+  (`"...The bird was a big bird named Mark, who was a bird named Mark."`).
+  Skip-wide/skip-ultra probe drops fusion bits `112 -> 73 ms` (wide+ultra
+  temporal branches ≈35% of bit-tree cost), while keeping all branches default.
+- Remaining T4 generation profile: bits `~102-112 ms`, super/concept
+  `~16-19 ms`, incremental encoders `~13-14 ms`, reads `~11-12 ms` per byte.
+  Next speed work: batch/fuse bit-tree fusion and superpos reads, reduce
+  per-bit temporal/deep-expand launches (static/CUDA graph or fused ops), and
+  true full-BF16 deep fusion for larger batches. This T4 baseline (~5-7 tok/s
+  generation, ~2k tok/s training) is still far from 50k tok/s.
