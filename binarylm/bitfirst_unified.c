@@ -5441,8 +5441,8 @@ static Checkpoint load_v74_any(const string& path, torch::Device dev) {
 }
 
 struct V74IncConvCache {
-    Tensor hist;  // [B, D, R] ring buffer of recent inputs
-    int64_t pos = 0;
+    Tensor hist;  // [B, D, R] chronological history of recent inputs
+    Tensor idx;   // [kernel] fixed gather positions j*dilation
     int64_t R = 0;
 };
 
@@ -6420,24 +6420,24 @@ Tensor V74Model::causal_conv_step(const Tensor& x, const string& weight_p,
     auto& st = ic.convs[key];
     if (!st.hist.defined()) {
         st.hist = torch::zeros({B, D, R}, xf.options());
-        st.pos = 0;
+        vector<int64_t> idxv((size_t)kernel);
+        for (int j = 0; j < kernel; ++j)
+            idxv[(size_t)j] = (int64_t)j * dilation;
+        st.idx = torch::from_blob(
+                     idxv.data(), {kernel},
+                     torch::TensorOptions().dtype(torch::kLong))
+                     .clone().to(dev);
         st.R = R;
     }
     if (st.hist.size(0) != B || st.hist.size(1) != D ||
         st.hist.size(2) != R)
         throw std::runtime_error("incremental conv cache shape mismatch: " + key);
-    int64_t pos = st.pos;
-    st.hist.slice(2, pos, pos + 1).copy_(xf.reshape({B, D, 1}));
-    vector<int64_t> idxv((size_t)kernel);
-    for (int j = 0; j < kernel; ++j) {
-        int lag = (kernel - 1 - j) * dilation;
-        idxv[(size_t)j] = (pos - lag + R) % R;
-    }
-    auto idx = torch::from_blob(idxv.data(), {kernel},
-                                torch::TensorOptions().dtype(torch::kLong))
-                   .clone().to(dev);
-    st.pos = (pos + 1) % R;
-    auto toks = st.hist.index_select(2, idx);  // [B,D,k]
+    if (R > 1)
+        st.hist = torch::cat(
+            {st.hist.slice(2, 1, R), xf.reshape({B, D, 1})}, 2);
+    else
+        st.hist = xf.reshape({B, D, 1});
+    auto toks = st.hist.index_select(2, st.idx);  // [B,D,k]
     auto w = t(weight_p + ".weight").to(torch::kFloat32).reshape({D, kernel});
     auto y = (toks * w.reshape({1, D, kernel})).sum(-1);  // [B,D]
     if (has(weight_p + ".bias"))
