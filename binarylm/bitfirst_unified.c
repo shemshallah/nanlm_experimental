@@ -5365,7 +5365,7 @@ struct V74Model {
     Tensor temporal_block(const Tensor& x, const string& p, int kernel,
                           const vector<int>& dils) const;
     Tensor bit_head(const Tensor& h, const string& p, const Tensor& target_bits,
-                    const vector<Tensor>* side = nullptr) const;
+                    const vector<Tensor>* side = nullptr, int only_bit = -1) const;
     Tensor patch_scale_forward(const Tensor& x, const string& p, int P,
                                int H, int Dh, int chunk) const;
 
@@ -5395,7 +5395,8 @@ struct V74Model {
                                     Tensor* thought_aux_out = nullptr,
                                     const SuperposOut* superpos_in = nullptr,
                                     const Tensor* concept_logits_pre = nullptr,
-                                    Tensor* reason_out = nullptr) const;
+                                    Tensor* reason_out = nullptr,
+                                    int only_bit = -1) const;
 
     Tensor defmem_read(const Tensor& h_core, const Tensor& target_bits,
                        const string& p, const DefMemCfg& dc) const;
@@ -6069,12 +6070,16 @@ Tensor V74Model::temporal_block(const Tensor& x, const string& p, int kernel,
 }
 
 Tensor V74Model::bit_head(const Tensor& h, const string& p, const Tensor& target_bits,
-                          const vector<Tensor>* side) const {
+                          const vector<Tensor>* side, int only_bit) const {
     int B = h.size(0), T = h.size(1);
     auto u = lin(h.to(torch::kFloat32), p + ".h_proj");
     int hid = (int)u.size(2);
     vector<Tensor> logs;
     for (int b = 0; b < 8; ++b) {
+        if (only_bit >= 0 && b != only_bit) {
+            logs.push_back(torch::zeros({B, T}, u.options()));
+            continue;
+        }
         auto prefix = torch::zeros_like(target_bits, h.options().dtype(h.dtype()));
         if (b > 0) prefix.slice(2, 0, b).copy_(target_bits.slice(2, 0, b).to(h.dtype()));
         auto z = u + lin_nb(prefix, p + ".prefix_proj") +
@@ -6771,7 +6776,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           Tensor* thought_aux_out,
                                           const SuperposOut* superpos_in,
                                           const Tensor* concept_logits_pre,
-                                          Tensor* reason_out) const {
+                                          Tensor* reason_out,
+                                          int only_bit) const {
     int B = pc.size(0), T = pc.size(1);
     int R = cfg.fusion.n_retrieval_channels;
     int h = cfg.fusion.hid;
@@ -6986,6 +6992,10 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     auto maskf = mask.to(torch::kFloat32);
     auto retrf = retr.to(torch::kFloat32);
     for (int b = 0; b < 8; ++b) {
+        if (only_bit >= 0 && b != only_bit) {
+            outs.push_back(torch::zeros_like(core_logits.select(2, b)));
+            continue;
+        }
         auto p = torch::zeros_like(target_bits, u.options().dtype(u.dtype()));
         if (b > 0) p.slice(2, 0, b).copy_(target_bits.slice(2, 0, b).to(u.dtype()));
         vector<Tensor> scals;
@@ -8466,15 +8476,16 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             auto nxt = torch::zeros({1, 1, 8}, opts);
             int byte_val = 0, prefix_val = 0;
             for (int b = 0; b < 8; ++b) {
-                auto cl = bit_head(hc, "bit_core.bit_head", prefix);
+                auto cl = bit_head(hc, "bit_core.bit_head", prefix, nullptr, b);
                 auto fl = fusion_forward_projected(
                     pc, pn, pb, prefix, cl, Tensor(), Tensor(), last_bits,
                     branch_h, thought_state, nullptr, nullptr,
                     have_sp_t ? &sp_t : nullptr,
-                    have_concept_t ? &concept_pre_t : nullptr);
+                    have_concept_t ? &concept_pre_t : nullptr, nullptr, b);
                 auto logit_t = fl.slice(2, b, b + 1).reshape({1});
                 if (branch_h.defined()) {
-                    auto bl = bit_head(branch_h, "long_branch.bit_head", prefix);
+                    auto bl = bit_head(branch_h, "long_branch.bit_head", prefix,
+                                       nullptr, b);
                     logit_t = logit_t + bl.slice(2, b, b + 1).reshape({1}) *
                                             branch_scale.to(logit_t.dtype());
                 }
@@ -8524,15 +8535,15 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             Tensor bhK;
             if (branch_h.defined())
                 bhK = branch_h.expand({K, 1, branch_h.size(2)}).contiguous();
-            auto cl = bit_head(hcK, "bit_core.bit_head", pref);
+            auto cl = bit_head(hcK, "bit_core.bit_head", pref, nullptr, b);
             auto fl = fusion_forward_projected(
                 pcK, pnK, pbK, pref, cl, Tensor(), Tensor(), lbK, bhK,
                 thought_state, nullptr, nullptr,
                 have_sp_t ? &sp_t : nullptr,
-                have_concept_t ? &concept_pre_t : nullptr);
+                have_concept_t ? &concept_pre_t : nullptr, nullptr, b);
             auto lg = fl.select(2, b).reshape({K});
             if (branch_h.defined()) {
-                auto bl = bit_head(bhK, "long_branch.bit_head", pref);
+                auto bl = bit_head(bhK, "long_branch.bit_head", pref, nullptr, b);
                 lg = lg + bl.select(2, b).reshape({K}) * branch_scale.to(lg.dtype());
             }
             auto lgc = lg.to(torch::kCPU, torch::kFloat32).contiguous();
