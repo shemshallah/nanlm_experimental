@@ -5490,6 +5490,7 @@ struct V74Model {
     bool incremental_generate = true;
     int fast_scan_iters = 4;
     mutable std::map<string, Tensor> bf16_cache;
+    mutable std::map<string, std::pair<Tensor, Tensor>> conv_pack_cache;
     mutable float inference_expand_scale = 1.0f;
     int64_t declared_params = 0;
 
@@ -5520,7 +5521,7 @@ struct V74Model {
         auto ins = bf16_cache.emplace(key, w);
         return ins.first->second;
     }
-    void clear_bf16_cache() const { bf16_cache.clear(); }
+    void clear_bf16_cache() const { bf16_cache.clear(); conv_pack_cache.clear(); }
     Tensor lin_bf16_nb(const Tensor& x, const string& p) const {
         if (!fast_bf16) return lin_nb(x, p);
         auto xb = x.to(torch::kBFloat16);
@@ -5545,6 +5546,8 @@ struct V74Model {
     Tensor dwconv(const Tensor& x, const string& p, int kernel) const;
     Tensor dilated_dwconv(const Tensor& x, const string& p, int kernel,
                           const vector<int>& dils) const;
+    const std::pair<Tensor, Tensor>& packed_dilated_dwconv(
+        const string& p, const vector<int>& dils, int kernel) const;
     Tensor swiglu(const Tensor& x, const string& p) const;
     Tensor gla(const Tensor& x, const string& p, int H, int Dh, int chunk) const;
     Tensor multiscale(const Tensor& x, const string& p, int dim,
@@ -6160,38 +6163,67 @@ Tensor V74Model::dwconv(const Tensor& x, const string& p, int kernel) const {
     return (parts[0] + y) * torch::sigmoid(parts[1]);
 }
 
+const std::pair<Tensor, Tensor>& V74Model::packed_dilated_dwconv(
+    const string& p, const vector<int>& dils, int kernel) const {
+    string key = p + "|k" + std::to_string(kernel) + "|d";
+    for (int d : dils) key += "," + std::to_string(d);
+    auto it = conv_pack_cache.find(key);
+    if (it != conv_pack_cache.end()) return it->second;
+    int D = (int)t(p + ".convs.0.weight").size(0);
+    int nd = (int)dils.size();
+    const int Kcap = 16;
+    auto w0 = t(p + ".convs.0.weight").to(torch::kCPU, torch::kFloat32).contiguous();
+    int kk = (int)w0.size(2);
+    vector<float> wp((size_t)D * (size_t)nd * (size_t)Kcap, 0.0f);
+    vector<float> bp((size_t)D * (size_t)nd, 0.0f);
+    for (int i = 0; i < nd; ++i) {
+        string cp = p + ".convs." + std::to_string(i);
+        auto wi = t(cp + ".weight").to(torch::kCPU, torch::kFloat32).contiguous();
+        auto bi = t(cp + ".bias").to(torch::kCPU, torch::kFloat32).contiguous();
+        const float* wip = wi.data_ptr<float>();
+        const float* bip = bi.data_ptr<float>();
+        int d = dils[(size_t)i];
+        for (int j = 0; j < kk; ++j) {
+            int lag = (kk - 1 - j) * d;
+            if (lag >= Kcap) continue;
+            int pos = Kcap - 1 - lag;
+            for (int ch = 0; ch < D; ++ch)
+                wp[((size_t)ch * (size_t)nd + (size_t)i) * (size_t)Kcap +
+                   (size_t)pos] = wip[(size_t)ch * (size_t)kk + (size_t)j];
+        }
+        for (int ch = 0; ch < D; ++ch)
+            bp[(size_t)ch * (size_t)nd + (size_t)i] = bip[ch];
+    }
+    auto opts_cpu = torch::TensorOptions().dtype(torch::kFloat32);
+    auto wpt = torch::from_blob(wp.data(), {(int64_t)D * nd, 1, Kcap}, opts_cpu)
+                   .clone().to(dev);
+    auto bpt = torch::from_blob(bp.data(), {(int64_t)D * nd}, opts_cpu)
+                   .clone().to(dev);
+    return conv_pack_cache.emplace(key, std::make_pair(wpt, bpt)).first->second;
+}
+
 Tensor V74Model::dilated_dwconv(const Tensor& x, const string& p, int kernel,
                                 const vector<int>& dils) const {
     int B = x.size(0), T = x.size(1), D = x.size(2);
     auto xt = x.transpose(1, 2).contiguous();
     vector<Tensor> outs;
     static const int64_t s1[1] = {1}, s0[1] = {0};
-    // For short sequences (decode / single-byte temporal features) avoid
-    // allocating multi-thousand-token zero pads for large dilations: taps
-    // with lag >= T are zero, and active taps are just causal shifts.
+    // For short sequences (decode / single-byte temporal features), pack all
+    // dilations into one grouped depthwise conv with a 16-tap causal window.
+    // Taps with lag >= 16 are zero for T <= 16; this replaces dozens of tiny
+    // padded conv launches with one op.
     if (T <= 16 && kernel >= 1) {
-        for (int i = 0; i < (int)dils.size(); ++i) {
-            int d = dils[i];
-            string wp = p + ".convs." + std::to_string(i);
-            auto wt = t(wp + ".weight").to(x.dtype());  // [D,1,k]
-            Tensor cv = torch::zeros_like(xt);
-            for (int j = 0; j < kernel; ++j) {
-                int lag = (kernel - 1 - j) * d;
-                if (lag >= T) continue;
-                auto wj = wt.select(1, 0).select(1, j).reshape({1, D, 1});
-                if (lag == 0) {
-                    cv = cv + xt * wj;
-                } else {
-                    auto z = torch::zeros({B, D, lag}, xt.options());
-                    auto sh = torch::cat({z, xt.slice(2, 0, T - lag)}, 2);
-                    cv = cv + sh * wj;
-                }
-            }
-            cv = cv + t(wp + ".bias").to(x.dtype()).reshape({1, D, 1});
-            auto y = torch::silu(cv).transpose(1, 2).contiguous();
-            outs.push_back(y);
-        }
-        auto y = torch::cat(outs, -1);
+        const int Kcap = 16;
+        int nd = (int)dils.size();
+        auto pk = packed_dilated_dwconv(p, dils, kernel);
+        auto xpad = torch::cat(
+            {torch::zeros({B, D, Kcap - 1}, xt.options()), xt}, 2);
+        auto cv = torch::conv1d(
+            xpad, pk.first, pk.second, at::IntArrayRef(s1, 1),
+            at::IntArrayRef(s0, 1), at::IntArrayRef(s1, 1), D);
+        auto y = torch::silu(cv).transpose(1, 2).contiguous();
+        y = y.reshape({B, T, D, nd}).permute({0, 1, 3, 2}).contiguous()
+                .reshape({B, T, D * nd});
         auto vg = lin_nb(y, p + ".mix");
         auto parts = vg.chunk(2, -1);
         return parts[0] * torch::sigmoid(parts[1]);
