@@ -5447,6 +5447,7 @@ struct V74Model {
     torch::Device dev;
     bool training = false;
     bool fast_parallel_scan = false;
+    bool fast_vector_fusion = false;
     int fast_scan_iters = 4;
     mutable float inference_expand_scale = 1.0f;
     int64_t declared_params = 0;
@@ -7522,11 +7523,14 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     auto coref = core_logits.to(torch::kFloat32);
     auto maskf = mask.to(torch::kFloat32);
     auto retrf = retr.to(torch::kFloat32);
-    for (int b = 0; b < 8; ++b) {
-        if (only_bit >= 0 && b != only_bit) {
-            outs.push_back(torch::zeros_like(core_logits.select(2, b)));
-            continue;
-        }
+    bool vectorize_deep = fast_vector_fusion && only_bit < 0 &&
+                          cfg.fusion.deep_hid > 0 &&
+                          has("fusion.deep_net.1.weight");
+    vector<Tensor> z_bits(8), p_bits(8), ctx_b_bits(8),
+                   ctxw_b_bits(8), ctxu_b_bits(8);
+    Tensor dd_all, expand_all;
+    auto build_bit_z = [&](int b, Tensor& p_out, Tensor& z_out,
+                           Tensor& ctx_b, Tensor& ctxw_b, Tensor& ctxu_b) {
         auto p = torch::zeros_like(target_bits, u.options().dtype(u.dtype()));
         if (b > 0) p.slice(2, 0, b).copy_(target_bits.slice(2, 0, b).to(u.dtype()));
         vector<Tensor> scals;
@@ -7541,7 +7545,6 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         auto z = u + lin_nb(p, "fusion.prefix_proj") +
                  t("fusion.bit_pos").select(0, b).reshape({1, 1, h}) +
                  lin_nb(sc, "fusion.scalar_proj");
-        Tensor ctx_b, ctxw_b, ctxu_b;
         if (temp_ctx.defined()) {
             ctx_b = temp_ctx.select(2, b);
             z = z + lin_nb(ctx_b.to(z.dtype()), "fusion.temp_h_proj." + std::to_string(b));
@@ -7553,6 +7556,115 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         if (temp_ultra_ctx.defined()) {
             ctxu_b = temp_ultra_ctx.select(2, b);
             z = z + lin_nb(ctxu_b.to(z.dtype()), "fusion.temp_ultra_h_proj." + std::to_string(b));
+        }
+        p_out = p; z_out = z;
+    };
+    if (vectorize_deep) {
+        for (int b = 0; b < 8; ++b)
+            build_bit_z(b, p_bits[b], z_bits[b], ctx_b_bits[b],
+                        ctxw_b_bits[b], ctxu_b_bits[b]);
+        int dh = cfg.fusion.deep_hid;
+        auto z_all = torch::stack(z_bits, 2);  // [B,T,8,h]
+        vector<Tensor> retr_bits;
+        retr_bits.reserve(8);
+        for (int b = 0; b < 8; ++b) retr_bits.push_back(retr.select(3, b));
+        auto retr_all = torch::stack(retr_bits, 2);  // [B,T,8,R]
+        vector<Tensor> parts;
+        parts.push_back(z_all);
+        parts.push_back(retr_all.to(z_all.dtype()));
+        parts.push_back(core_logits.unsqueeze(-1).to(z_all.dtype()));
+        parts.push_back(mask.reshape({B, T, 1, 1}).expand({B, T, 8, 1}).to(z_all.dtype()));
+        parts.push_back(torch::stack(p_bits, 2).to(z_all.dtype()));
+        if (temp_ctx.defined())
+            parts.push_back(torch::stack(ctx_b_bits, 2).to(z_all.dtype()));
+        if (temp_wide_ctx.defined())
+            parts.push_back(torch::stack(ctxw_b_bits, 2).to(z_all.dtype()));
+        if (temp_ultra_ctx.defined())
+            parts.push_back(torch::stack(ctxu_b_bits, 2).to(z_all.dtype()));
+        if (has("fusion.deep_long_proj.weight") && deep_long.defined())
+            parts.push_back(deep_long.to(z_all.dtype()).unsqueeze(2)
+                                .expand({B, T, 8, deep_long.size(-1)}));
+        auto fd_in = torch::cat(parts, -1);
+        auto fd_base = ln(fd_in, "fusion.deep_net.0");
+        fd_base = torch::gelu(lin(fd_base, "fusion.deep_net.1"));
+        fd_base = torch::gelu(lin(fd_base, "fusion.deep_net.3"));
+        fd_base = torch::gelu(lin(fd_base, "fusion.deep_net.5"));
+        auto dd = (fd_base * t("fusion.deep_out_w")
+                                 .reshape({1, 1, 8, dh}).to(fd_base.dtype())).sum(-1) +
+                  t("fusion.deep_out_b").reshape({1, 1, 8}).to(fd_base.dtype());
+        dd_all = 4.0f * torch::tanh(dd.to(torch::kFloat32) / 4.0f);
+        if (cfg.fusion.deep_expand_blocks > 0 ||
+            has("fusion.deep_expand_out.weight")) {
+            auto fd_exp = fd_base;
+            if (cfg.fusion.deep_expand_hex > 0 &&
+                has("fusion.deep_expand_enc_bit.weight")) {
+                vector<Tensor> fbits, fhex, fbyte;
+                int64_t bdim = t("fusion.deep_expand_enc_byte.weight").size(1);
+                for (int b = 0; b < 8; ++b) {
+                    auto bf = byte_hex_features(input_bits, p_bits[b], b);
+                    fbits.push_back(bf[0]);
+                    fhex.push_back(bf[1]);
+                    Tensor yf = bf[2];
+                    if (yf.size(-1) > bdim) yf = yf.slice(-1, 0, bdim);
+                    fbyte.push_back(yf);
+                }
+                auto eb = lin(torch::stack(fbits, 2).to(fd_exp.dtype()),
+                              "fusion.deep_expand_enc_bit");
+                auto eh = lin(torch::stack(fhex, 2).to(fd_exp.dtype()),
+                              "fusion.deep_expand_enc_hex");
+                auto ey = lin(torch::stack(fbyte, 2).to(fd_exp.dtype()),
+                              "fusion.deep_expand_enc_byte");
+                auto scales = t("fusion.deep_expand_enc_scale");
+                auto sb = scales.select(0, 0).reshape({1, 1, 1, dh}).to(fd_exp.dtype());
+                auto sh = scales.select(0, 1).reshape({1, 1, 1, dh}).to(fd_exp.dtype());
+                auto sy = scales.select(0, 2).reshape({1, 1, 1, dh}).to(fd_exp.dtype());
+                fd_exp = fd_exp + (eb * sb + eh * sh + ey * sy).to(fd_exp.dtype());
+            }
+            if (state_h.defined()) {
+                auto shh = state_h.to(fd_exp.dtype());
+                if (shh.dim() == 3) shh = shh.unsqueeze(2);
+                fd_exp = fd_exp + shh;
+            }
+            for (int bi = 0; bi < cfg.fusion.deep_expand_blocks; ++bi) {
+                string ep = "fusion.deep_expand." + std::to_string(bi);
+                if (cfg.fusion.deep_expand_arch == "symbiotic") {
+                    auto x = ln(fd_exp, ep + ".norm");
+                    auto gate = torch::sigmoid(lin(x, ep + ".gate"));
+                    auto v = lin_nb(x, ep + ".w13");
+                    auto vparts = v.chunk(2, -1);
+                    auto hh = lin_nb(torch::silu(vparts[0]) * vparts[1], ep + ".w2");
+                    auto sc = t(ep + ".layer_scale")
+                                  .reshape({1, 1, 1, dh}).to(hh.dtype());
+                    fd_exp = fd_exp + gate.to(hh.dtype()) * sc * hh;
+                } else {
+                    auto y = ln(fd_exp, ep + ".norm");
+                    y = torch::gelu(lin(y, ep + ".fc1"));
+                    y = lin(y, ep + ".fc2");
+                    fd_exp = fd_exp + y;
+                }
+            }
+            if (has("fusion.deep_expand_out.weight")) {
+                auto ew = t("fusion.deep_expand_out.weight")
+                              .reshape({1, 1, 8, dh}).to(fd_exp.dtype());
+                auto expand = (fd_exp * ew).sum(-1) +
+                              t("fusion.deep_expand_out.bias")
+                                  .reshape({1, 1, 8}).to(fd_exp.dtype());
+                expand_all = expand.to(torch::kFloat32);
+            }
+        }
+    }
+    for (int b = 0; b < 8; ++b) {
+        if (only_bit >= 0 && b != only_bit) {
+            outs.push_back(torch::zeros_like(core_logits.select(2, b)));
+            continue;
+        }
+        Tensor p, z, ctx_b, ctxw_b, ctxu_b;
+        if (vectorize_deep) {
+            p = p_bits[b]; z = z_bits[b];
+            ctx_b = ctx_b_bits[b]; ctxw_b = ctxw_b_bits[b];
+            ctxu_b = ctxu_b_bits[b];
+        } else {
+            build_bit_z(b, p, z, ctx_b, ctxw_b, ctxu_b);
         }
         auto feat = torch::gelu(lin(torch::gelu(z), "fusion.net.1"));
         auto delta = (feat * t("fusion.out_w").select(0, b).reshape({1, 1, h}))
@@ -7602,7 +7714,13 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         if (ctxu_b.defined() && R > 0)
             apply_attn(ctxu_b, "fusion.temp_ultra_attn." + std::to_string(b), "fusion.temp_ultra_attn_scale");
         Tensor expand_b;
-        if (cfg.fusion.deep_hid > 0) {
+        if (vectorize_deep) {
+            if (dd_all.defined())
+                base_b = base_b + t("fusion.deep_alpha").to(base_b.dtype()) *
+                                      dd_all.select(2, b).to(base_b.dtype());
+            if (expand_all.defined())
+                expand_b = expand_all.select(2, b).to(torch::kFloat32);
+        } else if (cfg.fusion.deep_hid > 0) {
             int dh = cfg.fusion.deep_hid;
             vector<Tensor> parts;
             parts.push_back(z);
@@ -10678,9 +10796,12 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         model.fast_scan_iters = (int)std::max<int64_t>(
             1, std::min<int64_t>(16, args.i("fast-scan-iters", 4)));
     }
+    if (args.has("fast-fusion") && args.b("fast-fusion", true))
+        model.fast_vector_fusion = true;
     if (args.has("tf32") && args.b("tf32", true)) {
         at::globalContext().setAllowTF32CuBLAS(true);
         at::globalContext().setAllowTF32CuDNN(true);
+        at::globalContext().setFloat32MatmulPrecision("high");
     }
     int64_t params = v74_param_count(model.W);
     if (args.has("zero-prefix")) {
