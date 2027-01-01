@@ -2653,3 +2653,92 @@ sparse lookup tables.
   EMA step740 `3acd45e2343198bbd7dbd334ec55a472b9ad76c01e9974490318ea90bcaeb48f`;
   final manifest `98df4646187de4241cab1bf2926828a3bffea4c932e9f7bc39f68d3d73b385e8`;
   train log `7c6bbb370199681518c27a4656e02200d8a30eff1565375f5c778f47821e3526`.
+
+### Sixteenth session: symbiotic Self-Distillation Fine-Tuning (SDFT) implementation and test (A6000 only)
+
+- **Paper implemented**: "Self-Distillation Enables Continual Learning"
+  (Shenfeld, Damani, Hübotter, Agrawal, arXiv:2601.19897 / ICLR 2026):
+  on-policy distillation from the same model conditioned on an expert
+  demonstration (in-context teacher) into a student conditioned only on the
+  query, with slow-EMA teacher weights, student rollouts, forward KL at logit
+  level, token-skip masking, and demonstration-conditioned context.
+- **Code (`cf756d66`, `d8ba2791`, `09b59c99`, config codec 7414)**:
+  - New config flag `deep_expand_sdft_bridge` + migration
+    `v74-add-sdft-bridge`: writes **128 trainable bridge gates** in the unused
+    `definition_lexicon.member_keys` tail at offset 55,594 (gates for thought
+    horizon aux 32, thought workspace 64, self-hearing reason channel 32;
+    sigmoid init 0.05). Params remain **499,999,709**, headroom 291.
+  - New mode `v74-sdft-train`: structured blank-line pair corpus
+    (`query\n demonstration/answer`); supports `--sdft-max-new`,
+    `--sdft-skip-bytes`, `--sdft-rollout-temp`, `--sdft-teacher-alpha`
+    (default 0.01), `--sdft-teacher-style incontext|paper` (incontext uses
+    `Q\nA\n\nQ\n` demonstration-conditioned teacher prompt in the model's
+    corpus format; paper uses the paper's instruction template),
+    `--sdft-kl forward|reverse|js`, `--sdft-logit-temp`,
+    `--sdft-internal-weight` (bridge alignment loss), `--sdft-ce-weight`,
+    `--aux-weight`, concept-stream prefetch, validation + retention eval via
+    `--retain-raw`, manifest, best/teacher checkpoints, cosine LR and LR
+    multipliers.
+  - On-policy rollouts use exact bitwise conditional sampling from the
+    current student policy, with fresh RNG seed per optimizer step/sample.
+  - Internal symbiotic bridge aligns the student's `<unk>` horizon
+    superposition aux, 64-d thought workspace and 32-d self-hearing reason
+    channel to the demonstration-conditioned EMA teacher's internal states
+    (per-channel sigmoid gates in member_keys tail), in addition to external
+    bit-level forward KL.
+  - Generation optimization `d8ba2791`: single-bit `bit_head` and
+    `fusion_forward_projected` paths for bitwise rollouts and byte decode;
+    12-byte bitwise rollout on A6000 dropped 12.4s -> 7.9s (~1.6x).
+- **Fresh session-16 pair corpus** (private
+  `shem42/nanlm-sdft-fresh-s16-corpus`; generator seed 20261231 with fresh
+  names/templates, 4 ordered curriculum stages, zero user/assistant/role/chat
+  tags, zero line/block overlap with session-15 train/val):
+  - `reasoning_train_s16.raw`: 240 pairs / 73,657 bytes SHA-256
+    `71a77e0a9d4d9db65af3fb7f77908011e72944cd351b873246047937738017b5`
+  - `reasoning_val_s16.raw`: 60 pairs / 17,560 bytes SHA-256
+    `3f3d6285aca409ade3a692aaeb6fca04587b7ffc5751f4fa414cf09d5aa53583`
+  - `reasoning_concept_stream_s16.raw`: 480 lines / 143,074 bytes SHA-256
+    `00a88a0a979f27a4456af93917457f792f57478ad1afbda59fa442bf6a454071`
+- **SDFT test run** (A6000, initialized from session-15 final via
+  `v74-add-sdft-bridge`): 40 steps in 723.79s (~12.1 min; manifest total
+  831.3s), batch2, max_new 12, skip 2, lr 1e-5 cosine warmup 8 min_lr 0.1,
+  module_lr_mult 10, thought_lr_mult 3, field_lr_mult 10, aux 0, internal
+  bridge 0.1, teacher alpha 0.01, teacher style `incontext`, fresh optimizer
+  seed 7442. Concept cursor 261,798 -> 261,958 (160 rows accepted, 4/step).
+  - Fresh val BPB raw / teacher: step0 `2.2279113 / 2.2279113`; step10
+    `2.2420305 / 2.2273813` (best teacher saved); step20
+    `2.260842 / 2.2286142`; step30 `2.2331603 / 2.2294399`; step40
+    `2.2303438 / 2.2291812`.
+  - Retention (session-15 val slices=2): raw `0.16215539 -> 0.17687279`;
+    teacher `0.16215539 -> 0.16372688`. Offset0 length1024: init
+    `0.17983324`, SDFT raw `0.19486224` (+0.0150), SDFT teacher
+    `0.18106282` (+0.0012).
+  - SFT baseline (same init/corpus 40 steps batch2 seq512, aux0, lr1e-5):
+    fresh val `2.2279113 -> 0.80347677`; retention offset0 len1024
+    `0.17983324 -> 0.44144057` (+0.2616, severe forgetting).
+  - Diagnostic with paper-style OOD teacher prompt stopped at step20:
+    fresh val raw `2.2456874`, teacher `2.2222021`; retention raw
+    `0.20388297`, teacher `0.16230503` (raw-student forgetting; teacher EMA
+    stable).
+  - Outcome: SDFT mechanism is implemented end-to-end and shows much lower
+    forgetting than SFT (retention delta +0.0012 teacher / +0.0150 raw vs
+    +0.2616 SFT), but the byte-level model's in-context demonstration
+    conditioning is weak (`incontext` teacher KL ~0.005 and collapses to
+    ~0.007; raw student does not learn the new task), matching the paper's
+    requirement for strong ICL. Base v74 remains current best and is not
+    promoted.
+- Candidate preserved privately (not promoted):
+  `shem42/nanlm-sscf-bitfirst-v74-sdft-s16-cand` with stripped final/best/
+  teacher checkpoints, logs, manifests, corpus and README:
+  - final raw `v74_symb_sdft_s16.raw` SHA-256
+    `a129d98c2909bf4b7b4ec6d542beec6772e3943b74c3219478bbc8b6944a63cd`
+  - best (step10 teacher) `v74_symb_sdft_s16_best.raw` SHA-256
+    `b44a8321ec1c38fe7ebcc7bcc717be0046844828b3c357581dfddbc33ff26584`
+  - teacher step40 `v74_symb_sdft_s16_teacher.raw` SHA-256
+    `94f6cf37c780581f6c9bdb2a41cc6a7ba7d34cb4b3ce961493559b9936bdb936`
+  - final manifest SHA-256
+    `575fbedbce0128b1fd7aecf0460904418dc4fed985f28fb792bac20927ff8c48`
+  - train_sdft log SHA-256
+    `1d0a51274543db96f10dd3b310b3fa8dfc49514cb1c96a57dda29c6b46ec157b`
+  - train_sft log SHA-256
+    `39b49f16f79869332d6ac6baf8ae5168d434651de2f01e3eb27c4518cc67a4a5`
