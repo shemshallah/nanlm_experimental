@@ -5564,6 +5564,9 @@ struct V74Model {
                           const vector<int>& dils) const;
     Tensor bit_head(const Tensor& h, const string& p, const Tensor& target_bits,
                     const vector<Tensor>* side = nullptr, int only_bit = -1) const;
+    Tensor bit_head_one(const Tensor& h, const string& p, const Tensor& target_bits,
+                        const vector<Tensor>* side, int b,
+                        const Tensor* u_pre = nullptr) const;
     Tensor patch_scale_forward(const Tensor& x, const string& p, int P,
                                int H, int Dh, int chunk) const;
 
@@ -6390,6 +6393,24 @@ Tensor V74Model::bit_head(const Tensor& h, const string& p, const Tensor& target
         logs.push_back(lb);
     }
     return torch::stack(logs, -1);
+}
+
+Tensor V74Model::bit_head_one(const Tensor& h, const string& p,
+                              const Tensor& target_bits,
+                              const vector<Tensor>* side, int b,
+                              const Tensor* u_pre) const {
+    auto u = (u_pre && u_pre->defined())
+                 ? *u_pre
+                 : lin(h.to(torch::kFloat32), p + ".h_proj");
+    int hid = (int)u.size(2);
+    auto prefix = torch::zeros_like(target_bits, h.options().dtype(h.dtype()));
+    if (b > 0) prefix.slice(2, 0, b).copy_(target_bits.slice(2, 0, b).to(h.dtype()));
+    auto z = u + lin_nb(prefix, p + ".prefix_proj") +
+             t(p + ".bit_pos").select(0, b).reshape({1, 1, hid});
+    if (side) z = z + side->at(b).to(z.dtype());
+    auto feat = torch::gelu(lin(torch::gelu(z), p + ".net.1"));
+    return (feat * t(p + ".out_w").select(0, b).reshape({1, 1, hid}))
+               .sum(-1) + t(p + ".out_b").select(0, b);
 }
 
 Tensor V74Model::patch_scale_forward(const Tensor& x, const string& p, int P,
@@ -9860,9 +9881,17 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         if (gopt.greedy || !gopt.byte_decode) {
             auto prefix = torch::zeros({1, 1, 8}, opts);
             auto nxt = torch::zeros({1, 1, 8}, opts);
+            auto hc_head_u = lin(hc.to(torch::kFloat32), "bit_core.bit_head.h_proj");
+            Tensor branch_head_u;
+            if (branch_h.defined())
+                branch_head_u = lin(branch_h.to(torch::kFloat32),
+                                    "long_branch.bit_head.h_proj");
             int byte_val = 0, prefix_val = 0;
             for (int b = 0; b < 8; ++b) {
-                auto cl = bit_head(hc, "bit_core.bit_head", prefix, nullptr, b);
+                auto cl_b = bit_head_one(hc, "bit_core.bit_head", prefix,
+                                         nullptr, b, &hc_head_u);
+                auto cl = torch::zeros({1, 1, 8}, opts);
+                cl.select(2, b).copy_(cl_b.reshape({1, 1}));
                 const Tensor* icl_ptr = icl_last.defined() ? &icl_last : nullptr;
                 const Tensor* parse_ptr = parse_last.defined() ? &parse_last : nullptr;
                 auto fl = fusion_forward_projected(
@@ -9873,9 +9902,9 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                     icl_ptr, parse_ptr);
                 auto logit_t = fl.slice(2, b, b + 1).reshape({1});
                 if (branch_h.defined()) {
-                    auto bl = bit_head(branch_h, "long_branch.bit_head", prefix,
-                                       nullptr, b);
-                    logit_t = logit_t + bl.slice(2, b, b + 1).reshape({1}) *
+                    auto bl_b = bit_head_one(branch_h, "long_branch.bit_head",
+                                             prefix, nullptr, b, &branch_head_u);
+                    logit_t = logit_t + bl_b.reshape({1}) *
                                             branch_scale.to(logit_t.dtype());
                 }
                 float logit = logit_t.item<float>() +
@@ -9913,6 +9942,11 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             continue;
         }
         // Exact 256-way byte distribution from the conditional bit tree.
+        auto hc_head_u = lin(hc.to(torch::kFloat32), "bit_core.bit_head.h_proj");
+        Tensor branch_head_u;
+        if (branch_h.defined())
+            branch_head_u = lin(branch_h.to(torch::kFloat32),
+                                "long_branch.bit_head.h_proj");
         vector<double> logp(1, 0.0);
         for (int b = 0; b < 8; ++b) {
             int64_t K = 1LL << b;
@@ -9923,7 +9957,6 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             auto pref = torch::from_blob(prefv.data(), {K, 1, 8},
                                          torch::TensorOptions().dtype(torch::kFloat32))
                             .clone().to(dev);
-            auto hcK = hc.expand({K, 1, hc.size(2)}).contiguous();
             auto pcK = pc.expand({K, 1, pc.size(2)}).contiguous();
             auto pnK = pn.expand({K, 1, pn.size(2)}).contiguous();
             auto pbK = pb.expand({K, 1, pb.size(2)}).contiguous();
@@ -9931,7 +9964,10 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             Tensor bhK;
             if (branch_h.defined())
                 bhK = branch_h.expand({K, 1, branch_h.size(2)}).contiguous();
-            auto cl = bit_head(hcK, "bit_core.bit_head", pref, nullptr, b);
+            auto cl_b = bit_head_one(hc, "bit_core.bit_head", pref, nullptr, b,
+                                     &hc_head_u);
+            auto cl = torch::zeros({K, 1, 8}, opts);
+            cl.select(2, b).copy_(cl_b.reshape({K, 1}));
             const Tensor* icl_ptr = icl_last.defined() ? &icl_last : nullptr;
             const Tensor* parse_ptr = parse_last.defined() ? &parse_last : nullptr;
             auto fl = fusion_forward_projected(
@@ -9942,8 +9978,9 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                 icl_ptr, parse_ptr);
             auto lg = fl.select(2, b).reshape({K});
             if (branch_h.defined()) {
-                auto bl = bit_head(bhK, "long_branch.bit_head", pref, nullptr, b);
-                lg = lg + bl.select(2, b).reshape({K}) * branch_scale.to(lg.dtype());
+                auto bl_b = bit_head_one(branch_h, "long_branch.bit_head",
+                                         pref, nullptr, b, &branch_head_u);
+                lg = lg + bl_b.reshape({K}) * branch_scale.to(lg.dtype());
             }
             auto lgc = lg.to(torch::kCPU, torch::kFloat32).contiguous();
             const float* lp = lgc.data_ptr<float>();
