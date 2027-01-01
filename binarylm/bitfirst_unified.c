@@ -4340,6 +4340,7 @@ struct FusionCfg {
     int deep_expand_logic_templates = 0;
     int deep_expand_sdft_bridge = 0;
     int deep_expand_icl_bridge = 0;
+    int deep_expand_multilevel_parse = 0;
     int concept_field_units = 0, concept_field_dim = 0;
     int concept_field_param_backed = 0;
     int rich_head_hid = 0, rich_channels = 0;
@@ -4714,6 +4715,115 @@ static void v74_encode_concept_rows(const vector<string>& lines, size_t pos,
     for (size_t i = 0; i < rows.size(); ++i) rows[i] = r0[i] + r1[i] + r2[i];
 }
 
+static vector<string> v74_extract_multilevel_concepts(const string& text,
+                                                       int64_t max_lines) {
+    vector<string> out;
+    if (max_lines <= 0 || text.empty()) return out;
+    string clean;
+    clean.reserve(text.size());
+    bool ws = false;
+    for (unsigned char c : text) {
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if (c < 32) continue;
+        if (c == ' ') {
+            if (!ws) { clean.push_back(' '); ws = true; }
+        } else {
+            clean.push_back((char)c);
+            ws = false;
+        }
+    }
+    while (!clean.empty() && clean.front() == ' ') clean.erase(clean.begin());
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    if (clean.empty()) return out;
+    auto safe = [](string s) {
+        for (auto& c : s) if (c == '\n' || c == '\r') c = ' ';
+        size_t p = 0;
+        while ((p = s.find("=>", p)) != string::npos) {
+            s.erase(p, 2); s.insert(p, "to");
+            p += 2;
+        }
+        return s;
+    };
+    vector<string> chunks;
+    string cur;
+    for (size_t i = 0; i < clean.size(); ++i) {
+        char c = clean[i];
+        cur.push_back(c);
+        bool end = (c == '.' || c == '!' || c == '?' || c == ';');
+        if (end || cur.size() >= 150) {
+            while (!cur.empty() && cur.front() == ' ') cur.erase(cur.begin());
+            while (!cur.empty() && cur.back() == ' ') cur.pop_back();
+            if (cur.size() >= 20) chunks.push_back(cur);
+            cur.clear();
+        }
+    }
+    if (cur.size() >= 12) chunks.push_back(cur);
+    if (chunks.empty()) chunks.push_back(clean.substr(0, std::min<size_t>(clean.size(), 160)));
+    // Level 1/2: phrase/sentence concepts.
+    int64_t chunk_budget = std::min<int64_t>((int64_t)chunks.size(),
+                                             std::max<int64_t>(1, max_lines / 2));
+    for (int64_t i = 0; i < chunk_budget && (int64_t)out.size() < max_lines; ++i) {
+        string ch = safe(chunks[(size_t)i]);
+        string key = ch.substr(0, std::min<size_t>(ch.size(), 48));
+        size_t sp = key.rfind(' ');
+        if (sp != string::npos && sp >= 16) key.resize(sp);
+        out.push_back(key + " => " + ch);
+    }
+    // Level 3: lexical concepts mapped to their sentence context.
+    vector<string> words;
+    string w;
+    for (unsigned char c : clean) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '\'') {
+            w.push_back((char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+        } else if (!w.empty()) {
+            if (w.size() >= 4) words.push_back(w);
+            w.clear();
+        }
+    }
+    if (w.size() >= 4) words.push_back(w);
+    vector<string> uniq_w;
+    for (auto& x : words) {
+        bool seen = false;
+        for (auto& y : uniq_w) if (x == y) { seen = true; break; }
+        if (!seen) uniq_w.push_back(x);
+        if (uniq_w.size() >= 24) break;
+    }
+    for (auto& uw : uniq_w) {
+        if ((int64_t)out.size() >= max_lines) break;
+        for (auto& ch : chunks) {
+            string lc = ch;
+            for (auto& c : lc) c = (char)std::tolower((unsigned char)c);
+            if (lc.find(uw) != string::npos) {
+                string key = uw;
+                out.push_back(key + " => " + safe(ch));
+                break;
+            }
+        }
+    }
+    // Level 4: bigram/phrase concepts if room remains.
+    for (auto& ch : chunks) {
+        if ((int64_t)out.size() >= max_lines) break;
+        string words_in;
+        vector<string> ws;
+        for (unsigned char c : ch) {
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                words_in.push_back((char)std::tolower(c));
+            } else if (!words_in.empty()) {
+                if (words_in.size() >= 3) ws.push_back(words_in);
+                words_in.clear();
+            }
+        }
+        if (words_in.size() >= 3) ws.push_back(words_in);
+        if (ws.size() >= 2) {
+            string phrase = ws[0] + " " + ws[1];
+            out.push_back(phrase + " => " + safe(ch));
+        }
+    }
+    if ((int64_t)out.size() > max_lines) out.resize((size_t)max_lines);
+    return out;
+}
+
 struct V74ConceptPrefetch {
     const vector<string>* lines = nullptr;
     int64_t chunk = 1;
@@ -4866,6 +4976,7 @@ static Config parse_config(const IValue& root) {
     f.deep_expand_logic_templates = (int)cfg_i(root, "fusion_deep_expand_logic_templates", 0);
     f.deep_expand_sdft_bridge = (int)cfg_i(root, "fusion_deep_expand_sdft_bridge", 0);
     f.deep_expand_icl_bridge = (int)cfg_i(root, "fusion_deep_expand_icl_bridge", 0);
+    f.deep_expand_multilevel_parse = (int)cfg_i(root, "fusion_deep_expand_multilevel_parse", 0);
     if (f.deep_expand_superpos_dim < 0)
         throw std::runtime_error("v74 fusion_deep_expand_superpos_dim must be >= 0");
     f.concept_field_units = (int)cfg_i(root, "fusion_concept_field_units", 0);
@@ -5065,7 +5176,7 @@ struct CfgCodec {
 
 static vector<int64_t> encode_v74_cfg(const Config& c) {
     CfgCodec e;
-    e.put_i(7415);
+    e.put_i(7416);
     e.put_i(c.core.d_model); e.put_i(c.core.n_layers); e.put_i(c.core.n_heads);
     e.put_i(c.core.head_dim); e.put_i(c.core.mlp_hidden); e.put_i(c.core.conv_kernel);
     e.put_i(c.core.head_hid); e.put_i(c.core.chunk);
@@ -5132,6 +5243,7 @@ static vector<int64_t> encode_v74_cfg(const Config& c) {
     e.put_i(c.fusion.deep_expand_logic_templates);
     e.put_i(c.fusion.deep_expand_sdft_bridge);
     e.put_i(c.fusion.deep_expand_icl_bridge);
+    e.put_i(c.fusion.deep_expand_multilevel_parse);
     return e.v;
 }
 
@@ -5139,7 +5251,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     CfgCodec d;
     d.v = vec;
     int64_t ver = d.get_i();
-    if (ver < 7401 || ver > 7415)
+    if (ver < 7401 || ver > 7416)
         throw std::runtime_error("unsupported v74 raw config version");
     Config c;
     auto& co = c.core;
@@ -5235,6 +5347,7 @@ static Config decode_v74_cfg(const vector<int64_t>& vec) {
     if (ver >= 7413) c.fusion.deep_expand_logic_templates = (int)d.get_i();
     if (ver >= 7414) c.fusion.deep_expand_sdft_bridge = (int)d.get_i();
     if (ver >= 7415) c.fusion.deep_expand_icl_bridge = (int)d.get_i();
+    if (ver >= 7416) c.fusion.deep_expand_multilevel_parse = (int)d.get_i();
     return c;
 }
 
@@ -5405,6 +5518,7 @@ struct V74Model {
                                     Tensor* reason_out = nullptr,
                                     int only_bit = -1,
                                     const Tensor* icl_residual_in = nullptr,
+                                    const Tensor* parse_residual_in = nullptr,
                                     Tensor* monitor_out = nullptr,
                                     Tensor* meta_g_out = nullptr,
                                     Tensor* pi_out = nullptr) const;
@@ -5419,6 +5533,9 @@ struct V74Model {
     void icl_prepare_kv(const Tensor& u, Tensor& k_cache, Tensor& v_cache) const;
     Tensor icl_cached_last(const Tensor& u_last, const Tensor& bits_full,
                            Tensor& k_cache, Tensor& v_cache, bool append_last) const;
+    Tensor parse_forward(const Tensor& input_bits) const;
+    int64_t concept_field_ingest_multilevel(const string& text,
+                                            int64_t max_lines = 16);
     Tensor member_tail_view(int64_t off, int64_t n, vector<int64_t> sh) const {
         int64_t N = cfg.fusion.concept_field_units;
         int64_t K = cfg.fusion.concept_field_dim;
@@ -5626,6 +5743,7 @@ static IValue v74_config_to_ivalue(const Config& c) {
     put_i("fusion_deep_expand_logic_templates", f.deep_expand_logic_templates);
     put_i("fusion_deep_expand_sdft_bridge", f.deep_expand_sdft_bridge);
     put_i("fusion_deep_expand_icl_bridge", f.deep_expand_icl_bridge);
+    put_i("fusion_deep_expand_multilevel_parse", f.deep_expand_multilevel_parse);
     put_i("fusion_concept_field_units", f.concept_field_units);
     put_i("fusion_concept_field_dim", f.concept_field_dim);
     put_i("fusion_concept_field_param_backed", f.concept_field_param_backed);
@@ -6323,6 +6441,81 @@ Tensor V74Model::thought_forward_seq(const Tensor& u) const {
 static int64_t v74_icl_bridge_offset(const Config& c);
 static int64_t v74_icl_adapter_size(const Config& c);
 static int64_t v74_icl_extra_template_offset(const Config& c);
+static int64_t v74_parse_tail_offset(const Config& c);
+
+Tensor V74Model::parse_forward(const Tensor& input_bits) const {
+    if (cfg.fusion.deep_expand_multilevel_parse == 0 ||
+        !has("definition_lexicon.member_keys"))
+        return Tensor();
+    int B = (int)input_bits.size(0), T = (int)input_bits.size(1);
+    auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto ibf = input_bits.to(torch::kFloat32);
+    auto wt = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f},
+                            fopts);
+    auto byte = (ibf * wt.reshape({1, 1, 8})).sum(-1);  // [B,T]
+    vector<Tensor> sh;
+    sh.push_back(byte);
+    for (int lag = 1; lag < 4; ++lag) {
+        if (lag >= T) {
+            sh.push_back(torch::zeros_like(byte));
+        } else {
+            sh.push_back(torch::cat(
+                {torch::zeros({B, lag}, byte.options()),
+                 byte.slice(1, 0, T - lag)}, 1));
+        }
+    }
+    const float freq[8] = {0.011f, 0.019f, 0.031f, 0.047f,
+                           0.071f, 0.113f, 0.173f, 0.271f};
+    vector<Tensor> lev_parts;
+    lev_parts.reserve(4);
+    for (int ord = 1; ord <= 4; ++ord) {
+        auto h = torch::zeros_like(byte);
+        for (int lag = 0; lag < ord; ++lag) {
+            float coeff = (float)(lag * 31 + ord * 17 + 1);
+            h = h + sh[(size_t)lag] * coeff;
+        }
+        vector<Tensor> tri;
+        tri.reserve(16);
+        for (int j = 0; j < 8; ++j) {
+            auto z = h * freq[j];
+            tri.push_back(torch::sin(z));
+            tri.push_back(torch::cos(z));
+        }
+        lev_parts.push_back(torch::stack(tri, -1));  // [B,T,16]
+    }
+    auto lex = torch::cat(lev_parts, -1);  // [B,T,64]
+    auto smooth = [&](const Tensor& x, int w) {
+        auto cs = x.cumsum(1);
+        if (T <= w) {
+            auto pos = torch::arange(1, T + 1, fopts).reshape({1, T, 1});
+            return cs / pos;
+        }
+        auto shifted = torch::cat(
+            {torch::zeros({B, w, x.size(2)}, x.options()),
+             cs.slice(1, 0, T - w)}, 1);
+        auto pos = torch::arange(1, T + 1, fopts).reshape({1, T, 1});
+        return (cs - shifted) / pos.clamp_max((float)w);
+    };
+    auto phrase = smooth(lex, 8);
+    auto sent = smooth(lex, 64);
+    auto novelty = torch::log1p((lex - phrase).pow(2).mean(-1, true) * 10.0f);
+    auto feat = torch::cat({lex, phrase, sent, novelty}, -1);  // [B,T,193]
+    int64_t off = v74_parse_tail_offset(cfg);
+    auto take = [&](vector<int64_t> sz, int64_t n) {
+        auto v = member_tail_view(off, n, sz);
+        off += n;
+        return v.to(torch::kFloat32);
+    };
+    int64_t h = (int64_t)cfg.fusion.hid;
+    auto W_parse = take({32, 193}, 32 * 193);
+    auto b_parse = take({32}, 32);
+    auto W_parse_u = take({h, 32}, h * 32);
+    auto gate_raw = take({1}, 1);
+    auto state = torch::tanh(feat.matmul(W_parse.t()) +
+                             b_parse.reshape({1, 1, 32}));
+    auto gate = torch::sigmoid(gate_raw.reshape({1, 1, 1}));
+    return state.matmul(W_parse_u.t()) * gate;
+}
 
 Tensor V74Model::icl_forward(const Tensor& u, const Tensor& input_bits) const {
     if (cfg.fusion.deep_expand_icl_bridge == 0 ||
@@ -6994,6 +7187,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                                           Tensor* reason_out,
                                           int only_bit,
                                           const Tensor* icl_residual_in,
+                                          const Tensor* parse_residual_in,
                                           Tensor* monitor_out,
                                           Tensor* meta_g_out,
                                           Tensor* pi_out) const {
@@ -7022,6 +7216,14 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         if (icl.defined()) u = u + icl.to(u.dtype());
         if (icl_residual_in && icl_residual_in->defined())
             u = u + icl_residual_in->to(u.dtype());
+    }
+    if (cfg.fusion.deep_expand_multilevel_parse != 0) {
+        if (parse_residual_in && parse_residual_in->defined()) {
+            u = u + parse_residual_in->to(u.dtype());
+        } else {
+            auto pres = parse_forward(input_bits);
+            if (pres.defined()) u = u + pres.to(u.dtype());
+        }
     }
     float xscale = training ? 1.0f : inference_expand_scale;
     Tensor thought_seq, state_h, state_hier, state_head, collapse_logits, thought_aux;
@@ -8289,6 +8491,19 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
     return cnt;
 }
 
+int64_t V74Model::concept_field_ingest_multilevel(const string& text,
+                                                   int64_t max_lines) {
+    if (cfg.fusion.concept_field_units <= 0 ||
+        cfg.fusion.concept_field_dim <= 0)
+        return 0;
+    auto lines = v74_extract_multilevel_concepts(text, max_lines);
+    if (lines.empty()) return 0;
+    int K = cfg.fusion.concept_field_dim;
+    vector<float> rows;
+    v74_encode_concept_rows(lines, 0, (int64_t)lines.size(), K, rows);
+    return concept_field_apply_rows((int64_t)lines.size(), rows);
+}
+
 int64_t V74Model::concept_field_append(const vector<string>& lines, size_t& pos,
                                        int64_t max_n) {
     bool pb = concept_param_backed();
@@ -8571,6 +8786,10 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             auto icl0 = icl_forward(u_full, bits);
             if (icl0.defined()) u_full = u_full + icl0.to(u_full.dtype());
         }
+        if (cfg.fusion.deep_expand_multilevel_parse != 0) {
+            auto p0 = parse_forward(bits);
+            if (p0.defined()) u_full = u_full + p0.to(u_full.dtype());
+        }
         u_full_prompt = u_full;
         thought_seq_full = thought_forward_seq(u_full);
         thought_state = thought_seq_full.slice(1, L - 1, L);
@@ -8615,11 +8834,18 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
         auto u_last = pc + pn + pb;
         if (has("fusion.long_proj.weight") && branch_h.defined())
             u_last = u_last + lin_nb(branch_h.to(u_last.dtype()), "fusion.long_proj");
-        Tensor icl_last;
+        Tensor icl_last, parse_last;
         if (cfg.fusion.deep_expand_icl_bridge != 0 && icl_k_cache.defined()) {
             icl_last = icl_cached_last(u_last, bits, icl_k_cache,
                                        icl_v_cache, step > 0);
             u_last = u_last + icl_last.to(u_last.dtype());
+        }
+        if (cfg.fusion.deep_expand_multilevel_parse != 0) {
+            auto pfull = parse_forward(bits);
+            if (pfull.defined()) {
+                parse_last = pfull.slice(1, T - 1, T);
+                u_last = u_last + parse_last.to(u_last.dtype());
+            }
         }
         if (thought_on && step > 0)
             thought_state = thought_step(u_last, thought_state);
@@ -8725,12 +8951,13 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
             for (int b = 0; b < 8; ++b) {
                 auto cl = bit_head(hc, "bit_core.bit_head", prefix, nullptr, b);
                 const Tensor* icl_ptr = icl_last.defined() ? &icl_last : nullptr;
+                const Tensor* parse_ptr = parse_last.defined() ? &parse_last : nullptr;
                 auto fl = fusion_forward_projected(
                     pc, pn, pb, prefix, cl, Tensor(), Tensor(), last_bits,
                     branch_h, thought_state, nullptr, nullptr,
                     have_sp_t ? &sp_t : nullptr,
                     have_concept_t ? &concept_pre_t : nullptr, nullptr, b,
-                    icl_ptr);
+                    icl_ptr, parse_ptr);
                 auto logit_t = fl.slice(2, b, b + 1).reshape({1});
                 if (branch_h.defined()) {
                     auto bl = bit_head(branch_h, "long_branch.bit_head", prefix,
@@ -8786,12 +9013,13 @@ vector<uint8_t> V74Model::generate_bytes(const vector<uint8_t>& prompt,
                 bhK = branch_h.expand({K, 1, branch_h.size(2)}).contiguous();
             auto cl = bit_head(hcK, "bit_core.bit_head", pref, nullptr, b);
             const Tensor* icl_ptr = icl_last.defined() ? &icl_last : nullptr;
+            const Tensor* parse_ptr = parse_last.defined() ? &parse_last : nullptr;
             auto fl = fusion_forward_projected(
                 pcK, pnK, pbK, pref, cl, Tensor(), Tensor(), lbK, bhK,
                 thought_state, nullptr, nullptr,
                 have_sp_t ? &sp_t : nullptr,
                 have_concept_t ? &concept_pre_t : nullptr, nullptr, b,
-                icl_ptr);
+                icl_ptr, parse_ptr);
             auto lg = fl.select(2, b).reshape({K});
             if (branch_h.defined()) {
                 auto bl = bit_head(bhK, "long_branch.bit_head", pref, nullptr, b);
@@ -9071,8 +9299,8 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
     auto final_logits = fusion_forward_projected(
         pc, pn, pb, target_bits, core_logits, retr_logits, retr_mask,
         input_bits, long_hidden, Tensor(), thought_state_out, thought_aux_out,
-        nullptr, nullptr, reason_out, -1, nullptr, monitor_out, meta_g_out,
-        pi_out);
+        nullptr, nullptr, reason_out, -1, nullptr, nullptr, monitor_out,
+        meta_g_out, pi_out);
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory", cfg.dm1);
     final_logits = final_logits + defmem_read(h_core, target_bits, "definition_memory2", cfg.dm2);
     if (!concept_param_backed()) final_logits = final_logits + lex_read(h_core, target_bits);
@@ -9917,6 +10145,12 @@ static int64_t v74_icl_extra_template_offset(const Config& c) {
 }
 static int64_t v74_icl_total_tail_size(const Config& c) {
     return v74_icl_adapter_size(c) + v74_icl_bridge_projections_size() + 162;
+}
+static int64_t v74_parse_tail_offset(const Config& c) {
+    return v74_icl_bridge_offset(c) + v74_icl_total_tail_size(c);
+}
+static int64_t v74_parse_tail_size(const Config& c) {
+    return 32 * 193 + 32 + (int64_t)c.fusion.hid * 32 + 1;
 }
 
 static int run_v74_mode(const string& mode, const Args& args, torch::Device dev) {
@@ -10844,6 +11078,49 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " saved=" << out << "\n";
         return 0;
     }
+    if (mode == "v74-add-multilevel-parse") {
+        string out = args.get("out", "");
+        if (out.empty())
+            throw std::runtime_error("v74-add-multilevel-parse requires --out path.raw");
+        auto& f = model.cfg.fusion;
+        if (f.deep_expand_multilevel_parse != 0)
+            throw std::runtime_error("v74-add-multilevel-parse: already enabled");
+        if (f.deep_expand_icl_bridge == 0)
+            throw std::runtime_error("v74-add-multilevel-parse requires ICL bridge");
+        torch::NoGradGuard ng;
+        auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        torch::manual_seed(7418);
+        int64_t h = (int64_t)f.hid;
+        int64_t off = v74_parse_tail_offset(model.cfg);
+        int64_t total = v74_parse_tail_size(model.cfg);
+        int64_t N = f.concept_field_units, K = f.concept_field_dim;
+        int64_t field_used = N * (3 * K + 24);
+        auto base = model.W.at("definition_lexicon.member_keys").reshape({-1});
+        if (field_used + off + total > base.numel())
+            throw std::runtime_error("v74-add-multilevel-parse: member_keys tail too small");
+        int64_t mo = off;
+        auto put = [&](const Tensor& data) {
+            int64_t n = data.numel();
+            base.narrow(0, field_used + mo, n).copy_(data.reshape({-1}).to(dev));
+            mo += n;
+        };
+        put(torch::randn({32, 193}, fopts) * 0.02f);  // W_parse
+        put(torch::zeros({32}, fopts));               // b_parse
+        put(torch::zeros({h, 32}, fopts));            // W_parse_u zero-init
+        put(torch::full({1}, -2.0f, fopts));          // parse gate
+        if (mo - off != total)
+            throw std::runtime_error("v74-add-multilevel-parse internal tail mismatch");
+        f.deep_expand_multilevel_parse = 1;
+        model.opt.clear();
+        save_v74_raw(out, model, nullptr);
+        std::cout << "V74_MULTILEVEL_PARSE_ADDED tail_off=" << off
+                  << " parse_scalars=" << total
+                  << " levels=sentence/phrase/word/novelty"
+                  << " params=" << v74_param_count(model.W)
+                  << " headroom=" << (500000000LL - v74_param_count(model.W))
+                  << " saved=" << out << "\n";
+        return 0;
+    }
     if (mode == "v74-norms") {
         string pref = args.get("prefix", "fusion.");
         for (auto& kv : model.W) {
@@ -10884,6 +11161,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " logic_templates=" << model.cfg.fusion.deep_expand_logic_templates
                   << " sdft_bridge=" << model.cfg.fusion.deep_expand_sdft_bridge
                   << " icl_bridge=" << model.cfg.fusion.deep_expand_icl_bridge
+                  << " multilevel_parse=" << model.cfg.fusion.deep_expand_multilevel_parse
                   << " concept_units=" << model.cfg.fusion.concept_field_units
                   << " concept_dim=" << model.cfg.fusion.concept_field_dim
                   << " concept_param_backed=" << model.cfg.fusion.concept_field_param_backed
@@ -13083,6 +13361,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             mf << "  \"aux_weight\": " << aux_weight << ",\n";
             mf << "  \"sdft_bridge\": " << model.cfg.fusion.deep_expand_sdft_bridge << ",\n";
             mf << "  \"icl_bridge\": " << model.cfg.fusion.deep_expand_icl_bridge << ",\n";
+            mf << "  \"multilevel_parse\": " << model.cfg.fusion.deep_expand_multilevel_parse << ",\n";
             mf << "  \"concept_field_units\": " << model.cfg.fusion.concept_field_units << ",\n";
             mf << "  \"concept_field_dim\": " << model.cfg.fusion.concept_field_dim << ",\n";
             mf << "  \"concept_field_param_backed\": " << model.cfg.fusion.concept_field_param_backed << ",\n";
@@ -13179,6 +13458,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " skipped_pairs=" << skipped_pairs
                   << " sdft_bridge=" << model.cfg.fusion.deep_expand_sdft_bridge
                   << " icl_bridge=" << model.cfg.fusion.deep_expand_icl_bridge
+                  << " multilevel_parse=" << model.cfg.fusion.deep_expand_multilevel_parse
                   << " teacher_alpha=" << teacher_alpha
                   << " max_new=" << max_new
                   << " skip_bytes=" << skip_bytes
@@ -13410,8 +13690,16 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                         while ((int64_t)episodic.size() > replay_memory)
                             episodic.pop_front();
                     }
-                    if (episodic_concept_writes > 0)
-                        ep_concept_lines.push_back(rec.query + " => " + rec.demo);
+                    if (episodic_concept_writes > 0) {
+                        if (model.cfg.fusion.deep_expand_multilevel_parse != 0) {
+                            auto el = v74_extract_multilevel_concepts(
+                                rec.query + " " + rec.demo,
+                                std::max<int64_t>(2, episodic_concept_writes * 2));
+                            for (auto& ln : el) ep_concept_lines.push_back(ln);
+                        } else {
+                            ep_concept_lines.push_back(rec.query + " => " + rec.demo);
+                        }
+                    }
                 }
                 Tensor s_aux, s_state, s_reason;
                 Tensor s_mon, s_meta, s_pi;
@@ -13795,6 +14083,15 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         if (expand_scale < 0.0f || expand_scale > 4.0f)
             throw std::runtime_error("v74-generate: --expand-scale must be 0..4");
         model.inference_expand_scale = expand_scale;
+        bool online_concepts = args.has("online-concepts")
+                                   ? args.b("online-concepts", true)
+                                   : (model.cfg.fusion.deep_expand_multilevel_parse != 0);
+        int64_t online_concept_rows = 0;
+        if (online_concepts && !prompt.empty()) {
+            string itext(prompt.begin(), prompt.end());
+            online_concept_rows = model.concept_field_ingest_multilevel(
+                itext, args.i("online-concept-lines", 16));
+        }
         auto out = model.generate_bytes(prompt, gopt);
         string outpath = args.get("out", "");
         string outenc = args.get("out-encoding", "utf-8");
@@ -13836,7 +14133,10 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                   << " seed=" << gopt.seed
                   << " out_encoding=" << outenc
                   << " out_bytes=" << outbytes.size()
-                  << " demo_conditional=" << (demo_file.empty() ? 0 : 1);
+                  << " demo_conditional=" << (demo_file.empty() ? 0 : 1)
+                  << " online_concepts=" << (online_concepts ? 1 : 0)
+                  << " online_concept_rows=" << online_concept_rows
+                  << " multilevel_parse=" << model.cfg.fusion.deep_expand_multilevel_parse;
         if (!outpath.empty()) std::cout << " out=" << outpath;
         std::cout << "\n";
         return 0;
