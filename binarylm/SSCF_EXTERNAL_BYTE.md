@@ -2948,3 +2948,34 @@ sparse lookup tables.
   `6b8473f942796aa18cab993e43a7e5f35d8f50a68bd3bee9daa00e7d5e8ffdec`,
   EMA `c33e7f00b38bb4751deaf974a04fa92b66555cfe59d0d286cf663d921f983287`,
   train log `00a1a811ed21e0b20975fe47c48ef468cbcfcafc4c5b4ac44220e6a84d0d5aab`.
+
+### Twenty-first session: 30-minute dense parser training on fresh TinyStories (A6000 only)
+
+- Fresh public TinyStories corpus (private
+  `shem42/nanlm-tinystories21-fresh-s21-corpus`, public
+  TinyStoriesV2-GPT4-valid; special tokens stripped, zero role/chat tags):
+  train 1200 pairs / 287,195B SHA `c27b7d1b...2d00`, val 120 pairs /
+  28,771B SHA `4311f3a6...1606`, stream 480 lines SHA `2b91ae7b...51e9`.
+- Started from session-20 parser model; dense full-context CE 311 steps /
+  1802.80s (~30min), batch2 seq512, lr1e-5 cosine, aux0.1, EMA0.995,
+  concept writes 480 rows (cursor 262,278→262,758). Single unified
+  499,999,709-param weights/concept field.
+- Fresh TinyStories val BPB **2.0111749 → 1.5618221** raw / **1.5650682**
+  EMA.
+- Actual generation (64 new bytes, bit decode, temp0.8, seed7801):
+  - Story prompt `Once upon a time, there was a little girl named Lily who loved to play in the garden.\n`:
+    start → `mefoncement. On the other hand, The second lap of it I haffishe`;
+    trained raw → `\nOnce the room was about and was sufficient for her friend\n\nMark`;
+    trained EMA → `\nOnce the room was about and was sufficient for her friends. She`.
+  - Tiny prompt (Lily + Tom friend):
+    start → `meance in his favor of dividing the reason of his car\n\nit"\nis h`;
+    trained raw → `\nOnce the room was about and was sufficient for her friends. She`;
+    trained EMA → same `\nOnce the room was about and was sufficient for her friends. She`.
+  - Shift from garbled fragments to English-like prose is clear; still not
+    fully coherent TinyStories. Retention was not re-gated this run; base v74
+    untouched/not promoted.
+- Candidate preserved privately (not promoted):
+  `shem42/nanlm-sscf-bitfirst-v74-tinystories-s21-cand`; raw SHA
+  `d77c931dca562e91424b8b73ce7342c28196c7cc9fe1692f320f1a552d884169`,
+  EMA `546c1437c683a5f4eb88b76cbd5c591b8dba167ef22c589b49c2d32bbf490ff4`,
+  train log `2a8c9c7b5d0b8378a2c70fd0e004550c2ac3022820793f03fb8c9c3b23de5964`.
