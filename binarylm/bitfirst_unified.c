@@ -9504,6 +9504,15 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         K = wk.size(1);
     }
     int64_t N = active;
+    bool lowp = at::autocast::is_autocast_enabled(at::kCUDA);
+    at::ScalarType lowdt = lowp ? at::autocast::get_autocast_dtype(at::kCUDA)
+                                : at::kFloat;
+    Tensor wk_lp, dk_lp, mk_lp;
+    if (lowp) {
+        wk_lp = wk.to(lowdt);
+        dk_lp = dk.to(lowdt);
+        mk_lp = mk.to(lowdt);
+    }
     auto temps = torch::exp(t(r + ".log_temps").to(torch::kFloat32).clamp(-2.0f, 5.0f));
     auto mix = torch::softmax(t(r + ".layer_mix").to(torch::kFloat32), 0);
     Tensor valid1;
@@ -9518,12 +9527,15 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         int64_t m = e - s;
         auto qc = qflat.slice(0, s, e);
         auto retrieve = [&](const Tensor& qv, const Tensor& keys,
+                            const Tensor& keys_lp, const Tensor& qv_lp,
                             const Tensor& values, const Tensor& temp,
                             Tensor& ctx_key, Tensor& out_val) {
             Tensor topi;
             {
                 torch::NoGradGuard ng;
-                auto sc = qv.detach().matmul(keys.t()).to(torch::kFloat32);
+                auto sc = lowp
+                    ? qv_lp.detach().matmul(keys_lp.t()).to(torch::kFloat32)
+                    : qv.detach().matmul(keys.t()).to(torch::kFloat32);
                 if (valid1.defined())
                     sc = torch::where(valid1.expand({m, N}), sc,
                                       torch::full_like(sc, -30000.0f));
@@ -9540,18 +9552,18 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                             {s, torch::full({m, Np - N}, -30000.0f, s.options())}, 1);
                     auto blocks = s.reshape({m, NB, B});
                     auto bmax = std::get<0>(blocks.max(-1));  // [m,NB]
-                    auto topb = std::get<1>(bmax.topk(k_eff, -1));
+                    auto topb = std::get<1>(bmax.topk(k_eff, -1, true, false));
                     auto offs = torch::arange(
                                     B, sc.options().dtype(torch::kLong))
                                     .reshape({1, 1, B});
                     auto cand = (topb.unsqueeze(-1) * B + offs)
                                     .reshape({m, k_eff * B});
                     auto cscore = s.gather(1, cand);
-                    auto t2 = cscore.topk(k_eff, -1);
+                    auto t2 = cscore.topk(k_eff, -1, true, false);
                     auto i2 = std::get<1>(t2);
                     topi = cand.gather(1, i2);
                 } else {
-                    topi = std::get<1>(sc.topk(k_eff, -1));
+                    topi = std::get<1>(sc.topk(k_eff, -1, true, false));
                 }
             }
             auto flat = topi.reshape({-1});
@@ -9563,14 +9575,17 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                             .reshape({m, k_eff, 8}).to(torch::kFloat32);
             out_val = (w.unsqueeze(-1) * vsel).sum(1);
         };
+        auto qc_lp = lowp ? qc.to(lowdt) : qc;
         Tensor cw, ow;
-        retrieve(qc, wk, wv, temps.select(0, 0), cw, ow);
+        retrieve(qc, wk, wk_lp, qc_lp, wv, temps.select(0, 0), cw, ow);
         auto qd = l2norm(qc + lin(cw.to(qc.dtype()), r + ".wd"), -1);
+        auto qd_lp = lowp ? qd.to(lowdt) : qd;
         Tensor cdk, od;
-        retrieve(qd, dk, dv, temps.select(0, 1), cdk, od);
+        retrieve(qd, dk, dk_lp, qd_lp, dv, temps.select(0, 1), cdk, od);
         auto qm = l2norm(qd + lin(cdk.to(qd.dtype()), r + ".dm"), -1);
+        auto qm_lp = lowp ? qm.to(lowdt) : qm;
         Tensor cm, om;
-        retrieve(qm, mk, mv, temps.select(0, 2), cm, om);
+        retrieve(qm, mk, mk_lp, qm_lp, mv, temps.select(0, 2), cm, om);
         auto res = mix.select(0, 0) * ow + mix.select(0, 1) * od +
                    mix.select(0, 2) * om;
         res = res * gate.reshape({1, 8});
