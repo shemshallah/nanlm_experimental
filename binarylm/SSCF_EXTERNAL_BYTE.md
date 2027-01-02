@@ -3183,3 +3183,91 @@ sparse lookup tables.
   CUDA-graph/fused execution for the many small ATen kernels, approximate
   clustered concept retrieval, conditional branch/block routing, and
   validation of FP16-vs-FP32 training convergence on fresh corpora.
+
+### Twenty-ninth speed step: CUDA-graph training replay + balanced clustered concept retrieval (T4/L4)
+
+- **CUDA-graph/fused training step** (`v74-train --cuda-graph`, compiled with
+  `-DBITFIRST_CUDA_GRAPH`): captures `zero_grad -> forward -> main+aux loss ->
+  backward` into one `at::cuda::CUDAGraph` on a non-default stream with static
+  input and scalar-loss buffers, then replays it per optimizer step on the
+  default stream. Optimizer update, EMA, evaluation, and checkpointing remain
+  outside the graph (so LR schedules/EMA/save flags work normally). Warmup
+  (default 2 iterations), capture, and replay use `CUDACachingAllocator::
+  emptyCache()` before capture to release warmup blocks so the graph-private
+  pool does not OOM; graph pool/static tensors are released before final eval.
+  Works only for static `expand`-scope training without dropout (`--no-dropout`),
+  without `--bf16`, and without live concept-stream writes; all other cases
+  print `V74_GRAPH_DISABLED`/`V74_GRAPH_CAPTURE_FAILED` and fall back to eager
+  execution. Fixed graph-unsafe host syncs/copies: cached defmem host metadata
+  (`slot_used`/gate/concept counts), cached concept write cursor, memoized
+  zero-gate checks, cached GPU constant tensors, GPU-side patch indices, and
+  persistence of frozen `conv_pack`/concept row/key caches across expand steps
+  (invalidated when non-expand/trainable keys update).
+- **Balanced clustered concept retrieval** (default for `v74-train`; exact
+  `block` path remains default for eval/generation and is available with
+  `--no-approx-concept` or `V74_CONCEPT_MODE=block`):
+  - Same param-backed concept rows (`definition_lexicon.member_keys`) feed a
+    per-layer spherical k-means index (`Kc=2048` default, 4 iterations, 3
+    layers ~`0.52s` one-time), with confidence-ordered multi-centroid
+    assignment balanced to `cap=193` (`1.5x` average occupancy; top-8 nearest
+    centroids, overflow scan) so padded cluster gather no longer blows up on
+    duplicate/hot concept keys.
+  - Queries score cached FP16 centroids, probe top `C=12` clusters
+    (`C`/`K` tunable via `V74_CONCEPT_K`/`V74_CONCEPT_C`), gather only the
+    bounded candidate keys (max ~2.3k padded candidates per query vs 262,758
+    keys), run batched query-key dot products + top-k, then use the existing
+    exact FP32 selected-key softmax/values path. Measured top-32 overlap
+    against exact retrieval is ~19.2/32 at C=12 (tie-breaking/duplicate word
+    keys included); training loss/BPB drift is small (see below).
+  - **Live-write integration**: the index is a snapshot (`base_N`) over the
+    active rows; newly written concept rows are appended to capacity-grown row
+    and FP16 key caches and scored exactly as a small delta tail (default
+    `V74_CONCEPT_DELTA=8192`; index rebuilds when the delta exceeds it or
+    active rows shrink). Training with `--concept-stream ... --concept-writes-
+    per-step 4` for 3 steps wrote 12 rows (`cursor 262758 -> 262770`), reused
+    the snapshot index with exact delta scoring (~`0.005s` per forward profile
+    aggregate for 4-row delta), and safely disabled CUDA-graph capture
+    (`reason=concept-writes-dynamic`, eager fallback). Keys that require grad
+    (all-scope) disable the approximate index and clear caches on update.
+- **T4 final measurements** (Modal T4, s21, expand scope, seq512 batch8, FP16
+  autocast, fast-scan3+TF32+fast-fusion, synthetic benchmark buffer, no save):
+  - eager default (clustered) **`5.53k tok/s`**, peak `8.88 GiB`;
+  - graph + block exact **`4.96k tok/s`**, peak `9.50 GiB` (losses match eager
+    block exactly across steps 1-4: `22.553293 -> 11.157583`);
+  - graph + default clustered **`5.68-5.71k tok/s`**, peak `9.70 GiB`
+    (steady step ~`0.718s`; previous best T4 was ~`4.4k`, ~1.29x step-time
+    reduction from the prior committed baseline);
+  - clustered losses `22.5555 -> 16.7387 -> 13.5024 -> 11.1584` vs block
+    `11.1576` at step 4 (delta ~`+8.5e-4` BPB); graph vs eager clustered
+    differed by only ~`4e-5` BPB at step 4; graph build/warmup took ~`3.2-4.6s`
+    (one-time, excluded from step elapsed).
+  - C=16 was similar speed (`5.65k tok/s`) with slightly closer loss.
+- **L4 final measurements** (same workload, batch16):
+  - eager clustered **`7.73k tok/s`**, peak `15.63 GiB` (previous L4 best
+    `6.68k`);
+  - graph clustered **`8.36k tok/s`**, peak `16.64 GiB` (+8% over eager; best
+    measured configuration);
+  - graph batch24 capture OOM (`22.6 GiB` peak during attempted capture),
+    automatically fell back to eager at `7.56k tok/s`; batch24 graph is not
+    recommended on 22 GiB L4.
+- **Parity checks on final code**:
+  - `v74-eval` 512B exact `raw_bpb=1.474073704` (unchanged baseline);
+  - `v74-eval` 2048B exact `1.597267827` vs clustered-approx
+    (`V74_CONCEPT_MODE=cluster`) `1.597157413` (diff `-1.1e-4` BPB);
+  - greedy bit-decode 64 new bytes produced identical text
+    (`"...The bird was a big bird named Mark, who was a bird named Mark."`),
+    wall time ~`11.7s` total including load; eval/generation keep exact
+    retrieval by default.
+- **Build/portability note**: the source stays self-contained; `--cuda-graph`
+  needs `-DBITFIRST_CUDA_GRAPH` and the CUDA runtime declarations pulled in by
+  `ATen/cuda/CUDAGraph.h`. Modal's Torch 2.16+cu13 pip wheel lacks the
+  `cuda_runtime.h` `crt/` shim headers, so `bitfirst_modal_bench.py` generates
+  a minimal compile-only shim and links `libcudart.so.13` (normal CUDA toolkit
+  builds use the real headers).
+- **Caveats / next**: FP16 convergence vs FP32 on fresh unseen corpus still
+  needs validation before promotion; base v74 and s21 candidate remain
+  untouched, and no real checkpoint was saved. Dense 50k tok/s remains far
+  away: graph+cluster improves T4 to ~`5.7k` and L4 to ~`8.4k` tok/s; the
+  remaining cost is dominated by temporal/long/deep/mem/backward work, so next
+  levers are conditional/sparse branch routing, more kernel fusion, multi-index/
+  higher-recall retrieval, graph-captured decode, and/or larger BF16 GPUs.
