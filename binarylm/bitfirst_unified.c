@@ -14496,6 +14496,7 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                     graph_stream->synchronize();
                     graph_main_loss = Tensor();
                     graph_aux_loss = Tensor();
+                    c10::cuda::CUDACachingAllocator::emptyCache();
                     cuda_graph = std::make_unique<at::cuda::CUDAGraph>();
                     bool started = false;
                     try {
