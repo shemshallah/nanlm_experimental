@@ -9579,6 +9579,16 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         int64_t dv = std::atoll(de);
         if (dv >= 0 && dv <= 262144) cluster_delta_max = dv;
     }
+    int cluster_topm = 8;
+    if (const char* te = std::getenv("V74_CONCEPT_TOPM")) {
+        int tv = std::atoi(te);
+        if (tv >= 2 && tv <= 32) cluster_topm = tv;
+    }
+    double cluster_balance = 1.5;
+    if (const char* bale = std::getenv("V74_CONCEPT_BALANCE")) {
+        double bv = std::atof(bale);
+        if (bv >= 1.0 && bv <= 8.0) cluster_balance = bv;
+    }
     bool vf_concept = std::getenv("V74_CONCEPT_VERIFY") != nullptr;
     bool lowp = at::autocast::is_autocast_enabled(at::kCUDA);
     at::ScalarType lowdt = lowp ? at::autocast::get_autocast_dtype(at::kCUDA)
@@ -9674,39 +9684,103 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                 }
                 cent = l2norm(sum / cnt.clamp_min(1.0f).unsqueeze(1), -1);
             }
-            auto assign_all = torch::empty({N}, opts_l);
             auto cent_l = lowp ? cent.to(lowdt) : cent;
+            int64_t Mtop = std::min<int64_t>(cluster_topm, Kc);
+            auto topids = torch::empty({N, Mtop}, opts_l);
+            auto margins = torch::empty({N}, opts_f);
             for (int64_t st = 0; st < N; st += 4096) {
                 int64_t en = std::min<int64_t>(N, st + 4096);
                 auto sc = kll.slice(0, st, en).matmul(cent_l.t());
-                assign_all.slice(0, st, en).copy_(sc.argmax(1));
+                auto tk = sc.topk(Mtop, -1, true, false);
+                auto vals = std::get<0>(tk);
+                auto ids = std::get<1>(tk);
+                topids.slice(0, st, en).copy_(ids);
+                if (Mtop >= 2) {
+                    auto mg = vals.select(1, 0).to(torch::kFloat32) -
+                              vals.select(1, 1).to(torch::kFloat32);
+                    margins.slice(0, st, en).copy_(mg);
+                } else {
+                    margins.slice(0, st, en).fill_(0.0f);
+                }
             }
-            auto assign_cpu = assign_all.to(torch::kCPU, torch::kLong).contiguous();
-            const int64_t* ap = assign_cpu.data_ptr<int64_t>();
+            auto ids_cpu = topids.to(torch::kCPU, torch::kLong).contiguous();
+            auto mar_cpu = margins.to(torch::kCPU, torch::kFloat32).contiguous();
+            const int64_t* tp = ids_cpu.data_ptr<int64_t>();
+            const float* mp = mar_cpu.data_ptr<float>();
+            int64_t avg = (N + Kc - 1) / Kc;
+            int64_t cap_limit = (int64_t)std::ceil(
+                (double)N / (double)Kc * cluster_balance);
+            cap_limit = std::max<int64_t>(avg, cap_limit);
+            vector<int64_t> order((size_t)N);
+            for (int64_t i = 0; i < N; ++i) order[(size_t)i] = i;
+            std::sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+                float ma = mp[a], mb = mp[b];
+                if (ma != mb) return ma > mb;
+                return a < b;
+            });
             vector<int64_t> counts_v((size_t)Kc, 0);
-            for (int64_t i = 0; i < N; ++i) counts_v[(size_t)ap[i]]++;
-            int64_t cap = 1, maxc = 0;
+            vector<int64_t> assigned((size_t)N, 0);
+            int64_t scan = 0;
+            for (int64_t i : order) {
+                int64_t chosen = -1;
+                const int64_t* row = tp + (size_t)i * (size_t)Mtop;
+                for (int64_t j = 0; j < Mtop; ++j) {
+                    int64_t c = row[j];
+                    if (c >= 0 && c < Kc && counts_v[(size_t)c] < cap_limit) {
+                        chosen = c;
+                        break;
+                    }
+                }
+                if (chosen < 0) {
+                    for (int64_t tries = 0; tries < Kc; ++tries) {
+                        int64_t c = (scan + tries) % Kc;
+                        if (counts_v[(size_t)c] < cap_limit) {
+                            chosen = c;
+                            scan = (c + 1) % Kc;
+                            break;
+                        }
+                    }
+                }
+                if (chosen < 0) chosen = row[0];
+                assigned[(size_t)i] = chosen;
+                counts_v[(size_t)chosen]++;
+            }
+            vector<int64_t> remap((size_t)Kc, -1);
+            vector<int64_t> old_ids;
+            int64_t Kc2 = 0;
             for (int64_t c = 0; c < Kc; ++c) {
-                int64_t cv = counts_v[(size_t)c];
-                if (cv > maxc) maxc = cv;
-                if (cv > cap) cap = cv;
+                if (counts_v[(size_t)c] > 0) {
+                    remap[(size_t)c] = Kc2++;
+                    old_ids.push_back(c);
+                }
             }
-            vector<int64_t> memv((size_t)Kc * (size_t)cap, 0);
-            vector<int64_t> pos((size_t)Kc, 0);
+            vector<int64_t> counts_new((size_t)Kc2, 0);
+            int64_t maxc = 0;
             for (int64_t i = 0; i < N; ++i) {
-                int64_t c = ap[i];
-                memv[(size_t)c * (size_t)cap + (size_t)pos[(size_t)c]++] = i;
+                int64_t nc = remap[(size_t)assigned[(size_t)i]];
+                counts_new[(size_t)nc]++;
+                if (counts_new[(size_t)nc] > maxc) maxc = counts_new[(size_t)nc];
             }
+            vector<int64_t> memv((size_t)Kc2 * (size_t)maxc, 0);
+            vector<int64_t> pos((size_t)Kc2, 0);
+            for (int64_t i = 0; i < N; ++i) {
+                int64_t nc = remap[(size_t)assigned[(size_t)i]];
+                memv[(size_t)nc * (size_t)maxc + (size_t)pos[(size_t)nc]++] = i;
+            }
+            auto old_t = torch::from_blob(old_ids.data(), {Kc2}, opts_cpu_l)
+                             .clone().to(dev);
             V74ConceptIndex ci;
-            ci.cent = lowp ? cent.to(lowdt).contiguous() : cent.contiguous();
+            auto cent_sel = cent.index_select(0, old_t);
+            ci.cent = lowp ? cent_sel.to(lowdt).contiguous()
+                           : cent_sel.contiguous();
             ci.members = torch::from_blob(
-                             memv.data(), {Kc, cap}, opts_cpu_l)
+                             memv.data(), {Kc2, maxc}, opts_cpu_l)
                              .clone().to(dev);
             ci.counts = torch::from_blob(
-                            counts_v.data(), {Kc}, opts_cpu_l)
+                            counts_new.data(), {Kc2}, opts_cpu_l)
                             .clone().to(dev);
-            ci.Kc = Kc;
-            ci.cap = cap;
+            ci.Kc = Kc2;
+            ci.cap = maxc;
             ci.base_N = N;
             ci.max_count = maxc;
             auto ins = concept_index_cache.insert_or_assign(key, std::move(ci));
@@ -9714,8 +9788,8 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                 pfc_build += pfc_clock() - b0;
                 std::cout << std::setprecision(4)
                           << "V74_CONCEPT_INDEX_BUILD layer=" << lname
-                          << " N=" << N << " Kc=" << Kc
-                          << " cap=" << cap << " max=" << maxc
+                          << " N=" << N << " Kc=" << Kc2
+                          << " cap=" << maxc << " limit=" << cap_limit
                           << " sec=" << (pfc_clock() - b0) << "\n"
                           << std::flush;
             }
