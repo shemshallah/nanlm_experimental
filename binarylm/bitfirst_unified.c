@@ -9515,7 +9515,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         wk_lp = wk.to(lowdt);
         dk_lp = dk.to(lowdt);
         mk_lp = mk.to(lowdt);
-        chunk = 512;
+        chunk = 1024;
     }
     auto temps = torch::exp(t(r + ".log_temps").to(torch::kFloat32).clamp(-2.0f, 5.0f));
     auto mix = torch::softmax(t(r + ".layer_mix").to(torch::kFloat32), 0);
