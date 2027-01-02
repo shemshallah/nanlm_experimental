@@ -48,6 +48,11 @@
 #include <torch/csrc/jit/serialization/import_read.h>
 #include <caffe2/serialize/inline_container.h>
 #include <ATen/autocast_mode.h>
+#ifdef BITFIRST_CUDA_GRAPH
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#endif
 #include <ATen/ops/linear.h>
 #include <ATen/ops/conv1d.h>
 #include <ATen/ops/layer_norm.h>
@@ -70,6 +75,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -2274,7 +2280,8 @@ static bool is_bool_kv(const string& k) {
         "online-ngram", "online-bayes", "online-mix", "help", "all",
         "shuffle", "no-shuffle", "protect-lines", "dropout", "no-dropout",
         "fresh-optimizer", "no-online-bayes", "no-online-residual", "greedy",
-        "expand-hex", "include-opt", "single-epoch", "bom", "no-bom"
+        "expand-hex", "include-opt", "single-epoch", "bom", "no-bom",
+        "cuda-graph"
     };
     return names.count(k) != 0 || k.rfind("no-", 0) == 0;
 }
@@ -5507,6 +5514,11 @@ struct V74Model {
     mutable int64_t concept_lp_active = -1;
     mutable at::ScalarType concept_lp_dtype = at::kFloat;
     mutable Tensor concept_wk_lp, concept_dk_lp, concept_mk_lp;
+    mutable int64_t concept_cursor_cache = -1;
+    mutable std::map<string, bool> zero_gate_cache;
+    mutable std::map<string, int64_t> defmem_kvalid_cache;
+    mutable std::map<string, int64_t> defmem_concept_cache;
+    mutable std::map<string, bool> defmem_sg_cache;
     mutable std::map<int, Tensor> prefix_mask_cache;
     mutable Tensor retr_rmask_cache;
     mutable float inference_expand_scale = 1.0f;
@@ -5541,17 +5553,36 @@ struct V74Model {
     }
     void clear_bf16_cache() const {
         bf16_cache.clear();
-        conv_pack_cache.clear();
-        bool keys_trainable =
-            has("definition_lexicon.member_keys") &&
-            t("definition_lexicon.member_keys").requires_grad();
-        if (keys_trainable) {
+        bool any_non_expand_trainable = false;
+        bool keys_trainable = false;
+        for (auto& kv : W) {
+            if (!kv.second.requires_grad()) continue;
+            if (!v74_is_expand_key(kv.first))
+                any_non_expand_trainable = true;
+            if (kv.first == "definition_lexicon.member_keys")
+                keys_trainable = true;
+        }
+        if (any_non_expand_trainable)
+            conv_pack_cache.clear();
+        if (keys_trainable || any_non_expand_trainable) {
             concept_index_cache.clear();
             concept_cache_active = -1;
             concept_cache_rows = Tensor();
             concept_lp_active = -1;
             concept_wk_lp = Tensor(); concept_dk_lp = Tensor(); concept_mk_lp = Tensor();
         }
+    }
+    void clear_defmem_host_cache() const {
+        defmem_kvalid_cache.clear();
+        defmem_concept_cache.clear();
+        defmem_sg_cache.clear();
+    }
+    bool gate_is_zero(const string& key, const Tensor& gate) const {
+        auto it = zero_gate_cache.find(key);
+        if (it != zero_gate_cache.end()) return it->second;
+        bool z = gate.abs().max().item<float>() == 0.0f;
+        zero_gate_cache.emplace(key, z);
+        return z;
     }
     Tensor lin_bf16_nb(const Tensor& x, const string& p) const {
         if (!fast_bf16) return lin_nb(x, p);
@@ -8556,7 +8587,23 @@ Tensor V74Model::defmem_read(const Tensor& h_core, const Tensor& target_bits,
     int B = h_core.size(0), T = h_core.size(1);
     if (dc.slots <= 0) return torch::zeros({B, T, 8}, h_core.options());
     auto valid = t(p + ".slot_used") > 0;
-    int k_valid = (int)valid.sum().item<int64_t>();
+    int k_valid = 0;
+    bool sg_nonzero = false;
+    int concept_count = 0;
+    auto kv_it = defmem_kvalid_cache.find(p);
+    if (kv_it != defmem_kvalid_cache.end()) {
+        k_valid = (int)kv_it->second;
+        sg_nonzero = defmem_sg_cache[p];
+        concept_count = (int)defmem_concept_cache[p];
+    } else {
+        k_valid = (int)valid.sum().item<int64_t>();
+        sg_nonzero = t(p + ".superpos_gates").abs().sum().item<float>() > 0.0f;
+        if (dc.concept_capacity > 0)
+            concept_count = (int)(t(p + ".concept_used") > 0).sum().item<int64_t>();
+        defmem_kvalid_cache[p] = k_valid;
+        defmem_sg_cache[p] = sg_nonzero;
+        defmem_concept_cache[p] = concept_count;
+    }
     if (k_valid <= 0) return torch::zeros({B, T, 8}, h_core.options());
     int k_eff = std::min(dc.topk, std::min(dc.slots, k_valid));
     auto hf = h_core.to(torch::kFloat32);
@@ -8579,15 +8626,12 @@ Tensor V74Model::defmem_read(const Tensor& h_core, const Tensor& target_bits,
         }
         q_all = q_all + sg.select(0, gi) * ma;
     }
-    if (sg.abs().sum().item<float>() > 0.0f) q_all = l2norm(q_all, -1);
+    if (sg_nonzero) q_all = l2norm(q_all, -1);
     auto keys = l2norm(t(p + ".keys").to(torch::kFloat32), -1);
     auto vals = t(p + ".values").to(torch::kFloat32);
     auto temp = torch::exp(t(p + ".log_temp").clamp(-2.0f, 5.0f));
     auto gate = t(p + ".read_gate").reshape({1, 1, 8}).to(torch::kFloat32);
     auto u_scale = t(p + ".unknown_mix");
-    int concept_count = dc.concept_capacity > 0
-                            ? (int)(t(p + ".concept_used") > 0).sum().item<int64_t>()
-                            : 0;
     bool concept_on = dc.concept_capacity > 0 && concept_count > 0;
     auto cvalid = concept_on ? (t(p + ".concept_used") > 0) : Tensor();
     auto ck = concept_on ? l2norm(t(p + ".concept_keys").to(torch::kFloat32), -1) : Tensor();
@@ -8993,6 +9037,7 @@ static Tensor v74_stable_sort_by_writes(const Tensor& slot_writes,
 
 int64_t V74Model::defmem_evict_unprotected_slots(const string& p, const DefMemCfg& dc,
                                                  int64_t count, int64_t max_writes) {
+    clear_defmem_host_cache();
     if (count <= 0 || dc.slots <= 0) return 0;
     torch::NoGradGuard ng;
     auto& su = W.at(p + ".slot_used");
@@ -9019,6 +9064,7 @@ int64_t V74Model::defmem_evict_unprotected_slots(const string& p, const DefMemCf
 
 int64_t V74Model::defmem_evict_unprotected_concept(const string& p,
                                                    const DefMemCfg& dc) {
+    clear_defmem_host_cache();
     if (dc.concept_capacity <= 0) return -1;
     torch::NoGradGuard ng;
     auto cu = W.at(p + ".concept_used").to(torch::kCPU, torch::kFloat32).contiguous();
@@ -9078,6 +9124,7 @@ int64_t V74Model::defmem_write_entries(const string& p, const DefMemCfg& dc,
                                        float target_strength, float eta,
                                        int64_t max_entries, bool protect,
                                        int64_t concept_id, const string& policy) {
+    clear_defmem_host_cache();
     if (dc.slots <= 0) return 0;
     torch::NoGradGuard ng;
     auto h = h_core.reshape({-1, h_core.size(-1)});
@@ -9152,6 +9199,7 @@ std::pair<int64_t, int64_t> V74Model::defmem_write_definition_sequence(
     const string& p, const DefMemCfg& dc, const Tensor& h_core,
     const Tensor& targets, bool protect, float target_strength, float eta,
     int64_t concept_id, const string& policy, bool evict_concept) {
+    clear_defmem_host_cache();
     if (dc.slots <= 0) return {-1, 0};
     int64_t cid = -1;
     if (dc.concept_capacity > 0) {
@@ -9243,7 +9291,7 @@ Tensor V74Model::hier_read(const Tensor& u) const {
         !has("fusion.deep_expand_hier.read_gate"))
         return zero;
     auto gate = t("fusion.deep_expand_hier.read_gate").to(torch::kFloat32);
-    if (!training && gate.abs().max().item<float>() == 0.0f) return zero;
+    if (!training && gate_is_zero("hier.read_gate", gate)) return zero;
     auto wk = l2norm(t("fusion.deep_expand_hier.word_keys").to(torch::kFloat32), -1);
     auto dk = l2norm(t("fusion.deep_expand_hier.def_keys").to(torch::kFloat32), -1);
     auto mk = l2norm(t("fusion.deep_expand_hier.meta_keys").to(torch::kFloat32), -1);
@@ -9290,8 +9338,10 @@ Tensor V74Model::hier_read(const Tensor& u) const {
 int64_t V74Model::concept_field_cursor() const {
     string bp = concept_param_backed() ? "fusion.param_field" : "fusion.concept_field";
     if (!has(bp + ".write_cursor")) return 0;
+    if (concept_cursor_cache >= 0) return concept_cursor_cache;
     auto c = W.at(bp + ".write_cursor").to(torch::kCPU, torch::kFloat32).contiguous();
-    return (int64_t)std::llround(c.data_ptr<float>()[0]);
+    concept_cursor_cache = (int64_t)std::llround(c.data_ptr<float>()[0]);
+    return concept_cursor_cache;
 }
 
 int64_t V74Model::concept_field_used() const {
@@ -9401,6 +9451,7 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
             if (!placed) break;
         }
         W.at(bp + ".write_cursor").fill_((float)cursor);
+        concept_cursor_cache = cursor;
         pf_cached_cursor = cursor;
         return processed;
     }
@@ -9432,6 +9483,7 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
     W.at(bp + ".meta_values").narrow(0, cursor, cnt).copy_(make2(mv, cnt, 8));
     W.at(bp + ".unit_valid").narrow(0, cursor, cnt).fill_(1.0f);
     W.at(bp + ".write_cursor").fill_((float)(cursor + cnt));
+    concept_cursor_cache = cursor + cnt;
     return cnt;
 }
 
@@ -9482,7 +9534,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     if (!pb && !has(bp + ".word_keys")) return zero;
     if (pb && !has(bp + ".active_rows")) return zero;
     auto gate = t(r + ".read_gate").to(torch::kFloat32);
-    if (!training && gate.abs().max().item<float>() == 0.0f) return zero;
+    if (!training && gate_is_zero(r + ".read_gate", gate)) return zero;
     int64_t active = 0;
     Tensor valid;
     if (pb) {
@@ -14339,6 +14391,134 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
         model.training = args.has("dropout") ? args.b("dropout", true) : !args.has("no-dropout");
         eval_now(opt.step);
         opt.zero_grad(model.W);
+        bool graph_requested = args.has("cuda-graph") && args.b("cuda-graph", true);
+        bool graph_active = false;
+#ifdef BITFIRST_CUDA_GRAPH
+        std::unique_ptr<at::cuda::CUDAGraph> cuda_graph;
+        std::optional<c10::cuda::CUDAStream> graph_stream;
+        Tensor graph_inp, graph_tgt, graph_main_loss, graph_aux_loss;
+        double graph_build_sec = 0.0;
+        int64_t graph_replay_count = 0;
+#endif
+        auto graph_forward_backward = [&](const Tensor& ginp, const Tensor& gtgt,
+                                          Tensor& gmain, Tensor& gaux) {
+            AutoCast ac(use_amp, amp_scalar);
+            Tensor aux_logits;
+            auto out_full = model.forward_components(ginp, gtgt, Tensor(), Tensor(),
+                                                     &aux_logits, nullptr);
+            auto lf = out_full.first.to(torch::kFloat32);
+            auto yf = gtgt.to(torch::kFloat32);
+            auto maxv = torch::maximum(lf, torch::zeros_like(lf));
+            auto bce = maxv - lf * yf + torch::log1p(torch::exp(-lf.abs()));
+            auto main_loss = bce.mean();
+            gmain = main_loss;
+            auto loss = main_loss;
+            gaux = Tensor();
+            if (aux_logits.defined() && aux_weight > 0.0f) {
+                auto ah = aux_logits.to(torch::kFloat32)
+                              .reshape({batch, seq, V74_THOUGHT_HORIZONS, 8});
+                const int offsets[V74_THOUGHT_HORIZONS] = {0, 1, 2, 3};
+                Tensor sum_loss;
+                int used = 0;
+                for (int k = 0; k < V74_THOUGHT_HORIZONS; ++k) {
+                    int off = offsets[k];
+                    if (seq <= off) continue;
+                    int64_t L = seq - off;
+                    auto al = ah.slice(1, 0, L).select(2, k);
+                    auto yt = gtgt.slice(1, off, seq).to(torch::kFloat32);
+                    auto amv = torch::maximum(al, torch::zeros_like(al));
+                    auto abce = amv - al * yt + torch::log1p(torch::exp(-al.abs()));
+                    auto aloss = abce.mean();
+                    sum_loss = used == 0 ? aloss : sum_loss + aloss;
+                    ++used;
+                }
+                if (used > 0) {
+                    auto aux_loss = sum_loss / (float)used;
+                    gaux = aux_loss;
+                    loss = loss + aux_weight * aux_loss;
+                }
+            }
+            opt.zero_grad(model.W);
+            loss.backward();
+        };
+#ifdef BITFIRST_CUDA_GRAPH
+        if (graph_requested) {
+            string why;
+            if (!dev.is_cuda()) why = "not-cuda";
+            else if (scope != "expand") why = "scope-not-expand";
+            else if (model.fast_bf16) why = "fast-bf16";
+            else if (model.training) why = "dropout-enabled";
+            else if (prefetch || concept_writes_per_step > 0)
+                why = "concept-writes-dynamic";
+            if (!why.empty()) {
+                std::cout << "V74_GRAPH_DISABLED reason=" << why << "\n" << std::flush;
+                graph_requested = false;
+            }
+        }
+        if (graph_requested) {
+            double gb0 = now_s();
+            try {
+                graph_inp = torch::zeros({batch, seq, 8},
+                    torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+                graph_tgt = torch::zeros({batch, seq, 8},
+                    torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+                graph_stream.emplace(c10::cuda::getStreamFromPool(false, dev.index()));
+                int64_t warm = args.i("graph-warmup", 2);
+                if (warm < 0) warm = 0;
+                if (warm > 5) warm = 5;
+                {
+                    c10::cuda::CUDAStreamGuard sg(*graph_stream);
+                    c10::cuda::getCurrentCUDAStream().synchronize();
+                    opt.zero_grad(model.W);
+                    for (int64_t wi = 0; wi < warm; ++wi) {
+                        graph_forward_backward(graph_inp, graph_tgt,
+                                               graph_main_loss, graph_aux_loss);
+                    }
+                    opt.zero_grad(model.W);
+                    graph_stream->synchronize();
+                    graph_main_loss = Tensor();
+                    graph_aux_loss = Tensor();
+                    cuda_graph = std::make_unique<at::cuda::CUDAGraph>();
+                    bool started = false;
+                    try {
+                        cuda_graph->capture_begin();
+                        started = true;
+                        graph_forward_backward(graph_inp, graph_tgt,
+                                               graph_main_loss, graph_aux_loss);
+                        cuda_graph->capture_end();
+                        started = false;
+                    } catch (...) {
+                        if (started) {
+                            try { cuda_graph->capture_end_pre(); } catch (...) {}
+                        }
+                        throw;
+                    }
+                    graph_stream->synchronize();
+                }
+                graph_active = true;
+                graph_build_sec = now_s() - gb0;
+                std::cout << "V74_GRAPH_READY batch=" << batch << " seq=" << seq
+                          << " warmup=" << warm << " build_sec=" << graph_build_sec
+                          << "\n" << std::flush;
+            } catch (const std::exception& e) {
+                graph_active = false;
+                graph_inp = Tensor(); graph_tgt = Tensor();
+                graph_main_loss = Tensor(); graph_aux_loss = Tensor();
+                if (cuda_graph) { cuda_graph->reset(); cuda_graph.reset(); }
+                graph_stream.reset();
+                model.clear_bf16_cache();
+                c10::cuda::getCurrentCUDAStream().synchronize();
+                std::cout << "V74_GRAPH_CAPTURE_FAILED err=" << e.what()
+                          << " fallback=eager\n" << std::flush;
+            }
+        }
+#else
+        if (graph_requested) {
+            std::cout << "V74_GRAPH_DISABLED reason=compiled-without-cuda-graph\n"
+                      << std::flush;
+            graph_requested = false;
+        }
+#endif
         std::cout << std::setprecision(8);
         t0 = now_s();
         for (int64_t step = 1;; ++step) {
@@ -14388,61 +14568,83 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
                 std::copy(siv.begin(), siv.end(), iv.begin() + (size_t)bi * (size_t)seq * 8);
                 std::copy(stv.begin(), stv.end(), tv.begin() + (size_t)bi * (size_t)seq * 8);
             }
-            auto opts = torch::TensorOptions().dtype(torch::kFloat32);
-            auto inp = torch::from_blob(iv.data(), {batch, seq, 8}, opts).clone().to(dev);
-            auto tgt = torch::from_blob(tv.data(), {batch, seq, 8}, opts).clone().to(dev);
             double loss_bpb = 0.0, aux_loss_val = -1.0;
             double prof_fwd = 0.0, prof_loss = 0.0, prof_bwd = 0.0, prof_opt = 0.0;
-            {
-                AutoCast ac(use_amp, amp_scalar);
-                Tensor aux_logits;
+#ifdef BITFIRST_CUDA_GRAPH
+            if (graph_active) {
+                auto opts = torch::TensorOptions().dtype(torch::kFloat32);
                 double pt0 = profile_train ? now_s() : 0.0;
-                auto out_full = model.forward_components(inp, tgt, Tensor(), Tensor(),
-                                                         &aux_logits, nullptr);
-                if (profile_train) {
-                    prof_fwd = now_s() - pt0;
-                    pt0 = now_s();
-                }
-                auto lf = out_full.first.to(torch::kFloat32);
-                auto yf = tgt.to(torch::kFloat32);
-                auto maxv = torch::maximum(lf, torch::zeros_like(lf));
-                auto bce = maxv - lf * yf + torch::log1p(torch::exp(-lf.abs()));
-                auto main_loss = bce.mean();
-                auto loss = main_loss;
-                loss_bpb = main_loss.item<double>() * 8.0 / std::log(2.0);
-                if (aux_logits.defined() && aux_weight > 0.0f) {
-                    auto ah = aux_logits.to(torch::kFloat32)
-                                  .reshape({batch, seq, V74_THOUGHT_HORIZONS, 8});
-                    const int offsets[V74_THOUGHT_HORIZONS] = {0, 1, 2, 3};
-                    Tensor sum_loss;
-                    int used = 0;
-                    for (int k = 0; k < V74_THOUGHT_HORIZONS; ++k) {
-                        int off = offsets[k];
-                        if (seq <= off) continue;
-                        int64_t L = seq - off;
-                        auto al = ah.slice(1, 0, L).select(2, k);
-                        auto yt = tgt.slice(1, off, seq).to(torch::kFloat32);
-                        auto amv = torch::maximum(al, torch::zeros_like(al));
-                        auto abce = amv - al * yt + torch::log1p(torch::exp(-al.abs()));
-                        auto aloss = abce.mean();
-                        sum_loss = used == 0 ? aloss : sum_loss + aloss;
-                        ++used;
+                auto host_inp = torch::from_blob(
+                    iv.data(), {batch, seq, 8}, opts);
+                auto host_tgt = torch::from_blob(
+                    tv.data(), {batch, seq, 8}, opts);
+                graph_inp.copy_(host_inp);
+                graph_tgt.copy_(host_tgt);
+                cuda_graph->replay();
+                loss_bpb = graph_main_loss.to(torch::kCPU, torch::kFloat32)
+                               .item<double>() * 8.0 / std::log(2.0);
+                if (graph_aux_loss.defined())
+                    aux_loss_val = graph_aux_loss.to(torch::kCPU, torch::kFloat32)
+                                       .item<double>();
+                if (profile_train) prof_fwd = now_s() - pt0;
+                ++graph_replay_count;
+            } else
+#endif
+            {
+                auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+                auto inp = torch::from_blob(iv.data(), {batch, seq, 8}, opts).clone().to(dev);
+                auto tgt = torch::from_blob(tv.data(), {batch, seq, 8}, opts).clone().to(dev);
+                {
+                    AutoCast ac(use_amp, amp_scalar);
+                    Tensor aux_logits;
+                    double pt0 = profile_train ? now_s() : 0.0;
+                    auto out_full = model.forward_components(inp, tgt, Tensor(), Tensor(),
+                                                             &aux_logits, nullptr);
+                    if (profile_train) {
+                        prof_fwd = now_s() - pt0;
+                        pt0 = now_s();
                     }
-                    if (used > 0) {
-                        auto aux_loss = sum_loss / (float)used;
-                        aux_loss_val = aux_loss.item<double>();
-                        loss = loss + aux_weight * aux_loss;
+                    auto lf = out_full.first.to(torch::kFloat32);
+                    auto yf = tgt.to(torch::kFloat32);
+                    auto maxv = torch::maximum(lf, torch::zeros_like(lf));
+                    auto bce = maxv - lf * yf + torch::log1p(torch::exp(-lf.abs()));
+                    auto main_loss = bce.mean();
+                    auto loss = main_loss;
+                    loss_bpb = main_loss.item<double>() * 8.0 / std::log(2.0);
+                    if (aux_logits.defined() && aux_weight > 0.0f) {
+                        auto ah = aux_logits.to(torch::kFloat32)
+                                      .reshape({batch, seq, V74_THOUGHT_HORIZONS, 8});
+                        const int offsets[V74_THOUGHT_HORIZONS] = {0, 1, 2, 3};
+                        Tensor sum_loss;
+                        int used = 0;
+                        for (int k = 0; k < V74_THOUGHT_HORIZONS; ++k) {
+                            int off = offsets[k];
+                            if (seq <= off) continue;
+                            int64_t L = seq - off;
+                            auto al = ah.slice(1, 0, L).select(2, k);
+                            auto yt = tgt.slice(1, off, seq).to(torch::kFloat32);
+                            auto amv = torch::maximum(al, torch::zeros_like(al));
+                            auto abce = amv - al * yt + torch::log1p(torch::exp(-al.abs()));
+                            auto aloss = abce.mean();
+                            sum_loss = used == 0 ? aloss : sum_loss + aloss;
+                            ++used;
+                        }
+                        if (used > 0) {
+                            auto aux_loss = sum_loss / (float)used;
+                            aux_loss_val = aux_loss.item<double>();
+                            loss = loss + aux_weight * aux_loss;
+                        }
                     }
-                }
-                if (profile_train) {
-                    prof_loss = now_s() - pt0;
-                    pt0 = now_s();
-                }
-                opt.zero_grad(model.W);
-                loss.backward();
-                if (profile_train) {
-                    prof_bwd = now_s() - pt0;
-                    pt0 = now_s();
+                    if (profile_train) {
+                        prof_loss = now_s() - pt0;
+                        pt0 = now_s();
+                    }
+                    opt.zero_grad(model.W);
+                    loss.backward();
+                    if (profile_train) {
+                        prof_bwd = now_s() - pt0;
+                        pt0 = now_s();
+                    }
                 }
             }
             double pto = profile_train ? now_s() : 0.0;
@@ -14481,6 +14683,18 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
             }
             if (stop || early_stop) break;
         }
+#ifdef BITFIRST_CUDA_GRAPH
+        if (graph_active) {
+            c10::cuda::getCurrentCUDAStream().synchronize();
+            graph_inp = Tensor(); graph_tgt = Tensor();
+            graph_main_loss = Tensor(); graph_aux_loss = Tensor();
+            if (cuda_graph) { cuda_graph->reset(); cuda_graph.reset(); }
+            graph_stream.reset();
+            model.clear_bf16_cache();
+            std::cout << "V74_GRAPH_DONE replays=" << graph_replay_count << "\n"
+                      << std::flush;
+        }
+#endif
         if (prefetch) prefetch->finish();
         model.training = false;
         double final_val = eval_now(opt.step);
