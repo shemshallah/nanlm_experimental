@@ -5513,6 +5513,8 @@ struct V74Model {
     mutable int64_t concept_cache_active = -1;
     mutable Tensor concept_cache_rows;
     mutable int64_t concept_lp_active = -1;
+    mutable int64_t concept_cache_cap = 0;
+    mutable int64_t concept_lp_cap = 0;
     mutable at::ScalarType concept_lp_dtype = at::kFloat;
     mutable Tensor concept_wk_lp, concept_dk_lp, concept_mk_lp;
     mutable int64_t concept_cursor_cache = -1;
@@ -5569,8 +5571,10 @@ struct V74Model {
         if (keys_trainable || any_non_expand_trainable) {
             concept_index_cache.clear();
             concept_cache_active = -1;
+            concept_cache_cap = 0;
             concept_cache_rows = Tensor();
             concept_lp_active = -1;
+            concept_lp_cap = 0;
             concept_wk_lp = Tensor(); concept_dk_lp = Tensor(); concept_mk_lp = Tensor();
         }
     }
@@ -9576,30 +9580,38 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                           !t("definition_lexicon.member_keys").requires_grad();
         rows_cached = cache_rows;
         if (cache_rows) {
-            if (concept_cache_active != active || !concept_cache_rows.defined()) {
-                if (concept_cache_rows.defined() && concept_cache_active > 0 &&
-                    active > concept_cache_active) {
-                    int64_t olda = concept_cache_active;
-                    auto idx_new = t(bp + ".active_rows")
-                                       .narrow(0, olda, active - olda)
-                                       .to(torch::kLong);
-                    auto new_rows = view.index_select(0, idx_new)
-                                        .detach().contiguous();
-                    concept_cache_rows = torch::cat(
-                        {concept_cache_rows, new_rows}, 0).contiguous();
-                    concept_cache_active = active;
-                } else {
-                    auto idx = t(bp + ".active_rows")
-                                   .narrow(0, 0, active).to(torch::kLong);
-                    concept_cache_rows = view.index_select(0, idx)
-                                             .detach().contiguous();
-                    concept_cache_active = active;
-                    concept_lp_active = -1;
-                    concept_wk_lp = Tensor(); concept_dk_lp = Tensor();
-                    concept_mk_lp = Tensor();
+            if (!concept_cache_rows.defined() || concept_cache_active <= 0 ||
+                active < concept_cache_active) {
+                auto idx = t(bp + ".active_rows").narrow(0, 0, active).to(torch::kLong);
+                concept_cache_rows = view.index_select(0, idx).detach().contiguous();
+                concept_cache_active = active;
+                concept_cache_cap = active;
+                concept_lp_active = -1;
+                concept_lp_cap = 0;
+                concept_wk_lp = Tensor(); concept_dk_lp = Tensor();
+                concept_mk_lp = Tensor();
+            } else if (active > concept_cache_active) {
+                int64_t olda = concept_cache_active;
+                int64_t rw = view.size(1);
+                if (active > concept_cache_cap) {
+                    int64_t ncap = std::min<int64_t>(
+                        cfg.fusion.concept_field_units,
+                        std::max<int64_t>(active, active + 16384));
+                    auto nb = torch::empty({ncap, rw},
+                                           concept_cache_rows.options());
+                    nb.narrow(0, 0, olda).copy_(
+                        concept_cache_rows.narrow(0, 0, olda));
+                    concept_cache_rows = std::move(nb);
+                    concept_cache_cap = ncap;
                 }
+                auto idx_new = t(bp + ".active_rows")
+                                   .narrow(0, olda, active - olda)
+                                   .to(torch::kLong);
+                auto tmp = view.index_select(0, idx_new).detach();
+                concept_cache_rows.narrow(0, olda, active - olda).copy_(tmp);
+                concept_cache_active = active;
             }
-            rows_a = concept_cache_rows;
+            rows_a = concept_cache_rows.narrow(0, 0, active);
         } else {
             auto idx = t(bp + ".active_rows").narrow(0, 0, active).to(torch::kLong);
             rows_a = view.index_select(0, idx);
@@ -9684,9 +9696,9 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         if (rows_cached && pb && concept_lp_active == active &&
             concept_lp_dtype == lowdt && concept_wk_lp.defined() &&
             concept_dk_lp.defined() && concept_mk_lp.defined()) {
-            wk_lp = concept_wk_lp;
-            dk_lp = concept_dk_lp;
-            mk_lp = concept_mk_lp;
+            wk_lp = concept_wk_lp.narrow(0, 0, active);
+            dk_lp = concept_dk_lp.narrow(0, 0, active);
+            mk_lp = concept_mk_lp.narrow(0, 0, active);
         } else {
             bool append_lp = rows_cached && pb &&
                 concept_lp_dtype == lowdt &&
@@ -9695,23 +9707,48 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                 concept_lp_active > 0 && concept_lp_active < active;
             if (append_lp) {
                 int64_t oldlp = concept_lp_active;
-                auto nw = wk.slice(0, oldlp, active);
-                auto nd = dk.slice(0, oldlp, active);
-                auto nm = mk.slice(0, oldlp, active);
-                wk_lp = torch::cat({concept_wk_lp, nw.to(lowdt)}, 0);
-                dk_lp = torch::cat({concept_dk_lp, nd.to(lowdt)}, 0);
-                mk_lp = torch::cat({concept_mk_lp, nm.to(lowdt)}, 0);
+                if (active > concept_lp_cap) {
+                    int64_t ncap = std::min<int64_t>(
+                        cfg.fusion.concept_field_units,
+                        std::max<int64_t>(active, active + 16384));
+                    auto nwk = torch::empty({ncap, K}, concept_wk_lp.options());
+                    auto ndk = torch::empty({ncap, K}, concept_dk_lp.options());
+                    auto nmk = torch::empty({ncap, K}, concept_mk_lp.options());
+                    nwk.narrow(0, 0, oldlp).copy_(
+                        concept_wk_lp.narrow(0, 0, oldlp));
+                    ndk.narrow(0, 0, oldlp).copy_(
+                        concept_dk_lp.narrow(0, 0, oldlp));
+                    nmk.narrow(0, 0, oldlp).copy_(
+                        concept_mk_lp.narrow(0, 0, oldlp));
+                    concept_wk_lp = std::move(nwk);
+                    concept_dk_lp = std::move(ndk);
+                    concept_mk_lp = std::move(nmk);
+                    concept_lp_cap = ncap;
+                }
+                auto nw = wk.slice(0, oldlp, active).to(lowdt);
+                auto nd = dk.slice(0, oldlp, active).to(lowdt);
+                auto nm = mk.slice(0, oldlp, active).to(lowdt);
+                concept_wk_lp.narrow(0, oldlp, active - oldlp).copy_(nw);
+                concept_dk_lp.narrow(0, oldlp, active - oldlp).copy_(nd);
+                concept_mk_lp.narrow(0, oldlp, active - oldlp).copy_(nm);
+                concept_lp_active = active;
             } else {
                 wk_lp = wk.to(lowdt);
                 dk_lp = dk.to(lowdt);
                 mk_lp = mk.to(lowdt);
+                if (rows_cached && pb) {
+                    concept_wk_lp = wk_lp;
+                    concept_dk_lp = dk_lp;
+                    concept_mk_lp = mk_lp;
+                    concept_lp_active = active;
+                    concept_lp_dtype = lowdt;
+                    concept_lp_cap = active;
+                }
             }
             if (rows_cached && pb) {
-                concept_wk_lp = wk_lp;
-                concept_dk_lp = dk_lp;
-                concept_mk_lp = mk_lp;
-                concept_lp_active = active;
-                concept_lp_dtype = lowdt;
+                wk_lp = concept_wk_lp.narrow(0, 0, active);
+                dk_lp = concept_dk_lp.narrow(0, 0, active);
+                mk_lp = concept_mk_lp.narrow(0, 0, active);
             }
         }
         chunk = 1024;
