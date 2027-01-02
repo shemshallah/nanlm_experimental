@@ -9621,7 +9621,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     double pfc_ver_recall = 0.0;
     int64_t pfc_ver_n = 0;
     const char* cm_env = std::getenv("V74_CONCEPT_MODE");
-    string cmode = cm_env ? string(cm_env) : string("block");
+    string cmode = cm_env ? string(cm_env) : string("cluster");
     int cblock = 256;
     if (const char* be = std::getenv("V74_CONCEPT_BLOCK")) {
         int bv = std::atoi(be);
