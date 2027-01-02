@@ -10389,21 +10389,29 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
     Tensor* reason_out, Tensor* monitor_out, Tensor* meta_g_out,
     Tensor* pi_out) const {
     bool profile_train = std::getenv("V74_PROFILE_TRAIN") != nullptr;
+    bool profile_sync = std::getenv("V74_PROFILE_FUSION") != nullptr;
     auto ptclock = []() {
         return std::chrono::duration<double>(
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
     };
+    auto ptsync = [](const Tensor& x) {
+        if (x.defined() && x.numel() > 0)
+            (void)x.flatten().slice(0, 0, 1).item<float>();
+    };
     double pt0 = profile_train ? ptclock() : 0.0;
     auto core = bit_core_forward(input_bits, target_bits);
     auto h_core = core.first;
     auto core_logits = core.second;
+    if (profile_sync) ptsync(core_logits);
     double t_core = profile_train ? ptclock() - pt0 : 0.0;
     if (profile_train) pt0 = ptclock();
     auto h_nt = nt_forward(input_bits);
+    if (profile_sync) ptsync(h_nt);
     double t_nt = profile_train ? ptclock() - pt0 : 0.0;
     if (profile_train) pt0 = ptclock();
     auto h_bt = bt_forward(input_bits);
+    if (profile_sync) ptsync(h_bt);
     double t_bt = profile_train ? ptclock() - pt0 : 0.0;
     if (profile_train) pt0 = ptclock();
     auto pc = lin_nb(h_core, "fusion.core_proj");
@@ -10425,6 +10433,7 @@ std::pair<Tensor, Tensor> V74Model::forward_components(
         branch_logits = lbr.first;
         long_hidden = lbr.second;
         if (!has("fusion.long_proj.weight")) long_hidden = Tensor();
+        if (profile_sync) ptsync(branch_logits);
     }
     double t_long = profile_train ? ptclock() - pt0 : 0.0;
     if (profile_train) pt0 = ptclock();
