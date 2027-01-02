@@ -9519,6 +9519,13 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     };
     double pfc_prep = 0.0, pfc_mm = 0.0, pfc_bmax = 0.0, pfc_topb = 0.0;
     double pfc_gather = 0.0, pfc_topc = 0.0, pfc_post = 0.0;
+    const char* cm_env = std::getenv("V74_CONCEPT_MODE");
+    string cmode = cm_env ? string(cm_env) : string("block");
+    int cblock = 64;
+    if (const char* be = std::getenv("V74_CONCEPT_BLOCK")) {
+        int bv = std::atoi(be);
+        if (bv >= 8 && bv <= 1024) cblock = bv;
+    }
     bool lowp = at::autocast::is_autocast_enabled(at::kCUDA);
     at::ScalarType lowdt = lowp ? at::autocast::get_autocast_dtype(at::kCUDA)
                                 : at::kFloat;
@@ -9561,22 +9568,35 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                 if (valid1.defined())
                     sc = torch::where(valid1.expand({m, N}), sc,
                                       torch::full_like(sc, -30000.0f));
-                if (N >= 4096) {
-                    // Exact top-k via block maxima without padding copies:
-                    // the top-k keys' blocks are contained in the top-k blocks
-                    // ranked by block maximum.
-                    const int64_t B = 64;
-                    int64_t Nfull = N / B;
-                    int64_t rem = N % B;
-                    auto full = sc.slice(1, 0, Nfull * B)
-                                    .reshape({m, Nfull, B});
-                    auto bmax = std::get<0>(full.max(-1));
-                    if (pf_concept) { pfc_sync(bmax); pfc_bmax += pfc_clock() - p0; p0 = pfc_clock(); }
-                    if (rem > 0) {
-                        auto tm = std::get<0>(
-                            sc.slice(1, Nfull * B, N).max(-1, true));
-                        bmax = torch::cat({bmax, tm}, 1);
+                if (cmode == "direct" || N < 4096) {
+                    topi = std::get<1>(sc.topk(k_eff, -1, true, false));
+                } else {
+                    // Exact top-k via block maxima: the top-k keys' blocks are
+                    // contained in the top-k blocks ranked by block maximum.
+                    const int64_t B = cblock;
+                    int64_t NB = (N + B - 1) / B;
+                    Tensor bmax;
+                    if (cmode == "pool") {
+                        auto sp = sc.unsqueeze(1);
+                        int64_t kb[1] = {B}, sb[1] = {B};
+                        int64_t zb[1] = {0}, ob[1] = {1};
+                        auto pl = at::max_pool1d(
+                            sp, at::IntArrayRef(kb, 1), at::IntArrayRef(sb, 1),
+                            at::IntArrayRef(zb, 1), at::IntArrayRef(ob, 1), true);
+                        bmax = pl.squeeze(1);
+                    } else {
+                        int64_t Nfull = N / B;
+                        int64_t rem = N % B;
+                        auto full = sc.slice(1, 0, Nfull * B)
+                                        .reshape({m, Nfull, B});
+                        bmax = std::get<0>(full.max(-1));
+                        if (rem > 0) {
+                            auto tm = std::get<0>(
+                                sc.slice(1, Nfull * B, N).max(-1, true));
+                            bmax = torch::cat({bmax, tm}, 1);
+                        }
                     }
+                    if (pf_concept) { pfc_sync(bmax); pfc_bmax += pfc_clock() - p0; p0 = pfc_clock(); }
                     auto topb = std::get<1>(
                         bmax.topk(k_eff, -1, true, false));
                     if (pf_concept) { pfc_sync(topb); pfc_topb += pfc_clock() - p0; p0 = pfc_clock(); }
@@ -9588,7 +9608,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                     auto cand_c = cand.clamp_max(N - 1);
                     auto cscore = sc.gather(1, cand_c);
                     if (pf_concept) { pfc_sync(cscore); pfc_gather += pfc_clock() - p0; p0 = pfc_clock(); }
-                    if (rem > 0) {
+                    if (N % B != 0) {
                         auto ok = cand < N;
                         cscore = torch::where(
                             ok, cscore,
@@ -9598,8 +9618,6 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                     auto i2 = std::get<1>(t2);
                     if (pf_concept) { pfc_sync(i2); pfc_topc += pfc_clock() - p0; p0 = pfc_clock(); }
                     topi = cand_c.gather(1, i2);
-                } else {
-                    topi = std::get<1>(sc.topk(k_eff, -1, true, false));
                 }
             }
             double ps0 = pf_concept ? pfc_clock() : 0.0;
