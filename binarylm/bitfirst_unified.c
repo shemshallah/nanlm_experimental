@@ -6325,6 +6325,9 @@ Tensor V74Model::gla(const Tensor& x, const string& p, int H, int Dh, int chunk)
     Tensor S = torch::zeros({B, H, Dh, Dh}, qf.options());
     vector<Tensor> outs;
     int C = std::max(1, chunk);
+    bool lowp = at::autocast::is_autocast_enabled(at::kCUDA);
+    at::ScalarType lowdt = lowp ? at::autocast::get_autocast_dtype(at::kCUDA)
+                                : at::kFloat;
     for (int s = 0; s < T; s += C) {
         int e = std::min(T, s + C);
         int L = e - s;
@@ -6336,15 +6339,31 @@ Tensor V74Model::gla(const Tensor& x, const string& p, int H, int Dh, int chunk)
         auto mask = (ar.unsqueeze(1) >= ar.unsqueeze(0)).to(qf.dtype())
                         .reshape({1, 1, L, L});
         auto W = torch::exp(diff.clamp_max(0.0f)) * mask;
-        auto A = torch::matmul(qc, kc.transpose(-1, -2)) * W;
-        auto intra = torch::matmul(A, vc);
-        auto cross = torch::matmul(qc, S) * torch::exp(G).unsqueeze(-1);
+        Tensor intra, cross, kv;
+        if (lowp) {
+            auto qc_h = qc.to(lowdt), kc_h = kc.to(lowdt), vc_h = vc.to(lowdt);
+            auto A = torch::matmul(qc_h, kc_h.transpose(-1, -2))
+                             .to(torch::kFloat32) * W;
+            intra = torch::matmul(A.to(lowdt), vc_h).to(torch::kFloat32);
+            cross = torch::matmul(qc_h, S.to(lowdt)).to(torch::kFloat32) *
+                    torch::exp(G).unsqueeze(-1);
+            auto glast = G.select(2, L - 1);
+            auto scale = torch::exp((glast.unsqueeze(-1) - G).clamp_max(0.0f));
+            auto k_scaled = kc * scale.unsqueeze(-1);
+            kv = torch::matmul(k_scaled.to(lowdt).transpose(-1, -2), vc_h)
+                         .to(torch::kFloat32);
+            S = S * torch::exp(glast).reshape({B, H, 1, 1}) + kv;
+        } else {
+            auto A = torch::matmul(qc, kc.transpose(-1, -2)) * W;
+            intra = torch::matmul(A, vc);
+            cross = torch::matmul(qc, S) * torch::exp(G).unsqueeze(-1);
+            auto glast = G.select(2, L - 1);
+            auto scale = torch::exp((glast.unsqueeze(-1) - G).clamp_max(0.0f));
+            auto k_scaled = kc * scale.unsqueeze(-1);
+            S = S * torch::exp(glast).reshape({B, H, 1, 1}) +
+                torch::matmul(k_scaled.transpose(-1, -2), vc);
+        }
         outs.push_back(intra + cross);
-        auto glast = G.select(2, L - 1);
-        auto scale = torch::exp((glast.unsqueeze(-1) - G).clamp_max(0.0f));
-        auto k_scaled = kc * scale.unsqueeze(-1);
-        S = S * torch::exp(glast).reshape({B, H, 1, 1}) +
-            torch::matmul(k_scaled.transpose(-1, -2), vc);
     }
     auto y = torch::cat(outs, 2).transpose(1, 2).contiguous().reshape({B, T, inner});
     y = y * torch::sigmoid(lin_nb(x, p + ".out_gate"));
