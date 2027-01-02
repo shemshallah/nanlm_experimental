@@ -7943,6 +7943,7 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     };
     double pf_start = pf_fus ? pfclock() : 0.0;
     double pf_pre = 0.0, pf_temp = 0.0, pf_deep = 0.0, pf_final = 0.0;
+    double pf_concept = 0.0;
     Tensor retr, mask;
     if (!retr_logits.defined()) {
         retr = torch::zeros({B, T, R, 8}, opts);
@@ -8067,7 +8068,16 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                     hier_q1 = hier_q1 + state_hier.to(u.dtype());
                 if (sp.hier.defined())
                     hier_q1 = hier_q1 + (sp.hier.to(u.dtype()) * xscale);
+                double pf_c_t0 = 0.0;
+                if (pf_fus) {
+                    pfsync(hier_q1);
+                    pf_c_t0 = pfclock();
+                }
                 Tensor c1 = concept_read(hier_q1);
+                if (pf_fus) {
+                    if (c1.defined()) pfsync(c1);
+                    pf_concept += pfclock() - pf_c_t0;
+                }
                 if (c1.defined()) {
                     concept_logits = c1;
                     concept_precomputed = true;
@@ -8510,7 +8520,8 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         pf_final = pfclock() - pf_start - pf_pre - pf_temp - pf_deep;
         std::cout << std::setprecision(4)
                   << "V74_FUSION_PHASE T=" << T << " B=" << B
-                  << " pre=" << pf_pre << " temp=" << pf_temp
+                  << " pre=" << pf_pre << " concept=" << pf_concept
+                  << " temp=" << pf_temp
                   << " deep=" << pf_deep << " final=" << pf_final
                   << " total=" << (pf_pre + pf_temp + pf_deep + pf_final) << "\n"
                   << std::flush;
