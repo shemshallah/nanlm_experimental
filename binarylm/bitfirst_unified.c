@@ -2281,7 +2281,7 @@ static bool is_bool_kv(const string& k) {
         "shuffle", "no-shuffle", "protect-lines", "dropout", "no-dropout",
         "fresh-optimizer", "no-online-bayes", "no-online-residual", "greedy",
         "expand-hex", "include-opt", "single-epoch", "bom", "no-bom",
-        "cuda-graph"
+        "cuda-graph", "approx-concept"
     };
     return names.count(k) != 0 || k.rfind("no-", 0) == 0;
 }
@@ -5505,6 +5505,7 @@ struct V74Model {
     bool skip_long_dilation = false;
     bool skip_long_ctx = false;
     bool incremental_generate = true;
+    bool approx_concept = false;
     int fast_scan_iters = 4;
     mutable std::map<string, Tensor> bf16_cache;
     mutable std::map<string, std::pair<Tensor, Tensor>> conv_pack_cache;
@@ -9626,12 +9627,12 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         int bv = std::atoi(be);
         if (bv >= 8 && bv <= 1024) cblock = bv;
     }
-    int cluster_K = 4096;
+    int cluster_K = 2048;
     if (const char* ke = std::getenv("V74_CONCEPT_K")) {
         int kv = std::atoi(ke);
         if (kv >= 64 && kv <= 32768) cluster_K = kv;
     }
-    int cluster_C = 4;
+    int cluster_C = 12;
     if (const char* ce = std::getenv("V74_CONCEPT_C")) {
         int cv = std::atoi(ce);
         if (cv >= 1 && cv <= 64) cluster_C = cv;
@@ -9695,7 +9696,9 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     auto qflat = qall.reshape({-1, K});
     int64_t M = qflat.size(0);
     bool keys_trainable = pb && t("definition_lexicon.member_keys").requires_grad();
-    bool cluster_requested = (cmode == "cluster");
+    const char* cm_allow_env = std::getenv("V74_CONCEPT_MODE");
+    bool cluster_requested = (cmode == "cluster") &&
+        (approx_concept || cm_allow_env != nullptr);
     bool cluster_use = cluster_requested && pb && !keys_trainable &&
                        M >= 1024 && N >= 4096;
     const V74ConceptIndex* cidx_w = nullptr;
@@ -11645,9 +11648,12 @@ static double v74_eval_raw_slice(V74Model& model, const vector<uint8_t>& raw,
     v74_make_bit_tensors(raw, off, T, dev, inp, tgt);
     torch::NoGradGuard ng;
     bool old = model.training;
+    bool old_approx = model.approx_concept;
     model.training = false;
+    model.approx_concept = false;
     auto out = model.forward_components(inp, tgt, Tensor(), Tensor());
     auto bpb = bpb_v74(out.first, tgt);
+    model.approx_concept = old_approx;
     model.training = old;
     return bpb.first;
 }
@@ -12235,6 +12241,12 @@ static int run_v74_mode(const string& mode, const Args& args, torch::Device dev)
     if (ckpt.empty()) throw std::runtime_error("v74 mode requires --checkpoint path.pt|raw");
     auto ck = load_v74_any(ckpt, dev);
     V74Model model(std::move(ck), dev);
+    if (args.has("approx-concept"))
+        model.approx_concept = args.b("approx-concept", true);
+    else if (args.has("no-approx-concept"))
+        model.approx_concept = false;
+    else
+        model.approx_concept = (mode == "v74-train");
     if (args.has("fast-scan") && args.b("fast-scan", true)) {
         model.fast_parallel_scan = true;
         model.fast_scan_iters = (int)std::max<int64_t>(
