@@ -9512,7 +9512,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     auto qflat = qall.reshape({-1, K});
     int64_t M = qflat.size(0);
     vector<Tensor> outs;
-    int64_t chunk = 256;
+    int64_t chunk = 128;
     for (int64_t s = 0; s < M; s += chunk) {
         int64_t e = std::min<int64_t>(M, s + chunk);
         int64_t m = e - s;
@@ -9527,31 +9527,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                 if (valid1.defined())
                     sc = torch::where(valid1.expand({m, N}), sc,
                                       torch::full_like(sc, -30000.0f));
-                if (N >= 4096) {
-                    // Two-level exact-ish top-k: take top-4 per 64-key block,
-                    // then top-k over the ~N/16 shortlist. Dramatically cuts
-                    // global topk cost while preserving top-32 recall.
-                    const int64_t B = 64, P = 4;
-                    int64_t NB = (N + B - 1) / B;
-                    int64_t Np = NB * B;
-                    Tensor s = sc;
-                    if (Np > N)
-                        s = torch::cat(
-                            {s, torch::full({m, Np - N}, -30000.0f, s.options())}, 1);
-                    auto blocks = s.reshape({m, NB, B});
-                    auto t1 = blocks.topk(P, -1);
-                    auto i1 = std::get<1>(t1);
-                    auto vals = std::get<0>(t1).reshape({m, NB * P});
-                    auto t2 = vals.topk(k_eff, -1);
-                    auto i2 = std::get<1>(t2);
-                    auto offs = torch::arange(
-                                    NB, sc.options().dtype(torch::kLong))
-                                    .reshape({1, NB, 1}) * B;
-                    auto glob = (i1 + offs).reshape({m, NB * P});
-                    topi = glob.gather(1, i2);
-                } else {
-                    topi = std::get<1>(sc.topk(k_eff, -1));
-                }
+                topi = std::get<1>(sc.topk(k_eff, -1));
             }
             auto flat = topi.reshape({-1});
             auto ksel = keys.index_select(0, flat).reshape({m, k_eff, K});
