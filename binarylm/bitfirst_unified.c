@@ -9507,6 +9507,18 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     }
     int64_t N = active;
     int64_t chunk = 128;
+    bool pf_concept = std::getenv("V74_PROFILE_CONCEPT") != nullptr;
+    auto pfc_clock = []() {
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    auto pfc_sync = [](const Tensor& x) {
+        if (x.defined() && x.numel() > 0)
+            (void)x.flatten().slice(0, 0, 1).item<float>();
+    };
+    double pfc_prep = 0.0, pfc_mm = 0.0, pfc_bmax = 0.0, pfc_topb = 0.0;
+    double pfc_gather = 0.0, pfc_topc = 0.0, pfc_post = 0.0;
     bool lowp = at::autocast::is_autocast_enabled(at::kCUDA);
     at::ScalarType lowdt = lowp ? at::autocast::get_autocast_dtype(at::kCUDA)
                                 : at::kFloat;
@@ -9524,6 +9536,11 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     auto qall = l2norm(lin(u.to(torch::kFloat32), r + ".q_proj"), -1);
     auto qflat = qall.reshape({-1, K});
     int64_t M = qflat.size(0);
+    if (pf_concept) {
+        pfc_sync(qflat);
+        if (lowp) pfc_sync(wk_lp);
+        pfc_prep = 0.0;
+    }
     vector<Tensor> outs;
     for (int64_t s = 0; s < M; s += chunk) {
         int64_t e = std::min<int64_t>(M, s + chunk);
@@ -9536,9 +9553,11 @@ Tensor V74Model::concept_read(const Tensor& u) const {
             Tensor topi;
             {
                 torch::NoGradGuard ng;
+                double p0 = pf_concept ? pfc_clock() : 0.0;
                 auto sc = lowp
                     ? qv_lp.detach().matmul(keys_lp.t())
                     : qv.detach().matmul(keys.t());
+                if (pf_concept) { pfc_sync(sc); pfc_mm += pfc_clock() - p0; p0 = pfc_clock(); }
                 if (valid1.defined())
                     sc = torch::where(valid1.expand({m, N}), sc,
                                       torch::full_like(sc, -30000.0f));
@@ -9552,6 +9571,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                     auto full = sc.slice(1, 0, Nfull * B)
                                     .reshape({m, Nfull, B});
                     auto bmax = std::get<0>(full.max(-1));
+                    if (pf_concept) { pfc_sync(bmax); pfc_bmax += pfc_clock() - p0; p0 = pfc_clock(); }
                     if (rem > 0) {
                         auto tm = std::get<0>(
                             sc.slice(1, Nfull * B, N).max(-1, true));
@@ -9559,6 +9579,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                     }
                     auto topb = std::get<1>(
                         bmax.topk(k_eff, -1, true, false));
+                    if (pf_concept) { pfc_sync(topb); pfc_topb += pfc_clock() - p0; p0 = pfc_clock(); }
                     auto offs = torch::arange(
                                     B, sc.options().dtype(torch::kLong))
                                     .reshape({1, 1, B});
@@ -9566,6 +9587,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                                     .reshape({m, k_eff * B});
                     auto cand_c = cand.clamp_max(N - 1);
                     auto cscore = sc.gather(1, cand_c);
+                    if (pf_concept) { pfc_sync(cscore); pfc_gather += pfc_clock() - p0; p0 = pfc_clock(); }
                     if (rem > 0) {
                         auto ok = cand < N;
                         cscore = torch::where(
@@ -9574,11 +9596,14 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                     }
                     auto t2 = cscore.topk(k_eff, -1, true, false);
                     auto i2 = std::get<1>(t2);
+                    if (pf_concept) { pfc_sync(i2); pfc_topc += pfc_clock() - p0; p0 = pfc_clock(); }
                     topi = cand_c.gather(1, i2);
                 } else {
                     topi = std::get<1>(sc.topk(k_eff, -1, true, false));
                 }
             }
+            double ps0 = pf_concept ? pfc_clock() : 0.0;
+            if (pf_concept) pfc_sync(topi);
             auto flat = topi.reshape({-1});
             auto ksel = keys.index_select(0, flat).reshape({m, k_eff, K});
             auto ssel = (ksel * qv.unsqueeze(1)).sum(-1) * temp;
@@ -9587,6 +9612,10 @@ Tensor V74Model::concept_read(const Tensor& u) const {
             auto vsel = values.index_select(0, flat)
                             .reshape({m, k_eff, 8}).to(torch::kFloat32);
             out_val = (w.unsqueeze(-1) * vsel).sum(1);
+            if (pf_concept) {
+                pfc_sync(out_val);
+                pfc_post += pfc_clock() - ps0;
+            }
         };
         auto qc_lp = lowp ? qc.to(lowdt) : qc;
         Tensor cw, ow;
@@ -9607,6 +9636,14 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         outs.push_back(res);
     }
     if (outs.empty()) return zero;
+    if (pf_concept) {
+        std::cout << std::setprecision(4)
+                  << "V74_CONCEPT_PROFILE N=" << N << " M=" << M
+                  << " prep=" << pfc_prep << " mm=" << pfc_mm
+                  << " bmax=" << pfc_bmax << " topb=" << pfc_topb
+                  << " gather=" << pfc_gather << " topc=" << pfc_topc
+                  << " post=" << pfc_post << "\n" << std::flush;
+    }
     return torch::cat(outs, 0).reshape({B, T, 8}).to(u.dtype());
 }
 vector<Tensor> V74Model::byte_hex_features(const Tensor& input_bits,
