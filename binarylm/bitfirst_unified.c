@@ -5519,6 +5519,7 @@ struct V74Model {
     mutable std::map<string, int64_t> defmem_kvalid_cache;
     mutable std::map<string, int64_t> defmem_concept_cache;
     mutable std::map<string, bool> defmem_sg_cache;
+    mutable std::map<string, Tensor> const_tensor_cache;
     mutable std::map<int, Tensor> prefix_mask_cache;
     mutable Tensor retr_rmask_cache;
     mutable float inference_expand_scale = 1.0f;
@@ -5576,6 +5577,12 @@ struct V74Model {
         defmem_kvalid_cache.clear();
         defmem_concept_cache.clear();
         defmem_sg_cache.clear();
+    }
+    const Tensor& cached_tensor(const string& key,
+                                const std::function<Tensor()>& make) const {
+        auto it = const_tensor_cache.find(key);
+        if (it != const_tensor_cache.end()) return it->second;
+        return const_tensor_cache.emplace(key, make()).first->second;
     }
     bool gate_is_zero(const string& key, const Tensor& gate) const {
         auto it = zero_gate_cache.find(key);
@@ -6515,18 +6522,14 @@ Tensor V74Model::patch_scale_forward(const Tensor& x, const string& p, int P,
     int B = x.size(0), T = x.size(1), D = x.size(2);
     int M = T / P;
     if (M <= 0) return x;
-    vector<int64_t> idxv(M);
-    for (int i = 0; i < M; ++i) idxv[i] = (int64_t)(i * P + P - 1);
-    auto idx = torch::from_blob(idxv.data(), {M},
-                                torch::TensorOptions().dtype(torch::kLong)).clone().to(x.device());
+    auto opts_l = x.options().dtype(torch::kLong);
+    auto idx = torch::arange(M, opts_l) * P + (P - 1);
     auto patch_src = x.index_select(1, idx).slice(1, 0, M);
     auto patch_ctx = lin(gla(ln(patch_src, p + ".norm"), p + ".mem", H, Dh, chunk),
                          p + ".out_proj");
-    vector<int64_t> comp_v(T);
-    for (int t = 0; t < T; ++t) comp_v[t] = (int64_t)((t + 1) / P) - 1;
-    auto completed = torch::from_blob(comp_v.data(), {T},
-                                      torch::TensorOptions().dtype(torch::kLong))
-                         .clone().to(x.device());
+    auto completed = torch::floor(
+        (torch::arange(T, opts_l) + 1).to(torch::kFloat32) /
+        (float)P).to(torch::kLong) - 1;
     auto valid = completed >= 0;
     auto avail = completed.clamp(0, std::max(0, M - 1));
     auto ctx = patch_ctx.index_select(1, avail) *
@@ -6858,8 +6861,10 @@ Tensor V74Model::parse_step(const Tensor& input_bits,
     int B = (int)input_bits.size(0);
     auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
     auto ibf = input_bits.to(torch::kFloat32);
-    auto wt = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f,
-                             4.0f, 2.0f, 1.0f}, fopts);
+    auto& wt = cached_tensor("bits_pow2_f32", [&]() {
+        return torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f,
+                              4.0f, 2.0f, 1.0f}, fopts);
+    });
     auto bnow = (ibf * wt.reshape({1, 1, 8})).sum(-1);  // [B,1]
     auto& pc = ic.parse;
     if (!pc.byte_hist.defined())
@@ -7180,8 +7185,10 @@ Tensor V74Model::parse_forward(const Tensor& input_bits) const {
     int B = (int)input_bits.size(0), T = (int)input_bits.size(1);
     auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
     auto ibf = input_bits.to(torch::kFloat32);
-    auto wt = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f},
-                            fopts);
+    auto& wt = cached_tensor("bits_pow2_f32", [&]() {
+        return torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f,
+                              4.0f, 2.0f, 1.0f}, fopts);
+    });
     auto byte = (ibf * wt.reshape({1, 1, 8})).sum(-1);  // [B,T]
     vector<Tensor> sh;
     sh.push_back(byte);
@@ -7290,8 +7297,10 @@ Tensor V74Model::icl_forward(const Tensor& u, const Tensor& input_bits) const {
     if (ibf.size(1) != T)
         return (ctx.matmul(Wo.t()) * torch::sigmoid(gate_raw.reshape({1, 1, 1})))
             .to(u.dtype());
-    auto wt = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f},
-                            fopts);
+    auto& wt = cached_tensor("bits_pow2_f32", [&]() {
+        return torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f,
+                              4.0f, 2.0f, 1.0f}, fopts);
+    });
     auto byte = (ibf * wt.reshape({1, 1, 8})).sum(-1);
     auto prev = torch::cat({torch::zeros({B, 1}, byte.options()),
                             byte.slice(1, 0, T - 1)}, 1);
@@ -7377,8 +7386,10 @@ Tensor V74Model::icl_cached_last(const Tensor& u_last, const Tensor& bits_full,
         auto gate = torch::sigmoid(gate_raw.reshape({1, 1, 1}));
         return (ctx.matmul(Wo.t()) * gate).to(u_last.dtype());
     }
-    auto wt = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f},
-                            fopts);
+    auto& wt = cached_tensor("bits_pow2_f32", [&]() {
+        return torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f,
+                              4.0f, 2.0f, 1.0f}, fopts);
+    });
     auto byte = (ibf * wt.reshape({1, 1, 8})).sum(-1);  // [1,T]
     auto prev = torch::cat({torch::zeros({1, 1}, byte.options()),
                             byte.slice(1, 0, T - 1)}, 1);
@@ -7781,25 +7792,29 @@ SuperposOut V74Model::superpos_forward(const Tensor& u, const Tensor& thought_se
                 Tensor Rn;
                 Tensor pi_last;
                 if (logic_tpl) {
-                    auto masks = torch::tensor(
-                        {{1.0f,0.0f,0.0f,0.0f},{0.0f,1.0f,0.0f,0.0f},{0.0f,0.0f,1.0f,0.0f},{0.0f,0.0f,0.0f,1.0f},
-                         {0.5f,0.5f,0.0f,0.0f},{0.33f,0.34f,0.33f,0.0f},{0.0f,0.33f,0.34f,0.33f},{0.0f,0.0f,0.5f,0.5f},
-                         {0.25f,0.25f,0.25f,0.25f},{0.0f,0.33f,0.33f,0.34f},{0.0f,0.0f,0.5f,0.5f},{0.0f,0.0f,0.0f,1.0f},
-                         {1.0f,0.0f,0.0f,0.0f},{0.5f,0.5f,0.0f,0.0f},{0.33f,0.33f,0.34f,0.0f},{0.25f,0.25f,0.25f,0.25f},
-                         {1.0f,0.5f,0.5f,0.5f},{0.5f,1.0f,0.5f,0.5f},{0.5f,0.5f,1.0f,0.5f},{0.5f,0.5f,0.5f,1.0f}},
-                        fopts).reshape({5, 4, 4});
+                    Tensor masks = cached_tensor("superpos_tpl_masks5", [&]() {
+                        return torch::tensor(
+                            {{1.0f,0.0f,0.0f,0.0f},{0.0f,1.0f,0.0f,0.0f},{0.0f,0.0f,1.0f,0.0f},{0.0f,0.0f,0.0f,1.0f},
+                             {0.5f,0.5f,0.0f,0.0f},{0.33f,0.34f,0.33f,0.0f},{0.0f,0.33f,0.34f,0.33f},{0.0f,0.0f,0.5f,0.5f},
+                             {0.25f,0.25f,0.25f,0.25f},{0.0f,0.33f,0.33f,0.34f},{0.0f,0.0f,0.5f,0.5f},{0.0f,0.0f,0.0f,1.0f},
+                             {1.0f,0.0f,0.0f,0.0f},{0.5f,0.5f,0.0f,0.0f},{0.33f,0.33f,0.34f,0.0f},{0.25f,0.25f,0.25f,0.25f},
+                             {1.0f,0.5f,0.5f,0.5f},{0.5f,1.0f,0.5f,0.5f},{0.5f,0.5f,1.0f,0.5f},{0.5f,0.5f,0.5f,1.0f}},
+                            fopts).reshape({5, 4, 4});
+                    });
                     int n_tpl = 5;
                     if (tpl7) {
-                        auto extra = torch::tensor(
-                            {{1.0f,0.0f,0.0f,0.0f,
-                              0.5f,0.5f,0.0f,0.0f,
-                              0.0f,0.5f,0.5f,0.0f,
-                              0.0f,0.0f,0.5f,0.5f,
-                              0.25f,0.25f,0.25f,0.25f,
-                              0.5f,0.5f,0.0f,0.0f,
-                              1.0f,0.0f,0.0f,0.0f,
-                              0.0f,1.0f,0.0f,0.0f}},
-                            fopts).reshape({2, 4, 4});
+                        auto& extra = cached_tensor("superpos_tpl_masks2", [&]() {
+                            return torch::tensor(
+                                {{1.0f,0.0f,0.0f,0.0f,
+                                  0.5f,0.5f,0.0f,0.0f,
+                                  0.0f,0.5f,0.5f,0.0f,
+                                  0.0f,0.0f,0.5f,0.5f,
+                                  0.25f,0.25f,0.25f,0.25f,
+                                  0.5f,0.5f,0.0f,0.0f,
+                                  1.0f,0.0f,0.0f,0.0f,
+                                  0.0f,1.0f,0.0f,0.0f}},
+                                fopts).reshape({2, 4, 4});
+                        });
                         masks = torch::cat({masks, extra}, 0);
                         n_tpl = 7;
                     }
@@ -10046,7 +10061,10 @@ vector<Tensor> V74Model::byte_hex_features(const Tensor& input_bits,
     auto pf = prefix.to(torch::kFloat32);
     int64_t B = ib.size(0), T = ib.size(1);
     auto opts = ib.options();
-    auto w = torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f}, opts);
+    auto& w = cached_tensor("bits_pow2_f32", [&]() {
+        return torch::tensor({128.0f, 64.0f, 32.0f, 16.0f, 8.0f,
+                              4.0f, 2.0f, 1.0f}, opts);
+    });
     auto ar = torch::arange(16, opts.dtype(torch::kLong));
     auto prev_val = (ib * w).sum(-1);
     auto hi = torch::floor(prev_val / 16.0f);
