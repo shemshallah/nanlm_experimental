@@ -7931,6 +7931,18 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     int R = cfg.fusion.n_retrieval_channels;
     int h = cfg.fusion.hid;
     auto opts = pc.options();
+    bool pf_fus = std::getenv("V74_PROFILE_FUSION") != nullptr;
+    auto pfclock = []() {
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    auto pfsync = [](const Tensor& x) {
+        if (x.defined() && x.numel() > 0)
+            (void)x.flatten().slice(0, 0, 1).item<float>();
+    };
+    double pf_start = pf_fus ? pfclock() : 0.0;
+    double pf_pre = 0.0, pf_temp = 0.0, pf_deep = 0.0, pf_final = 0.0;
     Tensor retr, mask;
     if (!retr_logits.defined()) {
         retr = torch::zeros({B, T, R, 8}, opts);
@@ -8117,13 +8129,13 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     }
     if (concept_logits.defined() && xscale != 1.0f)
         concept_logits = concept_logits * xscale;
+    if (pf_fus) {
+        pfsync(u);
+        if (concept_logits.defined()) pfsync(concept_logits);
+        pf_pre = pfclock() - pf_start;
+    }
     Tensor temp_ctx, temp_wide_ctx, temp_ultra_ctx;
     bool profile_fusion_tmp = std::getenv("V74_PROFILE_TRAIN") != nullptr;
-    auto pfclock = []() {
-        return std::chrono::duration<double>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    };
     double pft0 = profile_fusion_tmp ? pfclock() : 0.0;
     if (cfg.fusion.temporal_dim > 0)
         temp_ctx = temporal_features(retr, core_logits, target_bits, mask,
@@ -8162,6 +8174,12 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
     if (profile_fusion_tmp)
         std::cout << "V74_FUSION_TEMP_MS T=" << T
                   << " us=" << (pfclock() - pft0) * 1e6 << "\n";
+    if (pf_fus) {
+        if (temp_ultra_ctx.defined()) pfsync(temp_ultra_ctx);
+        else if (temp_wide_ctx.defined()) pfsync(temp_wide_ctx);
+        else if (temp_ctx.defined()) pfsync(temp_ctx);
+        pf_temp = pfclock() - pf_start - pf_pre;
+    }
     Tensor deep_long;
     if (cfg.fusion.deep_hid > 0 && has("fusion.deep_long_proj.weight")) {
         if (long_hidden.defined())
@@ -8303,6 +8321,11 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
                 expand_all = expand.to(torch::kFloat32);
             }
         }
+    }
+    if (pf_fus) {
+        if (expand_all.defined()) pfsync(expand_all);
+        else if (dd_all.defined()) pfsync(dd_all);
+        pf_deep = pfclock() - pf_start - pf_pre - pf_temp;
     }
     for (int b = 0; b < 8; ++b) {
         if (only_bit >= 0 && b != only_bit) {
@@ -8480,8 +8503,19 @@ Tensor V74Model::fusion_forward_projected(const Tensor& pc, const Tensor& pn,
         *meta_g_out = sp.meta_g;
     if (pi_out && have_sp && sp.template_pi.defined())
         *pi_out = sp.template_pi;
-    return stacked * t("fusion.final_scale").reshape({1, 1, 8}).to(stacked.dtype()) +
-           t("fusion.final_bias").reshape({1, 1, 8}).to(stacked.dtype());
+    auto pf_out = stacked * t("fusion.final_scale").reshape({1, 1, 8}).to(stacked.dtype()) +
+                  t("fusion.final_bias").reshape({1, 1, 8}).to(stacked.dtype());
+    if (pf_fus) {
+        pfsync(pf_out);
+        pf_final = pfclock() - pf_start - pf_pre - pf_temp - pf_deep;
+        std::cout << std::setprecision(4)
+                  << "V74_FUSION_PHASE T=" << T << " B=" << B
+                  << " pre=" << pf_pre << " temp=" << pf_temp
+                  << " deep=" << pf_deep << " final=" << pf_final
+                  << " total=" << (pf_pre + pf_temp + pf_deep + pf_final) << "\n"
+                  << std::flush;
+    }
+    return pf_out;
 }
 
 Tensor V74Model::defmem_read(const Tensor& h_core, const Tensor& target_bits,
