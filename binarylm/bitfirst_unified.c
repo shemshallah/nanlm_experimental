@@ -9527,7 +9527,32 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                 if (valid1.defined())
                     sc = torch::where(valid1.expand({m, N}), sc,
                                       torch::full_like(sc, -30000.0f));
-                topi = std::get<1>(sc.topk(k_eff, -1));
+                if (N >= 4096) {
+                    // Exact top-k via block maxima: any block containing a
+                    // top-k element has its block max among the top-k block
+                    // maxima, so gather top-k blocks (B=64) then top-k inside.
+                    const int64_t B = 64;
+                    int64_t NB = (N + B - 1) / B;
+                    int64_t Np = NB * B;
+                    Tensor s = sc;
+                    if (Np > N)
+                        s = torch::cat(
+                            {s, torch::full({m, Np - N}, -30000.0f, s.options())}, 1);
+                    auto blocks = s.reshape({m, NB, B});
+                    auto bmax = std::get<0>(blocks.max(-1));  // [m,NB]
+                    auto topb = std::get<1>(bmax.topk(k_eff, -1));
+                    auto offs = torch::arange(
+                                    B, sc.options().dtype(torch::kLong))
+                                    .reshape({1, 1, B});
+                    auto cand = (topb.unsqueeze(-1) * B + offs)
+                                    .reshape({m, k_eff * B});
+                    auto cscore = s.gather(1, cand);
+                    auto t2 = cscore.topk(k_eff, -1);
+                    auto i2 = std::get<1>(t2);
+                    topi = cand.gather(1, i2);
+                } else {
+                    topi = std::get<1>(sc.topk(k_eff, -1));
+                }
             }
             auto flat = topi.reshape({-1});
             auto ksel = keys.index_select(0, flat).reshape({m, k_eff, K});
