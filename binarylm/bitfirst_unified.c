@@ -5474,6 +5474,16 @@ struct V74IncrementalCache {
     V74IncParseCache parse;
 };
 
+struct V74ConceptIndex {
+    Tensor cent;     // [Kc,K] scoring dtype centroids (fp32 or autocast lowp)
+    Tensor members;  // [Kc,cap] long active-row indices, padded with 0
+    Tensor counts;   // [Kc] long valid member counts
+    int64_t Kc = 0;
+    int64_t cap = 0;
+    int64_t base_N = 0;   // active snapshot covered by this index
+    int64_t max_count = 0;
+};
+
 struct V74Model {
     Config cfg;
     std::map<string, Tensor> W;
@@ -5491,8 +5501,12 @@ struct V74Model {
     int fast_scan_iters = 4;
     mutable std::map<string, Tensor> bf16_cache;
     mutable std::map<string, std::pair<Tensor, Tensor>> conv_pack_cache;
+    mutable std::map<string, V74ConceptIndex> concept_index_cache;
     mutable int64_t concept_cache_active = -1;
     mutable Tensor concept_cache_rows;
+    mutable int64_t concept_lp_active = -1;
+    mutable at::ScalarType concept_lp_dtype = at::kFloat;
+    mutable Tensor concept_wk_lp, concept_dk_lp, concept_mk_lp;
     mutable std::map<int, Tensor> prefix_mask_cache;
     mutable Tensor retr_rmask_cache;
     mutable float inference_expand_scale = 1.0f;
@@ -5528,8 +5542,16 @@ struct V74Model {
     void clear_bf16_cache() const {
         bf16_cache.clear();
         conv_pack_cache.clear();
-        concept_cache_active = -1;
-        concept_cache_rows = Tensor();
+        bool keys_trainable =
+            has("definition_lexicon.member_keys") &&
+            t("definition_lexicon.member_keys").requires_grad();
+        if (keys_trainable) {
+            concept_index_cache.clear();
+            concept_cache_active = -1;
+            concept_cache_rows = Tensor();
+            concept_lp_active = -1;
+            concept_wk_lp = Tensor(); concept_dk_lp = Tensor(); concept_mk_lp = Tensor();
+        }
     }
     Tensor lin_bf16_nb(const Tensor& x, const string& p) const {
         if (!fast_bf16) return lin_nb(x, p);
@@ -9292,6 +9314,8 @@ int64_t V74Model::concept_field_apply_rows(int64_t count, const vector<float>& r
     torch::NoGradGuard ng;
     concept_cache_active = -1;
     concept_cache_rows = Tensor();
+    concept_lp_active = -1;
+    concept_wk_lp = Tensor(); concept_dk_lp = Tensor(); concept_mk_lp = Tensor();
     auto pot = torch::TensorOptions().dtype(torch::kFloat32);
     int64_t cursor = concept_field_cursor();
     cursor = std::max<int64_t>(0, std::min<int64_t>(cursor, N));
@@ -9472,6 +9496,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     int64_t k_eff = std::min<int64_t>(32, active);
     int64_t K = cfg.fusion.concept_field_dim;
     Tensor wk, dk, mk, wv, dv, mv;
+    bool rows_cached = false;
     if (pb) {
         auto view = concept_row_view();
         if (3 * K + 24 != view.size(1))
@@ -9479,11 +9504,15 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         Tensor rows_a;
         bool cache_rows = !training ||
                           !t("definition_lexicon.member_keys").requires_grad();
+        rows_cached = cache_rows;
         if (cache_rows) {
             if (concept_cache_active != active || !concept_cache_rows.defined()) {
                 auto idx = t(bp + ".active_rows").narrow(0, 0, active).to(torch::kLong);
                 concept_cache_rows = view.index_select(0, idx).detach().contiguous();
                 concept_cache_active = active;
+                concept_lp_active = -1;
+                concept_wk_lp = Tensor(); concept_dk_lp = Tensor();
+                concept_mk_lp = Tensor();
             }
             rows_a = concept_cache_rows;
         } else {
@@ -9519,22 +9548,67 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     };
     double pfc_prep = 0.0, pfc_mm = 0.0, pfc_bmax = 0.0, pfc_topb = 0.0;
     double pfc_gather = 0.0, pfc_topc = 0.0, pfc_post = 0.0;
+    double pfc_cmm = 0.0, pfc_ctop = 0.0, pfc_cgather = 0.0, pfc_cbmm = 0.0;
+    double pfc_delta = 0.0, pfc_build = 0.0, pfc_verify = 0.0;
+    double pfc_ver_recall = 0.0;
+    int64_t pfc_ver_n = 0;
     const char* cm_env = std::getenv("V74_CONCEPT_MODE");
     string cmode = cm_env ? string(cm_env) : string("block");
-    int cblock = 64;
+    int cblock = 256;
     if (const char* be = std::getenv("V74_CONCEPT_BLOCK")) {
         int bv = std::atoi(be);
         if (bv >= 8 && bv <= 1024) cblock = bv;
     }
+    int cluster_K = 4096;
+    if (const char* ke = std::getenv("V74_CONCEPT_K")) {
+        int kv = std::atoi(ke);
+        if (kv >= 64 && kv <= 32768) cluster_K = kv;
+    }
+    int cluster_C = 4;
+    if (const char* ce = std::getenv("V74_CONCEPT_C")) {
+        int cv = std::atoi(ce);
+        if (cv >= 1 && cv <= 64) cluster_C = cv;
+    }
+    int cluster_iters = 4;
+    if (const char* ie = std::getenv("V74_CONCEPT_ITERS")) {
+        int iv = std::atoi(ie);
+        if (iv >= 1 && iv <= 12) cluster_iters = iv;
+    }
+    int64_t cluster_delta_max = 8192;
+    if (const char* de = std::getenv("V74_CONCEPT_DELTA")) {
+        int64_t dv = std::atoll(de);
+        if (dv >= 0 && dv <= 262144) cluster_delta_max = dv;
+    }
+    bool vf_concept = std::getenv("V74_CONCEPT_VERIFY") != nullptr;
     bool lowp = at::autocast::is_autocast_enabled(at::kCUDA);
     at::ScalarType lowdt = lowp ? at::autocast::get_autocast_dtype(at::kCUDA)
                                 : at::kFloat;
     Tensor wk_lp, dk_lp, mk_lp;
     if (lowp) {
-        wk_lp = wk.to(lowdt);
-        dk_lp = dk.to(lowdt);
-        mk_lp = mk.to(lowdt);
+        double lp0 = pf_concept ? pfc_clock() : 0.0;
+        if (rows_cached && pb && concept_lp_active == active &&
+            concept_lp_dtype == lowdt && concept_wk_lp.defined() &&
+            concept_dk_lp.defined() && concept_mk_lp.defined()) {
+            wk_lp = concept_wk_lp;
+            dk_lp = concept_dk_lp;
+            mk_lp = concept_mk_lp;
+        } else {
+            wk_lp = wk.to(lowdt);
+            dk_lp = dk.to(lowdt);
+            mk_lp = mk.to(lowdt);
+            if (rows_cached && pb) {
+                concept_wk_lp = wk_lp;
+                concept_dk_lp = dk_lp;
+                concept_mk_lp = mk_lp;
+                concept_lp_active = active;
+                concept_lp_dtype = lowdt;
+            }
+        }
         chunk = 1024;
+        if (pf_concept) {
+            pfc_sync(wk_lp);
+            pfc_prep += pfc_clock() - lp0;
+        }
     }
     auto temps = torch::exp(t(r + ".log_temps").to(torch::kFloat32).clamp(-2.0f, 5.0f));
     auto mix = torch::softmax(t(r + ".layer_mix").to(torch::kFloat32), 0);
@@ -9543,10 +9617,113 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     auto qall = l2norm(lin(u.to(torch::kFloat32), r + ".q_proj"), -1);
     auto qflat = qall.reshape({-1, K});
     int64_t M = qflat.size(0);
-    if (pf_concept) {
-        pfc_sync(qflat);
-        if (lowp) pfc_sync(wk_lp);
-        pfc_prep = 0.0;
+    bool keys_trainable = pb && t("definition_lexicon.member_keys").requires_grad();
+    bool cluster_requested = (cmode == "cluster");
+    bool cluster_use = cluster_requested && pb && !keys_trainable &&
+                       M >= 1024 && N >= 4096;
+    const V74ConceptIndex* cidx_w = nullptr;
+    const V74ConceptIndex* cidx_d = nullptr;
+    const V74ConceptIndex* cidx_m = nullptr;
+    if (cluster_use) {
+        chunk = std::min<int64_t>(chunk, lowp ? 512 : 256);
+        auto get_index = [&](const string& lname, const Tensor& kf,
+                             const Tensor& kl) -> const V74ConceptIndex& {
+            string key = "ci|" + lname + "|" + (lowp ? "lp" : "fp") + "|" +
+                         std::to_string(cluster_K);
+            auto it = concept_index_cache.find(key);
+            bool rebuild = false;
+            if (it == concept_index_cache.end()) {
+                rebuild = true;
+            } else {
+                const auto& old = it->second;
+                if (old.base_N <= 0 || old.base_N > N) rebuild = true;
+                else if (N - old.base_N > cluster_delta_max) rebuild = true;
+            }
+            if (!rebuild) return it->second;
+            double b0 = pf_concept ? pfc_clock() : 0.0;
+            torch::NoGradGuard ng;
+            int64_t Kc = std::min<int64_t>(cluster_K,
+                                           std::max<int64_t>(64, N / 32));
+            if (Kc > N) Kc = N;
+            int64_t Kd = kf.size(1);
+            auto kff = kf.to(torch::kFloat32).contiguous();
+            auto kll = lowp ? kl.contiguous() : kff;
+            auto opts_cpu_l = torch::TensorOptions().dtype(torch::kLong);
+            auto opts_l = torch::TensorOptions().dtype(torch::kLong).device(dev);
+            auto opts_f = kff.options();
+            vector<int64_t> idxv((size_t)Kc);
+            std::mt19937_64 irng(0x9e3779b97f4a7c15ULL ^
+                                 (uint64_t)Kc ^ (uint64_t)N ^
+                                 (uint64_t)Kd);
+            for (int64_t i = 0; i < Kc; ++i)
+                idxv[(size_t)i] = (int64_t)(irng() % (uint64_t)N);
+            auto idx = torch::from_blob(idxv.data(), {Kc}, opts_cpu_l)
+                           .clone().to(dev);
+            auto cent = kff.index_select(0, idx).clone();
+            for (int itn = 0; itn < cluster_iters; ++itn) {
+                auto cent_l = lowp ? cent.to(lowdt) : cent;
+                auto sum = torch::zeros({Kc, Kd}, opts_f);
+                auto cnt = torch::zeros({Kc}, opts_f);
+                for (int64_t st = 0; st < N; st += 4096) {
+                    int64_t en = std::min<int64_t>(N, st + 4096);
+                    auto sc = kll.slice(0, st, en).matmul(cent_l.t());
+                    auto assign = sc.argmax(1);
+                    auto ones = torch::ones({en - st}, opts_f);
+                    cnt.scatter_add_(0, assign, ones);
+                    sum.index_add_(0, assign, kff.slice(0, st, en));
+                }
+                cent = l2norm(sum / cnt.clamp_min(1.0f).unsqueeze(1), -1);
+            }
+            auto assign_all = torch::empty({N}, opts_l);
+            auto cent_l = lowp ? cent.to(lowdt) : cent;
+            for (int64_t st = 0; st < N; st += 4096) {
+                int64_t en = std::min<int64_t>(N, st + 4096);
+                auto sc = kll.slice(0, st, en).matmul(cent_l.t());
+                assign_all.slice(0, st, en).copy_(sc.argmax(1));
+            }
+            auto assign_cpu = assign_all.to(torch::kCPU, torch::kLong).contiguous();
+            const int64_t* ap = assign_cpu.data_ptr<int64_t>();
+            vector<int64_t> counts_v((size_t)Kc, 0);
+            for (int64_t i = 0; i < N; ++i) counts_v[(size_t)ap[i]]++;
+            int64_t cap = 1, maxc = 0;
+            for (int64_t c = 0; c < Kc; ++c) {
+                int64_t cv = counts_v[(size_t)c];
+                if (cv > maxc) maxc = cv;
+                if (cv > cap) cap = cv;
+            }
+            vector<int64_t> memv((size_t)Kc * (size_t)cap, 0);
+            vector<int64_t> pos((size_t)Kc, 0);
+            for (int64_t i = 0; i < N; ++i) {
+                int64_t c = ap[i];
+                memv[(size_t)c * (size_t)cap + (size_t)pos[(size_t)c]++] = i;
+            }
+            V74ConceptIndex ci;
+            ci.cent = lowp ? cent.to(lowdt).contiguous() : cent.contiguous();
+            ci.members = torch::from_blob(
+                             memv.data(), {Kc, cap}, opts_cpu_l)
+                             .clone().to(dev);
+            ci.counts = torch::from_blob(
+                            counts_v.data(), {Kc}, opts_cpu_l)
+                            .clone().to(dev);
+            ci.Kc = Kc;
+            ci.cap = cap;
+            ci.base_N = N;
+            ci.max_count = maxc;
+            auto ins = concept_index_cache.insert_or_assign(key, std::move(ci));
+            if (pf_concept) {
+                pfc_build += pfc_clock() - b0;
+                std::cout << std::setprecision(4)
+                          << "V74_CONCEPT_INDEX_BUILD layer=" << lname
+                          << " N=" << N << " Kc=" << Kc
+                          << " cap=" << cap << " max=" << maxc
+                          << " sec=" << (pfc_clock() - b0) << "\n"
+                          << std::flush;
+            }
+            return ins.first->second;
+        };
+        cidx_w = &get_index("wk", wk, wk_lp);
+        cidx_d = &get_index("dk", dk, dk_lp);
+        cidx_m = &get_index("mk", mk, mk_lp);
     }
     vector<Tensor> outs;
     for (int64_t s = 0; s < M; s += chunk) {
@@ -9555,26 +9732,25 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         auto qc = qflat.slice(0, s, e);
         auto retrieve = [&](const Tensor& qv, const Tensor& keys,
                             const Tensor& keys_lp, const Tensor& qv_lp,
+                            const V74ConceptIndex* cidx,
                             const Tensor& values, const Tensor& temp,
                             Tensor& ctx_key, Tensor& out_val) {
             Tensor topi;
+            bool cluster_this = cidx && cluster_use &&
+                                (cluster_C * cidx->cap >= k_eff) &&
+                                (cidx->base_N <= N);
             {
                 torch::NoGradGuard ng;
                 double p0 = pf_concept ? pfc_clock() : 0.0;
-                auto sc = lowp
-                    ? qv_lp.detach().matmul(keys_lp.t())
-                    : qv.detach().matmul(keys.t());
-                if (pf_concept) { pfc_sync(sc); pfc_mm += pfc_clock() - p0; p0 = pfc_clock(); }
-                if (valid1.defined())
-                    sc = torch::where(valid1.expand({m, N}), sc,
-                                      torch::full_like(sc, -30000.0f));
-                if (cmode == "direct" || N < 4096) {
-                    topi = std::get<1>(sc.topk(k_eff, -1, true, false));
-                } else {
-                    // Exact top-k via block maxima: the top-k keys' blocks are
-                    // contained in the top-k blocks ranked by block maximum.
+                auto exact_select = [&](const Tensor& sc_in) -> Tensor {
+                    Tensor sc = sc_in;
+                    if (valid1.defined())
+                        sc = torch::where(valid1.expand({m, N}), sc,
+                                          torch::full_like(sc, -30000.0f));
+                    if (cmode == "direct" || N < 4096) {
+                        return std::get<1>(sc.topk(k_eff, -1, true, false));
+                    }
                     const int64_t B = cblock;
-                    int64_t NB = (N + B - 1) / B;
                     Tensor bmax;
                     if (cmode == "pool") {
                         auto sp = sc.unsqueeze(1);
@@ -9617,7 +9793,72 @@ Tensor V74Model::concept_read(const Tensor& u) const {
                     auto t2 = cscore.topk(k_eff, -1, true, false);
                     auto i2 = std::get<1>(t2);
                     if (pf_concept) { pfc_sync(i2); pfc_topc += pfc_clock() - p0; p0 = pfc_clock(); }
-                    topi = cand_c.gather(1, i2);
+                    return cand_c.gather(1, i2);
+                };
+                if (cluster_this) {
+                    auto opts_l = torch::TensorOptions().dtype(torch::kLong).device(dev);
+                    auto qdet = lowp ? qv_lp.detach() : qv.detach();
+                    auto cs = qdet.matmul(cidx->cent.t());
+                    int64_t C = std::min<int64_t>(cluster_C, cidx->Kc);
+                    auto topc = std::get<1>(cs.topk(C, -1, true, false));
+                    if (pf_concept) { pfc_sync(topc); pfc_cmm += pfc_clock() - p0; p0 = pfc_clock(); }
+                    int64_t cp = cidx->cap;
+                    auto mem = cidx->members.index_select(0, topc.reshape({-1}))
+                                   .reshape({m, C, cp});
+                    auto cnt = cidx->counts.index_select(0, topc.reshape({-1}))
+                                   .reshape({m, C, 1});
+                    if (pf_concept) { pfc_sync(mem); pfc_ctop += pfc_clock() - p0; p0 = pfc_clock(); }
+                    auto ar = torch::arange(cp, opts_l).reshape({1, 1, cp});
+                    auto vmask = ar < cnt;
+                    auto cand = mem.reshape({m, C * cp});
+                    auto vflat = vmask.reshape({m, C * cp});
+                    auto keys_c = (lowp ? keys_lp : keys)
+                                      .index_select(0, cand.reshape({-1}))
+                                      .reshape({m, C * cp, K});
+                    if (pf_concept) { pfc_sync(keys_c); pfc_cgather += pfc_clock() - p0; p0 = pfc_clock(); }
+                    auto sc_c = torch::bmm(qdet.unsqueeze(1),
+                                           keys_c.transpose(1, 2)).squeeze(1);
+                    if (pf_concept) { pfc_sync(sc_c); pfc_cbmm += pfc_clock() - p0; p0 = pfc_clock(); }
+                    int64_t base = cidx->base_N;
+                    int64_t delta = N - base;
+                    Tensor sc_all = sc_c;
+                    Tensor cand_all = cand;
+                    Tensor valid_all = vflat;
+                    if (delta > 0) {
+                        auto dk_src = (lowp ? keys_lp : keys).slice(0, base, N);
+                        auto sc_d = qdet.matmul(dk_src.t());
+                        auto d_idx = torch::arange(base, N, opts_l)
+                                         .reshape({1, delta}).expand({m, delta});
+                        auto d_val = torch::ones(
+                            {m, delta},
+                            torch::TensorOptions().dtype(torch::kBool).device(dev));
+                        sc_all = torch::cat({sc_c, sc_d}, 1);
+                        cand_all = torch::cat({cand, d_idx}, 1);
+                        valid_all = torch::cat({vflat, d_val}, 1);
+                        if (pf_concept) { pfc_sync(sc_d); pfc_delta += pfc_clock() - p0; p0 = pfc_clock(); }
+                    }
+                    sc_all = torch::where(valid_all, sc_all,
+                                          torch::full_like(sc_all, -30000.0f));
+                    auto tc = sc_all.topk(k_eff, -1, true, false);
+                    topi = cand_all.gather(1, std::get<1>(tc));
+                    if (pf_concept) { pfc_sync(topi); pfc_ctop += pfc_clock() - p0; p0 = pfc_clock(); }
+                    if (vf_concept) {
+                        auto sc_full = lowp
+                            ? qv_lp.detach().matmul(keys_lp.t())
+                            : qv.detach().matmul(keys.t());
+                        auto topi_exact = exact_select(sc_full);
+                        auto hit = topi.unsqueeze(2).eq(topi_exact.unsqueeze(1))
+                                       .any(2).to(torch::kFloat32).sum(1);
+                        double ov = hit.mean().item<double>();
+                        pfc_ver_recall += ov * (double)m;
+                        pfc_ver_n += m;
+                    }
+                } else {
+                    auto sc = lowp
+                        ? qv_lp.detach().matmul(keys_lp.t())
+                        : qv.detach().matmul(keys.t());
+                    if (pf_concept) { pfc_sync(sc); pfc_mm += pfc_clock() - p0; p0 = pfc_clock(); }
+                    topi = exact_select(sc);
                 }
             }
             double ps0 = pf_concept ? pfc_clock() : 0.0;
@@ -9637,15 +9878,15 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         };
         auto qc_lp = lowp ? qc.to(lowdt) : qc;
         Tensor cw, ow;
-        retrieve(qc, wk, wk_lp, qc_lp, wv, temps.select(0, 0), cw, ow);
+        retrieve(qc, wk, wk_lp, qc_lp, cidx_w, wv, temps.select(0, 0), cw, ow);
         auto qd = l2norm(qc + lin(cw.to(qc.dtype()), r + ".wd"), -1);
         auto qd_lp = lowp ? qd.to(lowdt) : qd;
         Tensor cdk, od;
-        retrieve(qd, dk, dk_lp, qd_lp, dv, temps.select(0, 1), cdk, od);
+        retrieve(qd, dk, dk_lp, qd_lp, cidx_d, dv, temps.select(0, 1), cdk, od);
         auto qm = l2norm(qd + lin(cdk.to(qd.dtype()), r + ".dm"), -1);
         auto qm_lp = lowp ? qm.to(lowdt) : qm;
         Tensor cm, om;
-        retrieve(qm, mk, mk_lp, qm_lp, mv, temps.select(0, 2), cm, om);
+        retrieve(qm, mk, mk_lp, qm_lp, cidx_m, mv, temps.select(0, 2), cm, om);
         auto res = mix.select(0, 0) * ow + mix.select(0, 1) * od +
                    mix.select(0, 2) * om;
         res = res * gate.reshape({1, 8});
@@ -9657,10 +9898,19 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     if (pf_concept) {
         std::cout << std::setprecision(4)
                   << "V74_CONCEPT_PROFILE N=" << N << " M=" << M
+                  << " mode=" << cmode << " chunk=" << chunk
                   << " prep=" << pfc_prep << " mm=" << pfc_mm
                   << " bmax=" << pfc_bmax << " topb=" << pfc_topb
                   << " gather=" << pfc_gather << " topc=" << pfc_topc
-                  << " post=" << pfc_post << "\n" << std::flush;
+                  << " post=" << pfc_post
+                  << " build=" << pfc_build
+                  << " cmm=" << pfc_cmm << " ctop=" << pfc_ctop
+                  << " cgather=" << pfc_cgather << " cbmm=" << pfc_cbmm
+                  << " delta=" << pfc_delta;
+        if (pfc_ver_n > 0)
+            std::cout << " recall=" << (pfc_ver_recall / (double)pfc_ver_n)
+                      << " vern=" << pfc_ver_n;
+        std::cout << "\n" << std::flush;
     }
     return torch::cat(outs, 0).reshape({B, T, 8}).to(u.dtype());
 }
