@@ -9504,6 +9504,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         K = wk.size(1);
     }
     int64_t N = active;
+    int64_t chunk = 128;
     bool lowp = at::autocast::is_autocast_enabled(at::kCUDA);
     at::ScalarType lowdt = lowp ? at::autocast::get_autocast_dtype(at::kCUDA)
                                 : at::kFloat;
@@ -9512,6 +9513,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         wk_lp = wk.to(lowdt);
         dk_lp = dk.to(lowdt);
         mk_lp = mk.to(lowdt);
+        chunk = 256;
     }
     auto temps = torch::exp(t(r + ".log_temps").to(torch::kFloat32).clamp(-2.0f, 5.0f));
     auto mix = torch::softmax(t(r + ".layer_mix").to(torch::kFloat32), 0);
@@ -9521,7 +9523,6 @@ Tensor V74Model::concept_read(const Tensor& u) const {
     auto qflat = qall.reshape({-1, K});
     int64_t M = qflat.size(0);
     vector<Tensor> outs;
-    int64_t chunk = 128;
     for (int64_t s = 0; s < M; s += chunk) {
         int64_t e = std::min<int64_t>(M, s + chunk);
         int64_t m = e - s;
@@ -9534,34 +9535,44 @@ Tensor V74Model::concept_read(const Tensor& u) const {
             {
                 torch::NoGradGuard ng;
                 auto sc = lowp
-                    ? qv_lp.detach().matmul(keys_lp.t()).to(torch::kFloat32)
-                    : qv.detach().matmul(keys.t()).to(torch::kFloat32);
+                    ? qv_lp.detach().matmul(keys_lp.t())
+                    : qv.detach().matmul(keys.t());
                 if (valid1.defined())
                     sc = torch::where(valid1.expand({m, N}), sc,
                                       torch::full_like(sc, -30000.0f));
                 if (N >= 4096) {
-                    // Exact top-k via block maxima: any block containing a
-                    // top-k element has its block max among the top-k block
-                    // maxima, so gather top-k blocks (B=64) then top-k inside.
+                    // Exact top-k via block maxima without padding copies:
+                    // the top-k keys' blocks are contained in the top-k blocks
+                    // ranked by block maximum.
                     const int64_t B = 64;
-                    int64_t NB = (N + B - 1) / B;
-                    int64_t Np = NB * B;
-                    Tensor s = sc;
-                    if (Np > N)
-                        s = torch::cat(
-                            {s, torch::full({m, Np - N}, -30000.0f, s.options())}, 1);
-                    auto blocks = s.reshape({m, NB, B});
-                    auto bmax = std::get<0>(blocks.max(-1));  // [m,NB]
-                    auto topb = std::get<1>(bmax.topk(k_eff, -1, true, false));
+                    int64_t Nfull = N / B;
+                    int64_t rem = N % B;
+                    auto full = sc.slice(1, 0, Nfull * B)
+                                    .reshape({m, Nfull, B});
+                    auto bmax = std::get<0>(full.max(-1));
+                    if (rem > 0) {
+                        auto tm = std::get<0>(
+                            sc.slice(1, Nfull * B, N).max(-1, true));
+                        bmax = torch::cat({bmax, tm}, 1);
+                    }
+                    auto topb = std::get<1>(
+                        bmax.topk(k_eff, -1, true, false));
                     auto offs = torch::arange(
                                     B, sc.options().dtype(torch::kLong))
                                     .reshape({1, 1, B});
                     auto cand = (topb.unsqueeze(-1) * B + offs)
                                     .reshape({m, k_eff * B});
-                    auto cscore = s.gather(1, cand);
+                    auto cand_c = cand.clamp_max(N - 1);
+                    auto cscore = sc.gather(1, cand_c);
+                    if (rem > 0) {
+                        auto ok = cand < N;
+                        cscore = torch::where(
+                            ok, cscore,
+                            torch::full_like(cscore, -30000.0f));
+                    }
                     auto t2 = cscore.topk(k_eff, -1, true, false);
                     auto i2 = std::get<1>(t2);
-                    topi = cand.gather(1, i2);
+                    topi = cand_c.gather(1, i2);
                 } else {
                     topi = std::get<1>(sc.topk(k_eff, -1, true, false));
                 }
