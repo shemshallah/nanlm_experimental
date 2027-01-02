@@ -9477,7 +9477,9 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         if (3 * K + 24 != view.size(1))
             throw std::runtime_error("concept field row width mismatch");
         Tensor rows_a;
-        if (!training) {
+        bool cache_rows = !training ||
+                          !t("definition_lexicon.member_keys").requires_grad();
+        if (cache_rows) {
             if (concept_cache_active != active || !concept_cache_rows.defined()) {
                 auto idx = t(bp + ".active_rows").narrow(0, 0, active).to(torch::kLong);
                 concept_cache_rows = view.index_select(0, idx).detach().contiguous();
@@ -9513,7 +9515,7 @@ Tensor V74Model::concept_read(const Tensor& u) const {
         wk_lp = wk.to(lowdt);
         dk_lp = dk.to(lowdt);
         mk_lp = mk.to(lowdt);
-        chunk = 256;
+        chunk = 512;
     }
     auto temps = torch::exp(t(r + ".log_temps").to(torch::kFloat32).clamp(-2.0f, 5.0f));
     auto mix = torch::softmax(t(r + ".layer_mix").to(torch::kFloat32), 0);
