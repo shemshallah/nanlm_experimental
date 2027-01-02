@@ -24,10 +24,21 @@
 //     -I$TORCH/include -I$TORCH/include/torch/csrc/api/include \
 //     -L$TORCH/lib -Wl,-rpath,$TORCH/lib \
 //     -ltorch -ltorch_cpu -lc10 -D_GLIBCXX_USE_CXX11_ABI=1 -pthread -lz
-// Build GPU: add -ltorch_cuda -lc10_cuda (requires CUDA-enabled Torch; no
-// CUDA toolkit headers are needed because CUDA availability is probed at
-// runtime through ATen).  If libz-dev is absent but libz.so.1 exists, link
-// with -L/usr/lib/x86_64-linux-gnu -Wl,-l:libz.so.1 instead of -lz.
+// Build GPU: add -ltorch_cuda -lc10_cuda (requires CUDA-enabled Torch; base
+// inference/training needs no CUDA toolkit headers because CUDA availability
+// is probed at runtime through ATen).  Optional CUDA-graph training
+// (v74-train --cuda-graph) additionally compiles with
+// -DBITFIRST_CUDA_GRAPH and needs the CUDA runtime headers pulled in by
+// ATen/cuda/CUDAGraph.h (a system toolkit or the minimal compile shim used by
+// bitfirst_modal_bench.py for pip cu13 wheels without crt headers).  If
+// libz-dev is absent but libz.so.1 exists, link with
+// -L/usr/lib/x86_64-linux-gnu -Wl,-l:libz.so.1 instead of -lz.
+//
+// v74-train speed flags: --amp --amp-dtype fp16, --tf32 --fast-scan
+// --fast-fusion, --cuda-graph (static-shape expand-scope replay of
+// forward+loss+zero_grad+backward; requires --no-dropout and no live concept
+// writes), --no-approx-concept.  Balanced clustered concept retrieval is on
+// by default during training; eval/generation keep exact retrieval.
 //
 // Modes: selftest | prepare-self | prepare-wordnet | inspect | train | eval |
 //        write-lexicon | v74-inspect | v74-convert | v74-export-pt |
