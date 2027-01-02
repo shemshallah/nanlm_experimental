@@ -3142,3 +3142,44 @@ sparse lookup tables.
   (temporal blocks + deep expand + launches); next work is fused/static or
   CUDA-graph decode, fewer per-bit temporal/deep launches, and stronger
   ICL/SDFT conditioning for actual continual learning.
+
+### Twenty-eighth speed step: FP16 checkpoint/phase profiling and concept-retrieval optimization
+
+- Added `--amp-dtype fp16|bf16` (AutoCast chooses `at::kHalf` or `at::kBFloat16`),
+  `V74_PROFILE_TRAIN` (forward/loss/backward/optimizer phases),
+  `V74_PROFILE_FUSION` (synchronized fusion stages + concept_read time), and
+  `--no-save` training benchmarking. Made large mask constants fp16-safe
+  (`-30000` instead of `-1e9`).
+- **T4 training (expand scope, seq512, batch8, fast-fusion+fast-scan3+TF32)**:
+  - FP32 baseline `~1.88-1.96k tok/s` (fwd `1.46s`, bwd `0.54s`, opt `0.02s`).
+  - FP16 autocast (`--amp --amp-dtype fp16`) `~3.03k tok/s` (fwd `1.05s`,
+    bwd `0.25s`, peak `~8.8GB` vs `10.7GB` FP32).
+  - Synchronized component profile showed `concept_read` was `0.53s` of
+    `1.03s` forward; fusion sub-stages: `concept=0.53s`, `temp=0.125s`,
+    `deep=0.10s`, other fusion `~0.06s`.
+- **Concept retrieval optimizations** (all exact retrieval up to fp16 score
+  rounding under AMP; eval BPB `1.474073704` vs `1.474073702`, generation
+  output unchanged):
+  1. Exact block-maxima top-k prefilter: compute max per 64-key block, take
+     top-k blocks, gather candidate scores (no giant score padding copy), then
+     top-k inside candidates; avoids global top-k over 262k rows per query.
+  2. Low-precision score matmul/top-k under autocast (FP16 keys/queries/scores;
+     gather/softmax remain FP32), unsorted top-k, chunk `512 -> 1024`.
+  3. Cache active concept rows when member_keys is frozen (inference or
+     expand-scope training), invalidated on concept writes/weight swaps.
+  - `concept_read` `0.53s -> 0.197s`; total step `0.99s -> 0.93s`.
+  - **Current T4 training throughput: ~4.4k tok/s** at batch8 (~2.3x FP32);
+    batch12/16 `~4.6-4.7k tok/s` (peak 14.7GB at b16).
+  - **L4 (Modal, L4 22.08GiB usable)**: FP16 batch16 `~6.68k tok/s`
+    (peak `15.6GB`), batch24 `~6.58k tok/s` (peak `22.1GB`), batch32 OOM.
+    L4 is ~1.5x T4 at same workload.
+  - Remaining T4 FP16 step `~0.93s` profile: `concept=0.20s`, `temp=0.125s`,
+    `long=0.115s`, `deep=0.10s`, `mem=0.05s`, `super/other=0.04s`,
+    `core=0.04s`, `backward=0.18s`, `opt=0.014s`.
+- **Roofline note**: T4 FP16 dense peak ~65 TFLOPS, L4 ~121 TFLOPS. Dense
+  500M-class training at ~1 GFLOP/token (measured step is far from peak MFU)
+  cannot reach 50k tok/s on T4/L4 without much higher utilization/fusion and
+  conditional/sparse compute (or larger BF16 tensor-core GPUs). Next levers:
+  CUDA-graph/fused execution for the many small ATen kernels, approximate
+  clustered concept retrieval, conditional branch/block routing, and
+  validation of FP16-vs-FP32 training convergence on fresh corpora.
